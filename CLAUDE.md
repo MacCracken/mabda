@@ -389,7 +389,8 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
 - **Lint/fmt/vet gates**: CI fails on any `cyrius lint` warning,
   `cyrius fmt --check` drift, or `cyrius vet` finding.
 - **Dist gate**: CI runs `cyrius distlib` and fails if
-  `dist/mabda.cyr` drifts from the committed copy.
+  `dist/mabda.cyr` drifts from the committed copy; likewise `cyrius distlib wlclient`
+  for `dist/mabda-wlclient.cyr`, the Wayland test client's support bundle (4.5.1).
 - **Smoke build**: `cyrius build programs/smoke.cyr` — proves the full
   include chain links.
 - **Test/bench**: `make test` (globs all `tests/tcyr/*.tcyr` domain

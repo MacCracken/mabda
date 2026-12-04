@@ -13,6 +13,97 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.1] — 2026-12-03
+
+**Window surfaces for soorat's port.** Three requests from soorat's Cyrius port, its ledger rows
+L36, L39 and L40 (`docs/development/issues/archived/2026-12-03-*.md`). Every change is additive: no
+existing call changes, and the launcher keeps its 83 slots, so no consumer rebuilds its launcher.
+
+### Added — a surface of its own per window (L39)
+- **`gpu_surface_wayland_new(ctx, wl_display, wl_surface)`** makes a surface record that owns its
+  WGPUSurface. A context can hold any number, a window each, sharing its device; none is stashed on
+  the context. `gpu_surface_create_wayland` keeps its one surface on the context, as before.
+- **`gpu_surface_capabilities_of(ctx, surface, caps)`** and **`gpu_surface_configure_of(ctx,
+  surface, w, h, fmt, present_mode, alpha_mode)`** read and configure that record. Acquire,
+  present, resize and release are the existing calls. `configure_of` also reconfigures a
+  `gpu_surface_configure` surface in place, keeping its frame record.
+- **`gpu_surface_release` frees a window surface whether or not it was configured.** The
+  context's surface could not be: one whose capabilities or configuration was refused stayed on
+  the context.
+- **Three backend slots** at 632..656 (`BACKEND_SIZE` 632 → 656), filled by wgpu. The native
+  backends answer GPU_ERR_NOT_IMPLEMENTED, as for the 4.3.1 surface calls.
+
+### Added — alpha modes (L40)
+- **`GPU_ALPHA_AUTO`, `_OPAQUE`, `_PREMULTIPLIED`, `_UNPREMULTIPLIED`, `_INHERIT`** (WebGPU's
+  WGPUCompositeAlphaMode numbers).
+- **`gpu_surface_caps_alpha_mode_count`, `gpu_surface_caps_alpha_mode(c, i)`,
+  `gpu_surface_caps_has_alpha_mode`**: the capabilities record has held the alpha modes since
+  4.3.1, with no accessor.
+- **`gpu_surface_configure_of` takes an alpha mode:** AUTO, or one the surface lists (anything
+  else is refused before the backend is asked). `gpu_surface_configure` keeps AUTO.
+
+### Added — `MABDA_TEXFMT_RGB10A2` (L40)
+- **Id 25** (`MABDA_TEXFMT_COUNT` 26): RGB10A2Unorm (webgpu.h 0x1E), the 10-bit format Wayland
+  surfaces list (A2B10G10R10 on Vulkan). `gpu_surface_caps_format` answered -1 for it, so a surface
+  could not be configured in it.
+- **A 4-byte render format, like BGRA8:** textures, targets, copies and readback on wgpu. Native
+  AMD has no T# for it, so `gpu_ctx_supports_format` answers 0 there, and the mip blit does not
+  take it. KTX2 and DDS containers do not map to it yet.
+
+### Added — the Wayland test client as a support bundle (L36)
+- **`src/wlclient.cyr` → `dist/mabda-wlclient.cyr`** (`[lib.wlclient]`, `cyrius distlib wlclient`):
+  the client MB5's e2e program has carried since 4.3.1, now with window records, so one connection
+  holds several windows. Calls: `wlc_connect`, `wlc_display`, `wlc_window_new`,
+  `wlc_window_surface`, `wlc_window_size`, `wlc_window_closed`, `wlc_pump`, `wlc_window_destroy`,
+  `wlc_disconnect`, `wlc_reason`.
+- **Not in the core:** `src/lib.cyr` does not include it, since mabda's consumers own their
+  windows. It needs only the stdlib, and at run time a loaded glibc (the wgpu launcher):
+  libwayland-client is reached through libc's `dlopen`, found by a GNU-hash lookup.
+- **`programs/surface_wayland_e2e.cyr` includes it:** the client has one copy, tested where it
+  ships. CI checks the bundle is current, and the release attaches it.
+
+### Changed
+- **The context's WGPUSurface is cleared by the wgpu backend when it releases the context's own
+  surface**, not by `gpu_surface_release` for every surface: that would have cleared the context's
+  surface when a window surface was released. Native contexts keep the clearing (4.3.0's LOW-6).
+- **The wgpu surface record is 104 bytes** (88): +88 the alpha mode, +96 configured.
+- **`_texfmt_is_compressed_srgb` stops at ASTC 8x8 sRGB**, not at the count, so an id appended
+  after the compressed sRGB ids is not one of them.
+
+### Tests
+- **`target_tier.tcyr`** (378 → 455): `test_wgpu_window_surfaces`. Two window surfaces on one
+  context beside the context's own surface, each on its own WGPUSurface. One is configured
+  Premultiplied in BGRA8 and one AUTO in RGB10A2, with the configuration bytes checked (alphaMode
+  at +56). Frames, presents, a resize keeping the alpha mode, and an in-place reconfigure. Releases
+  configured and never-configured leave the context's surface in place until it is released
+  itself. The refusals: an alpha mode not listed, one that is no GPU_ALPHA_* (before the backend
+  reads the surface), an unlisted format, a kind-0 record, a backend without the slots.
+- **`wlclient.tcyr`** (new, 59):
+  - the xdg-shell tables against xdg-shell.xml;
+  - the GNU-hash lookup on the vDSO: `__vdso_clock_gettime` found, and its clock bracketed by the
+    syscall's;
+  - the listeners and the requests sent, through a fake `wl_proxy_marshal_array_flags`;
+  - the unconnected refusals.
+- **`texture.tcyr`** (`test_texfmt_rgb10a2`), **`backend.tcyr`** (the new slots and size),
+  **`predicates.tcyr`** (`gpu_surface_caps_has_alpha_mode` returns `bool`).
+- **Mutation:** 18 mutations of the new code each fail a suite. The public alpha-mode check first
+  survived, as the backend refuses the same mode; the test now asserts the backend is not asked.
+
+### Verified
+- **CPU:** 32 suites, **8772 assertions**, 0 failed (4.5.0: 8604; `scripts/count-test-assertions.sh`,
+  `build/logs/m451-count.log`). Lint, fmt and vet are clean. The stack-array, program-write and
+  compiler-buffer gates and the make recursion guards pass. Both bundles regenerate from `src/`.
+- **Cezanne, wgpu** (`build/logs/m451-test-gpu.log`): `make test-gpu` passes all nine programs,
+  112 checks, as at 4.5.0.
+- **The e2e without a compositor** (a tty): libc's `dlopen` found, libwayland-client loaded, then
+  SKIP (no compositor), exit 0.
+- **The window run:** `make test-surface-wayland-e2e` from a Hyprland session.
+
+### Next
+- soorat moves to 4.5.1: its window takes a surface of its own with the first alpha mode its
+  surface lists (L39, L40), and its end-to-end frame and ported example open their windows with
+  the client bundle (L36). Then v5.0 (`docs/development/roadmap.md`).
+
 ## [4.5.0] — 2026-11-17
 
 **Textures + language.** Phase 4 of the 2026-11 plan. Every item the roadmap pinned to 4.5.0

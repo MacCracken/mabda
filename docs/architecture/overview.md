@@ -77,11 +77,13 @@ src/   (68 domain modules + lib.cyr — annotated below; the filesystem is autho
 │   gpu_target.cyr       — render targets (depth, sRGB, BGRA, RGBA16F; MSAA), the pass descriptor,
 │                          texture views, texture copies, render-target readback (4.3.1)
 │   gpu_compute_tier.cyr — compute pipelines from a descriptor, compute passes (4.3.1)
-│   surface_v3.cyr       — + Wayland window surfaces: capabilities, configure, frames, resize (4.3.1)
+│   surface_v3.cyr       — + Wayland window surfaces: capabilities, configure, frames, resize (4.3.1);
+│                          a surface of its own per window, alpha modes (4.5.1)
 │   @internal backend_wgpu_rtier.cyr — the wgpu slots, descriptors built in a per-context scratch block
 │   @internal backend_wgpu_target.cyr — wgpu targets, descriptor passes, views, copies, mip blits (4.3.1)
 │   @internal backend_wgpu_ctier.cyr — wgpu compute tier + gpu_compute_dispatch (4.3.1)
-│   @internal backend_wgpu_surface.cyr — wgpu Wayland surfaces (4.3.1)
+│   @internal backend_wgpu_surface.cyr — wgpu Wayland surfaces (4.3.1); window surfaces that own
+│                          their WGPUSurface, configure_of with an alpha mode (4.5.1)
 │   @internal backend_native_rtier.cyr — the native backends' subset (vertex-less, unbound draws;
 │                          one RGBA8 target, a cleared descriptor pass, readback)
 ├── context.cyr          — GpuContext (wgpu instance/adapter/device/queue OR
@@ -120,6 +122,11 @@ src/   (68 domain modules + lib.cyr — annotated below; the filesystem is autho
 Stdlib includes live **only** in `src/lib.cyr`. Domain modules are
 flat (zero transitive includes), which is what makes `cyrius distlib`
 concatenate them into a compile-clean `dist/mabda.cyr`.
+
+One file is outside the core: `src/wlclient.cyr` (4.5.1), the Wayland client the MB5 e2e program
+uses, shipped as the support bundle `dist/mabda-wlclient.cyr` (`[lib.wlclient]`, `cyrius distlib
+wlclient`) for consumers' tests and examples. `src/lib.cyr` does not include it: consumers own
+their windows.
 
 ## FFI Architecture
 

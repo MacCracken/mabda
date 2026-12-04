@@ -3,14 +3,15 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.0** (2026-11-17). Module/assertion/bundle counts live in the
+> **v4.5.1** (2026-12-03). Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
 [`CHANGELOG.md`](../../CHANGELOG.md) is the source of truth for shipped work, and shipped
 sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21; v3.0–v3.4
 2026-06-19; v4.0–v4.0.2 2026-07-02; v4.0.3–v4.2.0 and the render tier MB1–MB5, v4.3.0–v4.3.1,
-2026-11-16; v4.4.0, compilers + NVIDIA, 2026-11-17; v4.5.0, textures + language, 2026-11-17).
+2026-11-16; v4.4.0, compilers + NVIDIA, 2026-11-17; v4.5.0, textures + language, 2026-11-17;
+v4.5.1, window surfaces for soorat's port, 2026-12-03).
 
 ## The Long Arc
 

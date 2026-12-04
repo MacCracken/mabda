@@ -223,7 +223,10 @@ fn gpu_surface_release(ctx, surface): i64 {
     var rc = fncall2(slot, ctx, surface);
     # Audit LOW-6 (2026-04-30): zero the ctx stash so a subsequent
     # configure that fails before stashing doesn't see stale fd / handle.
-    gpu_ctx_set_wgpu_surface_handle(ctx, 0);
+    # 4.5.1: on wgpu the backend clears the context's WGPUSurface itself, when the
+    # surface it releases is the context's: a gpu_surface_wayland_new surface is not,
+    # and releasing one must leave the context's surface in place.
+    if (backend_kind(b) != BACKEND_KIND_WGPU) { gpu_ctx_set_wgpu_surface_handle(ctx, 0); }
     gpu_ctx_set_native_card_fd(ctx, 0);
     return rc;
 }
@@ -257,6 +260,15 @@ const GPU_PRESENT_MAILBOX     = 4;    # no vsync, no tearing
 const GPU_PRESENT_AUTO_VSYNC  = 16;   # FifoRelaxed when the surface has it, else Fifo
 const GPU_PRESENT_AUTO_NO_VSYNC = 17;   # Immediate, else Mailbox, else Fifo
 
+# Composite alpha modes (4.5.1; WebGPU's WGPUCompositeAlphaMode numbers): how the
+# compositor treats a frame's alpha. AUTO lets wgpu pick Opaque, else Inherit;
+# gpu_surface_configure always configures AUTO, gpu_surface_configure_of takes one.
+const GPU_ALPHA_AUTO            = 0;
+const GPU_ALPHA_OPAQUE          = 1;    # alpha ignored, as if 1.0
+const GPU_ALPHA_PREMULTIPLIED   = 2;    # colour already multiplied by alpha
+const GPU_ALPHA_UNPREMULTIPLIED = 3;    # the compositor multiplies
+const GPU_ALPHA_INHERIT         = 4;    # the platform's own way (e.g. a Wayland flag)
+
 # Surface capabilities (GPU_SURFACE_CAPS_SIZE = 168 bytes; the launcher's
 # WgpuSurfaceCapsOut, deps/wgpu_main.c): status +0, usages +8, format count +16,
 # 16 x u32 WGPUTextureFormat +24, present mode count +88, 8 x u32 present mode
@@ -281,6 +293,7 @@ fn _gpu_caps_count(c, off, cap): i64 {
 
 fn gpu_surface_caps_format_count(c): i64 { return _gpu_caps_count(c, 16, 16); }
 fn gpu_surface_caps_present_mode_count(c): i64 { return _gpu_caps_count(c, 88, 8); }
+fn gpu_surface_caps_alpha_mode_count(c): i64 { return _gpu_caps_count(c, 128, 8); }
 
 # Format `i` as a MABDA_TEXFMT_* id, or -1 for a format mabda has no id for.
 fn gpu_surface_caps_format(c, i): i64 {
@@ -296,10 +309,27 @@ fn gpu_surface_caps_present_mode(c, i): i64 {
     return load32(c + 96 + i * 4);
 }
 
+# Alpha mode `i` (GPU_ALPHA_OPAQUE .. _INHERIT), in the surface's order, or -1 (4.5.1).
+fn gpu_surface_caps_alpha_mode(c, i): i64 {
+    if (i < 0) { return 0 - 1; }
+    if (i >= gpu_surface_caps_alpha_mode_count(c)) { return 0 - 1; }
+    return load32(c + 136 + i * 4);
+}
+
 fn gpu_surface_caps_has_format(c, fmt): bool {
     var n = gpu_surface_caps_format_count(c);
     for (var i = 0; i < n; i = i + 1) {
         if (gpu_surface_caps_format(c, i) == fmt) { return true; }
+    }
+    return false;
+}
+
+# true when the surface lists alpha mode `mode` (4.5.1). GPU_ALPHA_AUTO is never listed:
+# it is wgpu's choice among the listed ones.
+fn gpu_surface_caps_has_alpha_mode(c, mode): bool {
+    var n = gpu_surface_caps_alpha_mode_count(c);
+    for (var i = 0; i < n; i = i + 1) {
+        if (gpu_surface_caps_alpha_mode(c, i) == mode) { return true; }
     }
     return false;
 }
@@ -400,6 +430,84 @@ fn gpu_surface_acquire_target(ctx, surface): i64 {
     var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_ACQUIRE_TARGET);
     if (slot == 0) { _gpu_surfx_missing(); return 0; }
     return fncall2(slot, ctx, surface);
+}
+
+# ================================================================
+# v4.5.1 — window surfaces of their own (soorat's L39 / L40)
+# ================================================================
+# gpu_surface_create_wayland keeps ONE surface on the context. A window surface of its
+# own is a record that owns its WGPUSurface: any number per context (one per window,
+# sharing the device), its capabilities read and its configuration made on the record,
+# with an alpha mode; gpu_surface_release frees it, configured or not, and leaves the
+# context's surface alone:
+#
+#   var s = gpu_surface_wayland_new(ctx, wl_display, wl_surface);
+#   gpu_surface_capabilities_of(ctx, s, caps);
+#   gpu_surface_configure_of(ctx, s, w, h, fmt, GPU_PRESENT_AUTO_VSYNC,
+#                            gpu_surface_caps_alpha_mode(caps, 0));
+#   per frame: gpu_surface_acquire_target / gpu_surface_present, as above;
+#   gpu_surface_resize(ctx, s, w, h);  gpu_surface_release(ctx, s);
+#
+# wgpu only, as the calls above.
+
+# A window surface of its own from a Wayland client's wl_display* and wl_surface*
+# (they stay the caller's). The surface (unconfigured), or 0 (reason recorded).
+fn gpu_surface_wayland_new(ctx, wl_display, wl_surface): i64 {
+    if (ctx == 0) { return 0; }
+    if (wl_display == 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: null wl_display", 1);
+        return 0;
+    }
+    if (wl_surface == 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: null wl_surface", 1);
+        return 0;
+    }
+    var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_WAYLAND_NEW);
+    if (slot == 0) { _gpu_surfx_missing(); return 0; }
+    return fncall3(slot, ctx, wl_display, wl_surface);
+}
+
+# Fill `caps` (from gpu_surface_caps_new) for `surface` (any surface record). 0 or a GPU_ERR_*.
+fn gpu_surface_capabilities_of(ctx, surface, caps): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (surface == 0) { return GPU_ERR_OTHER; }
+    if (caps == 0) { return GPU_ERR_OTHER; }
+    var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_CAPABILITIES_OF);
+    if (slot == 0) { return _gpu_surfx_missing(); }
+    return fncall3(slot, ctx, surface, caps);
+}
+
+# Configure `surface` (gpu_surface_wayland_new's, or reconfigure gpu_surface_configure's)
+# in place: `width` x `height`, `fmt` a MABDA_TEXFMT_* the surface lists, `present_mode`
+# a GPU_PRESENT_*, `alpha_mode` GPU_ALPHA_AUTO or one the surface lists. An unpresented
+# frame is dropped first. 0, or a GPU_ERR_* (reason recorded; a gpu_surface_wayland_new
+# surface is then unconfigured).
+fn gpu_surface_configure_of(ctx, surface, width, height, fmt, present_mode, alpha_mode): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (surface == 0) { return GPU_ERR_OTHER; }
+    if (width <= 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: width must be positive", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    if (height <= 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: height must be positive", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: a dimension is past 8192", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    if (mabda_texfmt_is_color_target(fmt) == 0) {
+        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "surface: not a colour render format", 1);
+        return GPU_ERR_FORMAT_UNSUPPORTED;
+    }
+    if (alpha_mode < GPU_ALPHA_AUTO || alpha_mode > GPU_ALPHA_INHERIT) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: not a GPU_ALPHA_* mode", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_CONFIGURE_OF);
+    if (slot == 0) { return _gpu_surfx_missing(); }
+    return fncall7(slot, ctx, surface, width, height, fmt, present_mode, alpha_mode);
 }
 
 # Reconfigure `surface` at a new size (an unpresented frame is dropped first).

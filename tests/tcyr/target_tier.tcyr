@@ -106,7 +106,13 @@ fn _mt_cdispatch(p, x, y, z): i64 { _mt_dispatch = _mt_dispatch + 1; return 0; }
 fn _mt_get_bgl(p, i): i64 { _mt_bgl_get = _mt_bgl_get + 1; return 0xB6; }
 fn _mt_create_bg(device, desc): i64 { _mt_bg_n = _mt_bg_n + 1; return 0xBB; }
 fn _mt_set_bg(p, g, bg, n, o): i64 { return 0; }
-fn _mt_configure(surface, cfg): i64 { memcpy(_mt_cfg, cfg, 64); _mt_cfg_n = _mt_cfg_n + 1; return 0; }
+var _mt_cfg_surface = 0;   # 4.5.1: the WGPUSurface the last configuration was for
+fn _mt_configure(surface, cfg): i64 {
+    memcpy(_mt_cfg, cfg, 64);
+    _mt_cfg_n = _mt_cfg_n + 1;
+    _mt_cfg_surface = surface;
+    return 0;
+}
 var _mt_cur_n = 0;
 fn _mt_current(surface, out): i64 {
     _mt_cur_n = _mt_cur_n + 1;
@@ -116,9 +122,20 @@ fn _mt_current(surface, out): i64 {
 }
 fn _mt_present_fn(surface): i64 { _mt_present = _mt_present + 1; return 0; }
 var _mt_surface_release = 0;
-fn _mt_surf_rel(surface): i64 { _mt_surface_release = _mt_surface_release + 1; return 0; }
-fn _mt_wayland(inst, d, s): i64 { return 0x5F; }
-fn _mt_caps_fn(surface, adapter, out): i64 { memcpy(out, _mt_caps, 168); return 1; }
+var _mt_rel_last = 0;      # 4.5.1: the WGPUSurface last released
+fn _mt_surf_rel(surface): i64 {
+    _mt_surface_release = _mt_surface_release + 1;
+    _mt_rel_last = surface;
+    return 0;
+}
+var _mt_wl_next = 0x5F;    # 4.5.1: the WGPUSurface the next Wayland create returns
+fn _mt_wayland(inst, d, s): i64 { return _mt_wl_next; }
+var _mt_caps_surface = 0;  # 4.5.1: the WGPUSurface whose capabilities were last read
+fn _mt_caps_fn(surface, adapter, out): i64 {
+    _mt_caps_surface = surface;
+    memcpy(out, _mt_caps, 168);
+    return 1;
+}
 
 fn _mt_install(table): i64 {
     if (_mt_tex_desc == 0) {
@@ -255,7 +272,8 @@ fn test_constants() {
     assert_eq(GPU_PASS_DESC_SIZE, GPU_PASS_OFF_COLORS + GPU_PASS_MAX_COLORS * GPU_PASS_COLOR_SIZE,
       "pass desc size covers 8 attachments");
     assert_eq(WGPU_TEX_SIZE, 80, "texture record 80 B");
-    assert_eq(WGPU_SURFACE_STATE_SIZE, 88, "surface record 88 B (+80: the older path's frame, 4.4.0)");
+    assert_eq(WGPU_SURFACE_STATE_SIZE, 104,
+      "surface record 104 B (+80: the older path's frame, 4.4.0; +88 alpha, +96 configured, 4.5.1)");
     assert(_WGPU_RS_MODULES + 8 <= _WGPU_RS_SIZE, "render state holds the dispatch cache pointer");
     assert(_WGPU_RS_COLOR_ATTS + 8 * 72 <= _WGPU_RS_BEGIN_ARGS, "8 colour attachments fit before the begin args");
     assert(_WGPU_RS_DEPTH_ATT + 48 <= _WGPU_RS_BLIT, "depth attachment fits");
@@ -980,6 +998,145 @@ fn test_wgpu_surface_bytes() {
     return 0;
 }
 
+# 4.5.1 (soorat's L39 / L40): window surfaces of their own. Two on one context beside the
+# context's own surface, each owning its WGPUSurface, configured with an alpha mode the
+# surface lists (one in RGB10A2, now named), released configured or not, the context's
+# surface untouched until it is released itself; the alpha-mode accessors; the refusals.
+fn test_wgpu_window_surfaces() {
+    var table[664];
+    var ctx[208];
+    var be[1024];
+    _mt_install(&table);
+    _mt_ctx(&ctx, &be);
+    _caps_fill(_mt_caps, 2, 0x1B, 0x1E, 2, GPU_PRESENT_FIFO, GPU_PRESENT_MAILBOX, 0, 0x11);
+    store64(_mt_caps + 128, 2);
+    store32(_mt_caps + 136, GPU_ALPHA_OPAQUE);
+    store32(_mt_caps + 140, GPU_ALPHA_PREMULTIPLIED);
+    gpu_error_clear();
+    assert_eq(gpu_surface_caps_alpha_mode_count(_mt_caps), 2, "2 alpha modes");
+    assert_eq(gpu_surface_caps_alpha_mode(_mt_caps, 0), GPU_ALPHA_OPAQUE, "alpha mode 0: Opaque");
+    assert_eq(gpu_surface_caps_alpha_mode(_mt_caps, 1), GPU_ALPHA_PREMULTIPLIED, "alpha mode 1: Premultiplied");
+    assert_eq(gpu_surface_caps_alpha_mode(_mt_caps, 2), 0 - 1, "past the count");
+    assert_eq(gpu_surface_caps_alpha_mode(_mt_caps, 0 - 1), 0 - 1, "a negative index");
+    assert_eq(gpu_surface_caps_has_alpha_mode(_mt_caps, GPU_ALPHA_PREMULTIPLIED), 1, "Premultiplied listed");
+    assert_eq(gpu_surface_caps_has_alpha_mode(_mt_caps, GPU_ALPHA_INHERIT), 0, "Inherit not listed");
+    assert_eq(gpu_surface_caps_has_alpha_mode(_mt_caps, GPU_ALPHA_AUTO), 0, "Auto is never listed");
+    assert_eq(gpu_surface_caps_format(_mt_caps, 1), MABDA_TEXFMT_RGB10A2, "RGB10A2Unorm listed: now named");
+    assert_eq(gpu_surface_create_wayland(&ctx, 0x1, 0x2), 0, "the context's own surface");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0x5F, "on the context");
+    _mt_wl_next = 0x61;
+    var a = gpu_surface_wayland_new(&ctx, 0x1, 0x3);
+    _mt_wl_next = 0x62;
+    var b = gpu_surface_wayland_new(&ctx, 0x1, 0x4);
+    _mt_wl_next = 0x5F;
+    assert_nonnull(a, "window surface a");
+    assert_nonnull(b, "window surface b, on the same context");
+    assert_eq(load64(a), 0x61, "a owns its WGPUSurface");
+    assert_eq(load64(b), 0x62, "b owns its own");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0x5F, "the context's surface untouched");
+    assert_eq(gpu_surface_acquire_target(&ctx, a), 0, "unconfigured: no frame");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "the reason recorded");
+    assert_eq(gpu_surface_present(&ctx, a), GPU_ERR_SURFACE_CONFIG, "unconfigured: no present");
+    assert_eq(gpu_surface_resize(&ctx, a, 32, 16), GPU_ERR_SURFACE_CONFIG, "unconfigured: no resize");
+    var caps = gpu_surface_caps_new();
+    assert_eq(gpu_surface_capabilities_of(&ctx, b, caps), 0, "b's capabilities");
+    assert_eq(_mt_caps_surface, 0x62, "read from b's own WGPUSurface");
+    assert_eq(gpu_surface_caps_alpha_mode(caps, 1), GPU_ALPHA_PREMULTIPLIED, "through the slot");
+    _mt_cfg_n = 0;
+    assert_eq(gpu_surface_configure_of(&ctx, a, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_AUTO_NO_VSYNC,
+        GPU_ALPHA_PREMULTIPLIED), 0, "a configured");
+    assert_eq(_mt_cfg_surface, 0x61, "on a's WGPUSurface");
+    assert_eq(load32(_mt_cfg + 16), 0x1B, "format BGRA8 @+16");
+    assert_eq(load32(_mt_cfg + 32), 64, "width @+32");
+    assert_eq(load32(_mt_cfg + 56), GPU_ALPHA_PREMULTIPLIED, "alphaMode Premultiplied @+56");
+    assert_eq(load32(_mt_cfg + 60), GPU_PRESENT_MAILBOX, "AUTO_NO_VSYNC resolved to Mailbox @+60");
+    assert_eq(gpu_surface_configure_of(&ctx, b, 40, 20, MABDA_TEXFMT_RGB10A2, GPU_PRESENT_FIFO, GPU_ALPHA_AUTO), 0,
+      "b configured in RGB10A2");
+    assert_eq(_mt_cfg_surface, 0x62, "on b's WGPUSurface");
+    assert_eq(load32(_mt_cfg + 16), 0x1E, "format RGB10A2Unorm @+16");
+    assert_eq(load32(_mt_cfg + 56), GPU_ALPHA_AUTO, "alphaMode Auto @+56");
+    assert_eq(_mt_cfg_n, 2, "two configurations");
+    assert_eq(gpu_surface_configure_of(&ctx, a, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, GPU_ALPHA_INHERIT),
+      GPU_ERR_SURFACE_CONFIG, "an alpha mode the surface lacks refused");
+    _mt_caps_surface = 0;
+    assert_eq(gpu_surface_configure_of(&ctx, a, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, 5),
+      GPU_ERR_SURFACE_CONFIG, "no GPU_ALPHA_* refused");
+    assert_eq(_mt_caps_surface, 0, "before the backend reads the surface");
+    assert_eq(gpu_surface_configure_of(&ctx, a, 64, 32, MABDA_TEXFMT_RGBA16F, GPU_PRESENT_FIFO, GPU_ALPHA_AUTO),
+      GPU_ERR_FORMAT_UNSUPPORTED, "an unlisted format refused");
+    assert_eq(gpu_surface_configure_of(&ctx, a, 0, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, GPU_ALPHA_AUTO),
+      GPU_ERR_SURFACE_CONFIG, "a zero width refused");
+    assert_eq(_mt_cfg_n, 2, "no refusal reached wgpu");
+    _mt_cur_status = 1;
+    var fa = gpu_surface_acquire_target(&ctx, a);
+    var fb = gpu_surface_acquire_target(&ctx, b);
+    assert_nonnull(fa, "a's frame: a refusal left a configured");
+    assert_nonnull(fb, "b's frame");
+    assert_neq(fa, fb, "two frame records");
+    assert_eq(load64(fb + 16), MABDA_TEXFMT_RGB10A2, "b's frame in RGB10A2");
+    assert_eq(load32(fb + 24), 40, "b's frame width");
+    _mt_present = 0;
+    assert_eq(gpu_surface_present(&ctx, a), 0, "a presented");
+    assert_eq(gpu_surface_present(&ctx, b), 0, "b presented");
+    assert_eq(_mt_present, 2, "two presents");
+    assert_eq(gpu_surface_resize(&ctx, b, 80, 40), 0, "b resized");
+    assert_eq(load32(_mt_cfg + 32), 80, "the new width");
+    assert_eq(load32(_mt_cfg + 56), GPU_ALPHA_AUTO, "its alpha mode kept");
+    assert_eq(gpu_surface_configure_of(&ctx, a, 64, 32, MABDA_TEXFMT_RGB10A2, GPU_PRESENT_FIFO, GPU_ALPHA_OPAQUE), 0,
+      "a reconfigured in place");
+    var fa2 = gpu_surface_acquire_target(&ctx, a);
+    assert_eq(fa2, fa, "the same frame record");
+    assert_eq(load64(fa2 + 16), MABDA_TEXFMT_RGB10A2, "refilled in the new format");
+    _mt_surface_release = 0;
+    _mt_rel_last = 0;
+    gpu_surface_release(&ctx, a);
+    assert_eq(_mt_surface_release, 1, "a's WGPUSurface released");
+    assert_eq(_mt_rel_last, 0x61, "a's, not the context's");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0x5F, "the context's surface still there");
+    gpu_surface_release(&ctx, a);
+    assert_eq(_mt_surface_release, 1, "a second release releases nothing");
+    assert_eq(gpu_surface_acquire_target(&ctx, a), 0, "released: no frame");
+    _mt_wl_next = 0x63;
+    var c = gpu_surface_wayland_new(&ctx, 0x1, 0x5);
+    _mt_wl_next = 0x5F;
+    gpu_surface_release(&ctx, c);
+    assert_eq(_mt_rel_last, 0x63, "a never-configured window surface released (L39)");
+    gpu_surface_release(&ctx, b);
+    assert_eq(_mt_surface_release, 3, "a, c and b: three WGPUSurfaces released");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0x5F, "the context's surface untouched");
+    assert_eq(gpu_surface_wayland_new(&ctx, 0, 0x3), 0, "a null wl_display refused");
+    assert_eq(gpu_surface_wayland_new(&ctx, 0x1, 0), 0, "a null wl_surface refused");
+    assert_eq(gpu_surface_wayland_new(0, 0x1, 0x3), 0, "no context");
+    assert_eq(gpu_surface_capabilities_of(&ctx, 0, caps), GPU_ERR_OTHER, "capabilities_of: no surface");
+    assert_eq(gpu_surface_configure_of(&ctx, 0, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, 0), GPU_ERR_OTHER,
+      "configure_of: no surface");
+    var rec[104];
+    memset(&rec, 0, 104);
+    store64(&rec, 0x64);
+    assert_eq(gpu_surface_configure_of(&ctx, &rec, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, 0),
+      GPU_ERR_SURFACE_CONFIG, "an older-path record (kind 0) refused");
+    var s = gpu_surface_configure(&ctx, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO);
+    assert_nonnull(s, "the context's surface configured");
+    assert_eq(load32(_mt_cfg + 56), GPU_ALPHA_AUTO, "gpu_surface_configure: alphaMode Auto");
+    gpu_surface_release(&ctx, s);
+    assert_eq(_mt_rel_last, 0x5F, "the context's WGPUSurface released");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0, "and cleared from the context, by the backend");
+    var nb[1024];
+    memset(&nb, 0, BACKEND_SIZE);
+    var nctx[208];
+    memset(&nctx, 0, 208);
+    store64(&nctx + 32, &nb);
+    gpu_error_clear();
+    assert_eq(gpu_surface_wayland_new(&nctx, 0x1, 0x3), 0, "a backend without the slot: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "the reason: not implemented");   #skip-lint
+    assert_eq(gpu_surface_capabilities_of(&nctx, 0x10, caps), GPU_ERR_NOT_IMPLEMENTED, "capabilities_of too");   #skip-lint
+    assert_eq(gpu_surface_configure_of(&nctx, 0x10, 64, 32, MABDA_TEXFMT_BGRA8, GPU_PRESENT_FIFO, 0),
+      GPU_ERR_NOT_IMPLEMENTED, "configure_of too");   #skip-lint
+    assert_eq(_mt_wrong, 0, "no wrong slot");
+    _mt_uninstall();
+    return 0;
+}
+
 # 4.4.0 — the older gpu_surface_configure_wgpu / gpu_surface_acquire path: the texture it
 # hands out each frame is released at present (it leaked one reference a frame since v3).
 fn test_wgpu_legacy_surface_frames() {
@@ -1146,6 +1303,7 @@ fn main() {
     test_wgpu_compute_bytes();
     test_surface_caps();
     test_wgpu_surface_bytes();
+    test_wgpu_window_surfaces();
     test_wgpu_legacy_surface_frames();
     test_wgpu_surface_acquire_on_configured_surface();
     test_native_target_subset();

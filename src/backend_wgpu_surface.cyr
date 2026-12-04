@@ -6,16 +6,20 @@
 # present mode resolved against it, the frame as a texture object, and resize.
 # The public side is src/surface_v3.cyr.
 #
-# Surface record (WGPU_SURFACE_STATE_SIZE = 88 bytes): a SurfaceState
+# Surface record (WGPU_SURFACE_STATE_SIZE = 104 bytes): a SurfaceState
 # (src/surface.cyr) for its first 48 bytes, so the older surface_state_* calls and
 # the gpu_surface_present / _release slots read it, then:
-#   +48: MABDA_TEXFMT_* format    +56: kind (1 = made by gpu_surface_configure;
-#                                       0 = surface_state_new's, which zeroes it)
+#   +48: MABDA_TEXFMT_* format    +56: kind (1 = made by gpu_surface_configure, on the
+#        context's WGPUSurface; 2 = made by gpu_surface_wayland_new, owning its own
+#        WGPUSurface (4.5.1); 0 = surface_state_new's, which zeroes it)
 #   +64: the frame record (a WGPU_TEX_SIZE texture object of kind SURFACE, made
 #        once and refilled each frame)   +72: the configured WGPUTextureUsage
 #   +80: the older path's acquired texture (surface_state_acquire), released at present
 #        (4.4.0; 0 on a gpu_surface_configure surface, whose frame record owns its texture)
-const WGPU_SURFACE_STATE_SIZE = 88;
+#   +88: the configured alpha mode, a GPU_ALPHA_* (4.5.1; AUTO for kind 1)
+#   +96: configured: 1 once gpu_surface_configure_of succeeded on it (4.5.1; kind 2
+#        needs it before a frame is acquired, presented or resized)
+const WGPU_SURFACE_STATE_SIZE = 104;
 
 fn _wgpu_surface_fail(code, msg): i64 {
     _gpu_err_record(code, msg, 1);
@@ -41,11 +45,11 @@ fn _backend_wgpu_surface_create_wayland(ctx, wl_display, wl_surface): i64 {
     return 0;
 }
 
-# The launcher's WgpuSurfaceCapsOut (168 B) into `out`. 1 = WGPUStatus_Success.
-fn _wgpu_surface_caps(ctx, out): i64 {
-    var surf = gpu_ctx_wgpu_surface_handle(ctx);
+# The launcher's WgpuSurfaceCapsOut (168 B) for the WGPUSurface `surf` into `out`.
+# 1 = WGPUStatus_Success.
+fn _wgpu_surface_caps_of(ctx, surf, out): i64 {
     if (surf == 0) {
-        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: none yet (gpu_surface_create_wayland first)");
+        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: released, or none made");
     }
     if (_wgpu_has_slot(79) == 0) {
         return _wgpu_surface_fail(GPU_ERR_FFI_SYMBOL, "surface: the launcher predates 4.3.0 (no capabilities slot 79)");
@@ -57,6 +61,81 @@ fn _wgpu_surface_caps(ctx, out): i64 {
     return 0;
 }
 
+# The context's surface's capabilities (gpu_surface_create_wayland's) into `out`.
+fn _wgpu_surface_caps(ctx, out): i64 {
+    var surf = gpu_ctx_wgpu_surface_handle(ctx);
+    if (surf == 0) {
+        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: none yet (gpu_surface_create_wayland first)");
+    }
+    return _wgpu_surface_caps_of(ctx, surf, out);
+}
+
+# 1 when the record `ss` is a configured MB5 surface (kind 1, or kind 2 after a
+# successful gpu_surface_configure_of): a frame can be acquired, presented, resized.
+fn _wgpu_surface_mb5_ready(ss): i64 {
+    var kind = load64(ss + 56);
+    if (kind == 1) { return 1; }
+    if (kind == 2) {
+        if (load64(ss + 96) == 1) { return 1; }
+    }
+    return 0;
+}
+
+# Checks a configuration against the WGPUSurface `surf`'s capabilities: `fmt` listed,
+# `mode` resolvable, `alpha` AUTO or listed. 0 with the resolved present mode at
+# out_pm and the usage at out_usage (RENDER_ATTACHMENT always; COPY_SRC too when the
+# surface allows it, so a frame can be read back before it is presented), or the
+# GPU_ERR_* (recorded).
+fn _wgpu_surface_check(ctx, surf, fmt, mode, alpha, out_pm, out_usage): i64 {
+    var caps[168];
+    memset(&caps, 0, 168);
+    var rc = _wgpu_surface_caps_of(ctx, surf, &caps);
+    if (rc != 0) { return rc; }
+    if (gpu_surface_caps_has_format(&caps, fmt) == 0) {
+        return _wgpu_surface_fail(GPU_ERR_FORMAT_UNSUPPORTED,
+          "surface: the surface does not list this format (gpu_surface_capabilities)");
+    }
+    var pm = gpu_surface_resolve_present_mode(&caps, mode);
+    if (pm < 0) {
+        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: the surface does not offer this present mode");
+    }
+    if (alpha != GPU_ALPHA_AUTO) {
+        if (gpu_surface_caps_has_alpha_mode(&caps, alpha) == 0) {
+            return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: the surface does not offer this alpha mode");
+        }
+    }
+    var usage = WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
+    if ((load64(&caps + 8) & WGPU_TEXTURE_USAGE_COPY_SRC) != 0) { usage = usage | WGPU_TEXTURE_USAGE_COPY_SRC; }
+    store64(out_pm, pm);
+    store64(out_usage, usage);
+    return 0;
+}
+
+# Writes a checked configuration into the record `ss` and its frame record (made on
+# the first configuration, its format and usage refreshed on a later one). 0, or
+# GPU_ERR_OUT_OF_MEMORY (recorded) when the frame record can't be allocated.
+fn _wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, alpha): i64 {
+    var frame = load64(ss + 64);
+    if (frame == 0) {
+        frame = _wgpu_tex_new(0, 0, fmt, w, h, 1, 1, 1, WGPU_TEX_KIND_SURFACE, usage,
+          WGPU_TEXTURE_VIEW_DIMENSION_2D);
+        if (frame == 0) { return _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the frame record"); }
+        store64(ss + 64, frame);
+    } else {
+        store64(frame + 16, fmt);
+        store32(frame + 72, usage);
+    }
+    store64(ss + 8, gpu_ctx_device(ctx));
+    store32(ss + 16, mabda_texfmt_to_wgpu(fmt));
+    store64(ss + 24, w);
+    store64(ss + 32, h);
+    store32(ss + 40, pm);
+    store64(ss + 48, fmt);
+    store64(ss + 72, usage);
+    store64(ss + 88, alpha);
+    return 0;
+}
+
 fn _backend_wgpu_surface_capabilities(ctx, out): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (out == 0) { return GPU_ERR_OTHER; }
@@ -65,7 +144,8 @@ fn _backend_wgpu_surface_capabilities(ctx, out): i64 {
 
 # wgpuSurfaceConfigure from the record. WGPUSurfaceConfiguration (64 B,
 # offsetof): device +8, format +16, usage +24 (u64), width +32, height +36,
-# viewFormatCount +40, viewFormats +48, alphaMode +56 (0 = Auto), presentMode +60.
+# viewFormatCount +40, viewFormats +48, alphaMode +56 (the record's +88; 0 = Auto),
+# presentMode +60.
 # Error-scoped: wgpu reports a refused configuration as a device error.
 fn _wgpu_surface_apply(ctx, ss): i64 {
     var device = gpu_ctx_device(ctx);
@@ -76,6 +156,7 @@ fn _wgpu_surface_apply(ctx, ss): i64 {
     store64(&cfg + 24, load64(ss + 72));
     store32(&cfg + 32, load64(ss + 24));
     store32(&cfg + 36, load64(ss + 32));
+    store32(&cfg + 56, load32(ss + 88));
     store32(&cfg + 60, load32(ss + 40));
     var scoped = _wgpu_scope_open(device);
     wgpu_surface_configure(load64(ss), &cfg);
@@ -93,41 +174,83 @@ fn _backend_wgpu_surface_configure_ex(ctx, w, h, fmt, mode): i64 {
         _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: none yet (gpu_surface_create_wayland first)");
         return 0;
     }
-    var caps[168];
-    memset(&caps, 0, 168);
-    if (_wgpu_surface_caps(ctx, &caps) != 0) { return 0; }
-    if (gpu_surface_caps_has_format(&caps, fmt) == 0) {
-        _wgpu_surface_fail(GPU_ERR_FORMAT_UNSUPPORTED,
-          "surface: the surface does not list this format (gpu_surface_capabilities)");
-        return 0;
-    }
-    var pm = gpu_surface_resolve_present_mode(&caps, mode);
-    if (pm < 0) {
-        _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: the surface does not offer this present mode");
-        return 0;
-    }
-    # RENDER_ATTACHMENT always; COPY_SRC too when the surface allows it, so a frame
-    # can be read back (screenshots, tests) before it is presented.
-    var usage = WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
-    if ((load64(&caps + 8) & WGPU_TEXTURE_USAGE_COPY_SRC) != 0) { usage = usage | WGPU_TEXTURE_USAGE_COPY_SRC; }
+    var pm = 0;
+    var usage = 0;
+    if (_wgpu_surface_check(ctx, surf, fmt, mode, GPU_ALPHA_AUTO, &pm, &usage) != 0) { return 0; }
     var ss = alloc(WGPU_SURFACE_STATE_SIZE);
     if (ss == 0) { return 0; }
     memset(ss, 0, WGPU_SURFACE_STATE_SIZE);
-    var frame = _wgpu_tex_new(0, 0, fmt, w, h, 1, 1, 1, WGPU_TEX_KIND_SURFACE, usage,
-      WGPU_TEXTURE_VIEW_DIMENSION_2D);
-    if (frame == 0) { return 0; }
+    store64(ss + 0, surf);
+    store64(ss + 56, 1);
+    if (_wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, GPU_ALPHA_AUTO) != 0) { return 0; }
+    if (_wgpu_surface_apply(ctx, ss) != 0) { return 0; }
+    store64(ss + 96, 1);
+    return ss;
+}
+
+# 4.5.1 (soorat's L39): a window surface of its own. The record owns its WGPUSurface:
+# any number per context, none stashed on the context, and gpu_surface_release frees
+# it whether or not it was ever configured. Unconfigured (kind 2, +96 = 0) until
+# gpu_surface_configure_of succeeds.
+fn _backend_wgpu_surface_wayland_new(ctx, wl_display, wl_surface): i64 {
+    if (ctx == 0) { return 0; }
+    if (_wgpu_has_slot(78) == 0) {
+        _wgpu_surface_fail(GPU_ERR_FFI_SYMBOL, "surface: the launcher predates 4.3.0 (no Wayland surface slot 78)");
+        return 0;
+    }
+    var surf = wgpu_instance_create_surface_wayland(gpu_ctx_instance(ctx), wl_display, wl_surface);
+    if (surf == 0) {
+        _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: wgpu made no surface from the wl_display / wl_surface");
+        return 0;
+    }
+    var ss = alloc(WGPU_SURFACE_STATE_SIZE);
+    if (ss == 0) {
+        wgpu_surface_release(surf);
+        _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the surface record");
+        return 0;
+    }
+    memset(ss, 0, WGPU_SURFACE_STATE_SIZE);
     store64(ss + 0, surf);
     store64(ss + 8, gpu_ctx_device(ctx));
-    store32(ss + 16, mabda_texfmt_to_wgpu(fmt));
-    store64(ss + 24, w);
-    store64(ss + 32, h);
-    store32(ss + 40, pm);
-    store64(ss + 48, fmt);
-    store64(ss + 56, 1);
-    store64(ss + 64, frame);
-    store64(ss + 72, usage);
-    if (_wgpu_surface_apply(ctx, ss) != 0) { return 0; }
+    store64(ss + 56, 2);
     return ss;
+}
+
+# The capabilities of the record `ss`'s own WGPUSurface (any kind) into `out`.
+fn _backend_wgpu_surface_capabilities_of(ctx, ss, out): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (ss == 0) { return GPU_ERR_OTHER; }
+    if (out == 0) { return GPU_ERR_OTHER; }
+    return _wgpu_surface_caps_of(ctx, load64(ss), out);
+}
+
+# (Re)configures the MB5 record `ss` (kind 1 or 2) in place: an unpresented frame is
+# dropped first. On a refusal a kind 2 record is left unconfigured.
+fn _backend_wgpu_surface_configure_of(ctx, ss, w, h, fmt, mode, alpha): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (ss == 0) { return GPU_ERR_OTHER; }
+    var kind = load64(ss + 56);
+    if (kind != 1) {
+        if (kind != 2) {
+            return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
+              "surface: configure_of needs a gpu_surface_wayland_new or gpu_surface_configure surface");
+        }
+    }
+    var surf = load64(ss);
+    if (surf == 0) { return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: released"); }
+    var pm = 0;
+    var usage = 0;
+    var rc = _wgpu_surface_check(ctx, surf, fmt, mode, alpha, &pm, &usage);
+    if (rc != 0) { return rc; }
+    _wgpu_surface_drop_frame(ss);
+    rc = _wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, alpha);
+    if (rc == 0) { rc = _wgpu_surface_apply(ctx, ss); }
+    if (rc != 0) {
+        if (kind == 2) { store64(ss + 96, 0); }
+        return rc;
+    }
+    store64(ss + 96, 1);
+    return 0;
 }
 
 # Release the acquired frame's view and texture reference (both returned to the
@@ -152,8 +275,9 @@ fn _wgpu_surface_status_err(status): i64 {
 fn _backend_wgpu_surface_acquire_target(ctx, ss): i64 {
     if (ctx == 0) { return 0; }
     if (ss == 0) { return 0; }
-    if (load64(ss + 56) != 1) {
-        _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: acquire_target needs a gpu_surface_configure surface");
+    if (_wgpu_surface_mb5_ready(ss) == 0) {
+        _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
+          "surface: acquire_target needs a configured surface (gpu_surface_configure / _configure_of)");
         return 0;
     }
     var frame = load64(ss + 64);
@@ -190,7 +314,10 @@ fn _backend_wgpu_surface_acquire_target(ctx, ss): i64 {
 fn _backend_wgpu_surface_resize(ctx, ss, w, h): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (ss == 0) { return GPU_ERR_OTHER; }
-    if (load64(ss + 56) != 1) { return surface_state_resize(ss, w, h); }
+    if (load64(ss + 56) == 0) { return surface_state_resize(ss, w, h); }
+    if (_wgpu_surface_mb5_ready(ss) == 0) {
+        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: resize needs a configured surface");
+    }
     _wgpu_surface_drop_frame(ss);
     store64(ss + 24, w);
     store64(ss + 32, h);
@@ -201,6 +328,9 @@ fn _backend_wgpu_surface_resize(ctx, ss, w, h): i64 {
 # older surface_state path presents as before.
 fn _wgpu_surface_present_ex(ctx, ss): i64 {
     var frame = load64(ss + 64);
+    if (frame == 0) {   # 4.5.1: a gpu_surface_wayland_new surface never configured
+        return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: present without an acquired frame");
+    }
     if (load64(frame + 8) == 0) {
         return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: present without an acquired frame");
     }
@@ -215,5 +345,8 @@ fn _backend_wgpu_fill_surface(b): i64 {
     backend_set_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE_EX,   &_backend_wgpu_surface_configure_ex);
     backend_set_slot(b, BACKEND_SLOT_SURFACE_ACQUIRE_TARGET, &_backend_wgpu_surface_acquire_target);
     backend_set_slot(b, BACKEND_SLOT_SURFACE_RESIZE,         &_backend_wgpu_surface_resize);
+    backend_set_slot(b, BACKEND_SLOT_SURFACE_WAYLAND_NEW,    &_backend_wgpu_surface_wayland_new);
+    backend_set_slot(b, BACKEND_SLOT_SURFACE_CAPABILITIES_OF, &_backend_wgpu_surface_capabilities_of);
+    backend_set_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE_OF,   &_backend_wgpu_surface_configure_of);
     return 0;
 }
