@@ -97,3 +97,92 @@ fn frame_resources_release_buffers(fr): i64 {
     }
     return i;
 }
+
+# ================================================================
+# 4.5.2 — record pools (soorat's L41)
+# ================================================================
+# A pool hands out records of one payload size and takes them back. Before 4.5.2
+# the public builders, the wgpu texture records, the extra pass records and the
+# pipeline records came from the global bump `alloc`, which never frees, so an
+# application that made them while it ran grew without bound.
+#
+# A record given back is zeroed and queued. A take reuses the oldest queued record
+# once more than _RECPOOL_QUARANTINE are waiting, and allocates otherwise. The
+# quarantine keeps a just-released record zeroed for a while, so a second release
+# or a read through a stale handle sees zeros (null handles, size 0), as before
+# 4.5.2, rather than another object's fields. Memory is reused, never returned: a
+# pool holds at most its peak live count plus the quarantine. Like the rest of
+# mabda's object calls, a pool is not locked: make and release from one thread.
+#
+# Pool (_RECPOOL_SIZE = 32 bytes):
+#   +0:  head  (the oldest queued record, 0 = none)
+#   +8:  tail  (the newest queued record)
+#   +16: queued (count)
+#   +24: payload size (bytes)
+# Record: the payload [0, size), then a 16-byte trailer the payload never covers:
+#   +size:     the queue link (the next queued record)
+#   +size + 8: the state, _RECPOOL_LIVE (taken) or _RECPOOL_FREE (queued)
+# Only a LIVE record is taken back: a record given twice, or one no pool issued
+# (a caller's stack record), is refused rather than queued.
+const _RECPOOL_SIZE       = 32;
+const _RECPOOL_QUARANTINE = 16;
+const _RECPOOL_LIVE = 0x4556494C4C4F4F50;   # "POOLLIVE"
+const _RECPOOL_FREE = 0x454552464C4F4F50;   # "POOLFREE"
+
+fn _recpool_new(size): i64 {
+    if (size <= 0) { return 0; }
+    var p = alloc(_RECPOOL_SIZE);
+    if (p == 0) { return 0; }
+    memset(p, 0, _RECPOOL_SIZE);
+    store64(p + 24, size);
+    return p;
+}
+
+fn _recpool_queued(p): i64 {
+    if (p == 0) { return 0; }
+    return load64(p + 16);
+}
+
+# A zeroed LIVE record of the pool's size, or 0 when the allocator is exhausted. A reused
+# record is zeroed again: a write through a stale handle while it was queued is wiped.
+fn _recpool_take(p): i64 {
+    if (p == 0) { return 0; }
+    var size = load64(p + 24);
+    var r = 0;
+    if (load64(p + 16) > _RECPOOL_QUARANTINE) {
+        # More than the quarantine are queued, so the head has a successor: the queue
+        # never empties here, and the tail stays valid.
+        r = load64(p);
+        store64(p, load64(r + size));
+        store64(p + 16, load64(p + 16) - 1);
+    } else {
+        r = alloc(size + 16);
+        if (r == 0) { return 0; }
+    }
+    memset(r, 0, size + 8);
+    store64(r + size + 8, _RECPOOL_LIVE);
+    return r;
+}
+
+# Give a record back. true when it was queued; false when refused (a null pool or
+# record, or a record that is not LIVE: given already, or never taken from a pool).
+fn _recpool_give(p, r): bool {
+    if (p == 0) { return false; }
+    if (r == 0) { return false; }
+    var size = load64(p + 24);
+    if (load64(r + size + 8) != _RECPOOL_LIVE) { return false; }
+    memset(r, 0, size + 8);
+    store64(r + size + 8, _RECPOOL_FREE);
+    var tail = load64(p + 8);
+    if (tail == 0) { store64(p, r); } else { store64(tail + size, r); }
+    store64(p + 8, r);
+    store64(p + 16, load64(p + 16) + 1);
+    return true;
+}
+
+# true when `r` is a record of `p` that is taken (not queued, not foreign).
+fn _recpool_is_live(p, r): bool {
+    if (p == 0) { return false; }
+    if (r == 0) { return false; }
+    return load64(r + load64(p + 24) + 8) == _RECPOOL_LIVE;
+}

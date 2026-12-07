@@ -8,7 +8,8 @@ several windows (4.5.1's L39 check opens three): `wlc_connect`, `wlc_display`, `
 `wlc_disconnect`, `wlc_reason`. `programs/surface_wayland_e2e.cyr` includes it: one copy, tested
 where it ships. CPU: `tests/tcyr/wlclient.tcyr` (the xdg-shell tables against xdg-shell.xml, the
 GNU-hash lookup on the vDSO, the listeners and requests through a fake marshal). Hardware:
-`make test-surface-wayland-e2e` from a Hyprland session (CHANGELOG 4.5.1, Verified).
+`make test-surface-wayland-e2e` passed 20 of 20 under Hyprland on the Cezanne, three windows on
+one connection (`build/logs/surface_wayland_e2e-20261203-214105.log`; CHANGELOG 4.5.1, Verified).
 **Filed:** 2026-12-03, from soorat's Cyrius port, M9 (`soorat/docs/adr/0003-correctness-is-the-oracle.md` #7's M9
 decision; ledger row L36).
 **Placement:** a support bundle outside mabda's core, for example a `[lib.wlclient]` profile written to

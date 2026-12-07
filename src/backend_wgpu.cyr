@@ -159,8 +159,11 @@ fn _backend_wgpu_buffer_create(ctx, size, usage): i64 {
             u = u | WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
         }
     }
-    var desc = wgpu_buffer_descriptor(0, u, size, 0);
-    return wgpu_device_create_buffer(device, desc);
+    # 4.5.2 (soorat's L41): on the stack. wgpu copies the descriptor; the bump-allocated
+    # one leaked 48 bytes a buffer.
+    var desc[48];
+    wgpu_buffer_descriptor_fill(&desc, 0, u, size, 0);
+    return wgpu_device_create_buffer(device, &desc);
 }
 
 # 4.3.0 audit: validated before the call. Before, nothing was checked: a write
@@ -351,22 +354,25 @@ fn _backend_wgpu_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
     if (bytes_ptr == 0) { return 0; }
     if (n <= 0)         { return 0; }
     var device = gpu_ctx_device(ctx);
-    var src = 0;
+    # 4.5.2 (soorat's L41): the source and the descriptor are on the stack (wgpu reads
+    # them during the call); bump-allocated, they leaked 56 bytes a module.
+    var src[32];
     if (kind == SHADER_SRC_SPIRV) {
         if (_spirv_validate(bytes_ptr, n) != 0) { return 0; }   # reject malformed
-        src = wgpu_shader_source_spirv(bytes_ptr, n / 4);       # codeSize in WORDS
+        wgpu_shader_source_spirv_fill(&src, bytes_ptr, n / 4);  # codeSize in WORDS
     } else {
         if (kind != SHADER_SRC_WGSL) { return 0; }   # native GFX9 isn't a wgpu input
         # Audit 2026-06-14 [MED-4]: thread the explicit, validated length n
         # through instead of a 4 KiB-capped NUL scan. wgpu reads exactly
         # StringView.length bytes.
-        src = wgpu_shader_source_wgsl_len(bytes_ptr, n);
+        wgpu_shader_source_wgsl_len_fill(&src, bytes_ptr, n);
     }
-    var desc = wgpu_shader_module_descriptor(0, src);
+    var desc[24];
+    wgpu_shader_module_descriptor_fill(&desc, 0, &src);
     # v4.3.0: scoped, so an invalid module returns 0 (and naga's reason, through
     # gpu_last_error_message) instead of aborting the process.
     var scoped = _wgpu_scope_open(device);
-    var m = wgpu_device_create_shader_module(device, desc);
+    var m = wgpu_device_create_shader_module(device, &desc);
     if (scoped == 0) {
         if (_wgpu_scope_close(ctx, device) != 0) {
             if (m != 0) { wgpu_shader_module_release(m); }
@@ -426,10 +432,19 @@ fn _wgpu_tex_base_mip(t): i64   { return load32(t + 64); }
 fn _wgpu_tex_base_layer(t): i64 { return load32(t + 68); }
 fn _wgpu_tex_usage_of(t): i64   { return load32(t + 72); }
 
+# 4.5.2 (soorat's L41): records come from a pool (src/resource.cyr) and a released
+# texture, target or view goes back to it. A surface frame's record belongs to its
+# surface record, which reuses it every frame, and is never given back.
+var _wgpu_tex_pool = 0;
+# The pools of the records a render / compute pass begun while the context's own
+# pass record is busy takes (src/backend_wgpu_target.cyr, _ctier.cyr; 4.5.2).
+var _wgpu_pass_pool = 0;
+var _wgpu_cpass_pool = 0;
+
 fn _wgpu_tex_new(handle, view, fmt, w, h, mips, layers, samples, kind, usage, vdim): i64 {
-    var t = alloc(WGPU_TEX_SIZE);
+    if (_wgpu_tex_pool == 0) { _wgpu_tex_pool = _recpool_new(WGPU_TEX_SIZE); }
+    var t = _recpool_take(_wgpu_tex_pool);
     if (t == 0) { return 0; }
-    memset(t, 0, WGPU_TEX_SIZE);
     store64(t +  0, handle);
     store64(t +  8, view);
     store64(t + 16, fmt);
@@ -698,7 +713,8 @@ fn _backend_wgpu_texture_write_layer_level(ctx, tex, layer, level, src, n): i64 
 }
 
 # Read (layer, level) of `tex` (relative to a view's base) into `dst`: `n` must be
-# the level's tight size (width x height x bytes per texel: 4, or 8 for RGBA16F).
+# the level's tight size (width x height x bytes per texel: 4; 8 for RGBA16F; 1 for
+# R8 and 2 for R16F, 4.5.2).
 # A depth texture reads its depth aspect as f32. A multisampled colour target
 # reads its resolve texture; a multisampled depth target cannot be read (WebGPU
 # copies no multisampled texture to a buffer). Block-compressed readback is the
@@ -742,7 +758,9 @@ fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
     # height are <= 8192 and bpp <= 8, so padded_row <= 64 KiB and the staging
     # size stays under 512 MiB.
     var padded_row = (row + 255) & (0 - 256);
-    var staging_size = padded_row * (height - 1) + row;
+    # 4.5.2: rounded up to 4 bytes, the mapAsync size granularity. An R8 or R16F
+    # last row can end off it (RGBA8's and RGBA16F's always ended on it).
+    var staging_size = (padded_row * (height - 1) + row + 3) & (0 - 4);
     # WGPUBufferDescriptor (48 B): usage +24, size +32 — on the stack (4.3.1: was
     # bump-allocated per read).
     var sd[48];
@@ -814,7 +832,8 @@ fn _backend_wgpu_texture_read(ctx, tex, dst, n): i64 {
 # Release any record: its views always; its textures when it owns them (a
 # TEXTURE or TARGET — a VIEW's texture is its parent's, a SURFACE frame's is
 # released by gpu_surface_present). Zeroes the handles, so a second release and a
-# use after release see 0.
+# use after release see 0. 4.5.2: a texture, target or view record then goes back
+# to the pool, which keeps it zeroed through its quarantine (src/resource.cyr).
 fn _wgpu_tex_release(t): i64 {
     if (t == 0) { return 0; }
     var kind = _wgpu_tex_kind(t);
@@ -835,6 +854,7 @@ fn _wgpu_tex_release(t): i64 {
     store64(t + 56, 0);
     store32(t + 24, 0);
     store32(t + 28, 0);
+    if (kind != WGPU_TEX_KIND_SURFACE) { _recpool_give(_wgpu_tex_pool, t); }
     return 0;
 }
 
@@ -890,24 +910,35 @@ fn _backend_wgpu_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {
     var device = gpu_ctx_device(ctx);
     var fmt = if (color_fmt == 0) { WGPU_TEXTURE_FORMAT_RGBA8_UNORM } else { color_fmt };
 
-    var desc = alloc(168);
-    memset(desc, 0, 168);
-    wgpu_string_view_null(desc + 8);
-    store64(desc + 24, 0);
-    _vertex_state_init(desc + 32, vs_mod, "vs_main");
-    _primitive_state_init(desc + 96, WGPU_TOPOLOGY_TRIANGLE_LIST,
+    # 4.5.2 (soorat's L41): the descriptor, its fragment state and its colour target
+    # are on the stack (wgpu reads them during the call; bump-allocated, they leaked
+    # 296 bytes a pipeline). WGPUFragmentState (64 B): module +8, entryPoint +16,
+    # targetCount +48, targets +56. WGPUColorTargetState (32 B): format +8,
+    # blend +16, writeMask +24.
+    var desc[168];
+    memset(&desc, 0, 168);
+    wgpu_string_view_null(&desc + 8);
+    _vertex_state_init(&desc + 32, vs_mod, "vs_main");
+    _primitive_state_init(&desc + 96, WGPU_TOPOLOGY_TRIANGLE_LIST,
       WGPU_FRONT_FACE_CCW,
       WGPU_CULL_MODE_NONE);
-    store64(desc + 128, 0);
-    _multisample_state_init(desc + 136, 1);
-    var color_target = _color_target_state_new(fmt, 0);
-    var fragment = _fragment_state_new(fs_mod, "fs_main", color_target);
-    store64(desc + 160, fragment);
+    _multisample_state_init(&desc + 136, 1);
+    var color_target[32];
+    memset(&color_target, 0, 32);
+    store32(&color_target + 8, fmt);
+    store32(&color_target + 24, WGPU_COLOR_WRITE_MASK_ALL);
+    var fragment[64];
+    memset(&fragment, 0, 64);
+    store64(&fragment + 8, fs_mod);
+    wgpu_string_view(&fragment + 16, "fs_main");
+    store64(&fragment + 48, 1);
+    store64(&fragment + 56, &color_target);
+    store64(&desc + 160, &fragment);
 
     # v4.3.0: scoped — a pipeline whose WGSL doesn't match (a missing entry point,
     # a vertex input no buffer provides) returns 0 with the reason recorded.
     var scoped = _wgpu_scope_open(device);
-    var handle = wgpu_device_create_render_pipeline(device, desc);
+    var handle = wgpu_device_create_render_pipeline(device, &desc);
     if (scoped == 0) {
         if (_wgpu_scope_close(ctx, device) != 0) {
             if (handle != 0) { wgpu_render_pipeline_release(handle); }
@@ -915,10 +946,28 @@ fn _backend_wgpu_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {
         }
     }
     if (handle == 0) { return 0; }
-    var pipe = alloc(16);
-    memset(pipe, 0, 16);
-    store64(pipe + 0, handle);
+    var pipe = _wgpu_pipe_rec_new(handle, 0);
+    if (pipe == 0) { wgpu_render_pipeline_release(handle); }
     return pipe;
+}
+
+# 4.5.2 (soorat's L41): a pipeline record (16 B: the wgpu pipeline +0; a compute
+# pipeline's layout +8) comes from a pool and goes back to it on release, instead of
+# staying allocated. 0 on allocation failure.
+var _wgpu_pipe_pool = 0;
+fn _wgpu_pipe_rec_new(handle, layout): i64 {
+    if (_wgpu_pipe_pool == 0) { _wgpu_pipe_pool = _recpool_new(16); }
+    var p = _recpool_take(_wgpu_pipe_pool);
+    if (p == 0) { return 0; }
+    store64(p, handle);
+    store64(p + 8, layout);
+    return p;
+}
+
+# Give a released record back (a record the pool did not issue is left alone).
+fn _wgpu_pipe_rec_free(p): i64 {
+    _recpool_give(_wgpu_pipe_pool, p);
+    return 0;
 }
 
 fn _backend_wgpu_render_pipeline_release(ctx, pipe): i64 {
@@ -927,6 +976,7 @@ fn _backend_wgpu_render_pipeline_release(ctx, pipe): i64 {
     var handle = load64(pipe + 0);
     if (handle != 0) { wgpu_render_pipeline_release(handle); }
     store64(pipe + 0, 0);
+    _wgpu_pipe_rec_free(pipe);
     return 0;
 }
 
@@ -1048,6 +1098,10 @@ fn _backend_wgpu_render_pass_end(ctx, pass): i64 {
     store64(pass +  0, 0);
     store64(pass +  8, 0);
     store64(pass + 16, 0);
+    # 4.5.2: a second open pass's record goes back to its pool; the context's own
+    # record (in the render state) stays.
+    var rs = load64(ctx + CTX_OFF_RENDER_STATE);
+    if (pass != rs + _WGPU_RS_PASS) { _recpool_give(_wgpu_pass_pool, pass); }
     return rc;
 }
 
@@ -1125,14 +1179,19 @@ fn _backend_wgpu_surface_release(ctx, surface): i64 {
     }
     # 4.5.1: a gpu_surface_wayland_new surface (kind 2) owns its WGPUSurface and
     # releases it; the context's surface is not its business.
+    # 4.5.2 (soorat's L41): a kind 1 or 2 record and its frame record go back to their
+    # pools once released (_wgpu_surface_record_free; a kind 0 record is not pooled).
     if (kind == 2) {
         store64(surface + 96, 0);
-        return surface_state_release(surface);
+        var rc2 = surface_state_release(surface);
+        _wgpu_surface_record_free(surface);
+        return rc2;
     }
     # 4.3.1: two gpu_surface_configure records (a reconfigure) share one
     # WGPUSurface; it is released once, while it is still the context's surface.
     if (load64(surface) != gpu_ctx_wgpu_surface_handle(ctx)) {
         store64(surface, 0);
+        _wgpu_surface_record_free(surface);
         return 0;
     }
     var rc = surface_state_release(surface);
@@ -1140,6 +1199,7 @@ fn _backend_wgpu_surface_release(ctx, surface): i64 {
     # gpu_surface_release for every surface (that cleared the context's surface when
     # a window surface of its own was released).
     gpu_ctx_set_wgpu_surface_handle(ctx, 0);
+    _wgpu_surface_record_free(surface);
     return rc;
 }
 
@@ -1478,6 +1538,35 @@ fn backend_wgpu_new(): i64 {
     _backend_wgpu_fill_ctier(b);
     # v4.3.1 — MB5 Wayland surfaces (backend_wgpu_surface.cyr).
     _backend_wgpu_fill_surface(b);
+    # v4.5.2 — the device's limits (soorat's L28); the texture info slot is in
+    # _backend_wgpu_fill_target.
+    backend_set_slot(b, BACKEND_SLOT_DEVICE_LIMITS, &_backend_wgpu_device_limits);
     backend_set_kind(b, BACKEND_KIND_WGPU);
     return b;
+}
+
+# BACKEND_SLOT_DEVICE_LIMITS (4.5.2, soorat's L28): the limits the device was given
+# (launcher slot 83, wgpuDeviceGetLimits) into `caps`'s limit fields. 0, or a
+# GPU_ERR_* with the reason recorded: GPU_ERR_FFI_SYMBOL on a launcher without
+# slot 83, GPU_ERR_OTHER when wgpu reports a failure.
+fn _backend_wgpu_device_limits(ctx, caps): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (caps == 0) { return GPU_ERR_OTHER; }
+    var device = gpu_ctx_device(ctx);
+    if (device == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "device limits: the context has no device", 1);
+        return GPU_ERR_OTHER;
+    }
+    if (_wgpu_has_slot(83) == 0) {
+        _gpu_err_record(GPU_ERR_FFI_SYMBOL,
+          "device limits: the launcher predates 4.5.2 (no wgpuDeviceGetLimits, slot 83)", 1);
+        return GPU_ERR_FFI_SYMBOL;
+    }
+    var lim[152];   # WGPU_LIMITS_SIZE
+    memset(&lim, 0, WGPU_LIMITS_SIZE);
+    if (wgpu_device_get_limits(device, &lim) != WGPU_STATUS_SUCCESS) {
+        _gpu_err_record(GPU_ERR_OTHER, "device limits: wgpuDeviceGetLimits failed", 1);
+        return GPU_ERR_OTHER;
+    }
+    return wgpu_limits_to_caps(&lim, caps);
 }

@@ -1,4 +1,4 @@
-# GPU texture compression (BC1–BC7 / ASTC encode) belongs in mabda — BC7 done in v4.5.0
+# GPU texture compression (BC1–BC7 / ASTC encode) belongs in mabda — BC7 done in v4.5.0, BC1 / BC3 / BC4 / BC5 in v4.5.2
 
 **Status:** ✅ **the v4.5.0 scope is done** (CHANGELOG [4.5.0]):
 - KTX2 zstd / zlib supercompression decode: the consumer registers sankoch's decoders with
@@ -6,10 +6,19 @@
 - A CPU reference block encoder for **BC7**, which the maintainer chose (2026-11-17) since no
   consumer had named a format: `mabda_bc7_encode` / `mabda_bc7_decode` in
   `src/texture_bc7.cyr`. It is checked against the Cezanne's texture unit and has a PSNR bar.
+- ✅ **BC1 / BC3 / BC4 / BC5 in v4.5.2** (2026-12-07, the maintainer's call; CHANGELOG [4.5.2]):
+  `mabda_bc{1,3,4,5}_encode` / `_decode` and `mabda_bc_encode(fmt, …)` / `mabda_bc_decode(fmt, …)`
+  (BC1 / BC3 / BC4 / BC5 / BC7 and the sRGB ids) in `src/texture_bcn.cyr`. The decoders match the
+  Cezanne's texture unit texel for texel, except a BC4 value at a rounding tie, which the hardware
+  rounds either way and can read 1 lower (`make test-native-bcn-e2e`,
+  `build/logs/m452-native-20261207-002229.log`). A PSNR bar per format on BC7's image set
+  (`tests/tcyr/texture_bcn.tcyr`).
 
-**Not scheduled in any release:** the other formats (BC1 / BC3 / BC4 / BC5, ASTC), the GPU
-compute encoder ("later, if it pays", below), and supercompression *encode*. They wait for a
-consumer's request or the maintainer's call; this file stays open for them.
+**Not scheduled in any release:** ASTC encode (the Cezanne does not sample ASTC, so the round trip
+through mabda's own path cannot run here; a reference decoder would be the only check), the GPU
+compute encoder ("later, if it pays", below), and supercompression *encode*. A cluster fit for BC1
+(about 1 dB on photographs) is a possible refinement. They wait for a consumer's request or the
+maintainer's call; this file stays open for them.
 **Filed:** 2026-10-13, from sankoch, at the user's decision on sankoch's 2.8.6 roadmap item.
 **Placement:** a new mabda module (texture encode), next to `src/texture_format.cyr`,
 `src/asset_format.cyr` and `src/asset_load.cyr`.

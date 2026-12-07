@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.1** (2026-12-03). Module/assertion/bundle counts live in the
+> **v4.5.2** (2026-12-07). Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -11,7 +11,8 @@ This document is **forward-looking**: every planned release is pinned below, in 
 sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21; v3.0–v3.4
 2026-06-19; v4.0–v4.0.2 2026-07-02; v4.0.3–v4.2.0 and the render tier MB1–MB5, v4.3.0–v4.3.1,
 2026-11-16; v4.4.0, compilers + NVIDIA, 2026-11-17; v4.5.0, textures + language, 2026-11-17;
-v4.5.1, window surfaces for soorat's port, 2026-12-03).
+v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remaining filings and the
+BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07).
 
 ## The Long Arc
 
@@ -36,7 +37,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.0  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.2  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -47,12 +48,13 @@ below).
 
 Every item the roadmap carries is in one of these. Version numbers are the order of work,
 not dates. A release that finds it needs a new launcher slot asks first: every slot forces
-every consumer to rebuild its launcher copy (83 slots since 4.3.1).
+every consumer to rebuild its launcher copy (84 slots since 4.5.2).
 
-Open but in no release: the texture-encoder follow-ons that 4.5.0 left out of its scope
-(the BC1 / BC3 / BC4 / BC5 and ASTC encoders, a GPU compute encoder, KTX2 supercompression
-*encode*), tracked in `issues/2026-10-13-gpu-texture-compression-encoder.md`. They wait for
-a consumer's request or the maintainer's call.
+Open but in no release: the texture-encoder follow-ons still outside a release (the ASTC
+encoder, a GPU compute encoder, KTX2 supercompression *encode*; BC1 / BC3 / BC4 / BC5 shipped in
+4.5.2 beside 4.5.0's BC7), tracked in `issues/2026-10-13-gpu-texture-compression-encoder.md`.
+They wait for a consumer's request or the maintainer's call. ASTC cannot be checked against the
+Cezanne's texture unit, which does not sample it.
 
 ### wgpu retirement policy
 
@@ -156,7 +158,7 @@ across every supported vendor.
   hardware. If v5.0 didn't actually ship Intel native, v5.1 doesn't
   ship either — the version is a placeholder for that completion.
 - **Remove `src/wgpu_*.cyr`, `src/backend_wgpu*.cyr`,
-  `deps/wgpu_main.c`, `deps/wgpu-native/`.** The 83-slot wgpu fn
+  `deps/wgpu_main.c`, `deps/wgpu-native/`.** The 84-slot wgpu fn
   table and its shims go away.
 - **Remove the `Backend` indirection**, optionally — a design
   decision at the time, gated on whether multi-vendor per-binary

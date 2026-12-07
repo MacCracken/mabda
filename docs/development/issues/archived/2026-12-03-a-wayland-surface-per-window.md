@@ -7,8 +7,10 @@ surface record that owns its WGPUSurface, any number per context;
 h, fmt, present_mode, alpha_mode)` take it; `gpu_surface_release` frees it configured or not and
 leaves the context's surface alone (the wgpu backend now clears the context's handle only when it
 releases the context's own surface). CPU: `tests/tcyr/target_tier.tcyr`'s
-`test_wgpu_window_surfaces`. Hardware: the e2e's 4.5.1 section, two window surfaces beside the
-context's on one context (CHANGELOG 4.5.1, Verified).
+`test_wgpu_window_surfaces`. Hardware: the e2e's 4.5.1 section passed on the Cezanne under
+Hyprland (`build/logs/surface_wayland_e2e-20261203-214105.log`): two window surfaces beside the
+context's on one context, released with the context's still presenting (CHANGELOG 4.5.1,
+Verified).
 **Filed:** 2026-12-03, from soorat's Cyrius port, M9 part c (`soorat/src/surface.cyr`; `soorat/docs/adr/0002` #86;
 ledger row L39).
 **Placement:** `src/surface_v3.cyr` (`gpu_surface_create_wayland`, `gpu_surface_capabilities`,

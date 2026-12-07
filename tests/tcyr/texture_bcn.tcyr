@@ -1,0 +1,886 @@
+# tests/tcyr/texture_bcn.tcyr — 4.5.2: BC1 / BC3 / BC4 / BC5 decode and the CPU reference
+# encoders (src/texture_bcn.cyr). The decoders' independent check is the hardware
+# (programs/native_bcn_e2e.cyr: every texel of random blocks of each mode equals the Cezanne's
+# texture unit, a BC4 tie aside); this suite pins that verified output for CI, checks blocks by
+# hand, and holds the encoders to their quality bar.
+#define MABDA_PNG   # the bar's last image is tests/assets/load_test_64.png (decoded by chitra)
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+fn _fnv_bytes(h, p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        h = ((h ^ (load8(p + i) & 0xFF)) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF;
+        i = i + 1;
+    }
+    return h;
+}
+
+var g_rng = 0;
+fn _rng_byte(): i64 {
+    g_rng = (g_rng * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF;
+    return (g_rng >> 33) & 0xFF;
+}
+
+# ================================================================
+# The hardware gate's random blocks (programs/native_bcn_e2e.cyr, phase A: the same generator,
+# seed and mode order)
+# ================================================================
+
+fn _bc4_order(blk, big): i64 {
+    var r0 = load8(blk) & 0xFF;
+    var r1 = load8(blk + 1) & 0xFF;
+    if (big == 1) {
+        if (r0 == r1) {
+            if (r0 == 0) { r0 = 1; } else { r1 = r0 - 1; }
+        }
+        if (r0 < r1) { var x = r0; r0 = r1; r1 = x; }
+    }
+    if (big == 0) {
+        if (r0 > r1) { var y = r0; r0 = r1; r1 = y; }
+    }
+    store8(blk, r0);
+    store8(blk + 1, r1);
+    return 0;
+}
+
+fn _bc1_order(blk, big): i64 {
+    var c0 = (load8(blk) & 0xFF) | ((load8(blk + 1) & 0xFF) << 8);
+    var c1 = (load8(blk + 2) & 0xFF) | ((load8(blk + 3) & 0xFF) << 8);
+    if (big == 1) {
+        if (c0 == c1) {
+            if (c0 == 0) { c0 = 1; } else { c1 = c0 - 1; }
+        }
+        if (c0 < c1) { var x = c0; c0 = c1; c1 = x; }
+    }
+    if (big == 0) {
+        if (c0 > c1) { var y = c0; c0 = c1; c1 = y; }
+    }
+    store8(blk, c0 & 0xFF);
+    store8(blk + 1, (c0 >> 8) & 0xFF);
+    store8(blk + 2, c1 & 0xFF);
+    store8(blk + 3, (c1 >> 8) & 0xFF);
+    return 0;
+}
+
+fn _fill_random(fmt, blocks, bb): i64 {
+    g_rng = 0x2545F4914F6CDD1D + fmt;
+    var k = 0;
+    while (k < 256) {
+        var blk = blocks + k * bb;
+        var i = 0;
+        while (i < bb) { store8(blk + i, _rng_byte()); i = i + 1; }
+        var big = 1 - (k % 2);
+        if (fmt == MABDA_TEXFMT_BC1) { _bc1_order(blk, big); }
+        if (fmt == MABDA_TEXFMT_BC4) { _bc4_order(blk, big); }
+        if (fmt == MABDA_TEXFMT_BC5) {
+            _bc4_order(blk, big);
+            _bc4_order(blk + 8, (k / 2) % 2);
+        }
+        if (fmt == MABDA_TEXFMT_BC3) {
+            _bc4_order(blk, big);
+            _bc1_order(blk + 8, (k / 2) % 2);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The decode of 256 random blocks of `fmt`, hashed: the output the Cezanne's texture unit agreed
+# with on every texel but the BC4 ties (4.5.2). A change to a decoder or its tables changes it.
+fn _decode_hash(fmt): i64 {
+    _bcn_init();
+    var bb = mabda_texfmt_block_bytes(fmt);
+    var blocks = alloc(256 * bb);
+    _fill_random(fmt, blocks, bb);
+    var dec[64];
+    var h = 0xCBF29CE484222325;
+    var k = 0;
+    while (k < 256) {
+        _bcn_decode_block(fmt, blocks + k * bb, &dec);
+        h = _fnv_bytes(h, &dec, 64);
+        k = k + 1;
+    }
+    return h;
+}
+
+fn test_bcn_decode_matches_the_hardware_verified_output() {
+    assert_eq(_decode_hash(MABDA_TEXFMT_BC1), 1716580626080045383,
+      "BC1: 256 random blocks decode to the hardware-verified texels");
+    assert_eq(_decode_hash(MABDA_TEXFMT_BC3), 0 - 8764873867393018028, "BC3: the same");
+    assert_eq(_decode_hash(MABDA_TEXFMT_BC4), 2525930696471241111, "BC4: the same (ties rounded up)");
+    assert_eq(_decode_hash(MABDA_TEXFMT_BC5), 8141465453058979660, "BC5: the same (ties rounded up)");
+    # half of each in each mode
+    var blocks = alloc(256 * 8);
+    var dec[64];
+    _fill_random(MABDA_TEXFMT_BC1, blocks, 8);
+    var four = 0;
+    var k = 0;
+    while (k < 256) {
+        if (_bc1_decode_block(blocks + k * 8, &dec, 0) == 4) { four = four + 1; }
+        k = k + 1;
+    }
+    assert_eq(four, 128, "BC1: 128 four-colour blocks, 128 three-colour");
+    var vals[128];
+    _fill_random(MABDA_TEXFMT_BC4, blocks, 8);
+    var eight = 0;
+    var k2 = 0;
+    while (k2 < 256) {
+        if (_bc4_decode_block(blocks + k2 * 8, &vals) == 8) { eight = eight + 1; }
+        k2 = k2 + 1;
+    }
+    assert_eq(eight, 128, "BC4: 128 eight-value blocks, 128 six-value");
+    return 0;
+}
+
+# ================================================================
+# Blocks by hand
+# ================================================================
+
+fn _put_bc1(blk, c0, c1, bits): i64 {
+    store8(blk, c0 & 0xFF);
+    store8(blk + 1, (c0 >> 8) & 0xFF);
+    store8(blk + 2, c1 & 0xFF);
+    store8(blk + 3, (c1 >> 8) & 0xFF);
+    store32(blk + 4, bits);
+    return 0;
+}
+
+# Texel t's index 3-bit field set in a BC4 block's 48 index bits.
+fn _put_bc4(blk, r0, r1, idx0, idx1, idx2, idx3): i64 {
+    memset(blk, 0, 8);
+    store8(blk, r0);
+    store8(blk + 1, r1);
+    var bits = idx0 | (idx1 << 3) | (idx2 << 6) | (idx3 << 9);
+    store32(blk + 2, bits);
+    return 0;
+}
+
+fn test_bc1_decode_by_hand() {
+    _bcn_init();
+    var blk[16];
+    var dec[64];
+    # four colours: red 0xF800 > blue 0x001F. The third points: (43 * 255 + 32) >> 6 = 171 and
+    # (21 * 255 + 32) >> 6 = 84. Texels 0..3 take indices 0..3.
+    _put_bc1(&blk, 0xF800, 0x001F, 0xE4);
+    assert_eq(_bc1_decode_block(&blk, &dec, 0), 4, "c0 > c1: four colours");
+    assert_eq(load32(&dec), 0xFF0000FF, "  index 0: c0, red");
+    assert_eq(load32(&dec + 4), 0xFFFF0000, "  index 1: c1, blue");
+    assert_eq(load32(&dec + 8), 0xFF5400AB, "  index 2: (171, 0, 84)");
+    assert_eq(load32(&dec + 12), 0xFFAB0054, "  index 3: (84, 0, 171)");
+    assert_eq(load32(&dec + 16), 0xFF0000FF, "  texel 4: index 0");
+    # three colours: blue 0x001F <= red 0xF800. Index 2 the midpoint (128, 0, 128), index 3
+    # transparent black.
+    _put_bc1(&blk, 0x001F, 0xF800, 0xE4);
+    assert_eq(_bc1_decode_block(&blk, &dec, 0), 3, "c0 <= c1: three colours");
+    assert_eq(load32(&dec + 8), 0xFF800080, "  index 2: the midpoint");
+    assert_eq(load32(&dec + 12), 0, "  index 3: transparent black");
+    # BC3's colour block reads the same bytes with four colours
+    assert_eq(_bc1_decode_block(&blk, &dec, 1), 4, "always4: four colours whatever the order");
+    assert_eq(load32(&dec + 12), 0xFF5400AB, "  index 3: the third point nearer c1 (red)");
+    # 565 widening by bit replication: 0x7BEF = (15, 31, 15) -> (123, 125, 123)
+    _put_bc1(&blk, 0x7BEF, 0, 0);
+    _bc1_decode_block(&blk, &dec, 0);
+    assert_eq(load32(&dec), 0xFF7B7D7B, "565 (15, 31, 15) widens to (123, 125, 123)");
+    return 0;
+}
+
+fn test_bc4_decode_by_hand() {
+    _bcn_init();
+    var blk[16];
+    var vals[128];
+    # eight values, r0 = 200 > r1 = 100: index 2 is ((64 - 9) * 200 + 9 * 100 + 32) >> 6 = 186,
+    # index 7 ((64 - 55) * 200 + 55 * 100 + 32) >> 6 = 114
+    _put_bc4(&blk, 200, 100, 0, 1, 2, 7);
+    assert_eq(_bc4_decode_block(&blk, &vals), 8, "r0 > r1: eight values");
+    assert_eq(load64(&vals), 200, "  index 0: r0");
+    assert_eq(load64(&vals + 8), 100, "  index 1: r1");
+    assert_eq(load64(&vals + 16), 186, "  index 2: 186");
+    assert_eq(load64(&vals + 24), 114, "  index 7: 114");
+    # six values, r0 = 100 <= r1 = 200: index 2 is (51 * 100 + 13 * 200 + 32) >> 6 = 120; 6 and 7
+    # are 0 and 255
+    _put_bc4(&blk, 100, 200, 2, 5, 6, 7);
+    assert_eq(_bc4_decode_block(&blk, &vals), 6, "r0 <= r1: six values");
+    assert_eq(load64(&vals), 120, "  index 2: 120");
+    assert_eq(load64(&vals + 8), (13 * 100 + 51 * 200 + 32) >> 6, "  index 5: weight 51");
+    assert_eq(load64(&vals + 16), 0, "  index 6: 0");
+    assert_eq(load64(&vals + 24), 255, "  index 7: 255");
+    # a tie rounds up: 46 * 154 + 18 * 42 = 7840 = 122.5 x 64 (the Cezanne also read 123 here)
+    _put_bc4(&blk, 154, 42, 3, 0, 0, 0);
+    _bc4_decode_block(&blk, &vals);
+    assert_eq(load64(&vals), 123, "a tie (7840 / 64 = 122.5) rounds up");
+    # the 48 index bits: texel 15 is bits 45..47 (byte 7's top 3 bits)
+    memset(&blk, 0, 8);
+    store8(&blk, 10);
+    store8(&blk + 1, 20);
+    store8(&blk + 7, 0x20);   # bit 45: texel 15 at index 1
+    _bc4_decode_block(&blk, &vals);
+    assert_eq(load64(&vals + 120), 20, "texel 15's index is the last 3 bits");
+    assert_eq(load64(&vals + 112), 10, "  texel 14 stays index 0");
+    return 0;
+}
+
+fn test_bc3_bc5_decode_by_hand() {
+    _bcn_init();
+    var blk[16];
+    var dec[64];
+    # BC3: alpha r0 = 255 > r1 = 0, texel 0 index 2: (55 * 255 + 32) >> 6 = 219; colour white
+    _put_bc4(&blk, 255, 0, 2, 1, 0, 0);
+    _put_bc1(&blk + 8, 0xFFFF, 0, 0);
+    _bcn_decode_block(MABDA_TEXFMT_BC3, &blk, &dec);
+    assert_eq(load32(&dec), 0xDBFFFFFF, "BC3: white, alpha 219");
+    assert_eq(load32(&dec + 4), 0x00FFFFFF, "  texel 1: alpha r1 = 0");
+    # BC4 decodes as (R, 0, 0, 255), BC5 as (R, G, 0, 255)
+    _put_bc4(&blk, 77, 0, 0, 0, 0, 0);
+    _bcn_decode_block(MABDA_TEXFMT_BC4, &blk, &dec);
+    assert_eq(load32(&dec), 0xFF00004D, "BC4: (77, 0, 0, 255)");
+    _put_bc4(&blk + 8, 99, 0, 0, 0, 0, 0);
+    _bcn_decode_block(MABDA_TEXFMT_BC5, &blk, &dec);
+    assert_eq(load32(&dec + 60), 0xFF00634D, "BC5: (77, 99, 0, 255)");
+    return 0;
+}
+
+# ================================================================
+# The encoders, block by block
+# ================================================================
+
+fn _solid(px, r, g, b, a): i64 {
+    var t = 0;
+    while (t < 16) {
+        store64(px + t * 32, r);
+        store64(px + t * 32 + 8, g);
+        store64(px + t * 32 + 16, b);
+        store64(px + t * 32 + 24, a);
+        t = t + 1;
+    }
+    return 0;
+}
+
+# A one-colour block takes the third point nearest each channel: over every grey 0..255 the
+# worst channel is off by at most 1 (the one-colour tables), and a value a 565 code holds is exact.
+fn test_bc1_solid_blocks() {
+    _bcn_init();
+    var px[512];
+    var out[16];
+    var dec[64];
+    var worst = 0;
+    var v = 0;
+    while (v < 256) {
+        _solid(&px, v, v, v, 255);
+        _bc1_encode_block(&px, &out);
+        _bc1_decode_block(&out, &dec, 0);
+        var t = 0;
+        while (t < 16) {
+            var c = 0;
+            while (c < 3) {
+                var d = ((load32(&dec + t * 4) >> (c * 8)) & 0xFF) - v;
+                if (d < 0) { d = 0 - d; }
+                if (d > worst) { worst = d; }
+                c = c + 1;
+            }
+            t = t + 1;
+        }
+        v = v + 1;
+    }
+    assert_eq(worst <= 1, 1, "every solid grey within 1 per channel");
+    _solid(&px, 255, 0, 255, 255);
+    assert_eq(_bc1_encode_block(&px, &out), 0, "a 565-exact colour (magenta) is exact");
+    # BC4: any value is an endpoint
+    var e4 = 0;
+    var v2 = 0;
+    while (v2 < 256) {
+        _solid(&px, v2, 0, 0, 255);
+        e4 = e4 + _bc4_encode_block(&px, 0, &out);
+        v2 = v2 + 1;
+    }
+    assert_eq(e4, 0, "BC4: every solid value 0..255 exact");
+    return 0;
+}
+
+# A one-colour block is never worse than the one-colour tables' best: per channel the third
+# point (43 e0 + 21 e1 + 32) >> 6 nearest the value, one index for every texel.
+fn test_bc1_solid_blocks_reach_the_table_optimum() {
+    _bcn_init();
+    var px[512];
+    var out[16];
+    g_rng = 5;
+    var worse = 0;
+    var k = 0;
+    while (k < 500) {
+        var r = _rng_byte();
+        var g = _rng_byte();
+        var b = _rng_byte();
+        _solid(&px, r, g, b, 255);
+        var pr = load64(_bcn_tab + (512 + r) * 8);
+        var pg = load64(_bcn_tab + (768 + g) * 8);
+        var pb = load64(_bcn_tab + (512 + b) * 8);
+        var dr = _bcn_third(_bcn_exp5(pr & 0xFF), _bcn_exp5(pr >> 8)) - r;
+        var dg = _bcn_third(_bcn_exp6(pg & 0xFF), _bcn_exp6(pg >> 8)) - g;
+        var db = _bcn_third(_bcn_exp5(pb & 0xFF), _bcn_exp5(pb >> 8)) - b;
+        if (_bc1_encode_block(&px, &out) > 16 * (dr * dr + dg * dg + db * db)) { worse = worse + 1; }
+        k = k + 1;
+    }
+    assert_eq(worse, 0, "500 random solid colours: none worse than the one-colour tables' best");
+    return 0;
+}
+
+# The least-squares step recovers endpoints exactly from texels on the palette: e0 = 210 and
+# e1 = 30 per channel, four colours (210, 30, 150, 90) and three (210, 30, 120).
+fn test_bc1_least_squares_exact() {
+    _bcn_init();
+    var px[512];
+    var idx[128];
+    var e0[24];
+    var e1[24];
+    var t = 0;
+    while (t < 16) {
+        var i = t % 4;
+        var v = 210;
+        if (i == 1) { v = 30; }
+        if (i == 2) { v = 150; }
+        if (i == 3) { v = 90; }
+        store64(&px + t * 32, v);
+        store64(&px + t * 32 + 8, v);
+        store64(&px + t * 32 + 16, v);
+        store64(&idx + t * 8, i);
+        t = t + 1;
+    }
+    assert_eq(_bc1_ls(&px, 0xFFFF, 4, &idx, &e0, &e1), 0, "four colours: solved");
+    assert_eq(load64(&e0) * 1000 + load64(&e1), 210030, "  e0 = 210, e1 = 30");
+    var t2 = 0;
+    while (t2 < 16) {
+        var i2 = t2 % 3;
+        var v2 = 210;
+        if (i2 == 1) { v2 = 30; }
+        if (i2 == 2) { v2 = 120; }
+        store64(&px + t2 * 32 + 8, v2);
+        store64(&idx + t2 * 8, i2);
+        t2 = t2 + 1;
+    }
+    assert_eq(_bc1_ls(&px, 0xFFFF, 3, &idx, &e0, &e1), 0, "three colours: solved");
+    assert_eq(load64(&e0 + 8) * 1000 + load64(&e1 + 8), 210030, "  e0 = 210, e1 = 30 (green)");
+    # every texel at one index: singular
+    memset(&idx, 0, 128);
+    assert_eq(_bc1_ls(&px, 0xFFFF, 4, &idx, &e0, &e1), 0 - 1, "one index everywhere: singular, refused");
+    return 0;
+}
+
+# _bc1_write: a four-colour fit whose endpoints quantized equal takes index 0 everywhere (it would
+# read as three colours, where index 3 is transparent); a reversed four-colour pair swaps with
+# indices 0 <-> 1, 2 <-> 3; a reversed three-colour pair swaps 0 <-> 1 only.
+fn test_bc1_write_orders_the_endpoints() {
+    _bcn_init();
+    var res[24];
+    var idx[128];
+    var out[16];
+    var dec[64];
+    var t = 0;
+    while (t < 16) { store64(&idx + t * 8, t % 4); t = t + 1; }
+    store64(&res, 0x7BEF);
+    store64(&res + 8, 0x7BEF);
+    _bc1_write(&res, &idx, 4, &out);
+    _bc1_decode_block(&out, &dec, 0);
+    var opaque = 0;
+    var t2 = 0;
+    while (t2 < 16) {
+        if (load32(&dec + t2 * 4) == 0xFF7B7D7B) { opaque = opaque + 1; }
+        t2 = t2 + 1;
+    }
+    assert_eq(opaque, 16, "equal four-colour endpoints: every texel the colour, none transparent");
+    store64(&res, 0x001F);   # blue < red: reversed for four colours
+    store64(&res + 8, 0xF800);
+    _bc1_write(&res, &idx, 4, &out);
+    assert_eq(_bc1_decode_block(&out, &dec, 0), 4, "a reversed four-colour pair is swapped");
+    assert_eq(load32(&dec), 0xFFFF0000, "  texel 0 (index 0 = blue) still blue");
+    assert_eq(load32(&dec + 8), 0xFFAB0054, "  texel 2 (index 2: the third nearer blue) kept");
+    store64(&res, 0xF800);   # red > blue: reversed for three colours
+    store64(&res + 8, 0x001F);
+    _bc1_write(&res, &idx, 3, &out);
+    assert_eq(_bc1_decode_block(&out, &dec, 0), 3, "a reversed three-colour pair is swapped");
+    assert_eq(load32(&dec), 0xFF0000FF, "  texel 0 (index 0 = red) still red");
+    assert_eq(load32(&dec + 8), 0xFF800080, "  texel 2 the midpoint");
+    assert_eq(load32(&dec + 12), 0, "  texel 3 transparent");
+    return 0;
+}
+
+# A partial block repeats the image's edge texels: a 5 x 2 image whose last column differs from
+# the rest encodes its second block as that column's colour alone (exact, as a one-value block),
+# padding included.
+fn test_bcn_partial_blocks_repeat_the_edge() {
+    _bcn_init();
+    var img[40];
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 5) {
+            var c = 0xFF102030;
+            if (x == 4) { c = 0xFFC08040; }
+            store32(&img + (y * 5 + x) * 4, c);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var blocks[32];
+    var dec[64];
+    assert_eq(mabda_bc4_encode(&img, 40, 5, 2, 20, &blocks, 16), 16, "5 x 2 BC4: two blocks");
+    _bcn_decode_block(MABDA_TEXFMT_BC4, &blocks + 8, &dec);
+    var bad = 0;
+    var t = 0;
+    while (t < 16) {
+        if (load32(&dec + t * 4) != 0xFF000040) { bad = bad + 1; }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "  the second block is column 4's R (0x40) in all 16 texels");
+    assert_eq(mabda_bc1_encode(&img, 40, 5, 2, 20, &blocks, 16), 16, "5 x 2 BC1: two blocks");
+    _bcn_decode_block(MABDA_TEXFMT_BC1, &blocks + 8, &dec);
+    var first = load32(&dec);
+    var same = 0;
+    var t2 = 0;
+    while (t2 < 16) {
+        if (load32(&dec + t2 * 4) == first) { same = same + 1; }
+        t2 = t2 + 1;
+    }
+    assert_eq(same, 16, "  BC1: one colour across the second block");
+    return 0;
+}
+
+# BC1 transparency: a texel with alpha below 128 decodes as transparent black, the rest keep
+# their colour; a block with no opaque texel decodes as all zeros; an opaque block never reads
+# index 3 as transparent.
+fn test_bc1_transparency() {
+    _bcn_init();
+    var px[512];
+    var out[16];
+    var dec[64];
+    var t = 0;
+    while (t < 16) {
+        store64(&px + t * 32, 40 + t * 10);
+        store64(&px + t * 32 + 8, 200 - t * 8);
+        store64(&px + t * 32 + 16, 90);
+        var a = 255;
+        if ((t % 5) == 0) { a = 127; }
+        store64(&px + t * 32 + 24, a);
+        t = t + 1;
+    }
+    _bc1_encode_block(&px, &out);
+    assert_eq(_bc1_decode_block(&out, &dec, 0), 3, "a block holding a transparent texel takes three colours");
+    var holes = 0;
+    var opaque_ok = 0;
+    var t2 = 0;
+    while (t2 < 16) {
+        var v = load32(&dec + t2 * 4);
+        if ((t2 % 5) == 0) {
+            if (v == 0) { holes = holes + 1; }
+        }
+        if ((t2 % 5) != 0) {
+            if ((v >> 24) == 255) { opaque_ok = opaque_ok + 1; }
+        }
+        t2 = t2 + 1;
+    }
+    assert_eq(holes, 4, "  its 4 transparent texels decode as (0, 0, 0, 0)");
+    assert_eq(opaque_ok, 12, "  and its 12 opaque texels stay opaque");
+    _solid(&px, 10, 20, 30, 0);
+    _bc1_encode_block(&px, &out);
+    _bc1_decode_block(&out, &dec, 0);
+    assert_eq(load64(&dec) + load64(&dec + 56), 0, "an all-transparent block decodes to zeros");
+    # opaque noise blocks: whichever mode wins, no texel decodes transparent
+    g_rng = 99;
+    var bad = 0;
+    var k = 0;
+    while (k < 64) {
+        var t3 = 0;
+        while (t3 < 16) {
+            store64(&px + t3 * 32, _rng_byte());
+            store64(&px + t3 * 32 + 8, _rng_byte());
+            store64(&px + t3 * 32 + 16, _rng_byte());
+            store64(&px + t3 * 32 + 24, 128 + (_rng_byte() % 128));
+            t3 = t3 + 1;
+        }
+        _bc1_encode_block(&px, &out);
+        _bc1_decode_block(&out, &dec, 0);
+        var t4 = 0;
+        while (t4 < 16) {
+            if ((load32(&dec + t4 * 4) >> 24) != 255) { bad = bad + 1; }
+            t4 = t4 + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "64 opaque noise blocks: every texel opaque");
+    return 0;
+}
+
+# The encoders write blocks their decoders read in the mode they fitted: BC1 four colours with
+# c0 > c1 (or one colour at index 0), three with c0 <= c1; BC3's colour four colours with c0 > c1
+# too (so a decoder that keys the mode off the order reads it the same); and the reported error
+# is the decode's.
+fn test_bcn_encode_writes_what_it_fitted() {
+    _bcn_init();
+    var px[512];
+    var out[16];
+    var dec[64];
+    g_rng = 7;
+    var bad_err = 0;
+    var bad_order = 0;
+    var three = 0;
+    var k = 0;
+    while (k < 200) {
+        var t = 0;
+        while (t < 16) {
+            # smooth blocks with some noise: both modes win sometimes
+            store64(&px + t * 32, (k * 3 + t * 9 + (_rng_byte() % 24)) & 0xFF);
+            store64(&px + t * 32 + 8, (k * 5 + (t / 4) * 20 + (_rng_byte() % 24)) & 0xFF);
+            store64(&px + t * 32 + 16, (255 - k + (t % 4) * 7) & 0xFF);
+            store64(&px + t * 32 + 24, _rng_byte());
+            t = t + 1;
+        }
+        # BC1, opaque (alpha forced up)
+        var t1 = 0;
+        while (t1 < 16) { store64(&px + t1 * 32 + 24, 255); t1 = t1 + 1; }
+        var e = _bc1_encode_block(&px, &out);
+        var mode = _bc1_decode_block(&out, &dec, 0);
+        if (mode == 3) { three = three + 1; }
+        var c0 = (load8(&out) & 0xFF) | ((load8(&out + 1) & 0xFF) << 8);
+        var c1 = (load8(&out + 2) & 0xFF) | ((load8(&out + 3) & 0xFF) << 8);
+        if (mode == 4) {
+            if (c0 <= c1) { bad_order = bad_order + 1; }
+        }
+        var se = 0;
+        var t2 = 0;
+        while (t2 < 16) {
+            var c = 0;
+            while (c < 3) {
+                var d = ((load32(&dec + t2 * 4) >> (c * 8)) & 0xFF) - load64(&px + (t2 * 4 + c) * 8);
+                se = se + d * d;
+                c = c + 1;
+            }
+            t2 = t2 + 1;
+        }
+        if (se != e) { bad_err = bad_err + 1; }
+        # BC3: alpha back in
+        var t3 = 0;
+        while (t3 < 16) { store64(&px + t3 * 32 + 24, (t3 * 17 + k) & 0xFF); t3 = t3 + 1; }
+        var e3 = _bcn_encode_block(MABDA_TEXFMT_BC3, &px, &out);
+        _bcn_decode_block(MABDA_TEXFMT_BC3, &out, &dec);
+        var d0 = (load8(&out + 8) & 0xFF) | ((load8(&out + 9) & 0xFF) << 8);
+        var d1 = (load8(&out + 10) & 0xFF) | ((load8(&out + 11) & 0xFF) << 8);
+        if (d0 < d1) { bad_order = bad_order + 1; }
+        if (d0 == d1) {
+            if ((load32(&out + 12) & 0xFFFFFFFF) != 0) { bad_order = bad_order + 1; }
+        }
+        var se3 = 0;
+        var t4 = 0;
+        while (t4 < 16) {
+            var c3 = 0;
+            while (c3 < 4) {
+                var d3 = ((load32(&dec + t4 * 4) >> (c3 * 8)) & 0xFF) - load64(&px + (t4 * 4 + c3) * 8);
+                se3 = se3 + d3 * d3;
+                c3 = c3 + 1;
+            }
+            t4 = t4 + 1;
+        }
+        if (se3 != e3) { bad_err = bad_err + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad_order, 0, "every four-colour block has c0 > c1 (BC1 and BC3)");
+    assert_eq(bad_err, 0, "  and each block's reported error is its decode's");
+    assert_eq(three > 0, 1, "BC1 picks three colours for some opaque blocks");
+    assert_eq(three < 200, 1, "  and four for others");
+    return 0;
+}
+
+# ================================================================
+# The quality bar
+# ================================================================
+
+# The bar's images (64 x 64 RGBA8; texture_bc7.tcyr's set), made here so the bar does not
+# depend on files.
+fn _img_put(img, w, x, y, r, g, b, a): i64 {
+    store32(img + (y * w + x) * 4, r | (g << 8) | (b << 16) | (a << 24));
+    return 0;
+}
+fn _img_make(kind, img, w, h): i64 {
+    g_rng = 12345 + kind;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            if (kind == 0) { _img_put(img, w, x, y, (x * 4) & 0xFF, (y * 4) & 0xFF, ((x + y) * 2) & 0xFF, 255); }
+            if (kind == 1) { _img_put(img, w, x, y, _rng_byte(), _rng_byte(), _rng_byte(), 255); }
+            if (kind == 2) {
+                var cell = (x / 3) * 7 + (y / 3) * 13;
+                _img_put(img, w, x, y, (cell * 37) & 0xFF, (cell * 91) & 0xFF, (cell * 53 + 40) & 0xFF, 255);
+            }
+            if (kind == 3) { _img_put(img, w, x, y, (x * 4) & 0xFF, 128, (y * 4) & 0xFF, ((x + y) * 2) & 0xFF); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if (kind == 4) {
+        # a 5 x 5 box blur of RGB noise: smooth, uncorrelated detail, like a photograph's
+        var nz = alloc(w * h * 4);
+        var i = 0;
+        while (i < w * h * 4) { store8(nz + i, _rng_byte()); i = i + 1; }
+        var y2 = 0;
+        while (y2 < h) {
+            var x2 = 0;
+            while (x2 < w) {
+                var c = 0;
+                while (c < 3) {
+                    var s = 0;
+                    var dy = 0 - 2;
+                    while (dy <= 2) {
+                        var dx = 0 - 2;
+                        while (dx <= 2) {
+                            s = s + (load8(nz + (((y2 + dy + h) % h) * w + ((x2 + dx + w) % w)) * 4 + c) & 0xFF);
+                            dx = dx + 1;
+                        }
+                        dy = dy + 1;
+                    }
+                    store8(img + (y2 * w + x2) * 4 + c, s / 25);
+                    c = c + 1;
+                }
+                store8(img + (y2 * w + x2) * 4 + 3, 255);
+                x2 = x2 + 1;
+            }
+            y2 = y2 + 1;
+        }
+    }
+    return 0;
+}
+
+# Squared error of encode -> decode over the channels `fmt` keeps (BC1 RGB, BC3 RGBA, BC4 R,
+# BC5 RG), or -1 when either fails.
+fn _round_trip_se(fmt, img, w, h): i64 {
+    var size = mabda_texfmt_data_size(fmt, w, h);
+    var blocks = alloc(size);
+    if (mabda_bc_encode(fmt, img, w * h * 4, w, h, w * 4, blocks, size) != size) { return 0 - 1; }
+    var dec = alloc(w * h * 4);
+    if (mabda_bc_decode(fmt, blocks, size, w, h, dec, w * h * 4, w * 4) != 0) { return 0 - 1; }
+    var nch = 3;
+    if (fmt == MABDA_TEXFMT_BC3) { nch = 4; }
+    if (fmt == MABDA_TEXFMT_BC4) { nch = 1; }
+    if (fmt == MABDA_TEXFMT_BC5) { nch = 2; }
+    var se = 0;
+    var i = 0;
+    while (i < w * h) {
+        var c = 0;
+        while (c < nch) {
+            var d = (load8(img + i * 4 + c) & 0xFF) - (load8(dec + i * 4 + c) & 0xFF);
+            se = se + d * d;
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    return se;
+}
+
+# The quality bar (4.5.2): each image's total squared error after encode -> decode, over the
+# channels the format keeps, at most 1% above the encoders' first measured value, so later speed
+# work cannot trade quality away silently. PSNR at the measurement (64 x 64):
+#   BC1 (RGB)  gradient 38.68 dB, noise 13.79, cells 18.87, blurred noise 32.33, png 47.16
+#   BC3 (RGBA) gradient 39.93 dB, noise 15.04, alpha gradient 39.77, blurred 33.57, png 48.41
+#   BC4 (R)    gradient exact, noise 30.03 dB, cells 47.34, blurred 47.16
+#   BC5 (RG)   gradient exact, noise 30.11 dB, cells 45.73, blurred 47.12
+# (BC7, texture_bc7.tcyr, on the same images: gradient 45.49, noise 17.95, cells exact.)
+fn test_bcn_quality_bar() {
+    var w = 64;
+    var h = 64;
+    var img = alloc(w * h * 4);
+    _img_make(0, img, w, h);
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC1, img, w, h) <= 109352, 1,
+      "BC1 gradient: squared error <= 109352 (108269 measured)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC3, img, w, h) <= 109426, 1, "BC3 gradient: <= 109426 (108342)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC4, img, w, h), 0, "BC4 gradient: exact");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC5, img, w, h), 0, "BC5 gradient: exact");
+    _img_make(1, img, w, h);
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC1, img, w, h) <= 33705140, 1, "BC1 noise: <= 33705140 (33371425)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC3, img, w, h) <= 33722663, 1, "BC3 noise: <= 33722663 (33388775)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC4, img, w, h) <= 267151, 1, "BC4 noise: <= 267151 (264505)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC5, img, w, h) <= 524862, 1, "BC5 noise: <= 524862 (519665)");
+    _img_make(2, img, w, h);
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC1, img, w, h) <= 10461456, 1, "BC1 cells: <= 10461456 (10357877)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC4, img, w, h) <= 4963, 1, "BC4 cells: <= 4963 (4913)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC5, img, w, h) <= 14368, 1, "BC5 cells: <= 14368 (14225)");
+    _img_make(3, img, w, h);
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC3, img, w, h) <= 113522, 1, "BC3 alpha gradient: <= 113522 (112398)");
+    _img_make(4, img, w, h);
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC1, img, w, h) <= 472249, 1, "BC1 blurred noise: <= 472249 (467573)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC3, img, w, h) <= 472506, 1, "BC3 blurred noise: <= 472506 (467827)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC4, img, w, h) <= 5170, 1, "BC4 blurred noise: <= 5170 (5118)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC5, img, w, h) <= 10437, 1, "BC5 blurred noise: <= 10437 (10333)");
+    var png = alloc(16384);
+    var n = file_read_all("tests/assets/load_test_64.png", png, 16384);
+    assert_eq(n > 0, 1, "load_test_64.png read");
+    var pw = 0;
+    var ph = 0;
+    var pix = chitra_png_decode_rgba8(png, n, &pw, &ph);
+    assert_nonnull(pix, "  and decoded");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC1, pix, pw, ph) <= 15514, 1, "BC1 load_test_64.png: <= 15514 (15360)");
+    assert_eq(_round_trip_se(MABDA_TEXFMT_BC3, pix, pw, ph) <= 15514, 1, "BC3 load_test_64.png: <= 15514 (15360)");
+    return 0;
+}
+
+# The encoders are deterministic: the same image encodes to the same bytes.
+fn test_bcn_encode_deterministic() {
+    var w = 32;
+    var h = 32;
+    var img = alloc(w * h * 4);
+    _img_make(4, img, w, h);
+    var f = 0;
+    while (f < 4) {
+        var fmt = MABDA_TEXFMT_BC1;
+        if (f == 1) { fmt = MABDA_TEXFMT_BC3; }
+        if (f == 2) { fmt = MABDA_TEXFMT_BC4; }
+        if (f == 3) { fmt = MABDA_TEXFMT_BC5; }
+        var size = mabda_texfmt_data_size(fmt, w, h);
+        var a = alloc(size);
+        var b = alloc(size);
+        mabda_bc_encode(fmt, img, w * h * 4, w, h, w * 4, a, size);
+        mabda_bc_encode(fmt, img, w * h * 4, w, h, w * 4, b, size);
+        assert_eq(_fnv_bytes(0xCBF29CE484222325, a, size), _fnv_bytes(0xCBF29CE484222325, b, size),
+          "two encodes of one image are byte-identical");
+        f = f + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The API
+# ================================================================
+
+# The arguments, per call and through mabda_bc_encode / _decode, and images whose size is not a
+# multiple of 4 (the edge texels repeat into the partial blocks, and only the image's own texels
+# are written back).
+fn test_bcn_api() {
+    var img = alloc(64 * 64 * 4);
+    var dst = alloc(4096);
+    _img_make(0, img, 64, 64);
+    var isz = 64 * 64 * 4;
+    assert_eq(mabda_bc1_encode(img, isz, 0, 4, 256, dst, 4096), 0 - GPU_ERR_TEXTURE_DIMENSION, "width 0");
+    assert_eq(mabda_bc3_encode(img, isz, 4, 8193, 256, dst, 4096), 0 - GPU_ERR_TEXTURE_DIMENSION,
+      "height past 8192");
+    assert_eq(mabda_bc4_encode(0, isz, 4, 4, 16, dst, 4096), 0 - GPU_ERR_BUFFER, "no src");
+    assert_eq(mabda_bc5_encode(img, isz, 4, 4, 16, 0, 4096), 0 - GPU_ERR_BUFFER, "no dst");
+    assert_eq(mabda_bc1_encode(img, isz, 8, 4, 31, dst, 4096), 0 - GPU_ERR_BUFFER, "a pitch short of width * 4");
+    assert_eq(mabda_bc1_encode(img, isz, 8, 8, 32, dst, 31), 0 - GPU_ERR_BUFFER, "BC1: a dst short of 4 blocks");
+    assert_eq(mabda_bc1_encode(img, isz, 8, 8, 32, dst, 32), 32, "BC1 8 x 8: 4 blocks, 32 bytes");
+    assert_eq(mabda_bc4_encode(img, isz, 8, 8, 32, dst, 32), 32, "BC4 8 x 8: 32 bytes");
+    assert_eq(mabda_bc3_encode(img, isz, 8, 8, 32, dst, 63), 0 - GPU_ERR_BUFFER, "BC3: a dst short of 64");
+    assert_eq(mabda_bc5_encode(img, isz, 8, 8, 32, dst, 64), 64, "BC5 8 x 8: 64 bytes");
+    assert_eq(mabda_bc5_decode(dst, 63, 8, 8, img, isz, 32), 0 - GPU_ERR_BUFFER, "decode: a short src");
+    assert_eq(mabda_bc5_decode(dst, 64, 8, 8, img, isz, 31), 0 - GPU_ERR_BUFFER, "decode: a short pitch");
+    assert_eq(mabda_bc4_decode(0, 64, 8, 8, img, isz, 32), 0 - GPU_ERR_BUFFER, "decode: no src");
+    assert_eq(mabda_bc4_decode(dst, 64, 8, 8, 0, isz, 32), 0 - GPU_ERR_BUFFER, "decode: no dst");
+    assert_eq(mabda_bc3_decode(dst, 64, 8, 0, img, isz, 32), 0 - GPU_ERR_TEXTURE_DIMENSION, "decode: height 0");
+    # the strided buffer's length bounds its rows: 8 rows of 32 bytes at a pitch of 32 end at 256
+    _img_make(0, img, 64, 64);
+    assert_eq(mabda_bc1_encode(img, 255, 8, 8, 32, dst, 32), 0 - GPU_ERR_BUFFER, "a src one byte short");
+    assert_eq(mabda_bc1_encode(img, 256, 8, 8, 32, dst, 32), 32, "a src exactly long enough");
+    assert_eq(mabda_bc1_decode(dst, 32, 8, 8, img, 255, 32), 0 - GPU_ERR_BUFFER, "decode: a dst one byte short");
+    assert_eq(mabda_bc1_decode(dst, 32, 8, 8, img, 256, 32), 0, "decode: a dst exactly long enough");
+    assert_eq(mabda_bc4_encode(img, isz, 8, 8, 0x4000000000000000, dst, 32), 0 - GPU_ERR_BUFFER,
+      "a pitch whose (h - 1) * pitch would overflow is refused");
+    # by format id
+    _img_make(4, img, 64, 64);
+    var a = alloc(4096);
+    var b = alloc(4096);
+    assert_eq(mabda_bc_encode(MABDA_TEXFMT_BC1_SRGB, img, isz, 16, 16, 256, a, 4096), 128,
+      "mabda_bc_encode: BC1_SRGB writes BC1 blocks");
+    mabda_bc1_encode(img, isz, 16, 16, 256, b, 4096);
+    assert_eq(_fnv_bytes(0, a, 128), _fnv_bytes(0, b, 128), "  the same bytes as mabda_bc1_encode");
+    assert_eq(mabda_bc_encode(MABDA_TEXFMT_BC3_SRGB, img, isz, 16, 16, 256, a, 4096), 256, "  BC3_SRGB: BC3's");
+    assert_eq(mabda_bc_encode(MABDA_TEXFMT_BC7, img, isz, 16, 16, 256, a, 4096), 256, "  BC7: mabda_bc7_encode's");
+    mabda_bc7_encode(img, isz, 16, 16, 256, b, 4096);
+    assert_eq(_fnv_bytes(0, a, 256), _fnv_bytes(0, b, 256), "  the same bytes");
+    assert_eq(mabda_bc_encode(MABDA_TEXFMT_BC6H, img, isz, 16, 16, 256, a, 4096), 0 - GPU_ERR_FORMAT_UNSUPPORTED,
+      "  BC6H: not encoded");
+    assert_eq(mabda_bc_encode(MABDA_TEXFMT_RGBA8, img, isz, 16, 16, 256, a, 4096), 0 - GPU_ERR_FORMAT_UNSUPPORTED,
+      "  RGBA8: not a block format");
+    assert_eq(mabda_bc_encode(0 - 1, img, isz, 16, 16, 256, a, 4096), 0 - GPU_ERR_FORMAT_UNSUPPORTED, "  -1");
+    assert_eq(mabda_bc_decode(MABDA_TEXFMT_ETC2_RGB8, a, 4096, 16, 16, b, 4096, 64), 0 - GPU_ERR_FORMAT_UNSUPPORTED,
+      "mabda_bc_decode: ETC2 not decoded");
+    mabda_bc_encode(MABDA_TEXFMT_BC5, img, isz, 16, 16, 256, a, 4096);
+    assert_eq(mabda_bc_decode(MABDA_TEXFMT_BC5, a, 256, 16, 16, b, 1024, 64), 0, "  BC5 decodes");
+    # odd sizes, from a pitch wider than the image: 3-pixel cells are within BC4 / BC5's reach
+    # only per channel, so these check placement against a full-image decode
+    var sizes[48];
+    store64(&sizes, 1);
+    store64(&sizes + 8, 1);
+    store64(&sizes + 16, 5);
+    store64(&sizes + 24, 3);
+    store64(&sizes + 32, 7);
+    store64(&sizes + 40, 9);
+    var src = alloc(64 * 64 * 4);
+    _img_make(2, src, 64, 64);
+    var f = 0;
+    while (f < 4) {
+        var fmt = MABDA_TEXFMT_BC1;
+        if (f == 1) { fmt = MABDA_TEXFMT_BC3; }
+        if (f == 2) { fmt = MABDA_TEXFMT_BC4; }
+        if (f == 3) { fmt = MABDA_TEXFMT_BC5; }
+        var k = 0;
+        while (k < 3) {
+            var w = load64(&sizes + k * 16);
+            var h = load64(&sizes + k * 16 + 8);
+            var need = mabda_texfmt_data_size(fmt, w, h);
+            assert_eq(mabda_bc_encode(fmt, src, 64 * 64 * 4, w, h, 256, dst, 4096), need,
+              "an odd size encodes its blocks");
+            var out = alloc(64 * 64 * 4);
+            memset(out, 0xEE, 64 * 64 * 4);
+            assert_eq(mabda_bc_decode(fmt, dst, need, w, h, out, 64 * 64 * 4, 256), 0, "  and decodes");
+            # the same image decoded with a tight pitch must agree texel for texel
+            var tight = alloc(w * h * 4);
+            mabda_bc_decode(fmt, dst, need, w, h, tight, w * h * 4, w * 4);
+            var differ = 0;
+            var outside = 0;
+            var y = 0;
+            while (y < 12) {
+                var x = 0;
+                while (x < 12) {
+                    var o = load32(out + y * 256 + x * 4);
+                    if (x < w) {
+                        if (y < h) {
+                            if (o != load32(tight + (y * w + x) * 4)) { differ = differ + 1; }
+                        }
+                    }
+                    if (x >= w) { if (o != 0xEEEEEEEE) { outside = outside + 1; } }
+                    if (y >= h) { if (o != 0xEEEEEEEE) { outside = outside + 1; } }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            assert_eq(differ, 0, "  the pitched decode places every texel");
+            assert_eq(outside, 0, "  writing nothing outside the image");
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    # a 1 x 1 image repeats its texel into the whole block: exact on a one-colour block
+    var one[4];
+    store32(&one, 0xFF336699);
+    var ob[16];
+    var od[4];
+    mabda_bc4_encode(&one, 4, 1, 1, 4, &ob, 8);
+    mabda_bc4_decode(&ob, 8, 1, 1, &od, 4, 4);
+    assert_eq(load32(&od), 0xFF000099, "1 x 1 BC4: its R exactly, as (R, 0, 0, 255)");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_bcn_decode_matches_the_hardware_verified_output();
+    test_bc1_decode_by_hand();
+    test_bc4_decode_by_hand();
+    test_bc3_bc5_decode_by_hand();
+    test_bc1_solid_blocks();
+    test_bc1_solid_blocks_reach_the_table_optimum();
+    test_bc1_least_squares_exact();
+    test_bc1_write_orders_the_endpoints();
+    test_bcn_partial_blocks_repeat_the_edge();
+    test_bc1_transparency();
+    test_bcn_encode_writes_what_it_fitted();
+    test_bcn_quality_bar();
+    test_bcn_encode_deterministic();
+    test_bcn_api();
+    return assert_summary();
+}

@@ -43,7 +43,7 @@ all three, routed through an `@internal` `Backend` slot table).
            │ wgpu fillers                      │ native AMD/NVIDIA fillers
 ┌──────────▼─────────────────────┐ ┌──────────▼───────────────────────┐
 │ wgpu-native C API (v29) via a   │ │ direct amdgpu DRM ioctls (no      │
-│ 83-slot fn table; C launcher    │ │ libdrm): GFX9 PM4 + GEM/syncobj/CS │
+│ 84-slot fn table; C launcher    │ │ libdrm): GFX9 PM4 + GEM/syncobj/CS │
 │ (deps/wgpu_main.c) — 2 struct-  │ │ + KMS; SPIR-V→GFX9 compute compiler│
 │ packing shims                   │ │ (gfx9_encode/spirv_parse/mir/      │
 │                                 │ │ spirv_lower/gfx9_isel/regalloc/    │
@@ -94,6 +94,7 @@ src/   (68 domain modules + lib.cyr — annotated below; the filesystem is autho
 ├── texture.cyr, texture_format.cyr, render_target.cyr, render_pipeline.cyr
 ├── asset_format.cyr     — container format ids (VkFormat / DXGI) → MABDA_TEXFMT_*
 ├── texture_bc7.cyr      — BC7 block decode + the CPU reference encoder (4.5.0)
+├── texture_bcn.cyr      — BC1 / BC3 / BC4 / BC5 decode + CPU reference encoders (4.5.2)
 ├── asset_load.cyr       — DDS / KTX2 container loaders; PNG / JPEG via chitra
 │                          (`-D MABDA_PNG` / `-D MABDA_JPEG`; untrusted input); KTX2
 │                          zstd / zlib levels via decoders the consumer registers

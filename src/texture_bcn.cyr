@@ -1,0 +1,858 @@
+# @internal — BC1 / BC3 / BC4 / BC5: block decode and CPU reference encoders (4.5.2)
+# src/texture_bcn.cyr
+#
+# The four older block formats, 4x4 texels a block, every field little-endian:
+#   BC1   8 bytes: two RGB565 colours c0 (+0) and c1 (+2), then 2-bit indices (+4, texel 0 in
+#         the low bits). c0 > c1 as u16: four colours, c0, c1 and the points a third and two
+#         thirds of the way. c0 <= c1: three colours, c0, c1 and the midpoint; index 3 is
+#         transparent black (0, 0, 0, 0).
+#   BC4   8 bytes: two 8-bit values r0 (+0) and r1 (+1), then 3-bit indices (+2, 48 bits).
+#         r0 > r1: eight values, r0, r1 and six between. r0 <= r1: six values, r0, r1 and four
+#         between, then 0 and 255.
+#   BC3  16 bytes: a BC4 block for alpha, then a BC1 block for colour, always read with four
+#         colours (whatever the order of c0 and c1).
+#   BC5  16 bytes: a BC4 block for red, then one for green.
+# Sampling gives BC4 as (R, 0, 0, 1) and BC5 as (R, G, 0, 1); the decoders write those texels.
+#
+# The decoders give what the Cezanne's texture unit gives: programs/native_bcn_e2e.cyr samples
+# random blocks of each format and compares every texel. The spec leaves the in-between values
+# a tolerance, and GPUs differ; the Cezanne weighs in 64ths, as BC7 does:
+#   - a colour endpoint widens to 8 bits by bit replication; the third points are
+#     (43 a + 21 b + 32) >> 6 and the midpoint (a + b + 1) >> 1. Every texel matches.
+#   - a BC4 value between r0 and r1 is ((64 - w) r0 + w r1 + 32) >> 6, w = 9, 18, 27, 37, 46,
+#     55 (eight values) or 13, 26, 38, 51 (six values). Every texel matches except at a tie,
+#     where that sum is 32 mod 64 (about 2 in 100 in-between texels): the Cezanne rounds a tie
+#     either way, by a rule not identified, and this decoder rounds it up, so such a texel can
+#     be 1 below it. The hardware gate checks that every mismatch is such a tie.
+#
+# The encoders fit each block to their own decoder, deterministically:
+#   - colour: a principal-axis fit, two least-squares refinements of the endpoints from the
+#     indices, the mean colour through the one-colour tables (the third point nearest any
+#     8-bit value), then a search moving each endpoint channel by one code while that helps.
+#   - BC4: every endpoint pair within 4 of the block's minimum and maximum (eight values), and
+#     within 2 of the minimum and maximum of the values strictly between 0 and 255 (six values,
+#     where 0 and 255 come free).
+# Error is the squared difference in the channels the format keeps (RGB for colour).
+
+# The tables, built at first use (_bcn_init): u64 entries, at entry index
+#   0..255 / 256..511 the 5- / 6-bit code nearest each 8-bit value
+#   512..767 / 768..1023 the 5- / 6-bit pair (e0 | e1 << 8) whose third point (43 e0 + 21 e1 +
+#   32) >> 6 is nearest each 8-bit value (BC1 / BC3 one-colour blocks)
+#   1024..1031 / 1032..1039 the BC4 weight of r1 (in 64ths) for each index, eight / six values
+var _bcn_tab = 0;
+const _BCN_TAB_ENTRIES = 1040;
+
+fn _bcn_exp5(v): i64 { return (v << 3) | (v >> 2); }
+fn _bcn_exp6(v): i64 { return (v << 2) | (v >> 4); }
+fn _bcn_third(a, b): i64 { return (43 * a + 21 * b + 32) >> 6; }
+
+# The `bits`-bit code (5 or 6) whose widened value is nearest `v`; a tie takes the lower code.
+fn _bcn_near(v, bits): i64 {
+    var best = 0;
+    var be = 1 << 30;
+    var top = (1 << bits) - 1;
+    var q = 0;
+    while (q <= top) {
+        var e = if (bits == 5) { _bcn_exp5(q) } else { _bcn_exp6(q) };
+        var d = e - v;
+        if (d < 0) { d = 0 - d; }
+        if (d < be) { be = d; best = q; }
+        q = q + 1;
+    }
+    return best;
+}
+
+# Entries base..base+255 of `t`: for each 8-bit value, the pair of `bits`-bit codes whose third
+# point is nearest it (the first such pair, e0 then e1 ascending).
+fn _bcn_single(t, bits, base): i64 {
+    var top = (1 << bits) - 1;
+    var v = 0;
+    while (v < 256) {
+        var best = 0;
+        var be = 1 << 30;
+        var e0 = 0;
+        while (e0 <= top) {
+            var a = if (bits == 5) { _bcn_exp5(e0) } else { _bcn_exp6(e0) };
+            var e1 = 0;
+            while (e1 <= top) {
+                var b = if (bits == 5) { _bcn_exp5(e1) } else { _bcn_exp6(e1) };
+                var d = _bcn_third(a, b) - v;
+                if (d < 0) { d = 0 - d; }
+                if (d < be) { be = d; best = e0 | (e1 << 8); }
+                e1 = e1 + 1;
+            }
+            e0 = e0 + 1;
+        }
+        store64(t + (base + v) * 8, best);
+        v = v + 1;
+    }
+    return 0;
+}
+
+fn _bcn_init(): i64 {
+    if (_bcn_tab != 0) { return 0; }
+    var t = alloc(_BCN_TAB_ENTRIES * 8);
+    if (t == 0) { return 0 - 1; }
+    var v = 0;
+    while (v < 256) {
+        store64(t + v * 8, _bcn_near(v, 5));
+        store64(t + (256 + v) * 8, _bcn_near(v, 6));
+        v = v + 1;
+    }
+    _bcn_single(t, 5, 512);
+    _bcn_single(t, 6, 768);
+    var w8 = t + 1024 * 8;
+    store64(w8, 0);
+    store64(w8 + 8, 64);
+    store64(w8 + 16, 9);
+    store64(w8 + 24, 18);
+    store64(w8 + 32, 27);
+    store64(w8 + 40, 37);
+    store64(w8 + 48, 46);
+    store64(w8 + 56, 55);
+    var w6 = t + 1032 * 8;
+    store64(w6, 0);
+    store64(w6 + 8, 64);
+    store64(w6 + 16, 13);
+    store64(w6 + 24, 26);
+    store64(w6 + 32, 38);
+    store64(w6 + 40, 51);
+    store64(w6 + 48, 0);
+    store64(w6 + 56, 0);
+    _bcn_tab = t;
+    return 0;
+}
+
+# ================================================================
+# Decode
+# ================================================================
+
+# The four colours of a BC1 colour block into pal (4 x R, G, B, A i64). four == 1 reads it with
+# four colours whatever the endpoint order (BC3's colour block, and an encoder's trial).
+fn _bc1_pal(c0, c1, four, pal): i64 {
+    var r0 = _bcn_exp5((c0 >> 11) & 31);
+    var g0 = _bcn_exp6((c0 >> 5) & 63);
+    var b0 = _bcn_exp5(c0 & 31);
+    var r1 = _bcn_exp5((c1 >> 11) & 31);
+    var g1 = _bcn_exp6((c1 >> 5) & 63);
+    var b1 = _bcn_exp5(c1 & 31);
+    store64(pal, r0);
+    store64(pal + 8, g0);
+    store64(pal + 16, b0);
+    store64(pal + 24, 255);
+    store64(pal + 32, r1);
+    store64(pal + 40, g1);
+    store64(pal + 48, b1);
+    store64(pal + 56, 255);
+    if (four == 1) {
+        store64(pal + 64, _bcn_third(r0, r1));
+        store64(pal + 72, _bcn_third(g0, g1));
+        store64(pal + 80, _bcn_third(b0, b1));
+        store64(pal + 88, 255);
+        store64(pal + 96, _bcn_third(r1, r0));
+        store64(pal + 104, _bcn_third(g1, g0));
+        store64(pal + 112, _bcn_third(b1, b0));
+        store64(pal + 120, 255);
+        return 0;
+    }
+    store64(pal + 64, (r0 + r1 + 1) >> 1);
+    store64(pal + 72, (g0 + g1 + 1) >> 1);
+    store64(pal + 80, (b0 + b1 + 1) >> 1);
+    store64(pal + 88, 255);
+    store64(pal + 96, 0);
+    store64(pal + 104, 0);
+    store64(pal + 112, 0);
+    store64(pal + 120, 0);
+    return 0;
+}
+
+# Decode the 8-byte colour block at `blk` to 16 RGBA8 texels at `out` (u32 each, R in the low
+# byte). always4 == 1 for BC3's colour block. Returns 4 or 3, the colours it was read with.
+fn _bc1_decode_block(blk, out, always4): i64 {
+    var c0 = (load8(blk) & 0xFF) | ((load8(blk + 1) & 0xFF) << 8);
+    var c1 = (load8(blk + 2) & 0xFF) | ((load8(blk + 3) & 0xFF) << 8);
+    var four = 0;
+    if (c0 > c1) { four = 1; }
+    if (always4 == 1) { four = 1; }
+    var pal[128];
+    _bc1_pal(c0, c1, four, &pal);
+    var bits = load32(blk + 4) & 0xFFFFFFFF;
+    var t = 0;
+    while (t < 16) {
+        var pp = &pal + ((bits >> (t * 2)) & 3) * 32;
+        store32(out + t * 4, load64(pp) | (load64(pp + 8) << 8) | (load64(pp + 16) << 16) | (load64(pp + 24) << 24));
+        t = t + 1;
+    }
+    return 3 + four;
+}
+
+# The eight values of a BC4 block with endpoints r0, r1 into pal (8 i64).
+fn _bc4_pal(r0, r1, pal): i64 {
+    var wt = _bcn_tab + 1024 * 8;
+    if (r0 <= r1) { wt = _bcn_tab + 1032 * 8; }
+    var i = 0;
+    while (i < 8) {
+        var w = load64(wt + i * 8);
+        store64(pal + i * 8, ((64 - w) * r0 + w * r1 + 32) >> 6);
+        i = i + 1;
+    }
+    if (r0 <= r1) {
+        store64(pal + 48, 0);
+        store64(pal + 56, 255);
+    }
+    return 0;
+}
+
+# Decode the 8-byte BC4 block at `blk` to 16 values (i64) at `vals`. Returns 8 or 6, the
+# values it was read with.
+fn _bc4_decode_block(blk, vals): i64 {
+    var r0 = load8(blk) & 0xFF;
+    var r1 = load8(blk + 1) & 0xFF;
+    var pal[64];
+    _bc4_pal(r0, r1, &pal);
+    var bits = (load32(blk + 2) & 0xFFFFFFFF) | ((load16(blk + 6) & 0xFFFF) << 32);
+    var t = 0;
+    while (t < 16) {
+        store64(vals + t * 8, load64(&pal + ((bits >> (t * 3)) & 7) * 8));
+        t = t + 1;
+    }
+    if (r0 > r1) { return 8; }
+    return 6;
+}
+
+# Decode one block of `fmt` (MABDA_TEXFMT_BC1 / _BC3 / _BC4 / _BC5) to 16 RGBA8 texels at `out`.
+fn _bcn_decode_block(fmt, blk, out): i64 {
+    var vals[128];
+    if (fmt == MABDA_TEXFMT_BC1) { return _bc1_decode_block(blk, out, 0); }
+    if (fmt == MABDA_TEXFMT_BC3) {
+        _bc4_decode_block(blk, &vals);
+        _bc1_decode_block(blk + 8, out, 1);
+        var t = 0;
+        while (t < 16) {
+            store32(out + t * 4, (load32(out + t * 4) & 0xFFFFFF) | (load64(&vals + t * 8) << 24));
+            t = t + 1;
+        }
+        return 0;
+    }
+    if (fmt == MABDA_TEXFMT_BC4) {
+        _bc4_decode_block(blk, &vals);
+        var t4 = 0;
+        while (t4 < 16) {
+            store32(out + t4 * 4, load64(&vals + t4 * 8) | 0xFF000000);
+            t4 = t4 + 1;
+        }
+        return 0;
+    }
+    var gv[128];
+    _bc4_decode_block(blk, &vals);
+    _bc4_decode_block(blk + 8, &gv);
+    var t5 = 0;
+    while (t5 < 16) {
+        store32(out + t5 * 4, load64(&vals + t5 * 8) | (load64(&gv + t5 * 8) << 8) | 0xFF000000);
+        t5 = t5 + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Encode: colour (BC1, BC3)
+# ================================================================
+
+# Give each texel of `mask` its nearest of the first `ncol` colours of pal, by RGB squared
+# error, into idx[t] (a tie takes the lower index). Returns the error.
+fn _bc1_assign(px, mask, pal, ncol, idx): i64 {
+    var err = 0;
+    var t = 0;
+    while (t < 16) {
+        if (((mask >> t) & 1) == 1) {
+            var tp = px + t * 32;
+            var r = load64(tp);
+            var g = load64(tp + 8);
+            var b = load64(tp + 16);
+            var best = 0;
+            var be = 1 << 40;
+            var k = 0;
+            while (k < ncol) {
+                var pp = pal + k * 32;
+                var d = load64(pp) - r;
+                var e = d * d;
+                d = load64(pp + 8) - g;
+                e = e + d * d;
+                d = load64(pp + 16) - b;
+                e = e + d * d;
+                if (e < be) { be = e; best = k; }
+                k = k + 1;
+            }
+            store64(idx + t * 8, best);
+            err = err + be;
+        }
+        t = t + 1;
+    }
+    return err;
+}
+
+# The 565 colour nearest an 8-bit (r, g, b), each clamped to 0..255.
+fn _bcn_q565(r, g, b): i64 {
+    var q5r = load64(_bcn_tab + _bc7_clamp8(r) * 8);
+    var q6g = load64(_bcn_tab + (256 + _bc7_clamp8(g)) * 8);
+    var q5b = load64(_bcn_tab + _bc7_clamp8(b) * 8);
+    return (q5r << 11) | (q6g << 5) | q5b;
+}
+
+# A fitted colour block, `res` (24 bytes): +0 c0  +8 c1  +16 error. mode is 4 (four colours) or
+# 3 (three colours, index 3 unused).
+const _BC1_RES = 24;
+
+# Try endpoints c0 / c1: assign the texels of `mask`, and keep the result in res / idx when it
+# beats res's error. Returns the error.
+fn _bc1_try(px, mask, mode, c0, c1, res, idx): i64 {
+    var pal[128];
+    var four = 0;
+    var ncol = 3;
+    if (mode == 4) { four = 1; ncol = 4; }
+    _bc1_pal(c0, c1, four, &pal);
+    var tmp[128];
+    var e = _bc1_assign(px, mask, &pal, ncol, &tmp);
+    if (e < load64(res + 16)) {
+        store64(res, c0);
+        store64(res + 8, c1);
+        store64(res + 16, e);
+        var t = 0;
+        while (t < 16) {
+            if (((mask >> t) & 1) == 1) { store64(idx + t * 8, load64(&tmp + t * 8)); }
+            t = t + 1;
+        }
+    }
+    return e;
+}
+
+# Least-squares endpoints (8-bit, into e0 / e1, 3 i64 each) for the indices idx gives the texels
+# of `mask`: a texel at index i is (a e0 + (K - a) e1) / K, K = 3 (mode 4) or 2 (mode 3). Returns
+# 0, or -1 when every texel has the same weight (the system is singular).
+fn _bc1_ls(px, mask, mode, idx, e0, e1): i64 {
+    var kk = 3;
+    if (mode == 3) { kk = 2; }
+    var saa = 0;
+    var sbb = 0;
+    var sab = 0;
+    var sax[24];
+    var sbx[24];
+    memset(&sax, 0, 24);
+    memset(&sbx, 0, 24);
+    var t = 0;
+    while (t < 16) {
+        if (((mask >> t) & 1) == 1) {
+            var i = load64(idx + t * 8);
+            var a = 0;
+            if (mode == 4) {
+                if (i == 0) { a = 3; }
+                if (i == 2) { a = 2; }
+                if (i == 3) { a = 1; }
+            }
+            if (mode == 3) {
+                if (i == 0) { a = 2; }
+                if (i == 2) { a = 1; }
+            }
+            var b = kk - a;
+            saa = saa + a * a;
+            sbb = sbb + b * b;
+            sab = sab + a * b;
+            var c = 0;
+            while (c < 3) {
+                var x = load64(px + (t * 4 + c) * 8);
+                store64(&sax + c * 8, load64(&sax + c * 8) + a * x);
+                store64(&sbx + c * 8, load64(&sbx + c * 8) + b * x);
+                c = c + 1;
+            }
+        }
+        t = t + 1;
+    }
+    var det = saa * sbb - sab * sab;
+    if (det <= 0) { return 0 - 1; }
+    var c2 = 0;
+    while (c2 < 3) {
+        var ax = load64(&sax + c2 * 8);
+        var bx = load64(&sbx + c2 * 8);
+        store64(e0 + c2 * 8, _bc7_clamp8(_bc7_rdiv(kk * (sbb * ax - sab * bx), det)));
+        store64(e1 + c2 * 8, _bc7_clamp8(_bc7_rdiv(kk * (saa * bx - sab * ax), det)));
+        c2 = c2 + 1;
+    }
+    return 0;
+}
+
+# c with channel comp (0 R, 1 G, 2 B) moved by d codes, or -1 past the channel's range.
+fn _bc1_tweak(c, comp, d): i64 {
+    var sh = 11;
+    var top = 31;
+    if (comp == 1) { sh = 5; top = 63; }
+    if (comp == 2) { sh = 0; }
+    var v = ((c >> sh) & top) + d;
+    if (v < 0) { return 0 - 1; }
+    if (v > top) { return 0 - 1; }
+    return (c & (0xFFFF - (top << sh))) | (v << sh);
+}
+
+# Move each endpoint channel by one code while that lowers the error (at most 8 passes).
+fn _bc1_polish(px, mask, mode, res, idx): i64 {
+    var pass = 0;
+    while (pass < 8) {
+        var improved = 0;
+        var k = 0;
+        while (k < 12) {
+            var c0 = load64(res);
+            var c1 = load64(res + 8);
+            var d = 1;
+            if ((k % 2) == 1) { d = 0 - 1; }
+            if (k < 6) { c0 = _bc1_tweak(c0, k / 2, d); }
+            if (k >= 6) { c1 = _bc1_tweak(c1, (k - 6) / 2, d); }
+            if (c0 >= 0) {
+                if (c1 >= 0) {
+                    var before = load64(res + 16);
+                    _bc1_try(px, mask, mode, c0, c1, res, idx);
+                    if (load64(res + 16) < before) { improved = 1; }
+                }
+            }
+            k = k + 1;
+        }
+        if (improved == 0) { break; }
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+# Fit the texels of `mask` with a `mode`-colour block (4 or 3) into res / idx (only the mask's
+# texels' indices are written). Returns the RGB squared error; an empty mask fits c0 = c1 = 0.
+fn _bc1_fit(px, mask, mode, res, idx): i64 {
+    store64(res, 0);
+    store64(res + 8, 0);
+    store64(res + 16, 1 << 62);
+    if (mask == 0) {
+        store64(res + 16, 0);
+        return 0;
+    }
+    var chs[24];
+    store64(&chs, 0);
+    store64(&chs + 8, 1);
+    store64(&chs + 16, 2);
+    var mean[32];
+    var cov[128];
+    var v[32];
+    _bc7_stats(px, mask, &chs, 3, &mean, &cov);
+    _bc7_axis(&cov, 3, &v, 8);
+    # the extremes of the texels' projections on the principal axis
+    var dmin = 1 << 62;
+    var dmax = 0 - (1 << 62);
+    var t = 0;
+    while (t < 16) {
+        if (((mask >> t) & 1) == 1) {
+            var dp = 0;
+            var c = 0;
+            while (c < 3) {
+                dp = dp + (load64(px + (t * 4 + c) * 8) * 16 - load64(&mean + c * 8)) * load64(&v + c * 8);
+                c = c + 1;
+            }
+            if (dp < dmin) { dmin = dp; }
+            if (dp > dmax) { dmax = dp; }
+        }
+        t = t + 1;
+    }
+    var vv = 0;
+    var c1 = 0;
+    while (c1 < 3) {
+        vv = vv + load64(&v + c1 * 8) * load64(&v + c1 * 8);
+        c1 = c1 + 1;
+    }
+    var hi[24];
+    var lo[24];
+    var c2 = 0;
+    while (c2 < 3) {
+        var m = load64(&mean + c2 * 8) * vv;
+        var vc = load64(&v + c2 * 8);
+        store64(&hi + c2 * 8, _bc7_clamp8(_bc7_rdiv(m + vc * dmax, 16 * vv)));
+        store64(&lo + c2 * 8, _bc7_clamp8(_bc7_rdiv(m + vc * dmin, 16 * vv)));
+        c2 = c2 + 1;
+    }
+    _bc1_try(px, mask, mode, _bcn_q565(load64(&hi), load64(&hi + 8), load64(&hi + 16)),
+      _bcn_q565(load64(&lo), load64(&lo + 8), load64(&lo + 16)), res, idx);
+    # two least-squares refinements, while they help
+    var it = 0;
+    while (it < 2) {
+        if (_bc1_ls(px, mask, mode, idx, &hi, &lo) != 0) { break; }
+        var before = load64(res + 16);
+        _bc1_try(px, mask, mode, _bcn_q565(load64(&hi), load64(&hi + 8), load64(&hi + 16)),
+          _bcn_q565(load64(&lo), load64(&lo + 8), load64(&lo + 16)), res, idx);
+        if (load64(res + 16) >= before) { break; }
+        it = it + 1;
+    }
+    # the mean colour through the one-colour tables (four colours: the third point)
+    if (mode == 4) {
+        var mr = _bc7_clamp8(_bc7_rdiv(load64(&mean), 16));
+        var mg = _bc7_clamp8(_bc7_rdiv(load64(&mean + 8), 16));
+        var mb = _bc7_clamp8(_bc7_rdiv(load64(&mean + 16), 16));
+        var pr = load64(_bcn_tab + (512 + mr) * 8);
+        var pg = load64(_bcn_tab + (768 + mg) * 8);
+        var pb = load64(_bcn_tab + (512 + mb) * 8);
+        var s0 = ((pr & 0xFF) << 11) | ((pg & 0xFF) << 5) | (pb & 0xFF);
+        var s1 = ((pr >> 8) << 11) | ((pg >> 8) << 5) | (pb >> 8);
+        _bc1_try(px, mask, mode, s0, s1, res, idx);
+    }
+    _bc1_polish(px, mask, mode, res, idx);
+    return load64(res + 16);
+}
+
+# Order a fitted block's endpoints for its mode and write it (8 bytes at blk). Four colours need
+# c0 > c1: a reversed pair is swapped (indices 0 <-> 1, 2 <-> 3), and an equal pair takes index
+# 0 everywhere (it would read as three colours, where index 3 is transparent). Three colours need
+# c0 <= c1: a reversed pair is swapped (0 <-> 1; the midpoint and index 3 stay).
+fn _bc1_write(res, idx, mode, blk): i64 {
+    var c0 = load64(res);
+    var c1 = load64(res + 8);
+    var swap = 0;
+    if (mode == 4) {
+        if (c0 < c1) { swap = 1; }
+    }
+    if (mode == 3) {
+        if (c0 > c1) { swap = 1; }
+    }
+    var bits = 0;
+    var t = 0;
+    while (t < 16) {
+        var i = load64(idx + t * 8);
+        if (swap == 1) {
+            if (mode == 4) { i = i ^ 1; }
+            if (mode == 3) {
+                if (i < 2) { i = i ^ 1; }
+            }
+        }
+        if (mode == 4) {
+            if (c0 == c1) { i = 0; }
+        }
+        bits = bits | (i << (t * 2));
+        t = t + 1;
+    }
+    if (swap == 1) {
+        var x = c0;
+        c0 = c1;
+        c1 = x;
+    }
+    store8(blk, c0 & 0xFF);
+    store8(blk + 1, (c0 >> 8) & 0xFF);
+    store8(blk + 2, c1 & 0xFF);
+    store8(blk + 3, (c1 >> 8) & 0xFF);
+    store32(blk + 4, bits);
+    return 0;
+}
+
+# Encode one BC1 block from px (16 texels x R, G, B, A i64) to 8 bytes at `out`. A texel whose
+# alpha is below 128 is transparent: the block then takes three colours with that texel at index
+# 3. An opaque block takes four colours or three, whichever fits better. Returns the RGB squared
+# error of the opaque texels.
+fn _bc1_encode_block(px, out): i64 {
+    var opaque = 0;
+    var t = 0;
+    while (t < 16) {
+        if (load64(px + (t * 4 + 3) * 8) >= 128) { opaque = opaque | (1 << t); }
+        t = t + 1;
+    }
+    var res[24];
+    var idx[128];
+    var k = 0;
+    while (k < 16) {
+        store64(&idx + k * 8, 3);
+        k = k + 1;
+    }
+    if (opaque != 0xFFFF) {
+        var e = _bc1_fit(px, opaque, 3, &res, &idx);
+        _bc1_write(&res, &idx, 3, out);
+        return e;
+    }
+    var res3[24];
+    var idx3[128];
+    var e4 = _bc1_fit(px, 0xFFFF, 4, &res, &idx);
+    var e3 = _bc1_fit(px, 0xFFFF, 3, &res3, &idx3);
+    if (e3 < e4) {
+        _bc1_write(&res3, &idx3, 3, out);
+        return e3;
+    }
+    _bc1_write(&res, &idx, 4, out);
+    return e4;
+}
+
+# ================================================================
+# Encode: single channel (BC4, and BC3's alpha and BC5's two channels)
+# ================================================================
+
+# A fitted BC4 block, `res` (24 bytes): +0 r0  +8 r1  +16 error.
+fn _bc4_try(vals, r0, r1, res, idx): i64 {
+    var pal[64];
+    _bc4_pal(r0, r1, &pal);
+    var tmp[128];
+    var err = 0;
+    var t = 0;
+    while (t < 16) {
+        var v = load64(vals + t * 8);
+        var best = 0;
+        var be = 1 << 30;
+        var i = 0;
+        while (i < 8) {
+            var d = load64(&pal + i * 8) - v;
+            var e = d * d;
+            if (e < be) { be = e; best = i; }
+            i = i + 1;
+        }
+        store64(&tmp + t * 8, best);
+        err = err + be;
+        t = t + 1;
+    }
+    if (err < load64(res + 16)) {
+        store64(res, r0);
+        store64(res + 8, r1);
+        store64(res + 16, err);
+        memcpy(idx, &tmp, 128);
+    }
+    return err;
+}
+
+# Fit channel `ch` of px (16 texels x 4 i64) into the 8-byte BC4 block at `out`. Returns the
+# squared error.
+fn _bc4_encode_block(px, ch, out): i64 {
+    var vals[128];
+    var vmin = 255;
+    var vmax = 0;
+    var mid_min = 255;
+    var mid_max = 0 - 1;
+    var t = 0;
+    while (t < 16) {
+        var v = load64(px + (t * 4 + ch) * 8);
+        store64(&vals + t * 8, v);
+        if (v < vmin) { vmin = v; }
+        if (v > vmax) { vmax = v; }
+        if (v > 0) {
+            if (v < 255) {
+                if (v < mid_min) { mid_min = v; }
+                if (v > mid_max) { mid_max = v; }
+            }
+        }
+        t = t + 1;
+    }
+    var res[24];
+    var idx[128];
+    memset(&idx, 0, 128);
+    store64(&res, vmin);
+    store64(&res + 8, vmin);
+    store64(&res + 16, 1 << 62);
+    if (vmin == vmax) {
+        store64(&res + 16, 0);   # one value: r0 = r1, every index 0
+    }
+    if (vmin != vmax) {
+        # eight values (r0 > r1): r0 near the maximum, r1 near the minimum
+        var a = vmax - 4;
+        while (a <= vmax + 4) {
+            var b = vmin - 4;
+            while (b <= vmin + 4) {
+                if (a >= 0) {
+                    if (a <= 255) {
+                        if (b >= 0) {
+                            if (b < a) { _bc4_try(&vals, a, b, &res, &idx); }
+                        }
+                    }
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        # six values (r0 <= r1) with 0 and 255 free
+        if (mid_max < 0) {
+            mid_min = 0;
+            mid_max = 0;
+        }
+        var a6 = mid_min - 2;
+        while (a6 <= mid_min + 2) {
+            var b6 = mid_max - 2;
+            while (b6 <= mid_max + 2) {
+                if (a6 >= 0) {
+                    if (b6 <= 255) {
+                        if (a6 <= b6) { _bc4_try(&vals, a6, b6, &res, &idx); }
+                    }
+                }
+                b6 = b6 + 1;
+            }
+            a6 = a6 + 1;
+        }
+    }
+    store8(out, load64(&res));
+    store8(out + 1, load64(&res + 8));
+    var bits = 0;
+    var t2 = 0;
+    while (t2 < 16) {
+        bits = bits | (load64(&idx + t2 * 8) << (t2 * 3));
+        t2 = t2 + 1;
+    }
+    store32(out + 2, bits & 0xFFFFFFFF);
+    store16(out + 6, (bits >> 32) & 0xFFFF);
+    return load64(&res + 16);
+}
+
+# Encode one block of `fmt` from px to `out`. Returns the squared error in the format's channels.
+fn _bcn_encode_block(fmt, px, out): i64 {
+    if (fmt == MABDA_TEXFMT_BC1) { return _bc1_encode_block(px, out); }
+    if (fmt == MABDA_TEXFMT_BC4) { return _bc4_encode_block(px, 0, out); }
+    if (fmt == MABDA_TEXFMT_BC5) { return _bc4_encode_block(px, 0, out) + _bc4_encode_block(px, 1, out + 8); }
+    # BC3: alpha, then colour with four colours over every texel
+    var e = _bc4_encode_block(px, 3, out);
+    var res[24];
+    var idx[128];
+    e = e + _bc1_fit(px, 0xFFFF, 4, &res, &idx);
+    _bc1_write(&res, &idx, 4, out + 8);
+    return e;
+}
+
+# ================================================================
+# Public API
+# ================================================================
+
+# 1 for the formats this module encodes and decodes (the UNORM ids).
+fn _bcn_kind_ok(fmt): i64 {
+    if (fmt == MABDA_TEXFMT_BC1) { return 1; }
+    if (fmt == MABDA_TEXFMT_BC3) { return 1; }
+    if (fmt == MABDA_TEXFMT_BC4) { return 1; }
+    if (fmt == MABDA_TEXFMT_BC5) { return 1; }
+    return 0;
+}
+
+fn _bcn_encode(fmt, src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    if (width < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (height < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (width > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (height > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (src == 0) { return 0 - GPU_ERR_BUFFER; }
+    if (dst == 0) { return 0 - GPU_ERR_BUFFER; }
+    if (_bc7_rows_fit(src_len, width, height, src_pitch) == 0) { return 0 - GPU_ERR_BUFFER; }
+    var need = mabda_texfmt_data_size(fmt, width, height);
+    if (dst_len < need) { return 0 - GPU_ERR_BUFFER; }
+    if (_bcn_init() != 0) { return 0 - GPU_ERR_OUT_OF_MEMORY; }
+    var bb = mabda_texfmt_block_bytes(fmt);
+    var bxn = (width + 3) / 4;
+    var byn = (height + 3) / 4;
+    var px[512];
+    var by = 0;
+    while (by < byn) {
+        var bx = 0;
+        while (bx < bxn) {
+            var t = 0;
+            while (t < 16) {
+                var x = bx * 4 + (t % 4);
+                var y = by * 4 + (t / 4);
+                if (x >= width) { x = width - 1; }
+                if (y >= height) { y = height - 1; }
+                var p = src + y * src_pitch + x * 4;
+                var c = 0;
+                while (c < 4) {
+                    store64(&px + (t * 4 + c) * 8, load8(p + c) & 0xFF);
+                    c = c + 1;
+                }
+                t = t + 1;
+            }
+            _bcn_encode_block(fmt, &px, dst + (by * bxn + bx) * bb);
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return need;
+}
+
+fn _bcn_decode(fmt, src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    if (width < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (height < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (width > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (height > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
+    if (src == 0) { return 0 - GPU_ERR_BUFFER; }
+    if (dst == 0) { return 0 - GPU_ERR_BUFFER; }
+    if (_bc7_rows_fit(dst_len, width, height, dst_pitch) == 0) { return 0 - GPU_ERR_BUFFER; }
+    if (src_len < mabda_texfmt_data_size(fmt, width, height)) { return 0 - GPU_ERR_BUFFER; }
+    if (_bcn_init() != 0) { return 0 - GPU_ERR_OUT_OF_MEMORY; }
+    var bb = mabda_texfmt_block_bytes(fmt);
+    var bxn = (width + 3) / 4;
+    var byn = (height + 3) / 4;
+    var dec[64];
+    var by = 0;
+    while (by < byn) {
+        var bx = 0;
+        while (bx < bxn) {
+            _bcn_decode_block(fmt, src + (by * bxn + bx) * bb, &dec);
+            var t = 0;
+            while (t < 16) {
+                var tx = bx * 4 + (t % 4);
+                var ty = by * 4 + (t / 4);
+                if (tx < width) {
+                    if (ty < height) { store32(dst + ty * dst_pitch + tx * 4, load32(&dec + t * 4)); }
+                }
+                t = t + 1;
+            }
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return 0;
+}
+
+# Encode an RGBA8 image to BC1 / BC3 / BC4 / BC5. The arguments, the block order, the edge
+# texels repeated into a partial block, the returns (the bytes written, or a negative GPU_ERR_*)
+# and the threading are mabda_bc7_encode's; `dst` needs mabda_texfmt_data_size(fmt, width,
+# height) bytes. Each reads the channels its format keeps: BC1 RGB, and alpha only to decide
+# transparency (a texel whose alpha is below 128 is encoded as transparent black, and a block
+# holding one takes BC1's three-colour mode); BC3 RGBA; BC4 R; BC5 R and G. The blocks are the
+# same for the sRGB ids (BC1_SRGB, BC3_SRGB): encode the sRGB-encoded bytes and create the
+# texture in that id, and sampling decodes them to linear. CPU only; deterministic. # @public
+fn mabda_bc1_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    return _bcn_encode(MABDA_TEXFMT_BC1, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+# @public
+fn mabda_bc3_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    return _bcn_encode(MABDA_TEXFMT_BC3, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+# @public
+fn mabda_bc4_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    return _bcn_encode(MABDA_TEXFMT_BC4, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+# @public
+fn mabda_bc5_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    return _bcn_encode(MABDA_TEXFMT_BC5, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+
+# Decode a BC1 / BC3 / BC4 / BC5 image to RGBA8, as mabda_bc7_decode: `src_len` bytes of blocks,
+# `dst_len` bytes at `dst` with `dst_pitch` bytes a row. Returns 0, or a negative GPU_ERR_*. BC4
+# texels decode as (R, 0, 0, 255) and BC5 as (R, G, 0, 255), as sampling gives them. CPU only.
+# @public
+fn mabda_bc1_decode(src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    return _bcn_decode(MABDA_TEXFMT_BC1, src, src_len, width, height, dst, dst_len, dst_pitch);
+}
+# @public
+fn mabda_bc3_decode(src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    return _bcn_decode(MABDA_TEXFMT_BC3, src, src_len, width, height, dst, dst_len, dst_pitch);
+}
+# @public
+fn mabda_bc4_decode(src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    return _bcn_decode(MABDA_TEXFMT_BC4, src, src_len, width, height, dst, dst_len, dst_pitch);
+}
+# @public
+fn mabda_bc5_decode(src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    return _bcn_decode(MABDA_TEXFMT_BC5, src, src_len, width, height, dst, dst_len, dst_pitch);
+}
+
+# Encode or decode by format id: MABDA_TEXFMT_BC1, _BC3, _BC4, _BC5, _BC7 and the sRGB ids
+# BC1_SRGB, BC3_SRGB, BC7_SRGB (their UNORM twins' blocks). Any other id returns
+# -GPU_ERR_FORMAT_UNSUPPORTED; otherwise as the per-format calls. # @public
+fn mabda_bc_encode(fmt, src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+    var f = mabda_texfmt_unorm_of(fmt);
+    if (f == MABDA_TEXFMT_BC7) { return mabda_bc7_encode(src, src_len, width, height, src_pitch, dst, dst_len); }
+    if (_bcn_kind_ok(f) == 0) { return 0 - GPU_ERR_FORMAT_UNSUPPORTED; }
+    return _bcn_encode(f, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+# @public
+fn mabda_bc_decode(fmt, src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
+    var f = mabda_texfmt_unorm_of(fmt);
+    if (f == MABDA_TEXFMT_BC7) { return mabda_bc7_decode(src, src_len, width, height, dst, dst_len, dst_pitch); }
+    if (_bcn_kind_ok(f) == 0) { return 0 - GPU_ERR_FORMAT_UNSUPPORTED; }
+    return _bcn_decode(f, src, src_len, width, height, dst, dst_len, dst_pitch);
+}

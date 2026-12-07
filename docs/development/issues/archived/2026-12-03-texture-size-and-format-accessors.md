@@ -1,6 +1,15 @@
-# Request: public accessors for a texture's or render target's size and format
+# Request: public accessors for a texture's or render target's size and format — RESOLVED
 
-**Status:** open.
+**Status:** ✅ **RESOLVED in mabda 4.5.2** (2026-12-07): `gpu_texture_width(ctx, t)`,
+`gpu_texture_height(ctx, t)` and `gpu_texture_format(ctx, t)`, on every handle this filing lists
+(and a wgpu surface frame), on all three backends; a view's size is its base level's. One
+difference from the request: they take the context, as every texture call does, since a handle is
+its backend's record and the three lay it out differently (backend slot 656, `texture_info`; the
+native render-target records grew 40 → 48 bytes to carry a format at their texture's offset). A
+null or released handle gives 0 / -1. CPU: `tests/tcyr/target_tier.tcyr`
+(`test_texture_info_wgpu`, `test_texture_info_native`). Hardware: wgpu
+(`build/logs/m452-test-gpu-20261207-002209.log`) and native AMD
+(`build/logs/m452-native-20261207-002229.log`) on the Cezanne; NVIDIA CPU-tested only.
 **Filed:** 2026-12-03, from soorat's Cyrius port, M8 part d (`soorat/docs/development/port-parity.md` §9.4; ledger
 row L31).
 **Placement:** the @public texture and render-target API (`gpu_texture_*`, `gpu_render_target_*`), over the wgpu

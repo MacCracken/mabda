@@ -540,7 +540,10 @@ WGPUShaderModule wgpu_shim_create_shader_module_spirv(WGPUDevice device,
 // (MB4) needs: the compute pass encoder's release (without it every compute pass
 // leaked its encoder) and the compute pipeline's bind group layout (the auto
 // layout gpu_compute_dispatch binds through).
-#define FN_COUNT 83
+// v4.5.2: 83 -> 84. The device's limits (soorat's L28): slot 37 reads the
+// adapter's, which are not what the device was given. A consumer keeping the
+// 83-slot copy still runs; mabda refuses only gpu_caps_from_device there.
+#define FN_COUNT 84
 static void* fn_table[FN_COUNT];
 
 static void build_fn_table(void) {
@@ -649,6 +652,8 @@ static void build_fn_table(void) {
     // v4.3.1 — MB4 compute tier.
     fn_table[i++] = (void*)wgpuComputePassEncoderRelease;                 // 81
     fn_table[i++] = (void*)wgpuComputePipelineGetBindGroupLayout;         // 82
+    // v4.5.2 — the device's limits (soorat's L28). Direct: two pointers.
+    fn_table[i++] = (void*)wgpuDeviceGetLimits;                           // 83
     // A slot added above without bumping FN_COUNT (or the reverse) would hand
     // mabda a table whose tail is NULL or overruns: refuse to start instead.
     if (i != FN_COUNT) {

@@ -13,6 +13,184 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.2] — 2026-12-07
+
+**soorat's remaining filings, and BC1 / BC3 / BC4 / BC5 encoders.** Four requests from soorat's
+Cyrius port and its 2.0.1 audit, its ledger rows L28, L30, L31 and L41
+(`docs/development/issues/archived/2026-12-0[34]-*.md`), and the texture-encoder follow-on the
+maintainer chose to take now (`docs/development/issues/2026-10-13-gpu-texture-compression-encoder.md`,
+which stays open for ASTC and the rest). Every
+API change is additive. The launcher grows one slot, to 84 (the maintainer's call): a consumer
+keeping its 83-slot copy keeps working, and only `gpu_caps_from_device` needs the new copy.
+
+### Added — a texture's size and format (L31)
+- **`gpu_texture_width(ctx, t)`, `gpu_texture_height(ctx, t)`, `gpu_texture_format(ctx, t)`**, on
+  any handle `gpu_texture_create_*`, `gpu_texture_create_cube`, `gpu_texture_view_create`,
+  `gpu_render_target_create*` or (wgpu) `gpu_surface_acquire_target` returns, on every backend. A
+  view's size is its base level's. A null or released handle gives 0 (width, height) or -1
+  (format; 0 is RGBA8). They take the context, as every texture call does, which the filing's
+  sketch did not: a handle is its backend's record, and the three lay it out differently.
+- **Backend slot 656, `texture_info`**, filled by all three backends. The native render-target
+  records grow 40 → 48 bytes to carry a format field at their texture record's offset (+44 on AMD,
+  +40 on NVIDIA; RGBA8, which the zeroed record already says), so one reader serves textures and
+  targets.
+
+### Added — R8 and R16F (L30)
+- **`MABDA_TEXFMT_R8` (26) and `MABDA_TEXFMT_R16F` (27)** (`MABDA_TEXFMT_COUNT` 28): WebGPU's
+  R8Unorm (0x01) and R16Float (0x09), 1 and 2 bytes a texel. On wgpu: textures, render targets
+  (MSAA too), pipeline colour targets, `texture_2d<f32>` bindings and readback.
+- **Not on native AMD**, which has no T# for them (`gpu_ctx_supports_format` answers 0), as for
+  BGRA8, RGBA16F and RGB10A2. The mip blit does not take them, and KTX2 / DDS containers do not map
+  to them.
+
+### Added — the device's limits (L28)
+- **`gpu_caps_from_device(ctx, caps)`** fills a GpuCapabilities' limit fields with the device's:
+  `gpu_caps_max_texture_2d`, the uniform / storage binding and buffer sizes, bind groups, vertex
+  buffers, the compute workgroup size and workgroups per dimension. On wgpu these are what the
+  device was given, WebGPU's defaults (the launcher requests no limits): 8192, where the Cezanne's
+  adapter offers 16384. mabda's texture creates also refuse a side past
+  `MABDA_MAX_TEXTURE_DIM_2D` (8192), so validate against the smaller. The native backends answer
+  `GPU_ERR_NOT_IMPLEMENTED`, and a launcher without slot 83 `GPU_ERR_FFI_SYMBOL`, each with the
+  reason recorded.
+- **Launcher slot 83, `wgpuDeviceGetLimits`** (`FN_COUNT` 83 → 84), called directly (two
+  pointers), and its wrapper `wgpu_device_get_limits`. The `WGPULimits` offsets
+  (`WGPU_LIMITS_*`, 152 bytes) were taken with `offsetof` against v29 `webgpu.h`; `WGPUStatus` is
+  named (`WGPU_STATUS_SUCCESS`).
+- **Backend slot 664, `device_limits`** (wgpu). `BACKEND_SIZE` 656 → 672.
+
+### Fixed — builders, descriptors and records that were never freed (L41, Medium)
+- **Record pools** (`src/resource.cyr`). A pool hands out zeroed records of one size and takes
+  them back. A record given back is zeroed and queued; it is reused only once more than 16 are
+  queued, so a second release, or a read through a stale handle, still sees zeros as before. A pool
+  holds at most its peak live count plus those 16. A 16-byte trailer marks a record live or free,
+  so a record given twice, or one no pool issued, is refused instead of queued.
+- **`gpu_bind_group_layout_free`, `gpu_bind_group_free`, `gpu_pipeline_desc_free`,
+  `gpu_pass_desc_free`, `gpu_compute_desc_free`, `gpu_surface_caps_free`.** A builder may still
+  be reused after its create; free it once no more are made from it. Freeing one twice, or a record
+  that is not that builder, returns `GPU_ERR_OTHER` with the reason recorded; a null is ignored.
+  The builders were 776, 656, 4,112, 576, 64 and 168 bytes, each kept for good.
+- **Given back by the wgpu backend:** a texture's, target's or view's record (80 bytes) at
+  release; the record of a render or compute pass begun while the context's own was busy (48 / 32)
+  at the pass's end; a pipeline's record (16) at release; a window or configured surface's record
+  and its frame record (104 + 80) at `gpu_surface_release`, and when wgpu refuses a configuration. A
+  surface's frame record stays with its surface while it lives.
+- **On the stack:** the WGPUBufferDescriptor (48 bytes a buffer), the shader source and module
+  descriptor (56 a module), and `gpu_render_pipeline_create`'s descriptor, fragment state and
+  colour target (296 a pipeline): wgpu copies or only reads them during the call.
+- **Not covered:** the v2 API's descriptor builders (`wgpu_descriptors.cyr`'s allocating forms,
+  behind `buffer_create`, `texture_create_rgba8`, `compute_pipeline_create` and the like) and
+  `surface_state_new`'s records still allocate per call. That path leaves the tree at v5.1
+  (roadmap); the v3 public API soorat calls no longer does.
+
+### Added — BC1 / BC3 / BC4 / BC5 CPU encoders (the texture-encoder follow-on)
+- **`mabda_bc1_encode` / `_bc3_` / `_bc4_` / `_bc5_` and their `_decode`s** (`src/texture_bcn.cyr`),
+  with `mabda_bc7_encode`'s arguments, block order, edge-texel repeat, returns (the bytes written,
+  or a negative `GPU_ERR_*`) and threading. **`mabda_bc_encode(fmt, …)` / `mabda_bc_decode(fmt, …)`**
+  take BC1, BC3, BC4, BC5, BC7 and the sRGB ids (BC1_SRGB, BC3_SRGB, BC7_SRGB: the same blocks,
+  fitted to the sRGB-encoded bytes); any other id is `GPU_ERR_FORMAT_UNSUPPORTED`.
+- **BC1** encodes a texel with alpha below 128 as transparent black, in the three-colour mode; an
+  opaque block takes whichever of the four- and three-colour modes fits better. **BC3** writes its
+  colour block for four colours, as the hardware always reads it. **BC4 / BC5** decode to (R, 0, 0,
+  255) and (R, G, 0, 255), as sampling does.
+- **The encoders** fit each block to their own decoder: a principal-axis fit, two least-squares
+  refinements, the one-colour tables, then a one-code search per endpoint channel (colour); every
+  endpoint pair near the block's range in both modes (BC4). Deterministic. They reuse BC7's
+  statistics helpers.
+- **The decoders give what the Cezanne's texture unit gives**, rules taken from dumps of random
+  blocks sampled on it: colour thirds (43a + 21b + 32) >> 6 and the midpoint (a + b + 1) >> 1;
+  BC4 in 64ths, as BC7 (9 .. 55 for eight values, 13 .. 51 for six). A BC4 value exactly at a
+  rounding tie (about 2 in 100 in-between texels) is rounded up here, and the hardware rounds such
+  a tie either way, by a rule not found: there it can read 1 lower. The hardware gate fails on any
+  other difference (as with the sRGB decode's ±1).
+- **A quality bar** per format on BC7's image set (64 x 64), at 1% above the measured squared
+  error, so later speed work cannot trade quality away unseen. PSNR at the measurement: BC1
+  gradient 38.68 dB, noise 13.79, cells 18.87, blurred noise 32.33, `load_test_64.png` 47.16; BC3
+  39.93 / 15.04 / alpha gradient 39.77 / 33.57 / 48.41; BC4 gradient exact, noise 30.03, cells
+  47.34, blurred 47.16; BC5 exact / 30.11 / 45.73 / 47.12.
+- **Still open** in `docs/development/issues/2026-10-13-gpu-texture-compression-encoder.md`: ASTC
+  encode (the Cezanne cannot sample ASTC to check it), a GPU compute encoder, and KTX2
+  supercompression encode. The BC1 encoder fits an axis, not clusters; a cluster fit would gain
+  about 1 dB on photographs if that is ever wanted.
+
+### Changed
+- **`_wgpu_tex_release` gives the record back** (not a surface frame's), and a pass's end gives back
+  a pooled pass record; both still zero the handles first.
+- **The target-tier e2e** gains a section C (4.5.2), the launcher e2e slot 83, and the native
+  render-tier e2e the accessors.
+- **The wgpu readback stages at a size rounded up to 4 bytes**, mapAsync's granularity: an R8 or
+  R16F image's last row can end off it.
+- **`wgpu_descriptors.cyr` has `_fill` forms** of the buffer, shader-source and shader-module
+  descriptors, into a caller's buffer; the allocating forms fill through them.
+
+### Tests
+- **`target_tier.tcyr`** (455 → 574): the accessors on wgpu records of every kind (a target, an
+  MSAA target, a mipped texture, a level-2 view, an R8 target; released, null, no slot) and on
+  native AMD / NVIDIA records (the shared offsets pinned); R8 / R16F targets' descriptor bytes and
+  readback staging (259 → 260, 778 → 780); texture, target and view records pooled, a second release
+  calling nothing, 200 create / release cycles bounded by the quarantine, a stack record and a
+  surface frame never queued; nested render / compute pass records; window and configured surface
+  records (and a configuration wgpu refuses) given back; the buffer descriptor's size reaching
+  wgpu with no heap.
+- **`render_tier.tcyr`** (376 → 535): each builder's free (twice refused, a foreign or another
+  pool's record refused, null ignored, a reused record zeroed with its defaults, 300 descriptors
+  bounded); the pool itself (FIFO reuse past the quarantine, a stale write wiped on reuse, the
+  queue bounded over 100 cycles).
+- **`launcher.tcyr`** (134 → 177): slot 83 (its arguments, the u32 status, refused on an 83-slot
+  launcher), `gpu_caps_from_device` (every limit field from its `webgpu.h` offset, the u64 ones past
+  32 bits, the other fields kept, wgpu's Error, the 83-slot launcher, no slot, null arguments), and
+  which backends fill the slot.
+- **`texture.tcyr`** (468 → 508): R8 / R16F in the format table. **`texture_bcn.tcyr`** (new, 168):
+  the hardware gate's random blocks pinned by the hash of their decode, hand-checked blocks of each
+  format and mode (the tie rule, the index bits), solid blocks, endpoint recovery and order, partial
+  blocks, BC1 transparency, each block's reported error against its decode, the quality bar,
+  determinism, the refusals.
+- **`backend.tcyr`** (the slots at 656 / 664, `BACKEND_SIZE` 672), **`native.tcyr`** /
+  **`nvidia.tcyr`** (the 48-byte render-target records), **`predicates.tcyr`**
+  (`_recpool_is_live` and `_recpool_give` return `bool`). The 83-slot mock tables are 84.
+- **Mutation:** 32 mutations of the L28 / L30 / L31 / L41 code: 31 fail a suite. Three first
+  survived for want of a test (a dirty reused record, the u64 limit fields, the buffer
+  descriptor's size) and got one; one guarded nothing reachable and was removed. The survivor skips
+  the compute pass's own-record check, which only avoids reading 8 bytes past the render state
+  (the pool refuses that give either way). The encoders: 26 mutations, 25 fail; the survivor
+  reorders ties between equally good one-colour endpoint pairs.
+
+### Verified
+- **CPU:** 33 suites, **9312 assertions**, 0 failed (4.5.1: 8772; `scripts/count-test-assertions.sh`,
+  `build/logs/m452-count.log`). Lint (with untracked deferrals) and fmt are clean over CI's whole
+  file set, vet is clean, the smoke build has no warnings, and the sizing, program-write,
+  count-script and make-recursion gates pass (`build/logs/m452-gates.log`). Both bundles regenerate
+  from `src/`, unchanged on a second run.
+- **Cezanne, wgpu** (`build/logs/m452-test-gpu-20261207-002209.log`): `make test-gpu` passes all
+  nine programs, **120 checks** (4.5.1: 112), with the 84-slot launcher:
+  - the handshake reports 84; slot 83 returns Success with maxTextureDimension2D 8192 and 65535
+    workgroups a dimension. Through `gpu_caps_from_device`: the device 8192, its adapter 16384;
+    workgroup size 256 / 64, 4 bind groups, 256 MiB buffers.
+  - an R8 target clears 0.5 to 128 and reads back 16 bytes for 4 x 4; an R16F target rendered into
+    reads 0.25 as f16 0x3400, 32 bytes; an R8 target rendered into stores red 0.25 as 64; both
+    sample as `texture_2d<f32>` and give their texels back.
+  - the accessors on a target, a mipped texture and its level-2 view (10 x 5), and -1 once released.
+  - **1000 iterations** of layout and group builders made, created and freed, an R8 target and its
+    view, a buffer, a module and pipeline every tenth, two passes open at once, and the pass and
+    compute descriptors: **the Cyrius heap grew 0 bytes** once the pools were warm. (The first run
+    warmed for 100 iterations and grew 12,480 bytes: 3 pipeline descriptors and 3 pipeline
+    records, still filling their 17-record queues, since a pipeline came every tenth iteration. It
+    warms for 300 now.)
+- **Cezanne, native AMD** (`build/logs/m452-native-20261207-001528.log`, `…-002229.log`):
+  `make test-native-render-tier-e2e` reads a native target's and a BC7 texture's size and format,
+  and -1 once released (7 passed). `make test-native-bcn-e2e`: BC1 and BC3 exact on all 4096
+  texels, random blocks and the encoders' output alike; BC4 4062 exact and 34 ties on random
+  blocks, 4036 and 60 on the encoder's; BC5 4029 / 67 and 3981 / 115; no other difference. The
+  BC7, compute-store, render and texture-sample gates pass as before.
+- **Not run:** the window path under a compositor (`make test-surface-wayland-e2e`; this session
+  is a tty, where it builds and SKIPs). 4.5.2 changes what `gpu_surface_release` frees, and the
+  CPU suite covers that; the run under Hyprland is the user's. NVIDIA's texture-info filler is
+  CPU-tested only (no run on chew), and the consumer builds were not checked.
+
+### Next
+- soorat moves to 4.5.2: `sr_capture_render_target` drops its size arguments (L31), its SSAO
+  target moves to R8 (L30), its texture check reads `gpu_caps_from_device` with an 84-slot
+  launcher copy (L28), and it frees its builders (L41). Then v5.0 (`docs/development/roadmap.md`).
+
 ## [4.5.1] — 2026-12-03
 
 **Window surfaces for soorat's port.** Three requests from soorat's Cyrius port, its ledger rows
@@ -69,6 +247,8 @@ existing call changes, and the launcher keeps its 83 slots, so no consumer rebui
 - **The wgpu surface record is 104 bytes** (88): +88 the alpha mode, +96 configured.
 - **`_texfmt_is_compressed_srgb` stops at ASTC 8x8 sRGB**, not at the count, so an id appended
   after the compressed sRGB ids is not one of them.
+- **The e2e program prints each format it has no id for as its WGPUTextureFormat**, and its
+  alpha-mode lines use a label short enough for its 64-character label limit.
 
 ### Tests
 - **`target_tier.tcyr`** (378 → 455): `test_wgpu_window_surfaces`. Two window surfaces on one
@@ -97,7 +277,17 @@ existing call changes, and the launcher keeps its 83 slots, so no consumer rebui
   112 checks, as at 4.5.0.
 - **The e2e without a compositor** (a tty): libc's `dlopen` found, libwayland-client loaded, then
   SKIP (no compositor), exit 0.
-- **The window run:** `make test-surface-wayland-e2e` from a Hyprland session.
+- **Cezanne, Hyprland** (`build/logs/surface_wayland_e2e-20261203-214105.log`, commit `90f4ad3`):
+  `make test-surface-wayland-e2e` passes, **20 passed, 0 failed**.
+  - The surface lists 7 formats: BGRA8 sRGB, RGBA8 sRGB, RGBA16Unorm (0x24, still without an id),
+    RGB10A2 (now named), BGRA8, RGBA8, RGBA16F. Its alpha modes are Opaque, then Premultiplied.
+  - Two window surfaces of their own ran beside the context's on one context, each configured with
+    its first listed alpha mode: 60 frames to all three. Window c ran in RGB10A2 and its frame read
+    back as exactly 0xFFF00000, packed 10-bit blue.
+  - Releasing the two left the context's surface presenting. A never-configured surface was
+    released, and a new one configured and presented on the same wl_surface.
+  - The older path's leak check is still flat: 0 KiB of growth over 1,800 frames, against 2,492 KiB
+    for the control that releases nothing.
 
 ### Next
 - soorat moves to 4.5.1: its window takes a surface of its own with the first alpha mode its

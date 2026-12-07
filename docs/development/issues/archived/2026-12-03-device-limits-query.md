@@ -1,6 +1,16 @@
-# The wgpu route has no way to read the device's limits
+# The wgpu route has no way to read the device's limits — RESOLVED
 
-**Status:** open.
+**Status:** ✅ **RESOLVED in mabda 4.5.2** (2026-12-07), with a launcher slot (the maintainer's call):
+slot 83 is `wgpuDeviceGetLimits` (`FN_COUNT` 83 → 84), wrapped by `wgpu_device_get_limits`, and
+`gpu_caps_from_device(ctx, caps)` fills a GpuCapabilities' limit fields from the device, read with
+the existing accessors (`gpu_caps_max_texture_2d`, `gpu_caps_max_compute_wgs_dim` for
+`validate_dispatch`'s bound, the workgroup sizes, binding and buffer sizes). An 83-slot launcher
+keeps working; only this call returns `GPU_ERR_FFI_SYMBOL` there. The native backends answer
+`GPU_ERR_NOT_IMPLEMENTED`. mabda's own texture creates still refuse a side past
+`MABDA_MAX_TEXTURE_DIM_2D` (8192), so the bound to validate against is the smaller of the two. CPU:
+`tests/tcyr/launcher.tcyr` (`test_slot83_device_limits`, `test_device_limits_backend`). Hardware
+(`build/logs/m452-test-gpu-20261207-002209.log`): on the Cezanne the device reports 8192 where its
+adapter offers 16384, as this filing predicted (CHANGELOG 4.5.2, Verified).
 **Filed:** 2026-12-03, from soorat's Cyrius port, M6 part a (`soorat/docs/development/port-parity.md` §7.2; ledger
 row L28).
 **Placement:** the launcher's function table (`deps/wgpu_main.c`) and its `wgpu_*` wrapper in `src/wgpu_ffi.cyr`.

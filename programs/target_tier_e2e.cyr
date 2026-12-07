@@ -14,6 +14,12 @@
 #     generated for RGBA8, sRGB, RGBA16F and a cube; texture-to-texture copies;
 #     the errors (attachments of two sizes, a depth upload, view ranges, copy
 #     formats); 1000 descriptor frames allocate 0 bytes of Cyrius heap.
+#   C (4.5.2, soorat's L28 / L30 / L31 / L41) — the device's limits through launcher
+#     slot 83 (WebGPU's defaults, beside the adapter's); R8 and R16F targets cleared,
+#     rendered into, read back at 1 and 2 bytes a texel, and sampled; a texture's,
+#     a target's and a view's size and format read back; 1000 iterations of making and
+#     freeing builders, targets, views, buffers, modules, pipelines and nested passes
+#     grow the Cyrius heap by 0 bytes once the record pools are warm.
 #
 # Linked with deps/wgpu_main.c via `make test-target-tier-e2e`.
 include "src/lib.cyr"
@@ -124,6 +130,22 @@ var _SHADOW_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv:
     let lit = textureSampleCompare(sd, ss, v.uv, 0.4);
     return vec4<f32>(lit, lit, lit, 1.0);
 }
+";
+
+var _SINGLE_WGSL = "struct O { @builtin(position) p: vec4<f32> };
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> O {
+    var o: O;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return o;
+}
+@group(0) @binding(0) var t: texture_2d<f32>;
+@fragment fn fs_load(v: O) -> @location(0) vec4<f32> {
+    let r = textureLoad(t, vec2<i32>(v.p.xy), 0).r;
+    return vec4<f32>(r, 0.0, 0.0, 1.0);
+}
+@fragment fn fs_quarter(v: O) -> @location(0) vec4<f32> { return vec4<f32>(0.25, 0.75, 0.0, 1.0); }
 ";
 
 var _scene = 0;      # shader module
@@ -634,6 +656,237 @@ fn _check_heap(ctx): i64 {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# C — 4.5.2: device limits (L28), single-channel formats (L30), texture info (L31),
+# record pools (L41)
+# ---------------------------------------------------------------------------
+fn _check_device_limits(ctx): i64 {
+    var c = gpu_caps_new();
+    if (gpu_caps_from_device(ctx, c) != 0) {
+        _info(gpu_last_error_message());
+        return _fail("C: gpu_caps_from_device (an 84-slot launcher?)");
+    }
+    var lim[152];
+    memset(&lim, 0, 152);
+    wgpu_adapter_get_limits(gpu_ctx_adapter(ctx), &lim);
+    _info_int("device maxTextureDimension2D: ", gpu_caps_max_texture_2d(c));
+    _info_int("adapter maxTextureDimension2D: ", load32(&lim + WGPU_LIMITS_MAX_TEXTURE_2D));
+    _info_int("device maxComputeWorkgroupsPerDimension: ", gpu_caps_max_compute_wgs_dim(c));
+    _info_int("device maxComputeWorkgroupSizeX: ", gpu_caps_max_compute_wg_x(c));
+    _info_int("device maxComputeWorkgroupSizeZ: ", gpu_caps_max_compute_wg_z(c));
+    _info_int("device maxBindGroups: ", gpu_caps_max_bind_groups(c));
+    _info_int("device maxBufferSize: ", gpu_caps_max_buffer_size(c));
+    if (gpu_caps_max_texture_2d(c) != 8192) {
+        return _fail("C: the device's maxTextureDimension2D is not WebGPU's default 8192");
+    }
+    if (gpu_caps_max_compute_wgs_dim(c) != 65535) {
+        return _fail("C: the device's maxComputeWorkgroupsPerDimension is not 65535");
+    }
+    if (gpu_caps_max_bind_groups(c) < 4) { return _fail("C: the device has fewer than 4 bind groups"); }
+    _pass("C: the device's limits through slot 83 (WebGPU's defaults: 8192, not the adapter's)");
+    return 0;
+}
+
+# Pipeline: a full-screen triangle of `entry` into one `fmt` target; `bgl` (or 0) at group 0.
+fn _single_pipe(ctx, m, entry, fmt, bgl): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_full");
+    gpu_pipeline_desc_fragment(d, m, entry);
+    gpu_pipeline_desc_target(d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    if (bgl != 0) { gpu_pipeline_desc_bind_group_layout(d, 0, bgl); }
+    var pipe = gpu_render_pipeline_create_desc(ctx, d);
+    gpu_pipeline_desc_free(d);
+    return pipe;
+}
+
+# Draw the full-screen triangle into `rt`, `bg` at group 0 (or none).
+fn _single_draw(ctx, rt, pipe, bg): i64 {
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, rt, GPU_LOAD_CLEAR, _black);
+    var p = gpu_render_pass_begin_desc(ctx, pd);
+    gpu_pass_desc_free(pd);
+    if (p == 0) { return 1; }
+    var rc = gpu_render_pass_set_pipeline(ctx, p, pipe);
+    if (bg != 0) { rc = rc + gpu_render_pass_set_bind_group(ctx, p, 0, bg, 0, 0); }
+    rc = rc + gpu_render_pass_draw_vertices(ctx, p, 3, 1, 0, 0);
+    rc = rc + gpu_render_pass_end(ctx, p);
+    gpu_device_wait_idle(ctx);
+    return rc;
+}
+
+# Sample `tex` (texture_2d<f32>, textureLoad) into a 4 x 4 RGBA8 target; red of texel 0.
+fn _sample_red(ctx, m, tex): i64 {
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    var bgl = gpu_bind_group_layout_create(ctx, l);
+    gpu_bind_group_layout_free(l);
+    if (bgl == 0) { return 0 - 1; }
+    var g = gpu_bind_group_new(bgl);
+    gpu_bg_texture(g, 0, tex);
+    var bg = gpu_bind_group_create(ctx, g);
+    gpu_bind_group_free(g);
+    if (bg == 0) { return 0 - 2; }
+    var pipe = _single_pipe(ctx, m, "fs_load", MABDA_TEXFMT_RGBA8, bgl);
+    if (pipe == 0) { return 0 - 3; }
+    var out = gpu_render_target_create(ctx, 4, 4, MABDA_TEXFMT_RGBA8, 1);
+    if (_single_draw(ctx, out, pipe, bg) != 0) { return 0 - 4; }
+    if (gpu_render_target_read(ctx, out, _rgba, 64) != 0) { return 0 - 5; }
+    var red = load8(_rgba);
+    gpu_render_target_release(ctx, out);
+    gpu_render_pipeline_release(ctx, pipe);
+    gpu_bind_group_release(ctx, bg);
+    gpu_bind_group_layout_release(ctx, bgl);
+    return red;
+}
+
+fn _check_single_channel(ctx): i64 {
+    var m = gpu_shader_module_create(ctx, _SINGLE_WGSL, strlen(_SINGLE_WGSL));
+    if (m == 0) { return _fail("C: single-channel module"); }
+    # R8: cleared to 0.5, read back 1 byte a texel.
+    var r8 = gpu_render_target_create(ctx, 4, 4, MABDA_TEXFMT_R8, 1);
+    if (r8 == 0) { return _fail("C: R8 target"); }
+    var half = color_new(_HALF, F64_0, F64_0, F64_1);
+    var pass = gpu_render_pass_begin(ctx, r8, half);
+    if (gpu_render_pass_end(ctx, pass) != 0) { return _fail("C: R8 clear pass"); }
+    gpu_device_wait_idle(ctx);
+    if (gpu_render_target_read(ctx, r8, _rgba, 15) == 0) { return _fail("C: R8: a 15-byte read was taken"); }
+    if (gpu_render_target_read(ctx, r8, _rgba, 16) != 0) { return _fail("C: R8 readback (1 B/texel)"); }
+    var v = load8(_rgba);
+    _info_int("R8 0.5 -> ", v);
+    if (v < 127) { return _fail("C: R8: 0.5 did not store ~128"); }
+    if (v > 128) { return _fail("C: R8: 0.5 did not store ~128"); }
+    if (load8(_rgba + 15) != v) { return _fail("C: R8: the last texel differs"); }
+    _pass("C: an R8 target clears to 0.5 and reads back 16 bytes for 4 x 4");
+    # R16F: rendered into (0.25 from the fragment), read back 2 bytes a texel.
+    var r16 = gpu_render_target_create(ctx, 4, 4, MABDA_TEXFMT_R16F, 1);
+    if (r16 == 0) { return _fail("C: R16F target"); }
+    var qp = _single_pipe(ctx, m, "fs_quarter", MABDA_TEXFMT_R16F, 0);
+    if (qp == 0) { return _fail("C: a pipeline with an R16F colour target"); }
+    if (_single_draw(ctx, r16, qp, 0) != 0) { return _fail("C: R16F draw"); }
+    if (gpu_render_target_read(ctx, r16, _rgba, 32) != 0) { return _fail("C: R16F readback (2 B/texel)"); }
+    if (load16(_rgba) != 0x3400) { return _fail("C: R16F: the fragment's 0.25 is not f16 0x3400"); }
+    if (load16(_rgba + 30) != 0x3400) { return _fail("C: R16F: the last texel is not 0.25"); }
+    _pass("C: an R16F target is rendered into (0.25 = f16 0x3400) and reads back 32 bytes for 4 x 4");
+    # R8 rendered into (red 0.25 of the same fragment): 64.
+    var r8b = gpu_render_target_create(ctx, 4, 4, MABDA_TEXFMT_R8, 1);
+    var qp8 = _single_pipe(ctx, m, "fs_quarter", MABDA_TEXFMT_R8, 0);
+    if (qp8 == 0) { return _fail("C: a pipeline with an R8 colour target"); }
+    if (_single_draw(ctx, r8b, qp8, 0) != 0) { return _fail("C: R8 draw"); }
+    if (gpu_render_target_read(ctx, r8b, _rgba, 16) != 0) { return _fail("C: R8 draw readback"); }
+    if (load8(_rgba) != 64) { return _fail("C: R8: the fragment's red 0.25 did not store 64"); }
+    _pass("C: an R8 target is rendered into: red 0.25 stores 64, green is dropped");
+    # Sampled: both as texture_2d<f32> (filterable float).
+    var s8 = _sample_red(ctx, m, r8);
+    if (s8 != v) {
+        _info_int("sampled R8 red: ", s8);
+        return _fail("C: R8 sampled: red differs from the stored texel");
+    }
+    var s16 = _sample_red(ctx, m, r16);
+    if (s16 != 64) {
+        _info_int("sampled R16F red: ", s16);
+        return _fail("C: R16F sampled: 0.25 did not come back as 64");
+    }
+    _pass("C: R8 and R16F targets sample as texture_2d<f32> (R8 texel and 0.25 come back)");
+    # L31: the accessors on objects the hardware made.
+    if (gpu_texture_width(ctx, r16) != 4) { return _fail("C: R16F target width"); }
+    if (gpu_texture_format(ctx, r16) != MABDA_TEXFMT_R16F) { return _fail("C: R16F target format"); }
+    var tex = gpu_texture_create_2d_fmt_mipped(ctx, 40, 20, MABDA_TEXFMT_RGBA8_SRGB, 3);
+    if (tex == 0) { return _fail("C: a mipped sRGB texture"); }
+    var view = gpu_texture_view_create(ctx, tex, GPU_VIEW_2D, 2, 1, 0, 1);
+    if (gpu_texture_width(ctx, tex) != 40) { return _fail("C: texture width"); }
+    if (gpu_texture_height(ctx, tex) != 20) { return _fail("C: texture height"); }
+    if (gpu_texture_format(ctx, tex) != MABDA_TEXFMT_RGBA8_SRGB) { return _fail("C: texture format"); }
+    if (gpu_texture_width(ctx, view) != 10) { return _fail("C: a level-2 view's width is not 10"); }
+    if (gpu_texture_height(ctx, view) != 5) { return _fail("C: a level-2 view's height is not 5"); }
+    gpu_texture_view_release(ctx, view);
+    if (gpu_texture_format(ctx, view) != 0 - 1) { return _fail("C: a released view still reports a format"); }
+    gpu_texture_release(ctx, tex);
+    _pass("C: gpu_texture_width / _height / _format on a target, a texture and a view (its base level's size)");
+    gpu_render_pipeline_release(ctx, qp);
+    gpu_render_pipeline_release(ctx, qp8);
+    gpu_render_target_release(ctx, r8);
+    gpu_render_target_release(ctx, r8b);
+    gpu_render_target_release(ctx, r16);
+    gpu_shader_module_release(ctx, m);
+    return 0;
+}
+
+# One iteration of everything soorat's audit found leaking (L41), and its siblings.
+fn _churn_once(ctx, i, a, b): i64 {
+    var bad = 0;
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    var bgl = gpu_bind_group_layout_create(ctx, l);
+    gpu_bind_group_layout_free(l);
+    var g = gpu_bind_group_new(bgl);
+    gpu_bg_texture(g, 0, a);
+    var bg = gpu_bind_group_create(ctx, g);
+    gpu_bind_group_free(g);
+    if (bg == 0) { bad = bad + 1; }
+    gpu_bind_group_release(ctx, bg);
+    gpu_bind_group_layout_release(ctx, bgl);
+    var t = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_R8, 1);
+    var v = gpu_texture_view_create(ctx, t, GPU_VIEW_2D, 0, 1, 0, 1);
+    if (v == 0) { bad = bad + 1; }
+    gpu_texture_view_release(ctx, v);
+    gpu_render_target_release(ctx, t);
+    var buf = gpu_buffer_create(ctx, 256, GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST);
+    if (buf == 0) { bad = bad + 1; }
+    gpu_buffer_release(ctx, buf);
+    if ((i % 10) == 0) {
+        var m = gpu_shader_module_create(ctx, _SINGLE_WGSL, strlen(_SINGLE_WGSL));
+        var pipe = _single_pipe(ctx, m, "fs_quarter", MABDA_TEXFMT_R8, 0);
+        if (pipe == 0) { bad = bad + 1; }
+        gpu_render_pipeline_release(ctx, pipe);
+        gpu_shader_module_release(ctx, m);
+    }
+    # Two passes open at once: the second takes a pooled record.
+    var pa = gpu_pass_desc_new();
+    gpu_pass_desc_color(pa, a, GPU_LOAD_CLEAR, _black);
+    var pb = gpu_pass_desc_new();
+    gpu_pass_desc_color(pb, b, GPU_LOAD_CLEAR, _black);
+    var p1 = gpu_render_pass_begin_desc(ctx, pa);
+    var p2 = gpu_render_pass_begin_desc(ctx, pb);
+    if (p1 == 0) { bad = bad + 1; }
+    if (p2 == 0) { bad = bad + 1; }
+    if (gpu_render_pass_end(ctx, p2) != 0) { bad = bad + 1; }
+    if (gpu_render_pass_end(ctx, p1) != 0) { bad = bad + 1; }
+    gpu_pass_desc_free(pa);
+    gpu_pass_desc_free(pb);
+    var cd = gpu_compute_desc_new(0, "cs_main");
+    gpu_compute_desc_free(cd);
+    return bad;
+}
+
+fn _check_pools(ctx): i64 {
+    var a = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8, 1);
+    var b = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8, 1);
+    var bad = 0;
+    # Warm the pools: each fills to its quarantine (16) + 1 queued records before it reuses
+    # one, and modules and pipelines are made every 10th iteration, so 300 iterations (30 of
+    # them) reach every pool's steady state. 100 did not (the first run grew 12,480 bytes: 3
+    # pipeline descriptors and 3 pipeline records still filling their queues).
+    for (var w = 0; w < 300; w = w + 1) { bad = bad + _churn_once(ctx, w, a, b); }
+    gpu_device_wait_idle(ctx);
+    var before = alloc_used();
+    for (var i = 0; i < 1000; i = i + 1) {
+        bad = bad + _churn_once(ctx, i, a, b);
+        if ((i % 100) == 99) { gpu_device_wait_idle(ctx); }
+    }
+    var grown = alloc_used() - before;
+    if (bad != 0) {
+        _info_int("    failed calls: ", bad);
+        return _fail("C: a churn iteration failed");
+    }
+    if (grown != 0) {
+        _info_int("    heap grown: ", grown);
+        return _fail("C: 1000 churn iterations grew the Cyrius heap");
+    }
+    _pass("C: 1000 iterations of builders, targets, views, buffers, modules, pipelines, nested passes: heap +0 B");
+    gpu_render_target_release(ctx, a);
+    gpu_render_target_release(ctx, b);
+    return 0;
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
     var res_tag, res = gpu_context_from_preinit(preinit_ptr);
@@ -652,6 +905,9 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     if (_check_mips(ctx) != 0) { return 1; }
     if (_check_copies(ctx) != 0) { return 1; }
     if (_check_heap(ctx) != 0) { return 1; }
+    if (_check_device_limits(ctx) != 0) { return 1; }
+    if (_check_single_channel(ctx) != 0) { return 1; }
+    if (_check_pools(ctx) != 0) { return 1; }
     _e2e_summary();
     return 0;
 }

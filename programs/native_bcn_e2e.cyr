@@ -1,0 +1,399 @@
+# programs/native_bcn_e2e.cyr — 4.5.2: BC1 / BC3 / BC4 / BC5 decode and encode checked against
+# the Cezanne's texture unit.
+#
+# A 64x64 texture (256 blocks) of each format is sampled with point filtering through the
+# image_sample fragment shader into an RGBA8 render target, and EVERY texel is compared with
+# mabda's CPU decode (_bcn_decode_block, src/texture_bcn.cyr).
+#   A. random blocks: every field random, half of them in each mode (BC1: c0 > c1 and c0 <= c1;
+#      BC4 and BC3's / BC5's BC4 blocks: r0 > r1 and r0 <= r1; BC3's colour block in either
+#      order, which BC3 reads with four colours regardless).
+#   B. the CPU encoders (mabda_bc1/3/4/5_encode) on a 64x64 image of four quadrants: a
+#      gradient, RGB noise, an alpha gradient and 3-pixel colour cells (BC1 also gets a
+#      transparent corner). The hardware must decode the encoder's blocks as the CPU does.
+# Colour texels (BC1, BC3's colour) must match exactly. A BC4 value (BC4, BC5, BC3's alpha) must
+# match exactly except at a tie, where the weighted sum is 32 mod 64: there the Cezanne rounds
+# either way and the CPU rounds up, so it may read 1 lower. Ties are counted and printed; any
+# other difference fails.
+#
+# Exit codes: 0 pass; 1 ctx; 2 vs; 3 fs; 4 tex create; 5 upload; 6 rt; 7 sampler / pipeline;
+#   8 pass begin; 9 bind; 10 draw; 11 a texel differs; 12 encode.
+include "src/lib.cyr"
+
+fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
+fn print_i64(n): i64 {
+    var buf[32];
+    memset(&buf, 0, 32);
+    var len = fmt_int_buf(n, &buf);
+    syscall(1, 1, &buf, len);
+    return 0;
+}
+fn print_hex32(v): i64 {
+    var digits = "0123456789ABCDEF";
+    var buf[10];
+    store8(&buf + 0, 48);
+    store8(&buf + 1, 120);
+    var i = 0;
+    while (i < 8) {
+        store8(&buf + 2 + i, load8(digits + ((v >> ((7 - i) * 4)) & 0xF)));
+        i = i + 1;
+    }
+    syscall(1, 1, &buf, 10);
+    return 0;
+}
+
+var g_rng = 0x2545F4914F6CDD1D;
+fn rng_byte(): i64 {
+    g_rng = (g_rng * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF;
+    return (g_rng >> 33) & 0xFF;
+}
+
+fn fmt_name(fmt): i64 {
+    if (fmt == MABDA_TEXFMT_BC1) { return "BC1"; }
+    if (fmt == MABDA_TEXFMT_BC3) { return "BC3"; }
+    if (fmt == MABDA_TEXFMT_BC4) { return "BC4"; }
+    return "BC5";
+}
+
+# Put the 8-byte BC4 block at `blk` in the mode `big` asks for: r0 > r1 (1) or r0 <= r1 (0).
+fn bc4_order(blk, big): i64 {
+    var r0 = load8(blk) & 0xFF;
+    var r1 = load8(blk + 1) & 0xFF;
+    if (big == 1) {
+        if (r0 == r1) {
+            if (r0 == 0) { r0 = 1; } else { r1 = r0 - 1; }
+        }
+        if (r0 < r1) { var x = r0; r0 = r1; r1 = x; }
+    }
+    if (big == 0) {
+        if (r0 > r1) { var y = r0; r0 = r1; r1 = y; }
+    }
+    store8(blk, r0);
+    store8(blk + 1, r1);
+    return 0;
+}
+
+# The same for a BC1 colour block: c0 > c1 (1) or c0 <= c1 (0).
+fn bc1_order(blk, big): i64 {
+    var c0 = (load8(blk) & 0xFF) | ((load8(blk + 1) & 0xFF) << 8);
+    var c1 = (load8(blk + 2) & 0xFF) | ((load8(blk + 3) & 0xFF) << 8);
+    if (big == 1) {
+        if (c0 == c1) {
+            if (c0 == 0) { c0 = 1; } else { c1 = c0 - 1; }
+        }
+        if (c0 < c1) { var x = c0; c0 = c1; c1 = x; }
+    }
+    if (big == 0) {
+        if (c0 > c1) { var y = c0; c0 = c1; c1 = y; }
+    }
+    store8(blk, c0 & 0xFF);
+    store8(blk + 1, (c0 >> 8) & 0xFF);
+    store8(blk + 2, c1 & 0xFF);
+    store8(blk + 3, (c1 >> 8) & 0xFF);
+    return 0;
+}
+
+# Seeded per format, so tests/tcyr/texture_bcn.tcyr makes the same blocks for its pinned decode.
+fn fill_random(fmt, blocks, bb): i64 {
+    g_rng = 0x2545F4914F6CDD1D + fmt;
+    var k = 0;
+    while (k < 256) {
+        var blk = blocks + k * bb;
+        var i = 0;
+        while (i < bb) { store8(blk + i, rng_byte()); i = i + 1; }
+        var big = 1 - (k % 2);
+        if (fmt == MABDA_TEXFMT_BC1) { bc1_order(blk, big); }
+        if (fmt == MABDA_TEXFMT_BC4) { bc4_order(blk, big); }
+        if (fmt == MABDA_TEXFMT_BC5) {
+            bc4_order(blk, big);
+            bc4_order(blk + 8, (k / 2) % 2);
+        }
+        if (fmt == MABDA_TEXFMT_BC3) {
+            bc4_order(blk, big);
+            bc1_order(blk + 8, (k / 2) % 2);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The phase B image: four 32x32 quadrants (as programs/native_bc7_e2e.cyr). With `holes` the
+# top-left quadrant's first 8 rows are transparent at every third texel (BC1's 1-bit alpha).
+fn fill_image(img, holes): i64 {
+    var y = 0;
+    while (y < 64) {
+        var x = 0;
+        while (x < 64) {
+            var r = 0;
+            var g = 0;
+            var b = 0;
+            var a = 255;
+            if (x < 32) {
+                if (y < 32) {
+                    r = x * 8;
+                    g = y * 8;
+                    b = (x + y) * 4;
+                    if (holes == 1) {
+                        if (y < 8) {
+                            if ((x % 3) == 0) { a = 0; }
+                        }
+                    }
+                }
+                if (y >= 32) { r = x * 8; g = 128; b = (y - 32) * 8; a = (x + y - 32) * 4; }
+            }
+            if (x >= 32) {
+                if (y < 32) { r = rng_byte(); g = rng_byte(); b = rng_byte(); }
+                if (y >= 32) {
+                    var cell = (x / 3) * 7 + (y / 3) * 13;
+                    r = cell * 37;
+                    g = cell * 91;
+                    b = cell * 53 + 40;
+                }
+            }
+            store32(img + (y * 64 + x) * 4, (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# 1 when texel t of the BC4 block at `blk` is at a tie: an in-between index whose weighted sum
+# (64 - w) r0 + w r1 is 32 mod 64.
+fn bc4_tie(blk, t): i64 {
+    var r0 = load8(blk) & 0xFF;
+    var r1 = load8(blk + 1) & 0xFF;
+    var bits = (load32(blk + 2) & 0xFFFFFFFF) | ((load16(blk + 6) & 0xFFFF) << 32);
+    var i = (bits >> (t * 3)) & 7;
+    if (i < 2) { return 0; }
+    var w = 0;
+    if (r0 > r1) { w = load64(_bcn_tab + (1024 + i) * 8); }
+    if (r0 <= r1) {
+        if (i >= 6) { return 0; }
+        w = load64(_bcn_tab + (1032 + i) * 8);
+    }
+    if ((((64 - w) * r0 + w * r1) % 64) == 32) { return 1; }
+    return 0;
+}
+
+# Byte c of texel t, hardware against CPU: 0 equal, 1 a tie the hardware read 1 lower, 2 any
+# other difference. `bc4blk` is the BC4 block behind channel c, or 0 for a colour channel.
+fn cmp_channel(hw, cpu, bc4blk, t): i64 {
+    if (hw == cpu) { return 0; }
+    if (bc4blk == 0) { return 2; }
+    if (hw + 1 != cpu) { return 2; }
+    if (bc4_tie(bc4blk, t) == 1) { return 1; }
+    return 2;
+}
+
+# Sample the 64x64 `fmt` `blocks` on the GPU and compare every texel with the CPU decode. Counts
+# into res: +0 texels exact, +8 tie texels (hardware 1 lower), +16 texels otherwise different.
+# Returns 0, or an exit code.
+fn sample_compare(ctx, rt, samp, pipe, fmt, blocks, label, res): i64 {
+    var bb = mabda_texfmt_block_bytes(fmt);
+    var tex = gpu_texture_create_2d_sampleable(ctx, 64, 64, fmt);
+    if (tex == 0) { print_cstr("FAIL: tex create\n"); return 4; }
+    if (gpu_texture_write(ctx, tex, blocks, 256 * bb) != 0) {
+        print_cstr("FAIL: upload\n");
+        gpu_texture_release(ctx, tex);
+        return 5;
+    }
+    var rt_addr = load64(rt + NATIVE_RT_FIELD_ADDR);
+    memset(rt_addr, 0x55, 64 * 64 * 4);
+    var clear = color_new(F64_0, F64_0, F64_0, F64_1);
+    var pass = gpu_render_pass_begin(ctx, rt, clear);
+    if (pass == 0) { print_cstr("FAIL: pass begin\n"); gpu_texture_release(ctx, tex); return 8; }
+    if (gpu_render_pass_bind_texture(ctx, pass, tex, samp) != 0) {
+        print_cstr("FAIL: bind\n");
+        gpu_render_pass_end(ctx, pass);
+        gpu_texture_release(ctx, tex);
+        return 9;
+    }
+    var rc = gpu_render_pass_draw(ctx, pass, pipe, 3, 1);
+    gpu_render_pass_end(ctx, pass);
+    gpu_texture_release(ctx, tex);
+    if (rc != 0) { print_cstr("FAIL: draw\n"); return 10; }
+    var wslot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_DEVICE_WAIT_IDLE);
+    if (wslot != 0) { fncall1(wslot, ctx); }
+    memset(res, 0, 24);
+    var dec[64];
+    var shown = 0;
+    var k = 0;
+    while (k < 256) {
+        var blk = blocks + k * bb;
+        _bcn_decode_block(fmt, blk, &dec);
+        var t = 0;
+        while (t < 16) {
+            var x = (k % 16) * 4 + (t % 4);
+            var y = (k / 16) * 4 + (t / 4);
+            var got = load32(rt_addr + (y * 64 + x) * 4);
+            var want = load32(&dec + t * 4);
+            var worst = 0;
+            var c = 0;
+            while (c < 4) {
+                var src4 = 0;
+                if (fmt == MABDA_TEXFMT_BC4) {
+                    if (c == 0) { src4 = blk; }
+                }
+                if (fmt == MABDA_TEXFMT_BC5) {
+                    if (c == 0) { src4 = blk; }
+                    if (c == 1) { src4 = blk + 8; }
+                }
+                if (fmt == MABDA_TEXFMT_BC3) {
+                    if (c == 3) { src4 = blk; }
+                }
+                var r = cmp_channel((got >> (c * 8)) & 0xFF, (want >> (c * 8)) & 0xFF, src4, t);
+                if (r > worst) { worst = r; }
+                c = c + 1;
+            }
+            store64(res + worst * 8, load64(res + worst * 8) + 1);
+            if (worst == 2) {
+                if (shown < 6) {
+                    print_cstr("  "); print_cstr(label); print_cstr(" "); print_cstr(fmt_name(fmt));
+                    print_cstr(" block "); print_i64(k); print_cstr(" texel "); print_i64(t);
+                    print_cstr(": hw "); print_hex32(got); print_cstr(" cpu "); print_hex32(want);
+                    print_cstr("\n");
+                    shown = shown + 1;
+                }
+            }
+            t = t + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn report(label, fmt, res): i64 {
+    print_cstr(label); print_cstr(" "); print_cstr(fmt_name(fmt));
+    print_cstr(": 4096 texels, exact "); print_i64(load64(res));
+    print_cstr(", ties read 1 lower "); print_i64(load64(res + 8));
+    print_cstr(", other differences "); print_i64(load64(res + 16));
+    print_cstr("\n");
+    if (load64(res + 16) != 0) { return 11; }
+    return 0;
+}
+
+# The squared error of the CPU decode of `blocks` against `img` over the format's channels.
+fn src_error(fmt, blocks, img): i64 {
+    var bb = mabda_texfmt_block_bytes(fmt);
+    var dec[64];
+    var se = 0;
+    var k = 0;
+    while (k < 256) {
+        _bcn_decode_block(fmt, blocks + k * bb, &dec);
+        var t = 0;
+        while (t < 16) {
+            var v = load32(&dec + t * 4);
+            var sv = load32(img + (((k / 16) * 4 + t / 4) * 64 + (k % 16) * 4 + t % 4) * 4);
+            var nch = 3;
+            if (fmt == MABDA_TEXFMT_BC3) { nch = 4; }
+            if (fmt == MABDA_TEXFMT_BC4) { nch = 1; }
+            if (fmt == MABDA_TEXFMT_BC5) { nch = 2; }
+            var c = 0;
+            while (c < nch) {
+                var d = ((v >> (c * 8)) & 0xFF) - ((sv >> (c * 8)) & 0xFF);
+                if (fmt == MABDA_TEXFMT_BC1) {
+                    if (((sv >> 24) & 0xFF) < 128) { d = 0; }   # a transparent texel's colour is dropped
+                }
+                se = se + d * d;
+                c = c + 1;
+            }
+            t = t + 1;
+        }
+        k = k + 1;
+    }
+    return se;
+}
+
+fn main(): i64 {
+    alloc_init();
+    color_init();
+    if (_bcn_init() != 0) { print_cstr("FAIL: tables\n"); return 1; }
+    print_cstr("mabda BC1 / BC3 / BC4 / BC5 decode vs the Cezanne's texture unit (4.5.2)\n");
+    print_cstr("------------------------------------------------------------------------\n");
+    NATIVE_TEXCOMP_SUPPORTED = MABDA_TEXCOMP_BC;
+    var ct, cv = gpu_context_new_native();
+    if (is_err_result(ct) == 1) { print_cstr("FAIL: ctx\n"); return 1; }
+    var ctx = cv;
+    var fd = native_ctx_fd(ctx);
+    var vs_bo[16];
+    if (native_bo_create_gtt(fd, 4096, &vs_bo) != 0) { print_cstr("FAIL: vs bo\n"); return 2; }
+    var vs_handle = load64(&vs_bo + 0);
+    var vs_addr = load64(&vs_bo + 8);
+    memset(vs_addr, 0, 4096);
+    native_gfx9_shader_fullscreen_triangle_vs(vs_addr, 0);
+    var vs_va = 0xFFFF800100000000;
+    if (native_gem_va_map(fd, vs_handle, vs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: vs va\n");
+        return 2;
+    }
+    var vs_mod[16];
+    native_buf_pair_write(&vs_mod, vs_handle, vs_va);
+    var fs_bo[16];
+    if (native_bo_create_gtt(fd, 4096, &fs_bo) != 0) { print_cstr("FAIL: fs bo\n"); return 3; }
+    var fs_handle = load64(&fs_bo + 0);
+    var fs_addr = load64(&fs_bo + 8);
+    memset(fs_addr, 0, 4096);
+    native_gfx9_shader_textured_sample_fs(fs_addr, 0);
+    var fs_va = 0xFFFF800100001000;
+    if (native_gem_va_map(fd, fs_handle, fs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: fs va\n");
+        return 3;
+    }
+    var fs_mod[16];
+    native_buf_pair_write(&fs_mod, fs_handle, fs_va);
+    var rt = gpu_render_target_create_2d_rgba8(ctx, 64, 64);
+    if (rt == 0) { print_cstr("FAIL: rt\n"); return 6; }
+    var samp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_POINT, NATIVE_SAMP_ADDR_CLAMP);
+    var pipe = gpu_render_pipeline_create(ctx, &vs_mod, &fs_mod, 0);
+    if (samp == 0) { print_cstr("FAIL: sampler\n"); return 7; }
+    if (pipe == 0) { print_cstr("FAIL: pipeline\n"); return 7; }
+
+    var blocks = alloc(256 * 16);
+    var img = alloc(64 * 64 * 4);
+    var res[24];
+    var rc = 0;
+    var fi = 0;
+    while (fi < 4) {
+        var fmt = MABDA_TEXFMT_BC1;
+        if (fi == 1) { fmt = MABDA_TEXFMT_BC3; }
+        if (fi == 2) { fmt = MABDA_TEXFMT_BC4; }
+        if (fi == 3) { fmt = MABDA_TEXFMT_BC5; }
+        var bb = mabda_texfmt_block_bytes(fmt);
+        # A. random blocks
+        fill_random(fmt, blocks, bb);
+        var sr = sample_compare(ctx, rt, samp, pipe, fmt, blocks, "A", &res);
+        if (sr != 0) { return sr; }
+        if (report("A. random blocks", fmt, &res) != 0) { rc = 11; }
+        # B. the encoder's blocks
+        var holes = 0;
+        if (fmt == MABDA_TEXFMT_BC1) { holes = 1; }
+        fill_image(img, holes);
+        var n = mabda_bc_encode(fmt, img, 64 * 64 * 4, 64, 64, 256, blocks, 256 * 16);
+        if (n != 256 * bb) {
+            print_cstr("FAIL: B: "); print_cstr(fmt_name(fmt)); print_cstr(" encode returned ");
+            print_i64(n); print_cstr("\n");
+            return 12;
+        }
+        var br = sample_compare(ctx, rt, samp, pipe, fmt, blocks, "B", &res);
+        if (br != 0) { return br; }
+        if (report("B. encoded image", fmt, &res) != 0) { rc = 11; }
+        print_cstr("   squared error of the encoding vs the source: ");
+        print_i64(src_error(fmt, blocks, img));
+        print_cstr("\n");
+        fi = fi + 1;
+    }
+
+    gpu_render_pipeline_release(ctx, pipe);
+    gpu_render_target_release(ctx, rt);
+    native_gem_va_unmap(fd, fs_handle, fs_va, 4096);
+    native_bo_release_gtt(fd, fs_handle, fs_addr, 4096);
+    native_gem_va_unmap(fd, vs_handle, vs_va, 4096);
+    native_bo_release_gtt(fd, vs_handle, vs_addr, 4096);
+    gpu_context_release(ctx);
+    if (rc == 0) { print_cstr("OK — BC1 / BC3 / BC4 / BC5 match the Cezanne's texture unit (BC4 ties: 1 lower)\n"); }
+    if (rc != 0) { print_cstr("FAIL — a texel differs from the hardware beyond a BC4 tie\n"); }
+    return rc;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

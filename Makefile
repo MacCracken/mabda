@@ -1408,6 +1408,17 @@ build/native_bc7_e2e: programs/native_bc7_e2e.cyr src/*.cyr
 test-native-bc7-e2e: build/native_bc7_e2e
 	./build/native_bc7_e2e
 
+# 4.5.2 — BC1 / BC3 / BC4 / BC5 against the Cezanne's texture unit: random blocks of each mode,
+# and the CPU encoders' output, sampled and compared texel by texel with mabda's CPU decode
+# (colour exact; a BC4 value may read 1 lower at a tie, which it counts).
+build/native_bcn_e2e: programs/native_bcn_e2e.cyr src/*.cyr
+	@mkdir -p build
+	$(CYRIUS) build programs/native_bcn_e2e.cyr $@
+
+.PHONY: test-native-bcn-e2e
+test-native-bcn-e2e: build/native_bcn_e2e
+	./build/native_bcn_e2e
+
 # 4.5.0 — the native sRGB decode: RGBA8 / BC1 / BC3 / BC7 sRGB sampled on the Cezanne against
 # their UNORM twins and the sRGB table (NUM_FORMAT_SRGB in the T#).
 build/native_srgb_e2e: programs/native_srgb_e2e.cyr src/*.cyr

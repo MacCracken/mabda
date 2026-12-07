@@ -9,7 +9,7 @@ all AGNOS GPU consumers build upon.
 Written in [Cyrius](https://github.com/MacCracken/cyrius), the AGNOS
 systems language.
 
-Version: 4.5.1 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
+Version: 4.5.2 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
 behind one stable public API. GA (3.0.0, 2026-06-02) added the pure-Cyrius
 **native AMD** path (amdgpu DRM / GFX9 / PM4); v3.1–v3.4 grew it — multi-queue,
 block-compressed + array/cube textures, an in-tree SPIR-V→GFX9 f64 compute
@@ -33,7 +33,10 @@ gives the compressed sRGB formats their own ids (decoded on sampling on wgpu and
 backs a native render graph's transients with one shared allocation, and moves to cyrius 6.7's
 `const`, `bool` and if-expressions. **v4.5.1** gives a window a surface of its own (any number per
 context), surface alpha modes, the RGB10A2 surface format, and ships the Wayland test client as
-`dist/mabda-wlclient.cyr`. See
+`dist/mabda-wlclient.cyr`. **v4.5.2** closes soorat's remaining filings: a texture's size and format
+read back (`gpu_texture_width` / `_height` / `_format`), the single-channel R8 / R16F formats, the
+device's own limits (`gpu_caps_from_device`, launcher slot 83), and builders and records that are
+freed (`gpu_*_free`, record pools), plus BC1 / BC3 / BC4 / BC5 CPU encoders beside BC7. See
 [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
 
 ## Features
@@ -45,12 +48,12 @@ context), surface alpha modes, the RGB10A2 surface format, and ships the Wayland
 - **Render pipelines** — the `gpu_pipeline_desc_*` descriptor (named entry points, optional fragment stage, vertex layouts incl. the 2D / 3D / skinned / line presets, topology, culling, blending, depth state, explicit bind group layouts); `render_pipeline_create_simple` for full-screen effects, legacy `rpb_*` builder for back-compat
 - **Bind groups and draw-time calls** — `gpu_bind_group_layout_*` / `gpu_bind_group_*` (uniform, storage, texture, sampler and comparison-sampler entries), `gpu_sampler_object_create`; vertex and u16/u32 index buffers, `gpu_render_pass_draw_indexed`, dynamic offsets, viewport, scissor, blend constant (wgpu; the native backends serve the vertex-less subset)
 - **An error channel** — validation errors return a `GPU_ERR_*` with the API's reason (`gpu_last_error_message`); error scopes; nothing aborts the host process
-- **Textures** — RGBA + block-compressed (BC1/3/4/5/7) + array/cubemap; creation, TextureCache, mip levels, GPU sampling, dimension validation; sRGB ids for RGBA8 / BGRA8 and the compressed formats, decoded on sampling on wgpu and native AMD (4.5.0)
+- **Textures** — RGBA + block-compressed (BC1/3/4/5/7) + array/cubemap; creation, TextureCache, mip levels, GPU sampling, dimension validation; sRGB ids for RGBA8 / BGRA8 and the compressed formats, decoded on sampling on wgpu and native AMD (4.5.0); single-channel R8 / R16F textures and render targets on wgpu, and any texture's or target's size and format read back on every backend (4.5.2)
 - **Render graph** — DAG pass orchestration with multi-queue scheduling (native runs nodes on distinct HW rings); on native AMD the transients live in one allocation, and with aliasing on, disjoint-lifetime ones share bytes (4.5.0)
 - **Render targets and passes** — `gpu_render_target_create` in RGBA8 / sRGB / BGRA8 / RGBA16F / Depth32F with 4x MSAA, the `gpu_pass_desc_*` pass descriptor (up to 8 colour targets, depth with load / clear / store / read-only, resolve), texture views (a cube face or mip level as an attachment), texture copies, mip generation and render-target readback (wgpu; the native backends serve one RGBA8 target)
 - **Window surfaces** — a wgpu surface from a Wayland `wl_display` / `wl_surface`, its capabilities, BGRA8 formats, AUTO_VSYNC / AUTO_NO_VSYNC, frames as texture objects, resize; native KMS present on AMD and NVIDIA. Since 4.5.1 a window can have a surface of its own (`gpu_surface_wayland_new`, any number per context), configured with an alpha mode the surface lists, in RGB10A2 too
 - **Wayland test client** (4.5.1) — `dist/mabda-wlclient.cyr`, a support bundle beside the core (`[lib.wlclient]`): opens xdg_toplevel windows for a consumer's tests and examples, through the loaded libc's `dlopen`
-- **Texture encoding** — a deterministic CPU BC7 encoder and decoder (`mabda_bc7_encode` / `mabda_bc7_decode`, 4.5.0), checked against the GPU's own BC7 decode
+- **Texture encoding** — deterministic CPU encoders and decoders for BC7 (`mabda_bc7_encode` / `mabda_bc7_decode`, 4.5.0) and BC1 / BC3 / BC4 / BC5 (`mabda_bc1_encode` … `mabda_bc5_decode`, or `mabda_bc_encode(fmt, …)`, 4.5.2), checked against the GPU's own decode, with a quality bar per format
 - **Asset loading** — KTX2 / DDS parsers in-tree (KTX2 Zstandard / ZLIB supercompression since 4.5.0, through decoders the consumer registers) + PNG / baseline-JPEG via the `chitra` package (opt-in, `-D MABDA_PNG` / `-D MABDA_JPEG`)
 - **Native SPIR-V compilers** — in-tree compute-shader lowering to GFX9 (AMD) and, since 4.4.0, to SM75 SASS (NVIDIA): structured control flow, int div/mod, vectors, f64; HW-verified on Cezanne and TU116
 - **KMS present** — pure-Cyrius modeset + double-buffered vsync page-flip (native path)
@@ -280,7 +283,7 @@ mabda/
 ├── scripts/             version-check.sh, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
-├── VERSION              4.5.1
+├── VERSION              4.5.2
 └── CHANGELOG.md
 ```
 

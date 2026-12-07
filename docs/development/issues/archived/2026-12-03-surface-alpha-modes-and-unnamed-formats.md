@@ -4,9 +4,12 @@
 `gpu_surface_caps_alpha_mode_count` / `_alpha_mode` / `_has_alpha_mode`, and an alpha mode on
 `gpu_surface_configure_of` (AUTO or one the surface lists; `gpu_surface_configure` keeps AUTO).
 `MABDA_TEXFMT_RGB10A2` (id 25, RGB10A2Unorm) is a render format, so a surface listing it can be
-configured in it. Any other format without an id stays -1: chew's NVIDIA surface listed two in
-4.3.1's run, unrecorded which, and the e2e now prints each unnamed format's WGPUTextureFormat. CPU: `tests/tcyr/target_tier.tcyr` and
-`tests/tcyr/texture.tcyr`. Hardware: the e2e's 4.5.1 section (CHANGELOG 4.5.1, Verified).
+configured in it. Any other format without an id stays -1. On the Cezanne's Hyprland surface the
+only one left is RGBA16Unorm (0x24), which no first-sRGB-else-first rule reaches there, as the
+surface lists BGRA8 sRGB first; chew's NVIDIA surface listed two unnamed in 4.3.1's run. CPU: `tests/tcyr/target_tier.tcyr` and
+`tests/tcyr/texture.tcyr`. Hardware: the e2e's 4.5.1 section passed on the Cezanne under Hyprland
+(`build/logs/surface_wayland_e2e-20261203-214105.log`): alpha modes Opaque then Premultiplied,
+a window configured in RGB10A2 read back exactly (CHANGELOG 4.5.1, Verified).
 **Filed:** 2026-12-03, from soorat's Cyrius port, M9 part c (`soorat/src/surface.cyr`; `soorat/docs/adr/0002` #86;
 ledger row L40).
 **Placement:** `src/surface_v3.cyr` (the `gpu_surface_caps_*` accessors, `gpu_surface_configure`) and
