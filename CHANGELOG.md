@@ -13,6 +13,10 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.3] — unreleased
+
+**A P(-1) pass: audit, hardening, repairs.** (In progress.)
+
 ## [4.5.2] — 2026-12-07
 
 **soorat's remaining filings, and BC1 / BC3 / BC4 / BC5 encoders.** Four requests from soorat's
@@ -181,10 +185,15 @@ keeping its 83-slot copy keeps working, and only `gpu_caps_from_device` needs th
   texels, random blocks and the encoders' output alike; BC4 4062 exact and 34 ties on random
   blocks, 4036 and 60 on the encoder's; BC5 4029 / 67 and 3981 / 115; no other difference. The
   BC7, compute-store, render and texture-sample gates pass as before.
-- **Not run:** the window path under a compositor (`make test-surface-wayland-e2e`; this session
-  is a tty, where it builds and SKIPs). 4.5.2 changes what `gpu_surface_release` frees, and the
-  CPU suite covers that; the run under Hyprland is the user's. NVIDIA's texture-info filler is
-  CPU-tested only (no run on chew), and the consumer builds were not checked.
+- **Cezanne, Hyprland** (`build/logs/surface_wayland_e2e-20261207-002813.log`, commit `8b9f236`):
+  `make test-surface-wayland-e2e` passes, **20 passed, 0 failed**, as at 4.5.1, with 4.5.2's pooled
+  surface records. Two window surfaces beside the context's took 60 frames each, and releasing
+  them left the context's surface presenting. A never-configured window surface was released,
+  and a new one configured on the same wl_surface. Window c's RGB10A2 frame read back as exactly
+  0xFFF00000. The older path's leak check stayed flat: 0 KiB of growth over 1,800 frames, against
+  2,744 KiB for the control that releases nothing.
+- **Not run:** NVIDIA's texture-info filler is CPU-tested only (no run on chew), and the consumer
+  builds were not checked.
 
 ### Next
 - soorat moves to 4.5.2: `sr_capture_render_target` drops its size arguments (L31), its SSAO
