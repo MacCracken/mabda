@@ -28,7 +28,8 @@ the `cyrius` CLI. See `CLAUDE.md` for the full development process.
    on a native box `make test-native-all` (amdgpu) or `make test-nvidia-all`
    (nouveau). The gates that need DRM master or the card node print SKIP
    there; `make seat-closeout-amd` / `seat-closeout-nvidia` run them from a
-   text console
+   text console with the display manager stopped (`sudo systemctl stop sddm`;
+   the script refuses a desktop or ssh shell)
 7. Submit a PR
 
 ## Project Structure

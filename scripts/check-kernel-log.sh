@@ -14,6 +14,11 @@
 #                         log that goes unreadable mid-run fails the checkpoint; a readable one
 #                         runs a 1 s soak to its end and passes.
 # Until 4.5.3 both scripts took an unreadable log for one with no reset in it.
+#   seat-closeout.sh's seat check (4.5.3): a desktop session (XDG_SESSION_TYPE wayland, or
+#                         WAYLAND_DISPLAY set), an ssh login and an active display manager are
+#                         each refused (exit 3, RESULT: REFUSED) before make runs at all;
+#                         SEAT_CLOSEOUT_FORCE=1 runs anyway and logs the skip. The kernel-log
+#                         cases run with that environment cleared and the display manager stopped.
 set -u
 repo=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 t=$(mktemp -d "${TMPDIR:-/tmp}/mabda-kernlog-XXXXXX") || exit 2
@@ -41,9 +46,11 @@ fi
 exit "${STUB_DMESG_RC:-1}"
 EOF
 # make: builds nothing. A build/<x> goal becomes a stub program that sleeps 0.1 s and exits 0;
-# example-link leaves the example's stub binary where seat-closeout.sh runs it.
+# example-link leaves the example's stub binary where seat-closeout.sh runs it. Each call is
+# appended to $STUB_MAKE_LOG, if set (the seat check must refuse before any).
 cat > "$t/bin/make" <<'EOF'
 #!/bin/sh
+[ -n "${STUB_MAKE_LOG:-}" ] && echo "make $*" >> "$STUB_MAKE_LOG"
 for a in "$@"; do
     case "$a" in
     build/*) mkdir -p "$(dirname "$a")" && printf '#!/bin/sh\nsleep 0.1\nexit 0\n' > "$a" && chmod +x "$a" ;;
@@ -58,7 +65,16 @@ cat > "$t/bin/git" <<'EOF'
 [ "${1:-}" = rev-parse ] && echo stub
 exit 0
 EOF
-chmod +x "$t/bin/journalctl" "$t/bin/dmesg" "$t/bin/make" "$t/bin/git"
+# systemctl: the display manager (sddm.service) is active when $STUB_DM_ACTIVE is 1.
+cat > "$t/bin/systemctl" <<'EOF'
+#!/bin/sh
+case " $* " in
+*" is-active "*) [ "${STUB_DM_ACTIVE:-0}" = 1 ] && exit 0; exit 3 ;;
+*" show "*) echo sddm.service ;;
+esac
+exit 0
+EOF
+chmod +x "$t/bin/journalctl" "$t/bin/dmesg" "$t/bin/make" "$t/bin/git" "$t/bin/systemctl"
 
 head='Dec 06 09:48:01 box kernel: Linux version 7.3.7-arch1-1 (linux@archlinux) #1 SMP PREEMPT_DYNAMIC'
 body='Dec 06 09:48:05 box kernel: [drm] Initialized amdgpu 3.64.0 for 0000:05:00.0 on minor 1
@@ -73,11 +89,15 @@ bad=0
 ok() { echo "  ok   $1"; }
 no() { echo "  FAIL $1"; printf '%s\n' "$out" | sed 's/^/        | /'; bad=1; }
 
-# seat NAME [VAR=value...]: seat-closeout.sh amd in a fresh tree; sets out, rc and logf.
+# seat NAME [VAR=value...]: seat-closeout.sh amd in a fresh tree, from a clean console (no
+# desktop or ssh variables, the display manager stopped) unless VAR=value says otherwise; sets
+# out, rc and logf, and $d/make.calls holds every make it ran.
 seat() {
     d="$t/seat-$1"; shift
     mkdir -p "$d/scripts" && cp "$repo/scripts/seat-closeout.sh" "$d/scripts/"
-    out=$(cd "$d" && env PATH="$t/bin:$PATH" "$@" sh scripts/seat-closeout.sh amd 2>&1); rc=$?
+    out=$(cd "$d" && env -u XDG_SESSION_TYPE -u WAYLAND_DISPLAY -u DISPLAY -u SSH_CONNECTION \
+          -u SEAT_CLOSEOUT_FORCE PATH="$t/bin:$PATH" STUB_MAKE_LOG="$d/make.calls" "$@" \
+          sh scripts/seat-closeout.sh amd 2>&1); rc=$?
     logf="$d/$(printf '%s\n' "$out" | sed -n 's/^log: //p')"
     [ -f "$logf" ] && out=$(cat "$logf")
 }
@@ -103,6 +123,26 @@ if [ "$rc" -ne 0 ] && grep -q '^# GPU resets this boot (NOT a clean boot)' "$log
    && ! grep -q 'clean-boot-unknown' "$logf"; then ok "seat-closeout, a log with a reset: clean-boot, exit $rc"
 else no "seat-closeout must fail a log with a reset as clean-boot (exit $rc)"; fi
 
+# The seat check: each shell that cannot take DRM master is refused before make runs.
+refused() {   # refused WHAT: exit 3, RESULT: REFUSED, no make call, the stop command named
+    if [ "$rc" -eq 3 ] && grep -q '^RESULT: REFUSED' "$logf" 2>/dev/null && [ ! -s "$d/make.calls" ] \
+       && grep -q 'sudo systemctl stop sddm ' "$logf"; then ok "$1: refused before any gate, exit 3"
+    else no "$1 must be refused before any gate, with exit 3 (exit $rc)"; fi
+}
+seat desktop STUB_JOURNAL="$t/fx/clean" XDG_SESSION_TYPE=wayland
+refused "seat-closeout, a wayland desktop session"
+seat waydisplay STUB_JOURNAL="$t/fx/clean" WAYLAND_DISPLAY=wayland-1
+refused "seat-closeout, a shell with WAYLAND_DISPLAY set (a compositor started from a tty)"
+seat ssh STUB_JOURNAL="$t/fx/clean" SSH_CONNECTION="192.0.2.1 50000 192.0.2.2 22"
+refused "seat-closeout, an ssh login"
+seat dm STUB_JOURNAL="$t/fx/clean" STUB_DM_ACTIVE=1
+refused "seat-closeout, the display manager active"
+seat forced STUB_JOURNAL="$t/fx/clean" XDG_SESSION_TYPE=wayland SEAT_CLOSEOUT_FORCE=1
+if [ "$rc" -eq 0 ] && grep -q '^# SEAT_CLOSEOUT_FORCE=1: the seat check skipped' "$logf" \
+   && grep -q '^RESULT: every step passed' "$logf" && [ -s "$d/make.calls" ]; then
+    ok "seat-closeout, SEAT_CLOSEOUT_FORCE=1: runs, the skip logged, exit 0"
+else no "seat-closeout with SEAT_CLOSEOUT_FORCE=1 must run and log the skipped check (exit $rc)"; fi
+
 # soak NAME [VAR=value...]: a 1 s compute soak in a fresh tree; sets out and rc.
 soak() {
     d="$t/soak-$1"; shift
@@ -126,4 +166,5 @@ if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'baseline lines: 2' \
 else no "soak must run and pass with a readable kernel log (exit $rc)"; fi
 
 if [ $bad -ne 0 ]; then echo "check-kernel-log: FAILED"; exit 1; fi
-echo "check-kernel-log: OK — seat-closeout.sh and soak.sh refuse a kernel log they cannot read"
+echo "check-kernel-log: OK — seat-closeout.sh and soak.sh refuse a kernel log they cannot read;"
+echo "  seat-closeout.sh refuses a shell that cannot take DRM master before any gate"

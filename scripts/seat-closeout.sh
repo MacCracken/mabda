@@ -22,8 +22,12 @@
 #
 # Run from a TEXT CONSOLE login (Ctrl-Alt-F3) with the display manager stopped
 # (e.g. `sudo systemctl stop sddm`): a terminal inside a desktop session cannot take DRM master.
-# Exit 0 only when every step passed (and, for amd, the boot was provably clean).
-box=$1
+# 4.5.3: the run refuses to start (exit 3, before any gate, the reason in the log) from a
+# desktop session (XDG_SESSION_TYPE wayland / x11, or WAYLAND_DISPLAY / DISPLAY set), an ssh
+# login, or while the display manager is active (`systemctl is-active display-manager`). It used
+# to run every gate and fail the seat ones with EACCES. SEAT_CLOSEOUT_FORCE=1 skips the check
+# (the log says so). Exit 0 only when every step passed (and, for amd, the boot was provably clean).
+box=${1:-}
 case "$box" in amd|nvidia) ;; *) echo "usage: seat-closeout.sh amd|nvidia"; exit 2;; esac
 mkdir -p build/logs
 log=build/logs/seat-closeout-$box-$(date +%Y%m%d-%H%M%S).log
@@ -34,6 +38,48 @@ git diff --quiet 2>/dev/null || dirty="+dirty"
     echo "# commit=$(git rev-parse --short HEAD 2>/dev/null)$dirty"
     echo "# tty=$(tty 2>/dev/null) session=${XDG_SESSION_TYPE:-unset} booted=$(uptime -s 2>/dev/null)"
 } > "$log"
+
+# Why this shell cannot take DRM master or the card node (printed), or nothing when it can.
+seat_env_problem() {
+    case "${XDG_SESSION_TYPE:-}" in
+    wayland|x11|mir)
+        echo "this shell is in a ${XDG_SESSION_TYPE} desktop session, whose compositor holds DRM master"
+        return ;;
+    esac
+    if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        echo "this shell can reach a display server (WAYLAND_DISPLAY / DISPLAY set): a terminal in a desktop session"
+        return
+    fi
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        echo "this is an ssh login, which logind never gives the card node or DRM master"
+        return
+    fi
+    if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet display-manager 2>/dev/null; then
+        echo "the display manager ($dm) is running, and it or its session holds DRM master"
+    fi
+}
+dm=$(systemctl show -p Id --value display-manager 2>/dev/null)
+dm=${dm%.service}
+[ -n "$dm" ] || dm=sddm
+problem=$(seat_env_problem)
+if [ -n "$problem" ]; then
+    if [ "${SEAT_CLOSEOUT_FORCE:-0}" = 1 ]; then
+        echo "# SEAT_CLOSEOUT_FORCE=1: the seat check skipped ($problem)" >> "$log"
+    else
+        {
+            echo "REFUSED: $problem."
+            echo "  The seat gates need DRM master, so nothing ran. From a text console:"
+            echo "    Ctrl-Alt-F3, log in;  sudo systemctl stop $dm   (this ends the desktop session)"
+            echo "    make seat-closeout-$box"
+            echo "    sudo systemctl start $dm"
+            echo "  (SEAT_CLOSEOUT_FORCE=1 runs it anyway.)"
+            echo "RESULT: REFUSED"
+        } >> "$log"
+        sed -n '/^REFUSED/,$p' "$log"
+        echo "log: $log"
+        exit 3
+    fi
+fi
 fail=""
 case "$box" in
 amd)

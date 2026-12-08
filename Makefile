@@ -21,7 +21,8 @@
 #   make check-doc-claims — the living docs repeat no claim the code has retired
 #   make check-workflows — CI workflow hygiene (pinned installer, read-only token, no persisted creds)
 #   make check-dangerous-patterns — CI's security scan: src/ and programs/ start no process (+ self-test)
-#   make check-kernel-log — seat-closeout.sh and soak.sh refuse a kernel log they cannot read (stubs)
+#   make check-kernel-log — seat-closeout.sh and soak.sh refuse a kernel log they cannot read, and
+#                         seat-closeout.sh a desktop / ssh shell or an active display manager (stubs)
 #   make version-check  — VERSION vs CHANGELOG, README, the [deps.mabda] tags, the guides' stamps
 #   make build-gpu-programs — compile-check every programs/*.cyr (cyrius check; nothing runs)
 #   make lint-deferrals — cyrius lint --strict-deferrals over every linted file
@@ -1871,8 +1872,10 @@ test-nvidia-logind-present-e2e: build/native_present_logind_e2e
 	@./scripts/seat-gate.sh nvidia_present_logind_e2e ./build/native_present_logind_e2e nvidia
 
 # v4.4.0 — the seat-only closeout, one logged run per box (scripts/seat-closeout.sh says what
-# each runs). From a TEXT CONSOLE with the display manager stopped. seat-closeout-amd also
-# needs a CLEAN BOOT (reboot first): any GPU reset in this boot's kernel log fails it.
+# each runs). From a TEXT CONSOLE with the display manager stopped: from a desktop session, over
+# ssh or with the display manager active the script refuses before any gate (exit 3; 4.5.3,
+# SEAT_CLOSEOUT_FORCE=1 overrides). seat-closeout-amd also needs a CLEAN BOOT (reboot first): any
+# GPU reset in this boot's kernel log fails it.
 .PHONY: seat-closeout-amd seat-closeout-nvidia
 seat-closeout-amd: build/native_present_logind_e2e
 	@./scripts/seat-closeout.sh amd

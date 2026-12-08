@@ -13,6 +13,29 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [Unreleased]
+
+### Changed
+- **`make seat-closeout-amd` / `-nvidia` refuse to start where the seat gates cannot pass.** From a
+  terminal inside a desktop session (`XDG_SESSION_TYPE` wayland / x11, or `WAYLAND_DISPLAY` /
+  `DISPLAY` set), over ssh, or while the display manager is active, `scripts/seat-closeout.sh` now
+  exits 3 before any gate runs, with the reason and the commands (stop the display manager from a
+  text console, run, start it again) in its log. It used to run every gate and fail the DRM-master
+  ones with `EACCES`, as the first 4.5.3 seat run did from a Hyprland terminal.
+  `SEAT_CLOSEOUT_FORCE=1` runs anyway and logs the skipped check. `make check-kernel-log` (CI)
+  holds each refusal, that no `make` ran before it, and the override.
+
+### Fixed
+- **`programs/nvidia_surface_present_e2e.cyr` no longer promises 3 s a phase.** Its 180 frames are
+  paced by the program's own CPU fill of the test card, about 150 ms (9 vblanks) a frame at chew's
+  2560x1440, so a phase runs about 27 s, the same since 4.4.0 for both layouts. The expectation
+  line and the header say so.
+
+### Verified
+- The 4.5.3 seat runs, on `a70cd6b`: `make seat-closeout-amd` on the Cezanne, 88 of 88 native gates
+  and the example consumer on a clean boot; `make seat-closeout-nvidia` on chew, 23 of 23 with no
+  reboot; `make test-surface-wayland-e2e`, 24 of 24 on both boxes.
+
 ## [4.5.3] — 2026-12-07
 
 **A deep P(-1) pass: audit, hardening, repairs.** A whole-tree audit

@@ -404,7 +404,9 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
    amdgpu box and `make test-nvidia-all` on the nouveau one (every gate,
    tallied). The gates that need DRM master or the card node print SKIP
    there; `make seat-closeout-amd` / `seat-closeout-nvidia` run them from a
-   text console (or wire samvada+logind through a consumer). The AMD one
+   text console with the display manager stopped (`sudo systemctl stop sddm`;
+   the script refuses a desktop or ssh shell, or an active display manager)
+   (or wire samvada+logind through a consumer). The AMD one
    also needs a clean boot whose kernel log it can read.
 5. `make dist` (`cyrius distlib --all`) regenerates every `dist/` bundle
    diff-clean; `make dist-check` names a stale one and changes nothing
