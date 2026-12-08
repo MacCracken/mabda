@@ -11,18 +11,29 @@
 # from there — systemd-logind will hand master to whoever's on
 # the active vt.
 #
+# 4.5.3 (audit): then a plain release (native_kms_release_scanout)
+# switches the CRTC off, which leaves the connector bound to no
+# encoder, and a second modeset on it must succeed: the screen
+# turns green for 2 seconds. Until 4.5.3 that modeset failed at
+# stage -3. The console comes back at the end from the config
+# saved before the first modeset.
+#
 # Exit codes:
-#   0   — modeset succeeded, screen flashed red, clean teardown
+#   0   — both modesets succeeded (red, then green), clean teardown
 #   1   — open `/dev/dri/cardN` failed (no master node found in 0..9)
 #   2   — open `/dev/dri/renderD128` failed
 #   3   — native_kms_init failed (kernel rejected MODE_GETRESOURCES)
 #   4   — native_kms_modeset_first_connected failed
 #         (rc < 0 maps to specific failure step — see source)
+#   5   — the second modeset, on the connector the plain release left
+#         unbound, failed (rc as for code 4; -3 = no free encoder of
+#         the connector with an idle CRTC)
 #
-# rc decoding for code 4:
+# rc decoding for codes 4 and 5:
 #   -1  invalid args (programmer error, not runtime)
 #   -2  no connected connector found
-#   -3  connected connector has no current encoder
+#   -3  connected connector bound to no encoder, and none of its free
+#       encoders has an idle CRTC (4.5.3; until then any unbound one)
 #   -4  encoder ioctl failed
 #   -5  no usable CRTC in possible_crtcs mask (or out-of-range)
 #   -6  modes ioctl returned 0 modes
@@ -56,21 +67,25 @@ fn _try_open_card(path_buf): i64 {
     return -2;
 }
 
-# Fill the BO with solid red. XRGB8888 LE memory layout is bytes:
-# [B, G, R, X] per pixel; setting the 32-bit word to 0x00FF0000
-# gives B=0, G=0, R=0xFF, X=0 → opaque red.
-fn _fill_red(addr, w, h, pitch): i64 {
+# Fill the BO with one XRGB8888 pixel `px`. The LE memory layout is
+# bytes [B, G, R, X] per pixel, so the 32-bit word 0x00FF0000 gives
+# B=0, G=0, R=0xFF, X=0 → opaque red, and 0x0000FF00 opaque green.
+fn _fill_xrgb(addr, w, h, pitch, px): i64 {
     var y = 0;
     while (y < h) {
         var x = 0;
         var row = addr + y * pitch;
         while (x < w) {
-            store32(row + x * 4, 0x00FF0000);
+            store32(row + x * 4, px);
             x = x + 1;
         }
         y = y + 1;
     }
     return 0;
+}
+
+fn _fill_red(addr, w, h, pitch): i64 {
+    return _fill_xrgb(addr, w, h, pitch, 0x00FF0000);
 }
 
 # Sleep N seconds via clock_nanosleep(2). syscall(230) is the x86_64
@@ -88,7 +103,8 @@ fn main(): i64 {
 
     print_cstr("mabda native modeset smoke (v3 Step 7.2(d))\n");
     print_cstr("-------------------------------------------\n");
-    print_cstr("expect: screen turns solid red for 3 seconds, then the console comes back\n\n");
+    print_cstr("expect: screen turns solid red for 3 seconds, goes dark, turns solid green for 2 seconds,\n");
+    print_cstr("        then the console comes back\n\n");
 
     # Open card master fd.
     var path[16];
@@ -214,10 +230,48 @@ fn main(): i64 {
     print_cstr("filled BO with solid red, sleeping 3s ...\n");
     _sleep_seconds(3);
 
+    # 4.5.3 (audit): a plain release switches the CRTC off, as a release with no console config to
+    # put back does, and leaves the connector bound to no encoder (GETCONNECTOR's encoder_id 0).
+    # The modeset on it failed at stage -3 until 4.5.3; it must now take an idle CRTC for it.
+    var conn1 = load32(&scanout + NATIVE_KMS_SCANOUT_CONN_ID);
+    var crtc1 = load32(&scanout + NATIVE_KMS_SCANOUT_CRTC_ID);
+    native_kms_release_scanout(card_fd, render_fd, &scanout);
+    print_cstr("plain release: CRTC off, the connector unbound; modeset again ...\n");
+    var scanout2[40];
+    memset(&scanout2, 0, 40);
+    var rc2 = native_kms_modeset_first_connected(card_fd, render_fd, state, &scanout2);
+    if (rc2 != 0) {
+        print_cstr("FAIL: the modeset on the unbound connector rc=");
+        print_i64(rc2);
+        print_cstr("\n");
+        # Put the console back through a record that names only the connector and its CRTC.
+        var back[40];
+        memset(&back, 0, 40);
+        store32(&back + NATIVE_KMS_SCANOUT_CONN_ID, conn1);
+        store32(&back + NATIVE_KMS_SCANOUT_CRTC_ID, crtc1);
+        native_kms_release_scanout_restore(card_fd, render_fd, &back, &saved);
+        if (master_rc == 0) { native_drm_drop_master(card_fd); }
+        native_kms_release(state);
+        sys_close(render_fd);
+        sys_close(card_fd);
+        return 5;
+    }
+    var w2 = load32(&scanout2 + NATIVE_KMS_SCANOUT_WIDTH);
+    print_cstr("PASS: modeset on the unbound connector, crtc=");
+    print_i64(load32(&scanout2 + NATIVE_KMS_SCANOUT_CRTC_ID));
+    print_cstr(" (it was ");
+    print_i64(crtc1);
+    print_cstr(")\n");
+    _fill_xrgb(load64(&scanout2 + NATIVE_KMS_SCANOUT_MAPPED_ADDR), w2,
+      load32(&scanout2 + NATIVE_KMS_SCANOUT_HEIGHT), ((w2 * 4 + 255) / 256) * 256, 0x0000FF00);
+    print_cstr("filled BO with solid green, sleeping 2s ...\n");
+    _sleep_seconds(2);
+
     # Teardown (4.4.0): give the display back to the console when its config was saved (NVIDIA's
     # N8.3 does the same), else switch the CRTC off as before; then remove the FB, close both
-    # handles, unmap the BO.
-    if (native_kms_release_scanout_restore(card_fd, render_fd, &scanout, &saved) == 1) {
+    # handles, unmap the BO. `saved` is the console's config from before the FIRST modeset (the
+    # second one's would be the switched-off CRTC).
+    if (native_kms_release_scanout_restore(card_fd, render_fd, &scanout2, &saved) == 1) {
         print_cstr("restored the original CRTC config (console back)\n");
     } else {
         print_cstr("no console config to restore: CRTC disabled\n");

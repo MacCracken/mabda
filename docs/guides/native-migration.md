@@ -12,8 +12,10 @@
 > warning; `gpu_context_from_preinit` only hard-rejects
 > (`GPU_ERR_AMD_WGPU_DEPRECATED`) under `-D MABDA_AMD_WGPU_STRICT`. The escape
 > hatch stays open during the deprecation window (full retirement is deferred),
-> but you should move to `BACKEND_KIND_AMD` native + precompiled GFX9 ISA
-> shaders. NVIDIA + Intel keep their wgpu route. Note the native-AMD path does
+> but you should move to `BACKEND_KIND_AMD` native, with SPIR-V compute shaders
+> through `gpu_shader_module_create_spirv` (native AMD compiles them in-tree and
+> takes no pre-compiled GFX9 ISA; see "Shaders" below). NVIDIA + Intel keep
+> their wgpu route. Note the native-AMD path does
 > not yet cover every wgpu feature — notably instancing (`ic > 1`) and
 > odd-dimension render targets are rejected — so confirm before flipping.
 
@@ -29,8 +31,10 @@ mabda ships three GPU paths against the same public API (as of v4.0.1):
 
 The public surface — `gpu_buffer_*`, `gpu_compute_dispatch`,
 `gpu_texture_*`, `gpu_render_*`, `gpu_surface_*` — is the same on all
-three. The choice is a single compile-time `MABDA_BACKEND_KIND`
-selector plus the matching `gpu_context_*` entry at init.
+three. The choice is the `gpu_context_*` constructor you call at init;
+no build flag is involved. (`MABDA_BACKEND_KIND` in `src/backend.cyr` is
+a runtime variable that only `gpu_context_from_preinit` reads, and a
+`-D` define cannot set it.)
 
 ## Pick the backend
 
@@ -46,50 +50,70 @@ var ctx_tag, ctx = gpu_context_new_native_nvidia();
 ```
 
 All three return a `Result` whose payload is a `GpuContext*` with the
-same shape (`GPU_CONTEXT_SIZE` = 184 bytes; see `src/context.cyr`) —
-test `is_err_result(ctx_tag)` before using `ctx`. The extra
-slots past the wgpu handles are native surface-stash / RT-VA state
-that backend-agnostic code never reads.
+same shape (`GPU_CONTEXT_SIZE`, 216 bytes since 4.5.3; see `src/context.cyr`) —
+test `is_err_result(ctx_tag)` before using `ctx`. Past the four handle
+words (+0..+24, read per backend) and the backend pointer, the context
+holds backend-specific state (the native IB and fence BOs, the surface
+stash, the VA cursors, the IB slice owners, the wgpu render tier's
+scratch) and state every backend uses (the queue table and the error
+scopes); `src/context.cyr`'s header lists each field. A test that builds
+a context on the stack sizes it at least `GPU_CONTEXT_SIZE` and zeroes it
+with `memset(&ctx, 0, GPU_CONTEXT_SIZE)`.
 
-## Shaders are byte-polymorphic
+## Shaders
 
-`gpu_shader_module_create(ctx, bytes_ptr, n)` is byte-polymorphic at
-the backend boundary. The source-kind tags live in `src/backend.cyr`
+`gpu_shader_module_create(ctx, bytes_ptr, n)` tags the bytes with the
+bound backend's default source kind; `gpu_shader_module_create_spirv(ctx,
+words_ptr, byte_len)` tags them SPIR-V. The tags live in `src/backend.cyr`
 (`SHADER_SRC_WGSL` = 0, `SHADER_SRC_SPIRV` = 1, `SHADER_SRC_GFX9` = 2,
 `SHADER_SRC_SASS` = 3):
 
-| Backend | Accepted forms |
-|---|---|
-| wgpu | WGSL UTF-8 source (`SHADER_SRC_WGSL`) or SPIR-V binary (`SHADER_SRC_SPIRV`) |
-| native AMD | pre-compiled GFX9 ISA (`SHADER_SRC_GFX9`) |
-| native NVIDIA | pre-compiled SM75 SASS (`SHADER_SRC_SASS`) |
+| Backend | `gpu_shader_module_create` | `gpu_shader_module_create_spirv` |
+|---|---|---|
+| wgpu | WGSL UTF-8 source (`SHADER_SRC_WGSL`) | SPIR-V (the launcher's instance needs the SPIR-V feature) |
+| native AMD | refused: returns 0 with `gpu_last_shader_error()` = `-SHMOD_ERR_SRC_KIND` (the bytes are tagged `SHADER_SRC_GFX9`) | a compute (GLCompute) SPIR-V module, compiled in-tree to GFX9 (v3.2.7) |
+| native NVIDIA | pre-compiled SM75 SASS (`SHADER_SRC_SASS`) | a compute SPIR-V module, compiled in-tree to SASS (v4.4.0) |
 
-Consumer ships **multi-form bundles** — a WGSL/SPIR-V blob plus the
-per-native binary for whichever native backend it targets. The build
-picks which one flows based on the backend selection. Note that mabda
-grew an in-tree **SPIR-V → GFX9 compiler** across v3.2.5–v3.2.12
-(`_native_shader_compile_spirv` in `src/backend_native.cyr`), so on the
-native AMD path you can feed SPIR-V and let mabda lower it rather than
-hand-shipping GFX9 ISA. The NVIDIA SPIR-V → SASS front-end is the v4.x
-endgame (N9); until it lands, the NVIDIA path takes pre-compiled SASS.
+SPIR-V is the portable form: one compute module runs on all three
+backends through `gpu_shader_module_create_spirv`. A consumer that also
+wants WGSL ships it for the wgpu path. A failed create returns 0, and
+`gpu_shader_error_name(gpu_last_shader_error())` says why. The compilers
+are `_native_shader_compile_spirv` (`src/backend_native.cyr`, the
+`src/gfx9_*.cyr` passes) and `_nv_shader_compile_spirv`
+(`src/backend_nvidia.cyr`, the `src/sm75_*.cyr` passes).
 
-For the GFX9 form, two paths:
+A SASS module carries no register count, binding count or block shape:
+set them with `gpu_shader_module_set_sass_info(ctx, m, regcount, nbind,
+x, y, z)` (4.5.3) before making a render pipeline from it. The create's
+defaults are 4 registers, 0 bindings and a 1 x 1 x 1 block.
 
-1. **In-tree library** — mabda ships `native_gfx9_shader_*` helpers
-   in `src/backend_native.cyr` that emit the dwords for the MVP
-   shader set (`solid_red`, `fullscreen_triangle_vs`,
-   `store_deadbeef`). Use these for the smoke / e2e shapes.
+Native compute kernels get no robust buffer access: the compilers emit
+plain global loads and stores with the index unchecked, so size the grid
+to the data (`gpu_shader_module_create_spirv` says more; wgpu bounds-checks
+the same SPIR-V through naga). f32 denormals differ between the native
+targets: GFX9 runs every kernel with f32 denormals flushed (f16 / f64
+kept), SM75 keeps them (no `.FTZ`), and a module whose float-controls
+execution mode asks for another rule is refused (`LOWER_ERR_FLOAT_CONTROLS`).
 
-2. **Hand-encode or compile from a single source** at the consumer's
-   build time:
+Until 4.5.3 this guide said native AMD takes pre-compiled GFX9 ISA through
+`gpu_shader_module_create`. It has not since v3.2.7 (N.6r): raw ISA
+carries no register-count or binding metadata, and the native dispatch
+needs both, so no public create call accepts it.
 
-   ```sh
-   clang -target amdgcn--amdhsa -mcpu=gfx90c -O2 -nogpulib \
-         -o shader.o shader.cl
-   llvm-objdump -d shader.o   # verification
-   ```
+### Pre-compiled GFX9 inside mabda
 
-   then ship `shader.o`'s `.text` section as the bytes.
+mabda's own GFX9 shaders for the native AMD path (`solid_red`,
+`fullscreen_triangle_vs`, `store_deadbeef`, ..., emitted by the
+`native_gfx9_shader_*` helpers in `src/backend_native_shaders.cyr`) go
+through neither create call. A program writes the dwords into a GTT BO
+(`native_bo_create_gtt`), maps it at a shader VA (`native_gem_va_map`),
+and passes the 16-byte (BO handle, VA) pair (`native_buf_pair_write`) to
+`gpu_render_pipeline_create(_desc)` or, for `store_deadbeef`,
+`gpu_compute_dispatch`; see `programs/native_render_tier_e2e.cyr` and
+`programs/native_compute_store.cyr`. That path serves only those fixed
+shapes: the PM4 built around a pair assumes their register budget and
+user-data layout, so a consumer's own ISA staged the same way would run
+with the wrong ones.
 
 ## Surface API (v3.0 new)
 
@@ -106,6 +130,9 @@ var s3 = gpu_surface_configure_native_logind(ctx, w, h);
 # Per-frame — backend-agnostic
 var fb = gpu_surface_acquire(ctx, surface);   # back-buffer ptr
 # ... render into fb ...
+# native (4.5.3): fb is a backend record (AMD's alternates between two shapes), so write the
+# frame at gpu_surface_frame_addr(ctx, surface), gpu_surface_frame_pitch(ctx, surface) bytes
+# a row, XRGB8888 (B, G, R, X in memory)
 gpu_surface_present(ctx, surface);             # block on vsync
 gpu_surface_release(ctx, surface);             # at shutdown
 ```
@@ -167,34 +194,61 @@ If you don't need the logind path (kiosk / development / no
 compositor in your session), skip samvada entirely — `_native_kiosk`
 takes a raw card_fd you opened yourself.
 
-## Surface dimension constraints (v3.0)
+## Surface dimension constraints
 
-- **wgpu path** — honours `width`/`height` exactly as wgpu does
-  (driver may reject if not aspect-compatible with the swap chain).
-- **native path** — `width`/`height` must match the EDID-preferred
-  mode of the first connected connector. If they don't match,
-  configure returns 0 (use `native_kms_summary` to discover the
-  panel's preferred resolution first). v3.x will add explicit mode
-  selection by `(w, h)` so consumers can pick non-preferred modes
-  cleanly.
+The native backends set one mode: the preferred (EDID) mode of the first
+connected connector. mabda selects no other mode, by `(w, h)` or
+otherwise (open work, see the roadmap, "native KMS mode selection"), so
+what `width` / `height` do depends on the backend:
 
-This matters because the v3.0 audit (2026-04-30, HIGH-1) closed a
-silent-substitution bug: previously the native path discarded the
-consumer's `width`/`height` and used the EDID preferred mode without
-saying so. Cross-backend identity (write portable code, swap
-backends, see the same pixels) requires loud failure on dimension
-mismatch.
+- **wgpu** — honours `width`/`height` as wgpu does (the driver may
+  refuse a size the swap chain cannot take).
+- **native AMD and native NVIDIA** — `width`/`height` must equal that
+  preferred mode. Any other size makes configure return 0, with
+  `GPU_ERR_SURFACE_CONFIG` and both sizes recorded (`gpu_last_error()`,
+  `gpu_last_error_message()`). Ask for the size first:
+  `native_kms_first_connected_mode(card_fd, out)` writes the mode's
+  width at `out+0` and height at `out+8` (i64 each) and needs no DRM
+  master.
+- **both native paths** — the frames are `DRM_FORMAT_XRGB8888`: bytes
+  B, G, R, X in memory, so a pixel is the 32-bit word `0x00RRGGBB`. An
+  RGBA8 render target copied in byte for byte shows red and blue
+  swapped.
 
-## Render target dimension constraints (native)
+The rule comes from the v3.0 audit (2026-04-30, HIGH-1), which closed
+a silent substitution: the native path discarded the consumer's
+`width`/`height` and used the preferred mode without saying so.
+Cross-backend identity (write portable code, swap backends, see the
+same pixels) needs a loud failure on a mismatch. NVIDIA's surface
+(v4.0) took the size as a hint until 4.5.3, which applied the same
+refusal to it. Before, a consumer that filled the size it had asked for
+wrote past the frame when that size was larger than the mode, and saw a
+sheared frame when it was smaller.
 
-Native render targets created via `gpu_render_target_*` must still
-have **even** width and height — the fixed native shader's viewport
-math uses an integer `rt_width / 2` divide and odd dimensions lose the
-half-pixel, so `native_rt_create_2d_rgba8` (`src/backend_native.cyr`)
-rejects odd dims with `GPU_ERR_TEXTURE_DIMENSION`. It also caps the
-dimension via the shared `validate_dimensions(w, h,
-MABDA_MAX_TEXTURE_DIM_2D)` guard before the size math. This constraint
-is unchanged; dropping it (f64 viewport math) is still deferred.
+## Render target dimension constraints (native AMD)
+
+Native AMD render targets created via `gpu_render_target_*` must have
+**even** width and height: `native_rt_create_2d_rgba8`
+(`src/backend_native.cyr`) rejects odd dims with
+`GPU_ERR_TEXTURE_DIMENSION`. It also caps the dimension via the shared
+`validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D)` guard before the
+size math. The rule's original cause, an integer `rt_width / 2` in the
+viewport math that lost an odd side's half pixel, is gone in 4.5.3 (the
+half extents are f64). The rule itself stays until an odd target is
+proven on the GPU, by a full-coverage readback of odd-sized targets
+(open work, see the roadmap, "native AMD odd render targets"). The
+render graph's native transients (`rg_build_ctx`) refuse odd sides too,
+and lift with it.
+
+Native NVIDIA takes odd sides: since 4.5.3 its draw programs the exact
+half extent (`native_nv_push_draw`), so the last column and row are
+drawn (before, the integer divide left them out, as on AMD).
+
+Since 4.5.3 the refusal records its reason: `gpu_render_target_create`
+returns 0, and `gpu_last_error_message()` says "native AMD render
+target: width and height must be even" (before, it returned a bare 0).
+A pass begun on an odd-sided attachment is refused the same way, with
+`GPU_ERR_TEXTURE_DIMENSION` recorded.
 
 What **did** change is RT VA allocation. v3.4.2 replaced the old
 single fixed RT VA with a **per-context RT VA sub-allocator**
@@ -203,14 +257,60 @@ single fixed RT VA with a **per-context RT VA sub-allocator**
 collide on one VA; v3.4.3 raised the GEM_VA span alignment to 64 KiB
 to avoid an `EINVAL` on 4-KiB-but-not-64-KiB spans.
 
+### Linear row pitch (native AMD, 4.5.3)
+
+The GPU's texture unit and colour buffer take a linear surface's rows
+256 bytes apart. Until 4.5.3 native AMD laid every surface out with
+tight rows, so a render target, sampleable texture or render-graph
+transient whose rows were not a multiple of 256 bytes (64 RGBA8 texels)
+drew and sampled wrong: a draw into a 1366-wide target landed rows at
+the wrong pitch, and a 36-wide texture sampled its first row for every
+row. Since 4.5.3 those surfaces pad each row to
+`native_rt_pitch_bytes(width)` bytes (`native_linear_pitch_bytes` for
+any row; `native_tex_row_pitch(record)` gives a record's own), and
+an array's or cube's layers sit `pitch * height` apart.
+
+Nothing changes for code that goes through the API:
+`gpu_texture_write`, `gpu_texture_read`, `gpu_texture_write_layer_level`
+and `gpu_render_target_read` take and return tight rows on every backend.
+Some numbers grow for a width that is not a multiple of 64: a target's
+BO and VA step (1260 x 682 takes 0x360000, was 0x350000), and on a
+native render graph `rg_backing_bytes`, `rg_transient_offset` and
+`rg_plan_aliasing_stats` (its texture slots are pitch x height).
+Code that reads `NATIVE_RT_FIELD_ADDR` / `NATIVE_TEX_FIELD_ADDR` directly
+must index rows at the pitch. Storage textures and mip chains, which
+shaders address by VA, keep tight rows; a storage RGBA8 texture whose
+width is not a multiple of 64 is therefore refused as a render-pass
+attachment (`GPU_ERR_TEXTURE`, the reason recorded): draw into a render
+target instead.
+
 ## Compute / draw caveats (native)
 
 - Single-shader-pair-per-pipeline. The native render path uses a
   fixed FS+VS pair set up at pipeline create time.
 - `vc` (vertex count) on `render_pass_draw` is now **honoured** —
   `_backend_native_render_pass_draw` rejects `vc <= 0` and draws the
-  caller-supplied count. Instancing is still single-shot: `ic != 1`
-  returns `GPU_ERR_NOT_IMPLEMENTED` (multi-instance is future work).
+  caller-supplied count. A draw takes one instance: `ic != 1`
+  returns `GPU_ERR_NOT_IMPLEMENTED` (see "Known native limitations").
+  Through the render tier (`gpu_render_pass_draw_vertices`) both
+  refusals record their reason since 4.5.3 (`gpu_last_error_message()`):
+  a vertex count below 1 is `GPU_ERR_OTHER`, an instance count other
+  than 1 `GPU_ERR_NOT_IMPLEMENTED`.
+- **Native AMD applies the pass clear (4.5.3).** The begin checks the
+  attachment and keeps the clear colour; the target is filled on the
+  CPU when the pass first runs: at its first draw, or at
+  `gpu_render_pass_end` when it drew nothing (in a render graph, when
+  the node runs, in graph order). The fill first waits for the GPU
+  work already queued on the context, which may still read or write
+  the target, so a pass's first draw is a CPU sync point. A failed
+  wait leaves the target untouched and the clear pending: that draw,
+  or `gpu_render_pass_end`, returns the `GPU_ERR_*` with the reason
+  recorded. So check `gpu_render_pass_end`'s return as well; it also
+  reports an attachment that can no longer be rendered into. Until
+  4.5.3 the colour was stored and never applied, so a pass that drew
+  nothing, or the pixels a draw left uncovered, kept the target's old
+  bytes where wgpu shows the clear colour. Native NVIDIA still stores
+  the colour without applying it.
 - `gpu_buffer_create` / `_write` / `_read` are **real** on the native
   backend as of v3.2 (Phase X) — see
   `_backend_native_buffer_create` / `_write` / `_read` in
@@ -218,13 +318,19 @@ to avoid an `EINVAL` on 4-KiB-but-not-64-KiB spans.
   and VA-maps it; write/read are bounds-checked coherent memcpys into
   the mmap. This unblocks the public transfer-copy API
   (`gpu_buffer_copy`) and portable buffer code across backends.
-- `gpu_shader_module_create` accepts pre-compiled GFX9 ISA (AMD) or
-  SM75 SASS (NVIDIA), and SPIR-V on the AMD path via the in-tree
-  compiler; see "Shaders are byte-polymorphic" above.
+- Shader modules on native: SPIR-V compute modules through
+  `gpu_shader_module_create_spirv` on both AMD and NVIDIA (compiled
+  in-tree), and pre-compiled SM75 SASS through `gpu_shader_module_create`
+  on NVIDIA. On AMD `gpu_shader_module_create` returns 0
+  (`SHMOD_ERR_SRC_KIND`): it takes no pre-compiled GFX9 ISA. See "Shaders"
+  above.
 
 ## Test matrix the consumer should run
 
 ```sh
+# every gate of a backend, tallied (4.5.3): make test-gpu (wgpu),
+# make test-native-all (amdgpu), make test-nvidia-all (nouveau)
+
 # on a box with wgpu-native available
 make test-phase0
 make test-render-e2e
@@ -257,25 +363,52 @@ the wgpu path.
   FFI marshalling, direct ioctl) but a smaller feature surface than
   wgpu.
 - **Ship all three** by writing your code against the public API and
-  selecting `MABDA_BACKEND_KIND` at consumer-build time. That's the
-  architectural sell — same code, three backends, swap at startup.
+  choosing the `gpu_context_*` constructor at startup (a program linked
+  with the wgpu launcher can still call the native constructors). That's
+  the architectural sell — same code, three backends, swap at startup.
 
 ## Known native limitations
 
-From the [2026-04-30 audit](../audit/2026-04-30-audit.md), these items
-remain open backlog (the native `gpu_buffer_*` slot impls (LOW-3) and
-`vc` honouring (part of LOW-4) have since shipped — see the caveats
-above):
+What native AMD does not do today:
 
-- Two-pass DRM discovery TOCTOU clamping (MED-4)
-- `set_master` `-EINVAL` ambiguity (MED-5)
-- Bump-allocator leaks in long-running compositors (MED-7, LOW-5)
-- Multi-instance draws (`ic > 1`) in native render (remainder of LOW-4)
-- Defense-in-depth nits (LOW-1, LOW-2)
+- **One instance per draw.** `ic != 1` returns `GPU_ERR_NOT_IMPLEMENTED`
+  (the remainder of the [2026-04-30 audit](../audit/2026-04-30-audit.md)'s
+  LOW-4). Instanced draws belong to the native rendering beyond the
+  vertex-less subset that the roadmap schedules for v5.0.
+- **Even-dimension render targets only** (see "Render target dimension
+  constraints"). Lifting the rule is open work: see the roadmap,
+  "native AMD odd render targets".
+- **One surface size**, the connector's preferred mode, as on native
+  NVIDIA (see "Surface dimension constraints"). Choosing another mode is
+  open work: see the roadmap, "native KMS mode selection".
+- **Mip chains are storage-only** (below).
+- **The GFX9 compiler's open limits**: SPIR-V constructs wgpu runs that
+  the in-tree compiler refuses (loudly: the create returns 0 and
+  `gpu_shader_error_name(gpu_last_shader_error())` says why), tracked in
+  `docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md`.
 
-None of these block normal consumer integration today; all surface
-on either contrived input (caller-supplied silly dimensions) or
-long-running production-shape workloads (compositor / game engine).
+The rest of what that audit left open at 3.0 (the two-pass DRM
+discovery clamp, MED-4; `set_master`'s `-EINVAL`, MED-5; the per-draw
+and per-dispatch PM4 allocations, MED-7 and LOW-5; LOW-1 and LOW-2) was
+fixed in 3.0.0-rc.2. Until 4.5.3 this guide still listed those items as
+open.
+
+From the 4.5.3 audit: a texture loaded with a mip chain is
+storage-only on native AMD. A DDS or KTX2 file with 2+ levels, and
+`gpu_texture_load_png_mipped` / `gpu_texture_load_jpeg_mipped`, load as
+LINEAR storage with no T#: write and read-back work, but
+`gpu_render_pass_bind_texture` refuses the texture (`GPU_ERR_TEXTURE`,
+with the reason in `gpu_last_error_message`).
+`gpu_ctx_supports_format` answers for the format, not the level count, so
+it passes such a file. A single-level file loads sampleable (a 2D one
+since 4.5.3, an array or cube one since v3.4). A sampleable native mip
+chain is open work (see the roadmap, "native sampleable mip chains").
+
+Native AMD cubes (and arrays) are single-level: pass `mip_count` 1 to
+`gpu_texture_create_cube` there. Its default 0 means the full chain, which
+native refuses for any size above 1 (it returns 0, the reason recorded
+since 4.5.3); wgpu builds the chain. A mipped cube or array is open work
+(see the roadmap, "mipped array / cube loads").
 
 ## Questions / report back
 

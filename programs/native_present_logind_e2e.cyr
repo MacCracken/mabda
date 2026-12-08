@@ -27,9 +27,11 @@
 #   2 samvada_native_init failed (no system bus / no logind session for this process)
 #   4 gpu_context_new_native failed
 #   5 phase 1: logind would not hand over the card (not the active session? another controller?)
-#   6 acquire returned 0     7 present failed
+#   6 acquire (or, 4.5.3, gpu_surface_frame_addr) returned 0     7 present failed
 #   8 phase 2: the device did not come back after release
 #   9 the configured surface was not marked as owning its logind fd
+#  10 4.5.3 (audit RG-3): a configure at a size other than the connector's mode was not refused
+#     with GPU_ERR_SURFACE_CONFIG (2026-04-30 HIGH-1; NVIDIA too since 4.5.3)
 
 include "src/lib.cyr"
 
@@ -63,27 +65,18 @@ var g_nv = 0;   # 1: the NVIDIA backend's NvSurface, else AMD's NativeSurface
 
 fn s_w(s): i64 { if (g_nv == 1) { return load32(s + NV_SURFACE_WIDTH); } return load32(s + NATIVE_SURFACE_WIDTH); }
 fn s_h(s): i64 { if (g_nv == 1) { return load32(s + NV_SURFACE_HEIGHT); } return load32(s + NATIVE_SURFACE_HEIGHT); }
-fn s_pitch(s): i64 { if (g_nv == 1) { return load32(s + NV_SURFACE_PITCH); } return load32(s + NATIVE_SURFACE_PITCH); }
 fn s_owned(s): i64 {
     if (g_nv == 1) { return load32(s + NV_SURFACE_MASTER_OWNED); }
     return load32(s + NATIVE_SURFACE_MASTER_OWNED);
 }
 
-# The CPU address of the frame acquire returned.
-fn frame_addr(s, fb): i64 {
-    if (g_nv == 1) { return load64(fb + NV_SFB_MAPPED); }
-    if (fb == s + NATIVE_SURFACE_FB_B) { return load64(fb + NATIVE_KMS_FB_MAPPED_ADDR); }
-    if (fb == s + NATIVE_SURFACE_SCANOUT) { return load64(fb + NATIVE_KMS_SCANOUT_MAPPED_ADDR); }
-    return 0;
-}
-
 var g_mode_w = 0;
 var g_mode_h = 0;
 
-# The connector's preferred mode, read without master from the card logind will hand over: an
-# AMD surface must be configured with exactly that size (NVIDIA takes it as a hint). Returns 0
-# when found. AMD: card0 then card1 (gpu_surface_configure_native_logind's minors); NVIDIA: the
-# nouveau card.
+# The connector's preferred mode, read without master from the card logind will hand over: a
+# native surface must be configured with exactly that size (NVIDIA's took it as a hint until
+# 4.5.3). Returns 0 when found. AMD: card0 then card1 (gpu_surface_configure_native_logind's
+# minors); NVIDIA: the nouveau card.
 fn query_mode(): i64 {
     var fd = 0 - 1;
     if (g_nv == 1) {
@@ -117,7 +110,7 @@ fn run_phase(ctx, label, frames, fail_configure): i64 {
     }
     var w = s_w(surface);
     var h = s_h(surface);
-    var pitch = s_pitch(surface);
+    var pitch = gpu_surface_frame_pitch(ctx, surface);   # 4.5.3: the public frame accessors
     print_cstr(label); print_cstr(": logind handed over the card; ");
     print_i64(w); print_cstr("x"); print_i64(h); print_cstr(", master owned by mabda: ");
     print_i64(s_owned(surface)); print_cstr("\n");
@@ -141,7 +134,15 @@ fn run_phase(ctx, label, frames, fail_configure): i64 {
             gpu_surface_release(ctx, surface);
             return 6;
         }
-        _fill_gradient(frame_addr(surface, fb), w, h, pitch, frame * 4);
+        # 4.5.3: the frame's address from the public accessor, on either backend (AMD's two FB
+        # records and NVIDIA's keep their mappings at different offsets).
+        var addr = gpu_surface_frame_addr(ctx, surface);
+        if (addr == 0) {
+            print_cstr("FAIL: gpu_surface_frame_addr returned 0 at frame "); print_i64(frame); print_cstr("\n");
+            gpu_surface_release(ctx, surface);
+            return 6;
+        }
+        _fill_gradient(addr, w, h, pitch, frame * 4);
         var rc = gpu_surface_present(ctx, surface);
         if (rc != 0) {
             print_cstr("FAIL: present returned "); print_i64(rc);
@@ -195,6 +196,28 @@ fn main(): i64 {
         if (is_err_result(at) == 1) { print_cstr("FAIL: gpu_context_new_native\n"); samvada_release(); return 4; }
         ctx = av;
     }
+    # 4.5.3 (audit RG-3): a size other than the mode is refused after logind handed the card over
+    # (2026-04-30 HIGH-1; NVIDIA took it as a hint before 4.5.3). The dispatcher must then give
+    # the device back to logind (2026-04-30 HIGH-2): phase 1 can only take it again if it did.
+    gpu_error_clear();
+    var bad = gpu_surface_configure_native_logind(ctx, g_mode_w + 2, g_mode_h);
+    if (bad != 0) {
+        print_cstr("FAIL: a configure at "); print_i64(g_mode_w + 2); print_cstr("x"); print_i64(g_mode_h);
+        print_cstr(" was accepted (2026-04-30 HIGH-1: no silent substitution)\n");
+        gpu_surface_release(ctx, bad);
+        gpu_context_release(ctx);
+        samvada_release();
+        return 10;
+    }
+    if (gpu_last_error() != GPU_ERR_SURFACE_CONFIG) {
+        print_cstr("FAIL: the size refusal recorded "); print_i64(gpu_last_error());
+        print_cstr(", not GPU_ERR_SURFACE_CONFIG: "); print_cstr(gpu_last_error_message()); print_cstr("\n");
+        gpu_context_release(ctx);
+        samvada_release();
+        return 10;
+    }
+    print_cstr("PASS: a configure at "); print_i64(g_mode_w + 2); print_cstr("x"); print_i64(g_mode_h);
+    print_cstr(" refused: "); print_cstr(gpu_last_error_message()); print_cstr("\n");
     var rc = run_phase(ctx, "phase 1", 120, 5);
     if (rc == 0) { rc = run_phase(ctx, "phase 2 (the device came back)", 30, 8); }
     gpu_context_release(ctx);

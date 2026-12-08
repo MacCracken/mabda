@@ -650,6 +650,30 @@ fn test_backend_kind_round_trip() {
     return 0;
 }
 
+# 4.5.3 audit (finding 84): backend_kind answers BACKEND_KIND_NULL for a null backend, as
+# backend_get_slot answers 0 (4.3.1). It read address 80: gpu_ctx_supports_format faulted
+# on a context never wired, so a compressed DDS load there crashed where the create alone
+# returns 0 (texture.tcyr pins the create).
+fn test_backend_kind_null_backend() {
+    assert_eq(backend_kind(0), BACKEND_KIND_NULL, "a null backend has no kind");
+    wgpu_ffi_init_table(0);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    assert_eq(gpu_ctx_supports_format(&ctx, MABDA_TEXFMT_BC1), 0, "no backend: BC1 unsupported, no fault");
+    assert_eq(gpu_ctx_supports_format(&ctx, MABDA_TEXFMT_RGBA8), 1, "RGBA8 answered as before");
+    var dds[136];     # a 4 x 4 BC1 DDS: magic, the 124-byte header, one 8-byte block at +128
+    memset(&dds, 0, 136);
+    store32(&dds, _DDS_MAGIC);
+    store32(&dds + 4, 124);
+    store32(&dds + 12, 4);
+    store32(&dds + 16, 4);
+    store32(&dds + 28, 1);
+    store32(&dds + 80, _DDPF_FOURCC);
+    store32(&dds + 84, _DDS_FOURCC_DXT1);
+    assert_eq(gpu_texture_load_dds(&ctx, &dds, 136), 0, "a BC1 DDS on a context never wired -> 0, no fault");
+    return 0;
+}
+
 fn test_backend_set_get_slot_round_trip() {
     var b = backend_new();
     backend_set_slot(b, BACKEND_SLOT_BUFFER_CREATE, 0x1234);
@@ -773,8 +797,39 @@ fn test_backend_is_complete_detects_missing_slot() {
         backend_set_slot(b, off9, &_backend_smoke_sentinel);
         off9 = off9 + 8;
     }
+    # 4.5.3 audit (finding 88): the walk covers 280..328 (write_level, fmt_mipped,
+    # 2d_array, cube, write_layer_level, bind_for_sample_layer) and texture_info (656),
+    # which wgpu and native AMD both fill. It stopped at 280: a builder that lost one
+    # of those slots still read complete.
+    assert_eq(backend_is_complete(b), 0,
+      "v0..sample filled but the 280..328 range still zero");
+    var off10 = BACKEND_WRITELEVEL_SLOTS_BEGIN;
+    while (off10 < BACKEND_BINDLAYER_SLOTS_END) {
+        backend_set_slot(b, off10, &_backend_smoke_sentinel);
+        off10 = off10 + 8;
+    }
+    assert_eq(backend_is_complete(b), 0,
+      "v0..328 filled but texture_info (656) still zero");
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_INFO, &_backend_smoke_sentinel);
     assert_eq(backend_is_complete(b), 1,
-      "all fnptr slots set across all nine ranges -> complete");
+      "every walked slot set -> complete");
+    # Wiping write_level, bind_for_sample_layer or texture_info drops completeness.
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, 0);
+    assert_eq(backend_is_complete(b), 0,
+      "wiped write_level slot drops completeness");
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LEVEL,
+      &_backend_smoke_sentinel);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER, 0);
+    assert_eq(backend_is_complete(b), 0,
+      "wiped bind_for_sample_layer slot drops completeness");
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER,
+      &_backend_smoke_sentinel);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_INFO, 0);
+    assert_eq(backend_is_complete(b), 0,
+      "wiped texture_info slot drops completeness");
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_INFO, &_backend_smoke_sentinel);
+    assert_eq(backend_is_complete(b), 1,
+      "restored -> complete again");
     # Wiping a sampleable slot drops completeness.
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE, 0);
     assert_eq(backend_is_complete(b), 0,
@@ -833,21 +888,20 @@ fn test_backend_is_complete_detects_missing_slot() {
 # ================================================================
 # v3 Phase B5 — wgpu Backend implementation (src/backend_wgpu.cyr)
 # ================================================================
-# Step 2 lands the wgpu wrapper fns + builder. The wrappers
-# themselves drive real wgpu calls, which can't run without
-# wgpu-native loaded — those paths are exercised via the GPU
-# integration programs (phase0, compute_e2e, etc.). CPU tests
-# here verify shape only: builder produces a complete backend,
-# kind = WGPU, slots resolve to the expected wrapper addresses.
+# The wrappers drive real wgpu calls: the GPU integration programs
+# (phase0, compute_e2e, etc.) run them on hardware, and the mock
+# fn-table suites (target_tier, render_tier, launcher, ...) on the
+# CPU. The tests here check the builder's shape: a complete
+# backend, kind = WGPU, slots resolving to the expected wrappers.
 
 fn test_backend_wgpu_new_is_complete() {
     var b = backend_wgpu_new();
     assert(b != 0, "backend_wgpu_new returns non-null");
     assert_eq(backend_is_complete(b), 1,
-      "wgpu backend has all 25 fnptr slots filled (v0+v1+v2+v3)");
+      "wgpu backend fills every walked slot (0..328 and texture_info)");
     assert_eq(backend_kind(b), BACKEND_KIND_WGPU,
       "wgpu backend kind = BACKEND_KIND_WGPU");
-    # v3 surface stubs all installed (Step 7.6).
+    # v3 surface slots all installed (Step 7.6; real since 7.7).
     var off = BACKEND_SURFACE_SLOTS_BEGIN;
     while (off < BACKEND_SURFACE_SLOTS_END) {
         assert(load64(b + off) != 0, "v3 surface slot filled on wgpu");
@@ -936,15 +990,30 @@ fn test_backend_wgpu_render_slot_identities() {
     return 0;
 }
 
-fn test_backend_wgpu_compute_dispatch_stub_returns_err() {
-    # Step 2 stub returns GPU_ERR_OTHER unconditionally. Lock that
-    # contract in so Step 3's full implementation has to actively
-    # replace this assertion (proving the stub was retired).
+# The compute_dispatch slot (real since 4.3.1, backend_wgpu_ctier.cyr; target_tier.tcyr
+# drives a dispatch through it) refuses a null ctx itself. compute.tcyr covers the
+# public gpu_compute_dispatch, which returns before it reaches the slot.
+fn test_backend_wgpu_compute_dispatch_null_ctx() {
     var b = backend_wgpu_new();
     var fp = backend_get_slot(b, BACKEND_SLOT_COMPUTE_DISPATCH);
     var rc = fncall6(fp, 0, 0, 0, 0, 0, 0);
     assert_eq(rc, GPU_ERR_OTHER,
-      "compute_dispatch stub returns GPU_ERR_OTHER");
+      "null ctx -> GPU_ERR_OTHER");
+    return 0;
+}
+
+# 4.5.3 audit (finding 86): slot 0 builds no context on wgpu, as on native AMD and
+# NVIDIA. Its body was a second builder without gpu_context_from_preinit's v4.0.1
+# AMD vendor guard; nothing dispatches the slot, so a context it built would skip it.
+fn test_backend_wgpu_ctx_create_slot_is_a_stub() {
+    var preinit[32];  # instance, adapter, device, queue: all non-zero
+    store64(&preinit, 0x11);
+    store64(&preinit + 8, 0x22);
+    store64(&preinit + 16, 0x33);
+    store64(&preinit + 24, 0x44);
+    var fp = backend_get_slot(backend_wgpu_new(), BACKEND_SLOT_CTX_CREATE_FROM_PREINIT);
+    assert_nonnull(fp, "slot 0 stays filled (backend_is_complete walks it)");
+    assert_eq(fncall1(fp, &preinit), 0, "slot 0 builds no context: gpu_context_from_preinit does");
     return 0;
 }
 
@@ -1456,6 +1525,30 @@ fn test_spirv_validate() {
     return 0;
 }
 
+# 4.5.3 audit (finding 9): a null pointer is refused (code 1: no bytes to read) before any
+# read. With a header-sized length it used to reach load32(0). spirv_validate_stream and
+# spirv_count_instructions go through it, and neither checks the pointer itself.
+fn test_spirv_validate_null_ptr() {
+    assert_eq(_spirv_validate(0, 64), 1, "null, 64 bytes -> 1");
+    assert_eq(_spirv_validate(0, 20), 1, "null, a header's length -> 1");
+    assert_eq(_spirv_validate(0, 0), 1, "null, no length -> 1");
+    assert_eq(spirv_validate_stream(0, 64), 1, "spirv_validate_stream: null refused");
+    assert_eq(spirv_count_instructions(0, 64), 0 - 1, "spirv_count_instructions: null -> -1");
+    # The f64 gate runs before validation, on the native AMD create: null -> no f64, no read.
+    assert_eq(spirv_uses_f64(0, 64), 0, "spirv_uses_f64: null -> 0");
+    # So the public SPIR-V create on a native AMD context reaches the create's own null
+    # check (it read address 20 in the gate first). fd -1: an ioctl, were one reached,
+    # would refuse with EBADF.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx, 0 - 1);
+    store64(&ctx + 32, backend_native_new());
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, 0, 64), 0, "native AMD: a null SPIR-V source -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_NULL_WORDS, "-> SHMOD_ERR_NULL_WORDS");
+    return 0;
+}
+
 # v3.1 [M.3(wgpu)]: per-level view descriptor sets baseMipLevel; the rest
 # matches the base view builder (mipLevelCount=1, single layer).
 fn test_wgpu_texture_view_descriptor_level() {
@@ -1520,21 +1613,6 @@ fn test_wgpu_bgl_entry_storage_texture() {
     assert_eq(load32(&e + 108), WGPU_TEXTURE_FORMAT_RGBA8_UNORM, "format @108");
     assert_eq(load32(&e + 112), WGPU_TEXTURE_VIEW_DIMENSION_2D, "viewDimension @112");
     assert_eq(load32(&e + 80),  0, "texture.sampleType @80 = 0");
-    return 0;
-}
-
-# v3.1 [M.4(wgpu)]: the WGSL downsample shader source — smoke checks
-# (full validation is on wgpu HW in M.7, like the native shader).
-fn test_wgsl_downsample_source() {
-    var buf[640];
-    memset(&buf, 0, 640);
-    var len = mabda_wgsl_downsample_2x2(&buf);
-    assert(len > 200, "WGSL source is non-trivial length");
-    assert(len < 640, "WGSL fits the documented 640-byte buffer");
-    assert_eq(load8(&buf), 0x40, "starts with '@' (@group)");
-    assert_eq(load8(&buf + len), 0, "NUL-terminated at returned length");
-    # the builder length matches an independent NUL scan
-    assert_eq(_wgpu_strnlen(&buf, 4096), len, "strnlen agrees with builder length");
     return 0;
 }
 
@@ -1703,17 +1781,25 @@ fn test_gpu_render_pass_end_dispatches_through_backend() {
 
 # v3 Step 7.7 — public surface API
 
-fn test_gpu_context_size_extended_to_184() {
+fn test_gpu_context_size() {
     # The GpuContext layout: 112 → 120 at v3 rc.2 audit MED-7 (PM4
     # scratch at +112); 120 → 128 at v3.1 M.1(c) (texture VA bump cursor
     # at +120); 128 → 160 at v3.1 Q.1 (queue table at +128..+152); 160 →
     # 168 at v3.2.14 R.5 (IB-slot cursor at +160); 168 → 176 at v3.4.2
     # (render-target VA bump cursor at +168); 176 → 184 at 4.1.4 (VA free
-    # list pointer at +176). Pin the size + the newest field offsets so a
-    # future refactor can't silently shrink the struct.
-    assert_eq(GPU_CONTEXT_SIZE, 208, "extended ctx = 208 (4.3.0: error scope + render state)");
+    # list pointer at +176); 184 → 208 at 4.3.0 (error scope depth +184,
+    # pending table +192, render state +200); 208 → 216 at 4.5.3 (the
+    # native IB slice owner table at +208). Pin the size + the newest field
+    # offsets so a future refactor can't silently shrink the struct.
+    # (4.5.3: named test_gpu_context_size_extended_to_184 until then.)
+    assert_eq(GPU_CONTEXT_SIZE, 216, "extended ctx = 216 (4.3.0 error scope + render state; 4.5.3 IB owners)");
+    assert_eq(CTX_OFF_ERROR_SCOPE_DEPTH, 184, "error scope depth at +184 (4.3.0)");
+    assert_eq(CTX_OFF_ERROR_SCOPE_PENDING, 192, "error scope pending table at +192 (4.3.0)");
+    assert_eq(CTX_OFF_RENDER_STATE, 200, "render state at +200 (4.3.0)");
+    assert_eq(CTX_OFF_IB_OWNERS, 208, "IB slice owner table at +208 (4.5.3)");
+    assert_eq(CTX_OFF_IB_OWNERS + 8, GPU_CONTEXT_SIZE, "the newest field ends the struct");
     # Pin the +168 rt_va_next cursor: set/get must round-trip AND land at +168.
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     native_ctx_set_rt_va_next(&ctx, 0xABCD0000);
     assert_eq(native_ctx_rt_va_next(&ctx), 0xABCD0000, "rt_va_next round-trips");
@@ -1755,6 +1841,12 @@ fn test_gpu_queue_transfer_copy_dispatches_through_backend() {
     var ctx = alloc(GPU_CONTEXT_SIZE);
     memset(ctx, 0, GPU_CONTEXT_SIZE);
     store64(ctx + 32, b);
+    # 4.5.3 (audit #224): the queue must be one of the context's own, as gpu_queue_get
+    # caches it. Another is refused before the slot.
+    assert_eq(gpu_queue_transfer_copy(ctx, 0xAA, 0xBB, 0xCC, 128),
+      GPU_ERR_OTHER, "a queue the context does not hold -> GPU_ERR_OTHER");
+    assert_eq(_x5_copy_count, 0, "and the slot never sees it");
+    gpu_ctx_set_queue_slot(ctx, QUEUE_KIND_TRANSFER, 0xAA);
     var rc = gpu_queue_transfer_copy(ctx, 0xAA, 0xBB, 0xCC, 128);
     assert_eq(rc, 0xC0FFEE, "slot return value propagated");
     assert_eq(_x5_copy_count, 1, "slot dispatched exactly once");
@@ -1819,11 +1911,21 @@ fn test_gpu_buffer_copy_guards() {
     store64(ctx + 32, b);
     assert_eq(gpu_buffer_copy(ctx, 0xBB, 0xCC, 67),
       GPU_ERR_BUFFER, "non-4B-multiple size -> GPU_ERR_BUFFER (pre-queue)");
-    # Empty backend: gpu_queue_get's slot is null, so the implicit
-    # transfer queue can't be resolved -> GPU_ERR_OTHER (before the
-    # buffer_copy slot is consulted).
+    # 4.5.3 (audit): an empty backend (NVIDIA fills neither QUEUE_GET nor BUFFER_COPY)
+    # gets the documented GPU_ERR_NOT_IMPLEMENTED. The queue was resolved first, so it  #skip-lint
+    # got GPU_ERR_OTHER.
+    assert_eq(gpu_buffer_copy(ctx, 0xBB, 0xCC, 64),
+      GPU_ERR_NOT_IMPLEMENTED, "no buffer_copy slot -> NOT_IMPLEMENTED");   #skip-lint
+    # A copy slot but no transfer queue -> GPU_ERR_OTHER, and the slot is never called
+    # with a 0 queue.
+    _x5_copy_count = 0;
+    backend_set_slot(b, BACKEND_SLOT_BUFFER_COPY, &_x5_copy_capture);
     assert_eq(gpu_buffer_copy(ctx, 0xBB, 0xCC, 64),
       GPU_ERR_OTHER, "unresolvable transfer queue -> GPU_ERR_OTHER");
+    assert_eq(_x5_copy_count, 0, "the copy slot never sees a 0 queue");
+    # A context without a backend -> GPU_ERR_OTHER.
+    store64(ctx + 32, 0);
+    assert_eq(gpu_buffer_copy(ctx, 0xBB, 0xCC, 64), GPU_ERR_OTHER, "no backend -> GPU_ERR_OTHER");
     return 0;
 }
 
@@ -1870,7 +1972,7 @@ fn _ts3_bind_capture(ctx, pass, tex, samp): i64 {
 }
 
 fn test_gpu_sampler_create() {
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     var s = gpu_sampler_create(&ctx, NATIVE_SAMP_FILTER_POINT, NATIVE_SAMP_ADDR_CLAMP);
     assert(s != 0, "point+clamp -> non-zero handle (tag avoids 0)");
@@ -2235,15 +2337,16 @@ fn test_wgpu_f64_probe_spirv_structure() {
 # v3.2 F.8b — the honest wgpu f64 gate. 4.3.1 (MB4): wgpu compute runs, so the gate is the
 # ShaderF64 device bit — but only on a launcher with the compute slots (81-82). With no
 # table installed the launcher check returns 0 BEFORE any FFI, so a non-null fake device is
-# safe to probe without hardware; then a mock 83-slot table whose device reports every
-# feature makes it 1, and an 81-slot report makes it 0 again.
+# safe to probe without hardware; then a mock table (zeroed in full, an 83-slot launcher
+# report) whose device reports every feature makes it 1, and an 81-slot report makes it
+# 0 again.
 fn test_gpu_caps_wgpu_shader_f64_gated() {
     assert_eq(MABDA_WGPU_COMPUTE, 1, "4.3.1: wgpu compute runs end to end");
     assert_eq(gpu_caps_wgpu_shader_f64(0), 0, "null device -> 0");
     assert_eq(gpu_caps_wgpu_shader_f64(0x1234), 0, "no launcher table -> 0 (no compute slots)");
     assert_eq(gpu_wgpu_shader_f64_supported(0), 0, "ShaderF64 supported: null device -> 0");
     var faketable[672];   # WGPU_FN_COUNT (84) x 8
-    memset(&faketable, 0, 664);
+    memset(&faketable, 0, 672);
     store64(&faketable + 44 * 8, &_mock_wgpu_device_has_feature_all);
     wgpu_ffi_init_table(&faketable);
     mabda_wgpu_launcher_slots(83);
@@ -2294,29 +2397,77 @@ fn test_wgpu_spirv_passthrough_gate_never_probes_retired_id() {
     return 0;
 }
 
+# 4.5.3 audit — gpu_caps_detect_texture_compression answers 0 with no launcher table (a
+# native program) instead of calling slot 38 off a null table (a read of address 304).
+# gpu_ctx_supports_format handed it a native NVIDIA context's channel id (ctx+8), so a
+# compressed DDS / KTX2 load on NVIDIA crashed. Control: with a table, the adapter is asked.
+var _mock_adapter_feature_calls = 0;
+fn _mock_wgpu_adapter_has_bc_only(adapter, feature): i64 {
+    _mock_adapter_feature_calls = _mock_adapter_feature_calls + 1;
+    if (feature == WGPU_FEATURE_TEXTURE_COMPRESSION_BC) { return 1; }
+    return 0;
+}
+
+fn test_caps_texture_compression_without_launcher() {
+    wgpu_ffi_init_table(0);
+    mabda_wgpu_launcher_slots(0);
+    assert_eq(gpu_caps_detect_texture_compression(0), 0, "null adapter -> 0");
+    assert_eq(gpu_caps_detect_texture_compression(0x1234), 0, "no launcher table -> 0, no FFI");
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    var b = backend_new();
+    backend_set_kind(b, BACKEND_KIND_NVIDIA);
+    store64(&ctx + 8, 16);   # NV_CTX_CHID: a nouveau channel id (the hardware logs show 9-20)
+    store64(&ctx + 32, b);
+    assert_eq(gpu_ctx_supports_format(&ctx, MABDA_TEXFMT_BC1), 0, "NVIDIA: BC1 unsupported, no wgpu call");
+    assert_eq(gpu_ctx_supports_format(&ctx, MABDA_TEXFMT_ASTC_4X4), 0, "NVIDIA: ASTC unsupported");
+    var faketable[672];   # WGPU_FN_COUNT (84) x 8
+    memset(&faketable, 0, 672);
+    store64(&faketable + 38 * 8, &_mock_wgpu_adapter_has_bc_only);
+    wgpu_ffi_init_table(&faketable);
+    _mock_adapter_feature_calls = 0;
+    assert_eq(gpu_caps_detect_texture_compression(0x1234), MABDA_TEXCOMP_BC, "a table: the adapter's families");
+    assert_eq(_mock_adapter_feature_calls, 3, "BC, ETC2 and ASTC asked");
+    wgpu_ffi_init_table(0);                    # reset the global for later tests
+    return 0;
+}
+
 # v3.4.1 AA.3c — wgpu draw-time layer-select: the bind filler stashes the layer
 # on the pass (+40), and the plain bind resets it to -1 (2-entry group).
+# 4.5.3: the binds read the context's render state (they refuse a compute pass's
+# record), so the context is a zeroed GpuContext, not a placeholder 1.
 fn test_backend_wgpu_bind_for_sample_layer() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     var pass[48];
     memset(&pass, 0, 48);
     store64((&pass) + 40, 0 - 1);   # begin's default: no layer
+    store64((&pass) + 8, 0xE1);     # an open pass encoder (4.5.3: an ended pass is refused)
     # bind a layer -> stash tex/sampler/layer.
-    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(1, &pass, 0xABCD, 0xBEEF, 3),
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, 0xABCD, 0xBEEF, 3),
       0, "wgpu bind_for_sample_layer ok");
     assert_eq(load64((&pass) + 24), 0xABCD, "layer-bind stashes tex @+24");
     assert_eq(load64((&pass) + 32), 0xBEEF, "layer-bind stashes sampler @+32");
     assert_eq(load64((&pass) + 40), 3,      "layer-bind stashes layer @+40");
     # the plain bind resets the layer to -1 (so a re-bind drops to 2-entry).
-    assert_eq(_backend_wgpu_texture_bind_for_sample(1, &pass, 0x1111, 0x2222),
+    assert_eq(_backend_wgpu_texture_bind_for_sample(&ctx, &pass, 0x1111, 0x2222),
       0, "wgpu bind_for_sample ok");
     assert_eq(load64((&pass) + 40), 0 - 1, "plain bind resets layer to -1");
     # negative layer rejected.
-    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(1, &pass, 0xAA, 0xBB, 0 - 1),
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, 0xAA, 0xBB, 0 - 1),
       GPU_ERR_TEXTURE, "negative layer rejected");
+    # 4.5.3 audit: a layer no texture has (MABDA_MAX_TEXTURE_ARRAY_LAYERS = 256 and up)
+    # is rejected; the last one a texture can have is taken.
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, 0xAA, 0xBB, MABDA_MAX_TEXTURE_ARRAY_LAYERS),
+      GPU_ERR_TEXTURE, "layer 256 rejected");
+    assert_eq(load64((&pass) + 40), 0 - 1, "and not stashed");
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, 0xAA, 0xBB, 255),
+      0, "layer 255 taken");
+    assert_eq(load64((&pass) + 40), 255, "and stashed");
     # null pass / tex rejected.
-    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(1, 0, 0xAA, 0xBB, 0),
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, 0, 0xAA, 0xBB, 0),
       GPU_ERR_OTHER, "null pass rejected");
-    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(1, &pass, 0, 0xBB, 0),
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, 0, 0xBB, 0),
       GPU_ERR_TEXTURE, "null tex rejected");
     return 0;
 }
@@ -2422,19 +2573,22 @@ fn main() {
     test_wgpu_f64_probe_spirv_structure();
     test_gpu_caps_wgpu_shader_f64_gated();
     test_wgpu_spirv_passthrough_gate_never_probes_retired_id();
+    test_caps_texture_compression_without_launcher();
     test_audit_strnlen_caps_at_max();
     test_audit_bgl_entry_buffer_offsets();
     test_backend_struct_layout();
     test_backend_kind_constants_distinct();
     test_backend_new_zero_initialized();
     test_backend_kind_round_trip();
+    test_backend_kind_null_backend();
     test_backend_set_get_slot_round_trip();
     test_backend_fncall_through_slot_smoke();
     test_backend_is_complete_detects_missing_slot();
     test_backend_wgpu_new_is_complete();
     test_backend_wgpu_slot_identities();
     test_backend_wgpu_render_slot_identities();
-    test_backend_wgpu_compute_dispatch_stub_returns_err();
+    test_backend_wgpu_compute_dispatch_null_ctx();
+    test_backend_wgpu_ctx_create_slot_is_a_stub();
     test_backend_wgpu_two_builders_are_distinct();
     test_gpu_ctx_backend_accessor();
     test_gpu_ctx_backend_field_isolated();
@@ -2464,11 +2618,11 @@ fn main() {
     test_wgsl_source_cstr_not_truncated_at_4k();
     test_spirv_source_builder();
     test_spirv_validate();
+    test_spirv_validate_null_ptr();
     test_wgpu_texture_view_descriptor_level();
     test_wgpu_layered_descriptors();
     test_wgpu_bgl_entry_texture();
     test_wgpu_bgl_entry_storage_texture();
-    test_wgsl_downsample_source();
     test_gpu_texture_write_dispatches_through_backend();
     test_gpu_texture_read_dispatches_through_backend();
     test_gpu_texture_release_dispatches_through_backend();
@@ -2479,7 +2633,7 @@ fn main() {
     test_gpu_render_pass_begin_dispatches_through_backend();
     test_gpu_render_pass_draw_dispatches_through_backend();
     test_gpu_render_pass_end_dispatches_through_backend();
-    test_gpu_context_size_extended_to_184();
+    test_gpu_context_size();
     test_gpu_queue_transfer_copy_dispatches_through_backend();
     test_gpu_buffer_copy_positive_path();
     test_gpu_buffer_copy_guards();

@@ -64,8 +64,11 @@ fn uniform_buffer_handle(ub): i64 { return load64(ub); }
 fn uniform_buffer_size(ub): i64 { return load64(ub + 8); }
 
 # Release the underlying GPU buffer. The struct itself is bump-allocated
-# and collected with the rest of the arena.
+# and reclaimed only with the rest of the arena (alloc_reset).
+# 4.5.3 (R1-21): a null `ub` is a no-op returning 0, as every v3 release is;
+# it used to load through 0.
 fn uniform_buffer_release(ub): i64 {
+    if (ub == 0) { return 0; }
     var h = load64(ub);
     if (h != 0) { wgpu_buffer_release(h); }
     store64(ub, 0);
@@ -119,9 +122,10 @@ fn storage_buffer_wrap(handle, capacity, count, element_size): i64 {
     return sb;
 }
 
-# Unchecked wrap — byte-oriented view on top of an already-validated handle.
-# Internal convenience for storage_buffer_new / _empty. Do not expose this as
-# a general-purpose entry point; the checked storage_buffer_wrap is preferred.
+# Unchecked wrap — a view on top of an already-validated handle, stored exactly as
+# given (no capacity check). Public since 2.3.0, for callers that relied on
+# storage_buffer_wrap's old byte-oriented path, and what storage_buffer_new / _empty
+# use; the checked storage_buffer_wrap is preferred.
 fn storage_buffer_wrap_raw(handle, capacity, count, element_size): i64 {
     var sb = alloc(32);
     store64(sb, handle);
@@ -132,7 +136,7 @@ fn storage_buffer_wrap_raw(handle, capacity, count, element_size): i64 {
 }
 
 # Convenience: create a storage buffer initialized with `data`.
-# 6 parameters max (Cyrius ABI ceiling — see header comment).
+# Six parameters by convention, not an ABI limit (see the header's ABI note).
 # The caller folds (count × element_size) into `capacity` before calling.
 # Element metadata on the returned wrapper is set to a byte-oriented view
 # (count = capacity, element_size = 1). Callers who need richer metadata
@@ -153,9 +157,18 @@ fn storage_buffer_empty(device, capacity, label, read_only): i64 {
 
 # Write `write_count` elements into the storage buffer. Returns a GpuResult:
 #   Ok(0)          on success
+#   Err(...)       if write_count is negative (4.5.3)
 #   Err(...)       if write_count > stored count (exceeds capacity)
 #   Err(...)       if write_count * element_size would overflow i64 (audit MED-4)
+#   Err(...)       if write_count * element_size is past the byte capacity (+8) (4.5.3)
+# 4.5.3 (audit, the 2026-04-19 MED-5 regression): the write checked only the element count.
+# A wrap storage_buffer_wrap clamps keeps its count with element_size 1, so (64 bytes,
+# count 128, element 8) let a 128-byte write into the 64-byte buffer reach wgpu, and so did
+# any storage_buffer_wrap_raw view; a negative count reached it as a huge u64 size.
 fn storage_buffer_write(queue, sb, data, write_count): i64 {
+    if (write_count < 0) {
+        return gpu_err_result_msg(GPU_ERR_BUFFER, "storage buffer write count is negative");
+    }
     var capacity_count = load64(sb + 16);
     if (write_count > capacity_count) {
         return gpu_err_result_msg(GPU_ERR_BUFFER, "storage buffer write exceeds capacity");
@@ -171,6 +184,9 @@ fn storage_buffer_write(queue, sb, data, write_count): i64 {
         }
     }
     var write_bytes = write_count * element_size;
+    if (write_bytes > load64(sb + 8)) {
+        return gpu_err_result_msg(GPU_ERR_BUFFER, "storage buffer write exceeds the buffer's byte capacity");
+    }
     wgpu_queue_write_buffer(queue, load64(sb), 0, data, write_bytes);
     return gpu_ok(0);
 }
@@ -181,8 +197,10 @@ fn storage_buffer_capacity(sb): i64 { return load64(sb + 8); }
 fn storage_buffer_count(sb): i64 { return load64(sb + 16); }
 fn storage_buffer_element_size(sb): i64 { return load64(sb + 24); }
 
-# Release the underlying GPU buffer.
+# Release the underlying GPU buffer. A null `sb` returns 0 (4.5.3, R1-21: as
+# uniform_buffer_release).
 fn storage_buffer_release(sb): i64 {
+    if (sb == 0) { return 0; }
     var h = load64(sb);
     if (h != 0) { wgpu_buffer_release(h); }
     store64(sb, 0);

@@ -22,7 +22,8 @@
 #      raster strides at pitch (pad bytes stay untouched).
 #   5. Churn — 8x create/release of 1 MiB buffers + 256x256 textures at
 #      alternating sizes: a release that unbinds the wrong span EINVALs or
-#      leaks, and surfaces here or in dmesg.
+#      leaks, and surfaces here or in dmesg. 4.5.3: the released ranges are
+#      reused, so the VA cursor ends where it started.
 #
 # Known coverage gaps (review-flagged, low-risk — VM_BIND PTEs are
 # read/write symmetric): no GPU-side READ past a span's first 64 KiB (the
@@ -40,6 +41,7 @@
 #   12 tex write    13 tex read    14 tex mismatch   15 rt/pipe/pass
 #   16 draw         17 pixel probe 18 churn          19 unaligned RT setup
 #   20 unaligned draw  21 unaligned probe / pad written
+#   22 the churn moved the VA cursor (4.5.3: released ranges are reused)
 
 include "src/lib.cyr"
 
@@ -161,12 +163,16 @@ fn main(): i64 {
     native_nv_sass_render_vs(&vs_bytes);
     var vs_mod = gpu_shader_module_create(ctx, &vs_bytes, NV_SASS_RENDER_VS_BYTES);
     if (vs_mod == 0) { print_cstr("FAIL: VS module\n"); gpu_context_release(ctx); return 15; }
-    store64(vs_mod + NV_SHMOD_REGCOUNT, NV_SASS_RENDER_VS_REGCOUNT);
+    if (gpu_shader_module_set_sass_info(ctx, vs_mod, NV_SASS_RENDER_VS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        print_cstr("FAIL: VS register count\n"); gpu_context_release(ctx); return 15;
+    }
     var fs_bytes[272];
     native_nv_sass_render_fs(&fs_bytes);
     var fs_mod = gpu_shader_module_create(ctx, &fs_bytes, NV_SASS_RENDER_FS_BYTES);
     if (fs_mod == 0) { print_cstr("FAIL: FS module\n"); gpu_context_release(ctx); return 15; }
-    store64(fs_mod + NV_SHMOD_REGCOUNT, NV_SASS_RENDER_FS_REGCOUNT);
+    if (gpu_shader_module_set_sass_info(ctx, fs_mod, NV_SASS_RENDER_FS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        print_cstr("FAIL: FS register count\n"); gpu_context_release(ctx); return 15;
+    }
     var pipe = gpu_render_pipeline_create(ctx, vs_mod, fs_mod, 0);
     if (pipe == 0) { print_cstr("FAIL: pipeline\n"); gpu_context_release(ctx); return 15; }
 
@@ -262,6 +268,9 @@ fn main(): i64 {
     gpu_shader_module_release(ctx, fs_mod);
 
     # ---- 5. Churn: create/release at alternating sizes ------------------
+    # 4.5.3 (audit #377): released buffer / texture ranges are reused, so the churn
+    # leaves the VA cursor where it started (it moved on by every create's span).
+    var cur0 = load64(ctx + NV_CTX_VA_CURSOR);
     var n = 0;
     while (n < 8) {
         var sz = BIG;
@@ -279,6 +288,11 @@ fn main(): i64 {
         n = n + 1;
     }
     print_cstr("churn: 8x create/release at mixed sizes clean\n");
+    if (load64(ctx + NV_CTX_VA_CURSOR) != cur0) {
+        print_cstr("FAIL: the churn moved the VA cursor (released ranges not reused)\n");
+        gpu_context_release(ctx); return 22;
+    }
+    print_cstr("churn: the VA cursor is back where it started (released ranges reused)\n");
 
     gpu_context_release(ctx);
     print_cstr("OK: multi-size BOs proven — CPU + GPU paths, 16x the old cap\n");

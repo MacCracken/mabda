@@ -1,11 +1,12 @@
 # tests/tcyr/queue.tcyr — multi-queue coordination (v3.1 Phase Q)
 # Functionality-grouped CPU suite. Self-contained.
 #
-# Q.1 covers the layout: kind constants, the Queue struct + accessors,
-# the ctx-side queue table, and the null-slot-guarded public
-# dispatchers. Behavioral routing (the queue_get / barrier / wait_idle
-# slots actually doing work) lands with the fillers in Q.2 (wgpu) /
-# Q.3 (native) and gets its own behavioral tests then.
+# The Q.1 layout (kind constants, the Queue struct + accessors and its
+# pending waits, the ctx-side queue table) and the null-slot-guarded
+# public dispatchers, through stub slots; then the real wgpu fillers
+# (Q.2) through a fake ctx. The native fillers' ioctl paths run on HW
+# (programs/native_queue_*_e2e.cyr, native_multiqueue_e2e.cyr); their
+# CPU-reachable guards are in native.tcyr.
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
@@ -49,13 +50,22 @@ fn _q_wait_stub(ctx, q) {
     return 0;
 }
 
+var _q_copy_count = 0;
+
+fn _q_copy_stub(ctx, q, src, dst, bytes) {
+    _q_copy_count = _q_copy_count + 1;
+    return 0;
+}
+
 # Byte size of the stack Backend these tests wire: a local `var be[N]` is N BYTES and
 # must hold BACKEND_SIZE (src/backend.cyr). The declarations say `var be[1024]`
-# literally because cyrius cannot size an array from BACKEND_SIZE (a `var`), nor from
-# an enum declared after src/lib.cyr's first 1024 globals. So: the helpers below
+# literally because, when they were written, cyrius could not size an array from
+# BACKEND_SIZE (then a `var`; a `const` since 4.5.0), nor from an enum declared after
+# src/lib.cyr's first 1024 globals. So: the helpers below
 # refuse a buffer smaller than BACKEND_SIZE, test_q_backend_buffer_holds_backend_size
 # fails if BACKEND_SIZE outgrows _Q_BE_BYTES, and scripts/check-stack-array-sizing.py
-# fails if a declaration drifts from what is written into it. Until 4.1.3 nine tests
+# fails if a declaration drifts from what is written into it (it reads a `const` size
+# since 4.5.3; from 4.5.0 it skipped every write sized by one). Until 4.1.3 nine tests
 # declared `var be[248]` (the BACKEND_SIZE of the day) and kept memsetting 328 B into
 # it after the struct grew (docs/development/issues/archived/2026-09-16-test-stack-array-overruns.md).
 var _Q_BE_BYTES = 1024;   # 4.3.0: headroom past BACKEND_SIZE (480) for the render tier MB2-MB5
@@ -112,6 +122,57 @@ fn test_queue_struct_offsets() {
     assert_eq(QUEUE_OFF_PEND_POINT,   40, "pending point at 40");
     assert_eq(QUEUE_STRUCT_SIZE,      96, "struct = 96 bytes (4.5.0: 4 pending-wait slots)");
     assert_eq(QUEUE_PEND_SLOTS,       4,  "4 pending-wait slots");
+    # 4.5.3 (audit #282): the pending-wait pairs end the struct, so a slot added without
+    # growing the struct would write past the queue's heap record.
+    assert_eq(QUEUE_OFF_PEND_SYNCOBJ + QUEUE_PEND_SLOTS * 16, QUEUE_STRUCT_SIZE,
+      "the QUEUE_PEND_SLOTS pairs fill the struct to QUEUE_STRUCT_SIZE");
+    return 0;
+}
+
+# The size a struct's header comment states: the number right after `prefix` on the first
+# line of the file at `path` that holds it (tests run from the repo root), or -1 when the
+# file, the prefix or the number is missing.
+fn _q_header_size(path, prefix): i64 {
+    var lenv[8];
+    store64(&lenv, 0);
+    var src = file_read_whole(path, &lenv);
+    if (src == 0) { return 0 - 1; }
+    var n = load64(&lenv);
+    var pl = strlen(prefix);
+    for (var i = 0; i + pl < n; i = i + 1) {
+        if (memeq(src + i, prefix, pl) == 1) {
+            var v = 0;
+            var j = i + pl;
+            while (j < n) {
+                var c = load8(src + j);
+                if (c < 48) { break; }
+                if (c > 57) { break; }
+                v = v * 10 + (c - 48);
+                j = j + 1;
+            }
+            if (j == i + pl) { return 0 - 1; }
+            return v;
+        }
+    }
+    return 0 - 1;
+}
+
+# 4.5.3 audit (finding 479): a struct's header comment states the size it is allocated
+# with. Five had drifted (Backend said 176, GpuContext 176, Queue 32, TransientResource
+# 112, the NVIDIA render pass 24), and pinning each *_SIZE constant (above) could not
+# notice: this reads the comment itself. Auditors and consumers size buffers by these
+# headers; the stale BACKEND_SIZE once sized nine overrunning `var be[...]` (see above).
+fn test_struct_headers_state_their_sizes() {
+    assert_eq(_q_header_size("src/backend.cyr", "# Backend struct layout (BACKEND_SIZE = "), BACKEND_SIZE,
+      "the Backend header states BACKEND_SIZE");
+    assert_eq(_q_header_size("src/context.cyr", "# GpuContext struct layout ("), GPU_CONTEXT_SIZE,
+      "the GpuContext header states GPU_CONTEXT_SIZE");
+    assert_eq(_q_header_size("src/queue.cyr", "# Queue struct layout ("), QUEUE_STRUCT_SIZE,
+      "the Queue header states QUEUE_STRUCT_SIZE");
+    assert_eq(_q_header_size("src/render_graph.cyr", "# TransientResource ("), RG_RES_SIZE,
+      "the TransientResource header states RG_RES_SIZE");
+    assert_eq(_q_header_size("src/backend_nvidia.cyr", "# NVIDIA render-pass struct ("), NV_PASS_STRUCT_SIZE,
+      "the NVIDIA render-pass header states NV_PASS_STRUCT_SIZE");
     return 0;
 }
 
@@ -168,6 +229,15 @@ fn test_queue_pending_waits_merge() {
     assert_eq(queue_set_pending_wait(q, 6, 0), -1, "point 0 refused");
     queue_clear_pending_wait(q);
     assert_eq(queue_pending_wait_count(q), 0, "clear empties every slot");
+    # 4.5.3 (audit #1043): the two zero refusals again with every slot free. With all four
+    # slots full (above) a dropped guard still answered -1 (no slot matched, none was free).
+    # Here a dropped syncobj guard matches a free slot (it holds syncobj 0), writes the point
+    # there and answers 0, so the wait is lost while the call reports it recorded; a dropped
+    # point guard records a dead wait that fails the next submit's wait chunk.
+    assert_eq(queue_set_pending_wait(q, 0, 1), -1, "syncobj 0 refused with every slot free");
+    assert_eq(queue_pending_wait_point(q), 0, "and no point written into a free slot");
+    assert_eq(queue_set_pending_wait(q, 6, 0), -1, "point 0 refused with every slot free");
+    assert_eq(queue_pending_wait_count(q), 0, "neither recorded");
     assert_eq(queue_pending_wait_count(0), 0, "count(null) = 0");
     assert_eq(queue_take_pending_waits(0, &pairs), 0, "take(null) = 0");
     # The wait chunk: one 16-byte entry per pair, WAIT_FOR_SUBMIT on each.
@@ -186,6 +256,76 @@ fn test_queue_pending_waits_merge() {
     assert_eq(native_build_cs_wait_chunk(&chunk, &pairs, QUEUE_PEND_SLOTS + 1), -1, "too many refused");
     store64(&pairs + 24, 0);
     assert_eq(native_build_cs_wait_chunk(&chunk, &pairs, 2), -1, "a point-0 entry refused");
+    # 4.5.3 (audit #1043): "too many" above passes pairs whose third is zero, so without the
+    # cap the zero-syncobj check refused it with the same -1. Five VALID pairs reach only
+    # the cap. Without it the builder writes 5 x 16 bytes, past the 64-byte wait chunk the
+    # timeline submit keeps on its stack (80 bytes here, so a regression stays in bounds).
+    var pairs5[80];
+    for (var pi = 0; pi < 5; pi = pi + 1) {
+        store64(&pairs5 + pi * 16, 0x41 + pi);
+        store64(&pairs5 + pi * 16 + 8, 1 + pi);
+    }
+    var chunk5[80];
+    memset(&chunk5, 0xAA, 80);
+    assert_eq(native_build_cs_wait_chunk(&chunk5, &pairs5, QUEUE_PEND_SLOTS + 1), -1,
+      "5 valid pairs refused by the 4-pair cap");
+    var touched = 0;
+    for (var ci = 0; ci < 80; ci = ci + 1) {
+        if (load8(&chunk5 + ci) != 0xAA) { touched = touched + 1; }
+    }
+    assert_eq(touched, 0, "and nothing written into the chunk");
+    assert_eq(native_build_cs_wait_chunk(&chunk5, &pairs5, QUEUE_PEND_SLOTS), 0, "the first 4 build");
+    assert_eq(load32(&chunk5 + 48), 0x44, "entry 3 is the 4th pair");
+    assert_eq(load8(&chunk5 + 64), 0xAA, "and nothing past 4 entries");
+    return 0;
+}
+
+# The number of times `text` occurs in the file at `path` (tests run from the repo
+# root), or -1 when the file cannot be read.
+fn _q_count_text(path, text): i64 {
+    var lenv[8];
+    store64(&lenv, 0);
+    var src = file_read_whole(path, &lenv);
+    if (src == 0) { return 0 - 1; }
+    var n = load64(&lenv);
+    var tl = strlen(text);
+    var hits = 0;
+    for (var i = 0; i + tl <= n; i = i + 1) {
+        if (memeq(src + i, text, tl) == 1) { hits = hits + 1; }
+    }
+    return hits;
+}
+
+# 4.5.3 (audit #282): queue_take_pending_waits writes up to QUEUE_PEND_SLOTS pairs, and
+# native_build_cs_wait_chunk one 16-byte entry per pair. The native submit drivers held
+# them in `var waits[64]` and `var wait_chunk[64]`, tied to QUEUE_PEND_SLOTS by a comment
+# only, and scripts/check-stack-array-sizing.py cannot bound writes indexed by a separate
+# counter: raising the slot count would have overrun four stack buffers with no gate
+# noticing. Each is sized by the constant now; the take writes exactly that extent.
+fn test_queue_take_pending_waits_extent() {
+    var q = queue_new(QUEUE_KIND_COMPUTE);
+    for (var i = 0; i < QUEUE_PEND_SLOTS; i = i + 1) {
+        assert_eq(queue_set_pending_wait(q, 0x61 + i, 1 + i), 0, "a pending wait per slot");
+    }
+    var out[QUEUE_PEND_SLOTS * 16 + 16];
+    memset(&out, 0xAA, QUEUE_PEND_SLOTS * 16 + 16);
+    assert_eq(queue_take_pending_waits(q, &out), QUEUE_PEND_SLOTS, "every slot taken");
+    assert_eq(load64(&out + (QUEUE_PEND_SLOTS - 1) * 16), 0x61 + QUEUE_PEND_SLOTS - 1,
+      "the last pair lands in the last 16 bytes of QUEUE_PEND_SLOTS * 16");
+    var past = 0;
+    for (var g = 0; g < 16; g = g + 1) {
+        if (load8(&out + QUEUE_PEND_SLOTS * 16 + g) != 0xAA) { past = past + 1; }
+    }
+    assert_eq(past, 0, "and nothing past QUEUE_PEND_SLOTS * 16 bytes");
+    # The declarations that receive those bytes: every one sized by the constant.
+    var nw = _q_count_text("src/backend_native.cyr", "var waits[");
+    assert(nw > 0, "the native submit drivers declare their waits buffers");
+    assert_eq(_q_count_text("src/backend_native.cyr", "var waits[QUEUE_PEND_SLOTS * 16];"), nw,
+      "each `var waits[..]` is QUEUE_PEND_SLOTS * 16 bytes, not a literal");
+    var nc = _q_count_text("src/backend_native_amdgpu.cyr", "var wait_chunk[");
+    assert(nc > 0, "the timeline submit declares its wait chunk");
+    assert_eq(_q_count_text("src/backend_native_amdgpu.cyr", "var wait_chunk[QUEUE_PEND_SLOTS * 16];"), nc,
+      "each `var wait_chunk[..]` is QUEUE_PEND_SLOTS * 16 bytes, not a literal");
     return 0;
 }
 
@@ -282,7 +422,8 @@ fn test_ctx_current_queue_round_trip() {
     var ctx = alloc(GPU_CONTEXT_SIZE);
     memset(ctx, 0, GPU_CONTEXT_SIZE);
     assert_eq(gpu_ctx_current_queue(ctx), 0, "current 0 by default");
-    gpu_ctx_set_current_queue(ctx, 0xDEAD);
+    gpu_ctx_set_queue_slot(ctx, QUEUE_KIND_COMPUTE, 0xDEAD);   # one of its own (4.5.3, audit #224)
+    assert_eq(gpu_ctx_set_current_queue(ctx, 0xDEAD), 0, "set_current(its own queue) = 0");
     assert_eq(gpu_ctx_current_queue(ctx), 0xDEAD, "current round-trips");
     # Reset to default (single-ring path) restores 0.
     gpu_ctx_set_current_queue(ctx, 0);
@@ -305,7 +446,7 @@ fn test_ctx_queue_table_null_safe() {
 
 fn test_q_backend_buffer_holds_backend_size() {
     assert(BACKEND_SIZE <= _Q_BE_BYTES, "_Q_BE_BYTES holds BACKEND_SIZE (grow it and be[] together)");
-    var ctx[208];
+    var ctx[216];
     var small[8];
     assert_eq(_wire_fake_queue_ctx(&ctx, &small, 8), 0 - 1,
       "_wire_fake_queue_ctx refuses a buffer below BACKEND_SIZE");
@@ -315,7 +456,7 @@ fn test_q_backend_buffer_holds_backend_size() {
 }
 
 fn test_gpu_queue_get_dispatches_through_slot() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _q_get_count = 0;
@@ -327,7 +468,7 @@ fn test_gpu_queue_get_dispatches_through_slot() {
 }
 
 fn test_gpu_queue_get_validates_input() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _q_get_count = 0;
@@ -341,7 +482,7 @@ fn test_gpu_queue_get_validates_input() {
 
 fn test_gpu_queue_get_null_slot_returns_zero() {
     # Backend with the queue slots left zero (pre-filler state).
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_null_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a null-slot backend");
     assert_eq(gpu_queue_get(&ctx, QUEUE_KIND_GRAPHICS), 0,
@@ -350,9 +491,11 @@ fn test_gpu_queue_get_null_slot_returns_zero() {
 }
 
 fn test_gpu_queue_barrier_dispatches_through_slot() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
+    gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_COMPUTE, 0x111);    # its own queues, as queue_get
+    gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_GRAPHICS, 0x222);   # caches them (4.5.3, audit #224)
     _q_barrier_count = 0;
     var rc = gpu_queue_barrier(&ctx, 0x111, 0x222);
     assert_eq(_q_barrier_count, 1, "barrier slot called once");
@@ -363,7 +506,7 @@ fn test_gpu_queue_barrier_dispatches_through_slot() {
 }
 
 fn test_gpu_queue_barrier_validates_input() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _q_barrier_count = 0;
@@ -375,7 +518,7 @@ fn test_gpu_queue_barrier_validates_input() {
 }
 
 fn test_gpu_queue_barrier_null_slot_not_implemented() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_null_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a null-slot backend");
     assert_eq(gpu_queue_barrier(&ctx, 0x1, 0x2), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
@@ -384,9 +527,10 @@ fn test_gpu_queue_barrier_null_slot_not_implemented() {
 }
 
 fn test_gpu_queue_wait_idle_dispatches_through_slot() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
+    gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_TRANSFER, 0x777);   # its own (4.5.3, audit #224)
     _q_wait_count = 0;
     var rc = gpu_queue_wait_idle(&ctx, 0x777);
     assert_eq(_q_wait_count, 1, "wait slot called once");
@@ -396,7 +540,7 @@ fn test_gpu_queue_wait_idle_dispatches_through_slot() {
 }
 
 fn test_gpu_queue_wait_idle_validates_input() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_fake_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _q_wait_count = 0;
@@ -407,11 +551,64 @@ fn test_gpu_queue_wait_idle_validates_input() {
 }
 
 fn test_gpu_queue_wait_idle_null_slot_not_implemented() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _Q_BE_BYTES
     assert_eq(_wire_null_queue_ctx(&ctx, &be, _Q_BE_BYTES), 0, "wired a null-slot backend");
     assert_eq(gpu_queue_wait_idle(&ctx, 0x7), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
       "null wait slot -> NOT_IMPLEMENTED");   #skip-lint
+    return 0;
+}
+
+# 4.5.3 (audit #224): the queue APIs take only the context's own queues (the ones its table
+# holds). A native queue's syncobj is a handle of its context's DRM file; another context's
+# queue, or one kept across a release (a re-created context reuses the numbers), named
+# another syncobj of this file or none, and a refused submit put the bad wait back, so
+# every later submit on the queue failed too.
+fn test_queue_apis_refuse_foreign_queue() {
+    var ca[216];
+    var bea[1024];   # _Q_BE_BYTES
+    var cb[216];
+    var beb[1024];   # _Q_BE_BYTES
+    assert_eq(_wire_fake_queue_ctx(&ca, &bea, _Q_BE_BYTES), 0, "wired context A");
+    assert_eq(_wire_fake_queue_ctx(&cb, &beb, _Q_BE_BYTES), 0, "wired context B");
+    backend_set_slot(&beb, BACKEND_SLOT_BUFFER_COPY, &_q_copy_stub);
+    var qa = queue_new(QUEUE_KIND_COMPUTE);
+    var qb = queue_new(QUEUE_KIND_COMPUTE);
+    var qbg = queue_new(QUEUE_KIND_GRAPHICS);
+    gpu_ctx_set_queue_slot(&ca, QUEUE_KIND_COMPUTE, qa);
+    gpu_ctx_set_queue_slot(&cb, QUEUE_KIND_COMPUTE, qb);
+    gpu_ctx_set_queue_slot(&cb, QUEUE_KIND_GRAPHICS, qbg);
+    _q_barrier_count = 0;
+    _q_wait_count = 0;
+    _q_copy_count = 0;
+    gpu_error_clear();
+    # A's queue on B: refused with GPU_ERR_OTHER and the reason recorded; no slot is called.
+    assert_eq(gpu_queue_barrier(&cb, qa, qb), GPU_ERR_OTHER, "barrier from A's queue on B: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the reason recorded");
+    assert_eq(gpu_queue_barrier(&cb, qb, qa), GPU_ERR_OTHER, "barrier into A's queue on B: refused");
+    assert_eq(gpu_queue_wait_idle(&cb, qa), GPU_ERR_OTHER, "wait_idle on A's queue on B: refused");
+    assert_eq(gpu_queue_transfer_copy(&cb, qa, 0xBB, 0xCC, 64), GPU_ERR_OTHER,
+      "transfer_copy on A's queue on B: refused");
+    assert_eq(_q_barrier_count + _q_wait_count + _q_copy_count, 0, "no slot called for a foreign queue");
+    # The current-queue stash: a foreign queue is refused with -1 and the stash keeps its value.
+    assert_eq(gpu_ctx_set_current_queue(&cb, qbg), 0, "set_current(B's own queue) = 0");
+    assert_eq(gpu_ctx_set_current_queue(&cb, qa), -1, "set_current(A's queue) on B = -1");
+    assert_eq(gpu_ctx_current_queue(&cb), qbg, "the stash keeps B's own queue");
+    assert_eq(gpu_ctx_set_current_queue(&cb, 0x1234), -1, "set_current(a made-up handle) = -1, never read");
+    assert_eq(gpu_ctx_set_current_queue(&cb, 0), 0, "set_current(0) is always accepted");
+    assert_eq(gpu_ctx_current_queue(&cb), 0, "the stash is cleared");
+    # B's own queues still go through (a barrier from a queue onto itself included).
+    assert_eq(gpu_queue_barrier(&cb, qb, qbg), 0, "a barrier between B's own queues");
+    assert_eq(gpu_queue_barrier(&cb, qb, qb), 0, "a barrier from B's queue onto itself");
+    assert_eq(gpu_queue_wait_idle(&cb, qbg), 0, "wait_idle on B's own queue");
+    assert_eq(gpu_queue_transfer_copy(&cb, qb, 0xBB, 0xCC, 64), 0, "transfer_copy on B's own queue");
+    assert_eq(_q_barrier_count, 2, "both barriers reached the slot");
+    assert_eq(_q_wait_count, 1, "the wait reached the slot");
+    assert_eq(_q_copy_count, 1, "the copy reached the slot");
+    # A queue kept across its context's release: the release clears the table, so A refuses it.
+    for (var k = 0; k < QUEUE_KIND_COUNT; k = k + 1) { gpu_ctx_set_queue_slot(&ca, k, 0); }
+    assert_eq(gpu_queue_wait_idle(&ca, qa), GPU_ERR_OTHER, "a queue its context released: refused");
+    assert_eq(_q_wait_count, 1, "and no slot called for it");
     return 0;
 }
 
@@ -433,7 +630,7 @@ fn _wire_wgpu_ctx(ctxbuf) {
 }
 
 fn test_wgpu_queue_get_aliases_single_queue() {
-    var ctx[208];
+    var ctx[216];
     _wire_wgpu_ctx(&ctx);
     var q = gpu_queue_get(&ctx, QUEUE_KIND_GRAPHICS);
     assert(q != 0, "wgpu queue_get returns a queue");
@@ -444,7 +641,7 @@ fn test_wgpu_queue_get_aliases_single_queue() {
 }
 
 fn test_wgpu_queue_get_idempotent_per_kind() {
-    var ctx[208];
+    var ctx[216];
     _wire_wgpu_ctx(&ctx);
     var a = gpu_queue_get(&ctx, QUEUE_KIND_COMPUTE);
     var b = gpu_queue_get(&ctx, QUEUE_KIND_COMPUTE);
@@ -457,7 +654,7 @@ fn test_wgpu_queue_get_idempotent_per_kind() {
 }
 
 fn test_wgpu_queue_barrier_is_ordered_noop() {
-    var ctx[208];
+    var ctx[216];
     _wire_wgpu_ctx(&ctx);
     var c = gpu_queue_get(&ctx, QUEUE_KIND_COMPUTE);
     var g = gpu_queue_get(&ctx, QUEUE_KIND_GRAPHICS);
@@ -467,7 +664,7 @@ fn test_wgpu_queue_barrier_is_ordered_noop() {
 }
 
 fn test_wgpu_queue_wait_idle_filler_null_guards() {
-    var ctx[208];
+    var ctx[216];
     _wire_wgpu_ctx(&ctx);
     var c = gpu_queue_get(&ctx, QUEUE_KIND_COMPUTE);
     # The filler's happy path calls wgpu_device_poll (HW-gated); only
@@ -479,11 +676,38 @@ fn test_wgpu_queue_wait_idle_filler_null_guards() {
     return 0;
 }
 
+# 4.5.3 (audit #231): queue_new memset the result of alloc unchecked, so with the heap
+# exhausted it stored through address 0, and both queue_get fillers' `q == 0` branches
+# (native's destroys the syncobj it just made) could never run. ALLOC_MAX 8 makes the
+# 96-byte alloc return 0, as an exhausted heap does.
+fn test_queue_new_survives_alloc_failure() {
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 8;
+    var q = queue_new(QUEUE_KIND_COMPUTE);
+    ALLOC_MAX = saved;
+    assert_eq(q, 0, "queue_new: 0 when its alloc fails, no store through 0");
+    # The wgpu filler hands the 0 on and caches nothing, so a later call can still make it.
+    var ctx[216];
+    _wire_wgpu_ctx(&ctx);
+    ALLOC_MAX = 8;
+    var g = gpu_queue_get(&ctx, QUEUE_KIND_GRAPHICS);
+    ALLOC_MAX = saved;
+    assert_eq(g, 0, "gpu_queue_get (wgpu): 0 when its Queue cannot be allocated");
+    assert_eq(gpu_ctx_queue_slot(&ctx, QUEUE_KIND_GRAPHICS), 0, "nothing cached");
+    var g2 = gpu_queue_get(&ctx, QUEUE_KIND_GRAPHICS);
+    assert_neq(g2, 0, "with memory back, the queue is made");
+    assert_eq(queue_kind(g2), QUEUE_KIND_GRAPHICS, "zeroed and of its kind");
+    assert_eq(queue_pending_wait_count(g2), 0, "with no pending wait");
+    return 0;
+}
+
 fn main() {
     test_queue_kind_constants();
     test_queue_struct_offsets();
+    test_struct_headers_state_their_sizes();
     test_queue_pending_wait_round_trip();
     test_queue_pending_waits_merge();
+    test_queue_take_pending_waits_extent();
     test_queue_new_zero_initialized();
     test_queue_accessor_round_trip();
     test_queue_bump_point_monotonic();
@@ -503,9 +727,11 @@ fn main() {
     test_gpu_queue_wait_idle_dispatches_through_slot();
     test_gpu_queue_wait_idle_validates_input();
     test_gpu_queue_wait_idle_null_slot_not_implemented();
+    test_queue_apis_refuse_foreign_queue();
     test_wgpu_queue_get_aliases_single_queue();
     test_wgpu_queue_get_idempotent_per_kind();
     test_wgpu_queue_barrier_is_ordered_noop();
     test_wgpu_queue_wait_idle_filler_null_guards();
+    test_queue_new_survives_alloc_failure();
     return assert_summary();
 }

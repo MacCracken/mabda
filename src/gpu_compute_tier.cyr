@@ -21,10 +21,12 @@
 #   gpu_compute_pass_end(ctx, cp);                           # submits
 #   gpu_buffer_read(ctx, particles, 0, host, n);             # storage readback
 #
-# Errors follow the render tier: an argument mabda can check is checked here; a
-# pipeline wgpu refuses comes back 0 with the reason (gpu_last_error_message());
-# an encoding error (a dispatch without its groups) is GPU_ERR_VALIDATION from
-# gpu_compute_pass_end, and the pass is dropped rather than the process.
+# Errors follow the render tier: an argument mabda can check is checked here, and
+# its refusal records the reason (gpu_last_error_message(); 4.5.3 for the pass
+# calls, which recorded none before); a pipeline wgpu refuses comes back 0 with the
+# reason; an encoding error (a dispatch without its groups) is GPU_ERR_VALIDATION
+# from gpu_compute_pass_end, and the pass is dropped rather than the process
+# (GPU_ERR_DEVICE_LOST once a wgpu device is lost; 4.5.3).
 #
 # Backends: wgpu (needs the 4.3.1 launcher, 83 slots: an older one returns
 # GPU_ERR_FFI_SYMBOL from gpu_compute_pass_begin rather than leak every pass's
@@ -58,8 +60,8 @@ fn gpu_compute_desc_new(module, entry): i64 {
 }
 
 # 4.5.2 (soorat's L41): give a descriptor back once its pipelines are created. 0, or
-# GPU_ERR_OTHER (recorded) for one freed already or not made by gpu_compute_desc_new.
-# A null descriptor is ignored.
+# GPU_ERR_OTHER (recorded) for one freed already or made by another gpu_*_new. A null
+# descriptor is ignored. Give it nothing else: the check reads past the pointer.
 fn gpu_compute_desc_free(cd): i64 {
     if (cd == 0) { return 0; }
     if (_recpool_give(_gpu_compute_desc_pool, cd) == 0) {
@@ -94,9 +96,11 @@ fn _gpu_ctier_slot(ctx, off): i64 {
     return backend_get_slot(b, off);
 }
 
+# Why _gpu_ctier_slot found no slot, recorded: a null ctx or a context without a
+# backend (GPU_ERR_OTHER), else a backend without the compute tier.
 fn _gpu_ctier_missing(ctx): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (gpu_ctx_backend(ctx) == 0) { return GPU_ERR_OTHER; }
+    if (ctx == 0) { return _gpu_ctier_fail(GPU_ERR_OTHER, "compute tier: null ctx"); }
+    if (gpu_ctx_backend(ctx) == 0) { return _gpu_ctier_fail(GPU_ERR_OTHER, "compute tier: ctx has no backend"); }
     return _gpu_ctier_fail(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
       "compute tier: this backend has no compute passes (use gpu_compute_dispatch)");
 }
@@ -104,7 +108,7 @@ fn _gpu_ctier_missing(ctx): i64 {
 # A compute pipeline from descriptor `cd`. Returns the pipeline, or 0 with the
 # reason recorded.
 fn gpu_compute_pipeline_create_desc(ctx, cd): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { _gpu_ctier_fail(GPU_ERR_OTHER, "compute pipeline: null ctx"); return 0; }
     if (cd == 0) { _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute desc: null"); return 0; }
     if (load64(cd) == 0) { _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute desc: null shader module"); return 0; }
     if (load64(cd + 8) == 0) { _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute desc: null entry point"); return 0; }
@@ -135,15 +139,23 @@ fn gpu_compute_pipeline_release(ctx, pipe): i64 {
 
 # Begin a compute pass. Returns the pass, or 0 (reason recorded).
 fn gpu_compute_pass_begin(ctx): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { _gpu_ctier_fail(GPU_ERR_OTHER, "compute pass: null ctx"); return 0; }
     var slot = _gpu_ctier_slot(ctx, BACKEND_SLOT_COMPUTE_PASS_BEGIN);
     if (slot == 0) { _gpu_ctier_missing(ctx); return 0; }
     return fncall1(slot, ctx);
 }
 
+# A pass-time call's null pass, recorded: most likely the 0 a gpu_compute_pass_begin
+# that failed returned.
+fn _gpu_ctier_null_pass(): i64 {
+    return _gpu_ctier_fail(GPU_ERR_OTHER, "compute pass: null pass (did gpu_compute_pass_begin fail?)");
+}
+
 fn gpu_compute_pass_set_pipeline(ctx, cpass, pipe): i64 {
-    if (cpass == 0) { return GPU_ERR_OTHER; }
-    if (pipe == 0) { return GPU_ERR_PIPELINE; }
+    if (cpass == 0) { return _gpu_ctier_null_pass(); }
+    if (pipe == 0) {
+        return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_pipeline: null pipeline (did its create fail?)");
+    }
     var slot = _gpu_ctier_slot(ctx, BACKEND_SLOT_COMPUTE_PASS_SET_PIPELINE);
     if (slot == 0) { return _gpu_ctier_missing(ctx); }
     return fncall3(slot, ctx, cpass, pipe);
@@ -152,16 +164,26 @@ fn gpu_compute_pass_set_pipeline(ctx, cpass, pipe): i64 {
 # Bind group `bg` at @group(`group`), with `count` u32 dynamic offsets at
 # `offsets` (each a multiple of GPU_DYNAMIC_OFFSET_ALIGN), as for a render pass.
 fn gpu_compute_pass_set_bind_group(ctx, cpass, group, bg, count, offsets): i64 {
-    if (cpass == 0) { return GPU_ERR_OTHER; }
-    if (bg == 0) { return GPU_ERR_PIPELINE; }
-    if (group < 0) { return GPU_ERR_PIPELINE; }
-    if (group >= GPU_COMPUTE_MAX_GROUPS) { return GPU_ERR_PIPELINE; }
-    if (count < 0) { return GPU_ERR_PIPELINE; }
-    if (count > GPU_MAX_DYNAMIC_OFFSETS) { return GPU_ERR_PIPELINE; }
+    if (cpass == 0) { return _gpu_ctier_null_pass(); }
+    if (bg == 0) {
+        return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: null bind group (did its create fail?)");
+    }
+    if (group < 0) { return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: group must be 0 .. 3"); }
+    if (group >= GPU_COMPUTE_MAX_GROUPS) {
+        return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: group must be 0 .. 3");
+    }
+    if (count < 0) {
+        return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: dynamic offset count must be 0 .. 12");
+    }
+    if (count > GPU_MAX_DYNAMIC_OFFSETS) {
+        return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: dynamic offset count must be 0 .. 12");
+    }
     if (count > 0) {
-        if (offsets == 0) { return GPU_ERR_PIPELINE; }
+        if (offsets == 0) { return _gpu_ctier_fail(GPU_ERR_PIPELINE, "compute set_bind_group: null dynamic offsets"); }
         for (var i = 0; i < count; i = i + 1) {
-            if ((load32(offsets + i * 4) % GPU_DYNAMIC_OFFSET_ALIGN) != 0) { return GPU_ERR_BUFFER; }
+            if ((load32(offsets + i * 4) % GPU_DYNAMIC_OFFSET_ALIGN) != 0) {
+                return _gpu_ctier_fail(GPU_ERR_BUFFER, "compute set_bind_group: an offset is not a multiple of 256");
+            }
         }
     }
     var slot = _gpu_ctier_slot(ctx, BACKEND_SLOT_COMPUTE_PASS_SET_BIND_GROUP);
@@ -171,21 +193,28 @@ fn gpu_compute_pass_set_bind_group(ctx, cpass, group, bg, count, offsets): i64 {
 
 # Dispatch x * y * z workgroups (each 1 .. MABDA_MAX_DISPATCH_DIM).
 fn gpu_compute_pass_dispatch(ctx, cpass, x, y, z): i64 {
-    if (cpass == 0) { return GPU_ERR_OTHER; }
-    if (x <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
-    if (y <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
-    if (z <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
-    if (validate_dispatch(x, y, z, MABDA_MAX_DISPATCH_DIM) != 0) { return GPU_ERR_WORKGROUP_LIMIT; }
+    if (cpass == 0) { return _gpu_ctier_null_pass(); }
+    if (x <= 0) { return _gpu_ctier_fail(GPU_ERR_WORKGROUP_LIMIT, "compute dispatch: x must be positive"); }
+    if (y <= 0) { return _gpu_ctier_fail(GPU_ERR_WORKGROUP_LIMIT, "compute dispatch: y must be positive"); }
+    if (z <= 0) { return _gpu_ctier_fail(GPU_ERR_WORKGROUP_LIMIT, "compute dispatch: z must be positive"); }
+    if (validate_dispatch(x, y, z, MABDA_MAX_DISPATCH_DIM) != 0) {
+        return _gpu_ctier_fail(GPU_ERR_WORKGROUP_LIMIT, "compute dispatch: a workgroup count is past 65535");
+    }
     var slot = _gpu_ctier_slot(ctx, BACKEND_SLOT_COMPUTE_PASS_DISPATCH);
     if (slot == 0) { return _gpu_ctier_missing(ctx); }
     return fncall5(slot, ctx, cpass, x, y, z);
 }
 
+# Refusals, each with its reason recorded (4.5.3: recorded, and a render pass refused):
+# GPU_ERR_OTHER for a null ctx or pass, a context without a backend, or a render pass
+# (gpu_render_pass_begin's; the wgpu slot leaves it as it was), and GPU_ERR_NOT_IMPLEMENTED  #skip-lint
+# on the native backends, which have no compute passes. Otherwise:
 # End the pass and submit it. 0, or GPU_ERR_VALIDATION (the reason recorded)
-# when wgpu refused what the pass encoded.
+# when wgpu refused what the pass encoded (GPU_ERR_DEVICE_LOST once the device is
+# lost, 4.5.3).
 fn gpu_compute_pass_end(ctx, cpass): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (cpass == 0) { return GPU_ERR_OTHER; }
+    if (ctx == 0) { return _gpu_ctier_fail(GPU_ERR_OTHER, "compute pass end: null ctx"); }
+    if (cpass == 0) { return _gpu_ctier_null_pass(); }
     var slot = _gpu_ctier_slot(ctx, BACKEND_SLOT_COMPUTE_PASS_END);
     if (slot == 0) { return _gpu_ctier_missing(ctx); }
     return fncall2(slot, ctx, cpass);

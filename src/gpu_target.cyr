@@ -21,10 +21,14 @@
 # read back.
 #
 # Each call returns 0 / a handle, or a GPU_ERR_* / 0 with the reason in
-# gpu_last_error_message(). What only the GPU API can check (attachments of
-# different sizes, a view range past the texture) fails at the create or, for a
-# pass, when it ends: gpu_render_pass_end returns GPU_ERR_VALIDATION and the frame
-# is dropped.
+# gpu_last_error_message(). The wgpu backend refuses what it can check before wgpu
+# (GPU_ERR_TEXTURE, the reason recorded): a view range past the texture at the
+# create; at gpu_render_pass_begin_desc a released or non-renderable attachment,
+# attachments that differ in size or sample count, and a resolve target of
+# another format or size (4.5.3). What only the GPU API can check fails at the
+# create or, for a pass, when it ends: gpu_render_pass_end returns
+# GPU_ERR_VALIDATION and the frame is dropped (GPU_ERR_DEVICE_LOST once a wgpu
+# device is lost; 4.5.3).
 #
 # Backends: wgpu serves all of it. The native AMD and NVIDIA backends serve what
 # their render path draws: a single-sample RGBA8 target, a descriptor with that
@@ -67,7 +71,7 @@ fn _gpu_target_slot(ctx, off): i64 {
 # reading it uses the resolved image. Release with gpu_render_target_release.
 # Returns the target, or 0 (reason in gpu_last_error_message()).
 fn gpu_render_target_create(ctx, width, height, fmt, samples): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { _gpu_target_fail(GPU_ERR_OTHER, "render target: null ctx"); return 0; }
     if (width <= 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "render target: width must be positive"); return 0; }
     if (height <= 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "render target: height must be positive"); return 0; }
     if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
@@ -97,14 +101,18 @@ fn gpu_render_target_create(ctx, width, height, fmt, samples): i64 {
 
 # Read a single-sample (or a resolved multisampled colour) target back: `n` is
 # width x height x bytes per texel (4; 8 for RGBA16F; 1 for R8, 2 for R16F; a depth
-# target reads f32 depths). Waits for the GPU. Returns 0 or a GPU_ERR_*.
+# target reads f32 depths). Waits for the GPU. Returns 0 or a GPU_ERR_* (4.5.3: the
+# refusals made here record their reason; they recorded none before).
 fn gpu_render_target_read(ctx, rt, dst, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (rt == 0) { return GPU_ERR_TEXTURE; }
-    if (dst == 0) { return GPU_ERR_BUFFER; }
-    if (n <= 0) { return GPU_ERR_BUFFER; }
+    if (ctx == 0) { return _gpu_target_fail(GPU_ERR_OTHER, "render target read: null ctx"); }
+    if (rt == 0) { return _gpu_target_fail(GPU_ERR_TEXTURE, "render target read: null target"); }
+    if (dst == 0) { return _gpu_target_fail(GPU_ERR_BUFFER, "render target read: null destination"); }
+    if (n <= 0) { return _gpu_target_fail(GPU_ERR_BUFFER, "render target read: n must be positive"); }
     var slot = _gpu_target_slot(ctx, BACKEND_SLOT_RENDER_TARGET_READ);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (slot == 0) {
+        return _gpu_target_fail(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "render target read: this backend has no target readback");
+    }
     return fncall4(slot, ctx, rt, dst, n);
 }
 
@@ -150,8 +158,9 @@ fn gpu_pass_desc_new(): i64 {
 
 # 4.5.2 (soorat's L41): give a descriptor back (one kept and rebuilt each frame with
 # gpu_pass_desc_reset needs this only at shutdown; before, each stayed allocated, 576
-# bytes). 0, or GPU_ERR_OTHER (recorded) for one freed already or not made by
-# gpu_pass_desc_new. A null descriptor is ignored.
+# bytes). 0, or GPU_ERR_OTHER (recorded) for one freed already or made by another
+# gpu_*_new. A null descriptor is ignored. Give it nothing else: the check reads past
+# the pointer.
 fn gpu_pass_desc_free(pd): i64 {
     if (pd == 0) { return 0; }
     if (_recpool_give(_gpu_pass_desc_pool, pd) == 0) {
@@ -255,12 +264,15 @@ fn gpu_pass_desc_color_resolve(pd, index, target): i64 {
 # The depth attachment: `target` is a MABDA_TEXFMT_DEPTH32F target (or a view of
 # a depth texture). GPU_LOAD_CLEAR clears to `clear_depth` (an f64 in [0, 1];
 # 1.0 for a GPU_COMPARE_LESS test); GPU_LOAD_LOAD keeps it. Stored by default.
+# A NaN `clear_depth` is refused with either op (4.5.3: it passed both range
+# checks, f64_lt / f64_gt being 0 on a NaN, and wgpu dropped the frame).
 fn gpu_pass_desc_depth(pd, target, load_op, clear_depth): i64 {
     if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
     if (target == 0) { return _gpu_pass_fail("pass desc: null depth target"); }
     if (_gpu_pass_load_ok(load_op) == 0) {
         return _gpu_pass_fail("pass desc: load op must be GPU_LOAD_LOAD or GPU_LOAD_CLEAR");
     }
+    if (f64_eq(clear_depth, clear_depth) == 0) { return _gpu_pass_fail("pass desc: clear depth is NaN"); }
     if (f64_lt(clear_depth, F64_0) == 1) { return _gpu_pass_fail("pass desc: clear depth below 0"); }
     if (f64_gt(clear_depth, F64_1) == 1) { return _gpu_pass_fail("pass desc: clear depth above 1"); }
     store64(pd + 8, target);
@@ -304,7 +316,7 @@ fn gpu_pass_desc_label(pd, label): i64 {
 # depth attachment). The pass takes the draw-time calls of src/gpu_draw.cyr and
 # ends with gpu_render_pass_end. Returns the pass, or 0 with the reason recorded.
 fn gpu_render_pass_begin_desc(ctx, pd): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { _gpu_pass_fail("render pass: null ctx"); return 0; }
     if (pd == 0) { _gpu_pass_fail("pass desc: null"); return 0; }
     var n = load64(pd);
     if (n < 0) { _gpu_pass_fail("pass desc: corrupt colour count"); return 0; }
@@ -330,8 +342,11 @@ fn gpu_render_pass_begin_desc(ctx, pd): i64 {
 # attach it (a single-level, single-layer 2D view: render into a face or level),
 # read it back (its first level and layer) or copy from / to it. It does not own
 # its texture: release the view (gpu_texture_view_release) before the texture.
+# A count past any texture's (32 levels, MABDA_MAX_TEXTURE_ARRAY_LAYERS layers) is
+# refused here (4.5.3: one near 2^63 wrapped the wgpu backend's range sum and
+# reached wgpu as "all the remaining" levels or layers).
 fn gpu_texture_view_create(ctx, tex, dim, base_mip, mip_count, base_layer, layer_count): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { _gpu_target_fail(GPU_ERR_OTHER, "texture view: null ctx"); return 0; }
     if (tex == 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: null texture"); return 0; }
     var dim_ok = 0;
     if (dim == GPU_VIEW_2D) { dim_ok = 1; }
@@ -347,8 +362,13 @@ fn gpu_texture_view_create(ctx, tex, dim, base_mip, mip_count, base_layer, layer
     if (base_layer < 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative base layer"); return 0; }
     if (layer_count < 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative layer count"); return 0; }
     if (base_mip > 32) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: base level past the chain"); return 0; }
+    if (mip_count > 32) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: level count past the chain"); return 0; }
     if (base_layer > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {
         _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: base layer past the array");
+        return 0;
+    }
+    if (layer_count > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {
+        _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: layer count past the array");
         return 0;
     }
     var slot = _gpu_target_slot(ctx, BACKEND_SLOT_TEXTURE_VIEW_CREATE);
@@ -388,9 +408,10 @@ fn gpu_texture_view_release(ctx, view): i64 {
 # a texture, a target or a view (a view addresses its first level and layer).
 # Same format (or its sRGB twin) and sample count; the rectangle inside both.
 # w = h = 0 copies the source's whole size. Recorded and submitted now, in order
-# with passes already ended. Returns 0 or a GPU_ERR_*.
+# with passes already ended. Returns 0 or a GPU_ERR_* (4.5.3: a null ctx and a
+# backend without copies, the native ones, now record their reason too).
 fn gpu_texture_copy_rect(ctx, src, sx, sy, dst, dx, dy, w, h): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (ctx == 0) { return _gpu_target_fail(GPU_ERR_OTHER, "texture copy: null ctx"); }
     if (src == 0) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: null source"); }
     if (dst == 0) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: null destination"); }
     if (src == dst) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: source and destination are one object"); }
@@ -407,7 +428,10 @@ fn gpu_texture_copy_rect(ctx, src, sx, sy, dst, dx, dy, w, h): i64 {
     if (w > MABDA_MAX_TEXTURE_DIM_2D) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: size past 8192"); }
     if (h > MABDA_MAX_TEXTURE_DIM_2D) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: size past 8192"); }
     var slot = _gpu_target_slot(ctx, BACKEND_SLOT_TEXTURE_COPY);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (slot == 0) {
+        return _gpu_target_fail(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture copy: this backend has no texture copies");
+    }
     # Copy request (64 B): src +0, sx +8, sy +16, dst +24, dx +32, dy +40,
     # w +48, h +56.
     var cr[64];

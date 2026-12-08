@@ -359,11 +359,18 @@ unconditionally, NOT silent on no-drift
   the slab quickly. Production code is fine because real consumers
   create one ctx and reuse it.
 - **Workaround**: use stack-local `var ctx[N]` for test-scoped
-  buffers. mabda's pattern: `var ctx[112]; memset(&ctx, 0, 112);`
-  in every test that needs a GpuContext-shaped buffer. Zero heap
-  pressure, same observable shape.
+  buffers. mabda's pattern, in every test that needs a
+  GpuContext-shaped buffer: `var ctx[N]` with N at least
+  `GPU_CONTEXT_SIZE` (`src/context.cyr`), then
+  `memset(&ctx, 0, GPU_CONTEXT_SIZE);`. Zero heap pressure, same
+  observable shape. A smaller array is written past by any path that
+  reaches the context's tail fields (queue table, error scopes, render
+  state, IB owners); `make check-stack-array-sizing` flags such a write
+  where its offset and size are constants. (Until 4.5.3 this entry
+  gave a fixed 112 bytes, short of the context.)
 - **Memory note**: `feedback_bump_allocator_tests` (informally —
-  documented inline in `tests/tcyr/mabda_v3_phase_d.tcyr`).
+  documented inline in `tests/tcyr/surface.tcyr`; the v3.1 test reorg
+  removed `mabda_v3_phase_d.tcyr`, which this entry named).
 - **Upstream**: deliberate runtime design (no GC, no free).
   Consumers writing long-running tests should know the trick.
 
@@ -515,6 +522,22 @@ unconditionally, NOT silent on no-drift
   is a new include for every consumer.
 - **Upstream**: not filed. This is cyrius distlib's behaviour (sankoch is only the leaf it pulled
   in); whether to raise it there is the maintainer's call.
+
+### E6. Every cyrius compile re-copies the git-dep bundles into `lib/` (found 4.5.3, cyrius 6.7.18) — worked around in-tree
+
+- **Symptom**: `lib/samvada.cyr` and `lib/chitra.cyr` get a new mtime at every `cyrius build`,
+  `cyrius test` and `cyrius check`, with the same bytes, while the stdlib leaves keep theirs. A
+  make rule that lists them goes stale at each compile, so a roll-up that builds its gates with
+  `cyrius build` rebuilds every binary it has already built (`make -q --debug=basic` names the
+  two files as "newer than target").
+- **Why**: a `[deps.<name>]` module's `lib/` copy is unlinked before it is written (cyrius
+  `cbt/deps/named.cyr`), so the identical-bytes skip in `_dep_copy_file`, which spares the stdlib
+  leaves, never applies to it.
+- **Workaround (in-tree, 4.5.3)**: the Makefile's `PROG_DEPS` leaves the bundles out
+  (`GITDEP_LIBS`, derived from the `[deps.<name>]` sections), their tags in `cyrius.cyml` stand for
+  them, and `make check-build-rules` refuses a program rule that lists one.
+- **Upstream**: not filed. Whether the copy should skip matching bytes is cyrius's behaviour;
+  raising it there is the maintainer's call.
 
 ---
 

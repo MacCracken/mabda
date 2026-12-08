@@ -1,14 +1,16 @@
-# @internal — FFI / toolchain scaffolding, replaced in v3.0
+# @internal — FFI / toolchain scaffolding: the live wgpu path until the wgpu+C path leaves at v5.1 (ADR-004)
 # wgpu_ffi.cyr — FFI bindings to wgpu-native v29
 #
 # Function pointers are received from C launcher via wgpu_ffi_init_table(ptr).
 # The C main() builds a function table and passes it to the Cyrius entry point.
 # All wgpu handles are opaque i64 pointers.
 #
-# Function table layout (matches deps/wgpu_main.c):
+# Function table layout: the name of what deps/wgpu_main.c puts at each index.
+# tests/tcyr/launcher.tcyr reads this list and the C table and requires them to
+# agree name by name, so keep the `#   [N]  name` form (4.5.3).
 #   [0]  wgpuCreateInstance
-#   [1]  wgpu_shim_instance_request_adapter (by-pointer callbackInfo)
-#   [2]  wgpu_shim_adapter_request_device (by-pointer callbackInfo)
+#   [1]  wgpu_shim_request_adapter (instance, power preference, result ptr; the callback is in C)
+#   [2]  wgpu_shim_request_device (adapter, result ptr; the callback is in C)
 #   [3]  wgpuDeviceGetQueue
 #   [4]  wgpuInstanceProcessEvents
 #   [5]  wgpuInstanceRelease
@@ -32,17 +34,17 @@
 #   [23] wgpuBindGroupRelease
 #   [24] wgpuBindGroupLayoutRelease
 #   [25] wgpuPipelineLayoutRelease
-#   [26] wgpuDeviceCreateCommandEncoder
+#   [26] wgpu_shim_create_command_encoder (device, label cstr)
 #   [27] wgpuCommandEncoderBeginComputePass
 #   [28] wgpuCommandEncoderCopyBufferToBuffer
-#   [29] wgpuCommandEncoderFinish
+#   [29] wgpu_shim_command_encoder_finish (encoder, label cstr; NULL for an invalid buffer)
 #   [30] wgpuComputePassEncoderSetPipeline
 #   [31] wgpuComputePassEncoderSetBindGroup
 #   [32] wgpuComputePassEncoderDispatchWorkgroups
 #   [33] wgpuComputePassEncoderEnd
 #   [34] wgpuCommandEncoderRelease
-#   [35] wgpuQueueSubmit
-#   [36] wgpuAdapterGetInfo
+#   [35] wgpu_shim_queue_submit_one (one command buffer; released after the submit)
+#   [36] wgpu_shim_adapter_get_info (wgpuAdapterGetInfo's args; frees wgpu's strings, 4.5.3)
 #   [37] wgpuAdapterGetLimits
 #   [38] wgpuAdapterHasFeature
 #   [39] wgpu_shim_device_poll
@@ -140,10 +142,27 @@ fn _wgpu_has_slot(idx): bool {
     return false;
 }
 
+# 4.5.3 (audit): a label the launcher measures with strlen(). Slots 26 (command encoder),
+# 29 (finish), 58 (render pass, WgpuBeginPassArgs +32) and 80 (debug ops) take a bare
+# C string, so a consumer label with no NUL was read until a zero byte or an unmapped
+# page. The labels mabda packs itself are bounded at WGPU_LABEL_MAX_BYTES (audit LOW-4,
+# wgpu_string_view); these now are too: a label with no NUL in its first
+# WGPU_LABEL_MAX_BYTES bytes is passed as 0 (no label), since a shim that takes no length
+# cannot truncate it. The bound narrows the crash window, it does not close it: the scan
+# here still reads up to WGPU_LABEL_MAX_BYTES bytes, so an unterminated label that close
+# to an unmapped page still faults.
+fn _wgpu_label_or_0(label): i64 {
+    if (label == 0) { return 0; }
+    if (_wgpu_strnlen(label, WGPU_LABEL_MAX_BYTES) >= WGPU_LABEL_MAX_BYTES) { return 0; }
+    return label;
+}
+
 # ================================================================
 # Instance
 # ================================================================
 
+# Deprecated 4.5.3 (audit finding 36): wgpu_create_instance and
+# wgpu_instance_process_events have no caller; the launcher creates the instance in C.
 fn wgpu_create_instance(desc): i64 { return fncall1(_fp(0), desc); }
 fn wgpu_instance_process_events(inst): i64 { fncall1(_fp(4), inst); return 0; }
 fn wgpu_instance_release(inst): i64 { fncall1(_fp(5), inst); return 0; }
@@ -152,34 +171,43 @@ fn wgpu_instance_release(inst): i64 { fncall1(_fp(5), inst); return 0; }
 # Adapter request (sync)
 # ================================================================
 
+# Deprecated 4.5.3 (audit finding 36): no caller. The launcher requests the adapter and
+# the device before mabda_main, through the same shims (slots 1 and 2).
 # Request adapter: simplified shim handles all callback setup in C
-# Args: (instance, power_preference, result_ptr)
+# Args: (instance, power_preference, result_ptr). 4.5.3: the result word is on the stack
+# (the callback runs before the shim returns); it was bump-allocated on every call.
 fn wgpu_request_adapter_sync(instance, power_pref): i64 {
-    var result_ptr = alloc(8);
-    store64(result_ptr, 0);
-    fncall3(_fp(1), instance, power_pref, result_ptr);
-    return load64(result_ptr);
+    var result[8];
+    store64(&result, 0);
+    fncall3(_fp(1), instance, power_pref, &result);
+    return load64(&result);
 }
 
 # ================================================================
 # Device request (sync)
 # ================================================================
 
+# Deprecated 4.5.3 (audit finding 36): no caller, and a trap. Slot 2 creates a NEW device
+# on every call, and slot 29's finish shim scopes errors on the pre-init device only, so
+# an invalid command buffer from this one would reach wgpuQueueSubmit, which aborts on it.
 # Request device: simplified shim handles callback in C
-# Args: (adapter, result_ptr)
+# Args: (adapter, result_ptr). 4.5.3: the result word is on the stack, as above.
 fn wgpu_request_device_sync(adapter): i64 {
-    var result_ptr = alloc(8);
-    store64(result_ptr, 0);
-    fncall2(_fp(2), adapter, result_ptr);
-    return load64(result_ptr);
+    var result[8];
+    store64(&result, 0);
+    fncall2(_fp(2), adapter, &result);
+    return load64(&result);
 }
 
 # ================================================================
 # Queue
 # ================================================================
+# Deprecated 4.5.3 (audit finding 36): no caller; the queue comes with the preinit block.
 fn wgpu_device_get_queue(device): i64 { return fncall1(_fp(3), device); }
 # NOTE: slot 35 is a C shim that submits a single command buffer.
-# Args: (queue, cmd_buffer_handle). The count/array is handled in C.
+# Args: (queue, cmd_buffer_handle). The count/array is handled in C. The shim RELEASES
+# the command buffer after submitting it (4.3.0, L17), and skips a NULL one: never
+# release a buffer you passed here (slot 76 is for one that was never submitted).
 fn wgpu_queue_submit_one(queue, cmd_buf): i64 { fncall2(_fp(35), queue, cmd_buf); return 0; }
 fn wgpu_queue_write_buffer(queue, buf, offset, data, size): i64 {
     fncall5(_fp(9), queue, buf, offset, data, size);
@@ -191,7 +219,7 @@ fn wgpu_queue_write_buffer(queue, buf, offset, data, size): i64 {
 # ================================================================
 fn wgpu_device_create_buffer(device, desc): i64 { return fncall2(_fp(8), device, desc); }
 fn wgpu_buffer_get_size(buf): i64 { return fncall1(_fp(13), buf); }
-fn wgpu_buffer_destroy(buf): i64 { fncall1(_fp(14), buf); return 0; }
+fn wgpu_buffer_destroy(buf): i64 { fncall1(_fp(14), buf); return 0; }   # deprecated 4.5.3: no caller
 fn wgpu_buffer_unmap(buf): i64 { fncall1(_fp(12), buf); return 0; }
 fn wgpu_buffer_release(buf): i64 { fncall1(_fp(15), buf); return 0; }
 fn wgpu_buffer_get_const_mapped_range(buf, offset, size): i64 {
@@ -205,10 +233,17 @@ fn wgpu_buffer_get_const_mapped_range(buf, offset, size): i64 {
 # see cyrius docs/ffi/fncall-abi.md). status_ptr receives the map status.
 # 4.3.1: the status word is on the stack; it was bump-allocated (8 bytes) on every
 # map, i.e. on every buffer and texture readback.
+# 4.5.3 (audit #1012): a status still 0 after the shim means the map callback has not
+# run: the map is pending (the shim polled a device that does not own `buffer`), and
+# the callback, holding &status, would run at a later poll of the buffer's own device
+# and write through this frame after it is gone. Unmapping a pending map aborts it and
+# runs the callback now (MapAborted, a failure status) while `status` is live. This
+# covers every copy of the launcher, so no consumer has to rebuild its own.
 fn wgpu_buffer_map_sync(device, buffer, mode, offset, size): i64 {
     var status[8];
     store64(&status, 0);
     fncall6(_fp(10), device, buffer, mode, offset, size, &status);
+    if (load64(&status) == 0) { wgpu_buffer_unmap(buffer); }
     return load64(&status);
 }
 
@@ -224,10 +259,14 @@ fn wgpu_device_create_shader_module(device, desc): i64 { return fncall2(_fp(16),
 # feature it needs was deleted upstream: its old id 0x00030017 is unassigned there (ClearTexture
 # is 0x00030016), and the successor PassthroughShaders (0x00030036) ships commented out. The
 # launcher no longer requests any passthrough feature and gpu_wgpu_spirv_passthrough_supported
-# answers 0 for every device, so a caller that checks the gate never gets here. See
+# answers 0 for every device. See
 # docs/development/issues/archived/2026-08-19-wgpu-native-29011-breaking.md.
+# 4.5.3 (audit finding 10): so this answers 0 as well, without calling slot 66. A caller that
+# skipped the gate used to reach a creator no device on the pinned wgpu-native can serve.
+# The slot stays in the launcher table, for index stability. Restore the call together with
+# the gate and a launcher feature request, against a feature symbol the pinned wgpu.h defines.
 fn wgpu_device_create_shader_module_spirv_passthrough(device, words_ptr, word_count): i64 {
-    return fncall3(_fp(66), device, words_ptr, word_count);
+    return 0;
 }
 fn wgpu_device_create_compute_pipeline(device, desc): i64 { return fncall2(_fp(17), device, desc); }
 fn wgpu_device_create_bind_group_layout(device, desc): i64 { return fncall2(_fp(18), device, desc); }
@@ -246,8 +285,11 @@ fn wgpu_pipeline_layout_release(pl): i64 { fncall1(_fp(25), pl); return 0; }
 # Command Encoding
 # ================================================================
 # NOTE: slot 26 is a C shim that takes (device, label_cstr). The `desc` arg
-# is interpreted as a null-terminated label pointer. Pass 0 for no label.
-fn wgpu_device_create_command_encoder(device, label): i64 { return fncall2(_fp(26), device, label); }
+# is interpreted as a null-terminated label pointer. Pass 0 for no label. The
+# label is bounded first (_wgpu_label_or_0, 4.5.3), as are slots 29, 58 and 80.
+fn wgpu_device_create_command_encoder(device, label): i64 {
+    return fncall2(_fp(26), device, _wgpu_label_or_0(label));
+}
 fn wgpu_command_encoder_begin_compute_pass(enc, desc): i64 { return fncall2(_fp(27), enc, desc); }
 # Direct call into wgpuCommandEncoderCopyBufferToBuffer (slot 28): 6 scalar args
 # (encoder + 2 buffer handles + 3 u64 offset/size), no struct-by-value, so
@@ -257,7 +299,7 @@ fn wgpu_command_encoder_copy_buffer_to_buffer(enc, src, soff, dst, doff, sz): i6
     return 0;
 }
 # NOTE: slot 29 is a C shim that takes (encoder, label_cstr). Pass 0 for no label.
-fn wgpu_command_encoder_finish(enc, label): i64 { return fncall2(_fp(29), enc, label); }
+fn wgpu_command_encoder_finish(enc, label): i64 { return fncall2(_fp(29), enc, _wgpu_label_or_0(label)); }
 fn wgpu_command_encoder_release(enc): i64 { fncall1(_fp(34), enc); return 0; }
 fn wgpu_compute_pass_set_pipeline(pass, pip): i64 { fncall2(_fp(30), pass, pip); return 0; }
 fn wgpu_compute_pass_set_bind_group(pass, gi, bg, dc, do_ptr): i64 {
@@ -270,22 +312,21 @@ fn wgpu_compute_pass_end(pass): i64 { fncall1(_fp(33), pass); return 0; }
 # ================================================================
 # Adapter / Device
 # ================================================================
+# [36] fill a 96-byte WGPUAdapterInfo (layout in wgpu_descriptors.cyr). 4.5.3: the slot
+# holds wgpu_shim_adapter_get_info (deps/wgpu_main.c), which frees the four strings
+# wgpu hands back with ownership and points the views at copies the launcher owns. The
+# views stay valid until the next call; never free them. A pre-4.5.3 launcher copy holds
+# the raw wgpuAdapterGetInfo, which leaks those strings once per call (audit 2026-07-02).
 fn wgpu_adapter_get_info(adapter, info): i64 { fncall2(_fp(36), adapter, info); return 0; }
 
 # v4.0.1 AMD-wgpu guard helper: fetch a live adapter's PCI vendorID via
 # WGPUAdapterInfo. Stack-local scratch (no heap; single call site). Returns 0
 # for a null adapter (guard treats as "not AMD"). See WGPU_ADAPTER_INFO_* and
-# WGPU_VENDOR_ID_AMD in wgpu_descriptors.cyr.
+# WGPU_VENDOR_ID_AMD in wgpu_descriptors.cyr. We read only the u32 vendorID.
 #
-# KNOWN, ACCEPTED one-shot leak: wgpuAdapterGetInfo returns the vendor/
-# architecture/device/description WGPUStringView members "with ownership"
-# (webgpu.h), freed only by wgpuAdapterInfoFreeMembers(WGPUAdapterInfo) — a
-# BY-VALUE call that would need a struct-packing C shim + a NEW fn-table slot
-# in the consumer's deps/wgpu_main.c launcher. That launcher/lib contract bump
-# rides on the HW-only wgpu path (untestable in CI), disproportionate to a
-# ~4-tiny-string leak that happens ONCE per context creation and is reclaimed
-# by the OS at process exit. Deferred (docs/audit/2026-07-02-audit.md) to the
-# next launcher fn-table revision. We read only the u32 vendorID.
+# The adapter's strings: until 4.5.3 each call leaked them (docs/audit/2026-07-02-audit.md
+# accepted it, on the belief that freeing them, wgpuAdapterInfoFreeMembers by value, needed
+# a new launcher slot). It needed only a shim in the existing slot 36; see above.
 fn wgpu_adapter_vendor_id(adapter): i64 {
     if (adapter == 0) { return 0; }
     var info[96];
@@ -293,10 +334,14 @@ fn wgpu_adapter_vendor_id(adapter): i64 {
     wgpu_adapter_get_info(adapter, &info);
     return wgpu_adapter_info_vendor_id(&info);
 }
-fn wgpu_adapter_get_limits(adapter, lim): i64 { return fncall2(_fp(37), adapter, lim); }
+# 4.5.3 (audit finding 39): slots 37, 39 and 56 return a 32-bit WGPUStatus / WGPUBool, and
+# rax's upper half is not part of it: the wrappers keep the low 32 bits, as 38, 44 and 83 do.
+# [37] -> WGPUStatus (1 = Success).
+fn wgpu_adapter_get_limits(adapter, lim): i64 { return fncall2(_fp(37), adapter, lim) & 0xFFFFFFFF; }
 fn wgpu_adapter_release(a): i64 { fncall1(_fp(6), a); return 0; }
 fn wgpu_device_release(d): i64 { fncall1(_fp(7), d); return 0; }
-fn wgpu_device_poll(device, wait): i64 { return fncall2(_fp(39), device, wait); }
+# [39] -> WGPUBool: 1 when the queue is empty (wgpuDevicePoll, wgpu.h).
+fn wgpu_device_poll(device, wait): i64 { return fncall2(_fp(39), device, wait) & 0xFFFFFFFF; }
 
 # wgpuAdapterHasFeature(adapter, feature_name_u32) → WGPUBool (u32). 4.5.0: a bool, from the low 32 bits
 # (rax's upper half is not part of a u32 return).
@@ -326,7 +371,9 @@ fn wgpu_encoder_resolve_query_set(encoder, qs, first, count, dest_buf, dest_off)
 
 # Queue timestamp period is an f32. The C shim returns the f32 bit-pattern
 # as an i64 so Cyrius can consume it via a normal integer return path.
-# Convert to f64 on the Cyrius side when needed.
+# Convert to f64 on the Cyrius side when needed. 4.5.3: the period is the queue's, in
+# nanoseconds per tick (resolved timestamps are raw ticks); 0 for a null queue. Until
+# 4.5.3 the shim answered 1.0 for every queue.
 fn wgpu_queue_get_timestamp_period_bits(queue): i64 { return fncall1(_fp(43), queue); }
 
 # ================================================================
@@ -367,7 +414,8 @@ fn wgpu_surface_get_current_texture(surface, out_texture): i64 {
     fncall2(_fp(55), surface, out_texture);
     return 0;
 }
-fn wgpu_surface_present(surface): i64 { return fncall1(_fp(56), surface); }
+# [56] -> WGPUStatus (1 = Success), its low 32 bits (4.5.3; see slot 37 above).
+fn wgpu_surface_present(surface): i64 { return fncall1(_fp(56), surface) & 0xFFFFFFFF; }
 fn wgpu_surface_release(surface): i64 { fncall1(_fp(57), surface); return 0; }
 
 # ================================================================
@@ -376,10 +424,13 @@ fn wgpu_surface_release(surface): i64 { fncall1(_fp(57), surface); return 0; }
 # Slot 58 takes a WgpuBeginPassArgs struct pointer; slot 64 takes a
 # WgpuCopyTexToBufArgs struct pointer. Both layouts are documented in
 # `deps/wgpu_main.c` — Cyrius callers in `src/render_pass.cyr` /
-# `src/texture.cyr` own the packing. The direct-call wrappers (59-63)
-# stay under the 6-arg ceiling.
+# `src/texture.cyr` own the packing. Slots 59-63 are called directly (scalar and
+# pointer arguments).
 
+# The label at args +32 is bounded in place (_wgpu_label_or_0, 4.5.3): every caller's
+# WgpuBeginPassArgs is its own scratch (rpb_pass_begin, _wgpu_pass_open, the mip blit).
 fn wgpu_command_encoder_begin_render_pass(enc, args): i64 {
+    if (args != 0) { store64(args + 32, _wgpu_label_or_0(load64(args + 32))); }
     return fncall2(_fp(58), enc, args);
 }
 fn wgpu_render_pass_encoder_set_pipeline(pass, pip): i64 {
@@ -397,8 +448,11 @@ fn wgpu_render_pass_encoder_draw(pass, vert_count, inst_count, first_vert, first
 fn wgpu_render_pass_encoder_end(pass): i64 { fncall1(_fp(62), pass); return 0; }
 fn wgpu_render_pass_encoder_release(pass): i64 { fncall1(_fp(63), pass); return 0; }
 
+# [64] The shim returns void, so rax carries no value: the wrapper returns 0, like the other
+# void wrappers (4.5.3; it returned whatever rax held).
 fn wgpu_command_encoder_copy_texture_to_buffer(enc, args): i64 {
-    return fncall2(_fp(64), enc, args);
+    fncall2(_fp(64), enc, args);
+    return 0;
 }
 
 # ================================================================
@@ -538,7 +592,8 @@ fn wgpu_surface_get_capabilities(surface, adapter, out): i64 {
 }
 
 # [80] debug groups / markers. target: 0 command encoder, 1 render pass,
-# 2 compute pass. op: 0 push (label), 1 pop, 2 insert marker (label).
+# 2 compute pass. op: 0 push (label), 1 pop, 2 insert marker (label). The label is
+# bounded first (_wgpu_label_or_0, 4.5.3): an unterminated one goes as no label.
 const WGPU_DEBUG_TARGET_ENCODER = 0;
 const WGPU_DEBUG_TARGET_RENDER  = 1;
 const WGPU_DEBUG_TARGET_COMPUTE = 2;
@@ -548,7 +603,7 @@ const WGPU_DEBUG_OP_MARKER = 2;
 fn wgpu_debug_op(target, encoder, op, label): i64 {
     if (_wgpu_has_slot(80) == 0) { return GPU_ERR_FFI_SYMBOL; }
     if (encoder == 0) { return GPU_ERR_OTHER; }
-    return fncall4(_fp(80), target, encoder, op, label);
+    return fncall4(_fp(80), target, encoder, op, _wgpu_label_or_0(label));
 }
 
 # ================================================================

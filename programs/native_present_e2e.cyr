@@ -9,17 +9,16 @@
 #   3. gpu_surface_configure_native_kiosk(ctx, card_fd, w, h)
 #   4. for frame in 0..120:
 #        fb = gpu_surface_acquire(ctx, surface)
-#        # Fill fb's mapped_addr with frame-dependent gradient
+#        # Fill the frame at gpu_surface_frame_addr with a frame-dependent gradient
 #        gpu_surface_present(ctx, surface)
 #   5. gpu_surface_release + drop_master + close fds
 #
 # **Run from a tty.** Same master-acquisition gate as
-# native_kms_modeset_smoke; see project memory
-# `project_phase_d_master_logind_blocker` for the workarounds
-# (vkms / no-compositor / stop display-manager). This program uses
-# the kiosk path; the in-session alternative is
-# gpu_surface_configure_native_logind (`-D MABDA_LOGIND` plus an
-# initialized samvada).
+# native_kms_modeset_smoke (or vkms, or with the display manager
+# stopped). This program uses the kiosk path; the in-session
+# alternative is gpu_surface_configure_native_logind (`-D MABDA_LOGIND`
+# plus an initialized samvada; docs/guides/native-migration.md, "samvada
+# wiring"), which programs/native_present_logind_e2e.cyr runs.
 #
 # Two phases (4.4.0; the same picture NVIDIA's surface present gate shows):
 #   1. 120 frames of a vertically-scrolling blue-to-red gradient (~2 s at 60 Hz). Each frame's
@@ -31,15 +30,19 @@
 # Each phase prints its frame time.
 #
 # Exit codes:
-#   0   — 120 frames presented, clean teardown
+#   0   — both phases presented (120 + 180 frames), clean teardown
 #   1   — open /dev/dri/cardN failed
 #   2   — open /dev/dri/renderD128 failed
 #   3   — DRM_IOCTL_SET_MASTER failed (logind holds master)
 #   4   — gpu_context_new_native failed
 #   5   — gpu_surface_configure_native_kiosk failed (most likely
 #         no connected connector, or modeset rejected)
-#   6   — gpu_surface_acquire returned 0 mid-loop
+#   6   — gpu_surface_acquire (or, 4.5.3, gpu_surface_frame_addr) returned 0 mid-loop
 #   7   — gpu_surface_present returned non-zero mid-loop
+#   8   — after a present the scanout record's fb_id was not FB A's (4.5.3: the release
+#         removes that id, and native_kms_present overwrote it with the FB it flipped to)
+#   9   — 4.5.3 (audit RG-3): a configure at a size other than the connector's mode was not
+#         refused with GPU_ERR_SURFACE_CONFIG (the 2026-04-30 HIGH-1 rule, which no gate asked)
 
 include "src/lib.cyr"
 
@@ -114,7 +117,7 @@ fn _fill_card(addr, w, h, pitch, frame): i64 {
 }
 
 # Present `frames` frames: the gradient (card 0) or the test card (card 1). Returns 0, or 6
-# (acquire returned 0) / 7 (present failed).
+# (acquire returned 0) / 7 (present failed) / 8 (a present changed the scanout record's fb_id).
 fn present_frames(ctx, surface, w, h, pitch, frames, card, label): i64 {
     var t0 = _time_now_ns();
     var frame = 0;
@@ -124,14 +127,13 @@ fn present_frames(ctx, surface, w, h, pitch, frames, card, label): i64 {
             print_cstr("FAIL: acquire returned 0 at frame "); print_i64(frame); print_cstr("\n");
             return 6;
         }
-        # fb is a NativeKmsFb-shaped pointer (fb_b) or the NativeKmsScanout (fb_a): the mapped
-        # address sits at a different offset in each.
-        var addr = 0;
-        if (fb == surface + NATIVE_SURFACE_FB_B) {
-            addr = load64(fb + NATIVE_KMS_FB_MAPPED_ADDR);
-        }
-        if (fb == surface + NATIVE_SURFACE_SCANOUT) {
-            addr = load64(fb + NATIVE_KMS_SCANOUT_MAPPED_ADDR);
+        # fb is FB B's NativeKmsFb or FB A's NativeKmsScanout, whose mappings sit at different
+        # offsets: 4.5.3 reads the frame through the public accessor, which handles both.
+        var addr = gpu_surface_frame_addr(ctx, surface);
+        if (addr == 0) {
+            print_cstr("FAIL: gpu_surface_frame_addr returned 0 at frame "); print_i64(frame);
+            print_cstr(": "); print_cstr(gpu_last_error_message()); print_cstr("\n");
+            return 6;
         }
         if (card == 1) { _fill_card(addr, w, h, pitch, frame); } else { _fill_gradient(addr, w, h, pitch, frame * 4); }
         var rc = gpu_surface_present(ctx, surface);
@@ -139,6 +141,14 @@ fn present_frames(ctx, surface, w, h, pitch, frames, card, label): i64 {
             print_cstr("FAIL: present returned "); print_i64(rc);
             print_cstr(" at frame "); print_i64(frame); print_cstr("\n");
             return 7;
+        }
+        # 4.5.3 (audit): every frame, as the phases present an even count: an overwrite would
+        # show on the odd frames.
+        var a_id = load32(surface + NATIVE_SURFACE_FB_A_ID);
+        if (load32(surface + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_FB_ID) != a_id) {
+            print_cstr("FAIL: the scanout record's fb_id is not FB A's after frame "); print_i64(frame);
+            print_cstr("\n");
+            return 8;
         }
         frame = frame + 1;
     }
@@ -205,6 +215,43 @@ fn main(): i64 {
     var W = load64(&wh);
     var H = load64(&wh + 8);
     print_cstr("connector mode "); print_i64(W); print_cstr("x"); print_i64(H); print_cstr("\n");
+    # 4.5.3 (audit RG-3): a size other than the mode is refused (2026-04-30 HIGH-1), and since
+    # audit #252 before the modeset allocates anything (no BO, ADDFB2 or SETCRTC: the screen does
+    # not flash; it came after the whole modeset). The refusal must leave no KMS state, so the
+    # configure at the mode that follows must still succeed.
+    gpu_error_clear();
+    var bad = gpu_surface_configure_native_kiosk(ctx, card_fd, W + 2, H);
+    if (bad != 0) {
+        print_cstr("FAIL: a configure at "); print_i64(W + 2); print_cstr("x"); print_i64(H);
+        print_cstr(" was accepted (2026-04-30 HIGH-1: no silent substitution)\n");
+        gpu_surface_release(ctx, bad);
+        gpu_context_release(ctx);
+        native_drm_drop_master(card_fd);
+        sys_close(card_fd);
+        return 9;
+    }
+    if (gpu_last_error() != GPU_ERR_SURFACE_CONFIG) {
+        print_cstr("FAIL: the size refusal recorded "); print_i64(gpu_last_error());
+        print_cstr(", not GPU_ERR_SURFACE_CONFIG\n");
+        gpu_context_release(ctx);
+        native_drm_drop_master(card_fd);
+        sys_close(card_fd);
+        return 9;
+    }
+    # The message must name the mode's size, which the modeset hands the configure with its
+    # refusal (stage -12): "the connector's mode is WxH, not the (W+2)xH asked for".
+    var want_msg[192];
+    var want_len = _native_surface_size_msg(&want_msg, W, H, W + 2, H, 192);
+    if (memeq(gpu_last_error_message(), &want_msg, want_len + 1) != 1) {
+        print_cstr("FAIL: the size refusal does not name the mode's size: ");
+        print_cstr(gpu_last_error_message()); print_cstr("\n");
+        gpu_context_release(ctx);
+        native_drm_drop_master(card_fd);
+        sys_close(card_fd);
+        return 9;
+    }
+    print_cstr("PASS: a configure at "); print_i64(W + 2); print_cstr("x"); print_i64(H);
+    print_cstr(" refused: "); print_cstr(gpu_last_error_message()); print_cstr("\n");
     var surface = gpu_surface_configure_native_kiosk(ctx, card_fd, W, H);
     if (surface == 0) {
         print_cstr("FAIL: gpu_surface_configure_native_kiosk: ");
@@ -216,7 +263,7 @@ fn main(): i64 {
     }
     var actual_w = load32(surface + NATIVE_SURFACE_WIDTH);
     var actual_h = load32(surface + NATIVE_SURFACE_HEIGHT);
-    var pitch    = load32(surface + NATIVE_SURFACE_PITCH);
+    var pitch    = gpu_surface_frame_pitch(ctx, surface);   # 4.5.3: the public accessor
     print_cstr("PASS: surface configured "); print_i64(actual_w);
     print_cstr("x"); print_i64(actual_h); print_cstr(" pitch=");
     print_i64(pitch); print_cstr("\n");

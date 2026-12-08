@@ -17,6 +17,8 @@
 # ================================================================
 # Accessors
 # ================================================================
+# These read the v2 32-byte Texture struct above (texture_from_rgba's) only. For a
+# gpu_texture_create_* handle use gpu_texture_width / _height / _format(ctx, t) (4.5.2).
 fn texture_handle(t): i64 { return load64(t); }
 fn texture_view(t): i64 { return load64(t + 8); }
 fn texture_sampler(t): i64 { return load64(t + 16); }
@@ -33,8 +35,11 @@ fn texture_from_handles(tex, view, sampler): i64 {
     return t;
 }
 
-# Release all handles held by a Texture struct (safe for partial fills)
+# Release all handles held by a Texture struct (safe for partial fills). A null
+# `t` (texture_from_rgba / texture_from_color return 0 when the create fails)
+# returns 0 (4.5.3, R1-21: it loaded through 0, unlike every v3 release).
 fn texture_release(t): i64 {
+    if (t == 0) { return 0; }
     var tex     = load64(t + 0);
     var view    = load64(t + 8);
     var sampler = load64(t + 16);
@@ -55,9 +60,27 @@ fn texture_release(t): i64 {
 # 8192) moved to src/texture_format.cyr at v3.2 T.3 so the block-size math
 # there can share the dimension bound; texture.cyr still uses it below.
 
+# 4.5.3 (audit): the two v2 creates below are error-scoped, as compute_pipeline_new,
+# rtb_build and depth_texture_new are. wgpu hands back a handle even for a texture it
+# refuses, and that came back as a texture that looked valid. A refused create now
+# releases the handle and returns 0, wgpu's reason in gpu_last_error() /
+# gpu_last_error_message(). The scope is mabda's own (no ctx), so a consumer's
+# gpu_error_scope_push / pop around the call does not see the refusal. With a
+# pre-4.3.0 launcher (no scope slots) the create is unscoped, as before.
+fn _texture_create_scoped(device, desc): i64 {
+    var scoped = _wgpu_scope_open(device);
+    var t = wgpu_device_create_texture(device, desc);
+    if (_wgpu_scope_end(0, scoped, device) != 0) {
+        if (t != 0) { wgpu_texture_release(t); }
+        return 0;
+    }
+    return t;
+}
+
 # Creates a 2D texture with RGBA8_UNORM format and
 # TEXTURE_BINDING | COPY_DST usage (the common "upload + sample" case).
-# Returns 0 on invalid dimensions (<= 0 or > MABDA_MAX_TEXTURE_DIM_2D).
+# Returns 0 on invalid dimensions (<= 0 or > MABDA_MAX_TEXTURE_DIM_2D), or
+# when wgpu refuses the create (4.5.3, above).
 fn texture_create_rgba8(device, width, height, label): i64 {
     if (width <= 0)  { return 0; }
     if (height <= 0) { return 0; }
@@ -65,15 +88,16 @@ fn texture_create_rgba8(device, width, height, label): i64 {
     var usage = WGPU_TEXTURE_USAGE_TEXTURE_BINDING | WGPU_TEXTURE_USAGE_COPY_DST;
     var desc = wgpu_texture_descriptor(label, usage, WGPU_TEXTURE_DIMENSION_2D,
       width, height, WGPU_TEXTURE_FORMAT_RGBA8_UNORM);
-    return wgpu_device_create_texture(device, desc);
+    return _texture_create_scoped(device, desc);
 }
 
 # Creates a 2D RGBA8_UNORM render target — usage is
 # RENDER_ATTACHMENT | COPY_SRC | COPY_DST so it can be drawn into,
 # read back via copy_texture_to_buffer, and cleared/initialised via
 # queue.writeTexture if needed. Returns the WGPUTexture handle, or
-# 0 on invalid dimensions. Used by programs/render_e2e.cyr and any
-# consumer that renders to an offscreen target. v2.4.3.
+# 0 on invalid dimensions or when wgpu refuses the create (4.5.3, above).
+# Used by programs/render_e2e.cyr and any consumer that renders to an
+# offscreen target. v2.4.3.
 fn texture_create_render_target_rgba8(device, width, height, label): i64 {
     if (width <= 0)  { return 0; }
     if (height <= 0) { return 0; }
@@ -83,10 +107,12 @@ fn texture_create_render_target_rgba8(device, width, height, label): i64 {
     | WGPU_TEXTURE_USAGE_COPY_DST;
     var desc = wgpu_texture_descriptor(label, usage, WGPU_TEXTURE_DIMENSION_2D,
       width, height, WGPU_TEXTURE_FORMAT_RGBA8_UNORM);
-    return wgpu_device_create_texture(device, desc);
+    return _texture_create_scoped(device, desc);
 }
 
-# Create a default 2D TextureView for an RGBA8 texture.
+# Create a default 2D TextureView for an RGBA8 texture. Not error-scoped: it takes no
+# device to open a scope on, so a view wgpu refuses comes back as wgpu's handle, and the
+# error goes to an open consumer scope or to gpu_error_take (src/error_scope.cyr).
 fn texture_view_create_rgba8(texture, label): i64 {
     var desc = wgpu_texture_view_descriptor(label,
       WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
@@ -202,22 +228,26 @@ fn validate_dimensions(width, height, max_dim): i64 {
 # ================================================================
 # v2.4.5 migrated from cstr-keyed to u64-keyed hashmap — zero allocation
 # per lookup; see cyrius v5.5.20 CHANGELOG.
+#
+# 4.5.3: keys go through _cache_safe_key (src/pipeline_cache.cyr), as the pipeline and
+# bind-group caches' keys do. The map reserves keys 0 and all-ones, so a texture cached
+# under either was dropped (the set's refusal ignored) and every get / has missed.
 
 fn texture_cache_new(): i64 {
     return map_u64_new();
 }
 
 fn texture_cache_get(cache, key): i64 {
-    return map_u64_get(cache, key);
+    return map_u64_get(cache, _cache_safe_key(key));
 }
 
 fn texture_cache_set(cache, key, texture): i64 {
-    map_u64_set(cache, key, texture);
+    map_u64_set(cache, _cache_safe_key(key), texture);
     return 0;
 }
 
 fn texture_cache_has(cache, key): i64 {
-    return map_u64_has(cache, key);
+    return map_u64_has(cache, _cache_safe_key(key));
 }
 
 # ================================================================
@@ -234,10 +264,51 @@ fn texture_cache_has(cache, key): i64 {
 #   texture_read            (ctx, tex_ptr, dst, n)      → 0|err
 #   texture_release         (ctx, tex_ptr)              → 0
 #
-# Returns are backend-specific. wgpu wraps a 32-byte
-# {handle, view, sampler, width|height} struct; native wraps a
-# 32-byte NativeTexture (handle, va, addr, size). Caller treats
-# tex_ptr as opaque.
+# Returns are backend-specific records; the caller treats tex_ptr as opaque.
+# wgpu returns its WGPU_TEX_SIZE (80-byte) record (handle, view, fmt, width,
+# height, ...; src/backend_wgpu.cyr), native AMD a NATIVE_TEX_STRUCT_SIZE
+# (64-byte) NativeTexture (handle, va, addr, size, ...), NVIDIA an
+# NV_TEX_STRUCT_SIZE (56-byte since 4.5.3, 48 before) one.
+
+# 4.5.3 (audit): a create the dispatcher refuses records why (gpu_last_error /
+# gpu_last_error_message), as gpu_render_target_create does, and returns 0 as
+# before. Only the dispatcher's own refusals: a backend slot that returns 0
+# records its own reason (wgpu's error scope, for the API's rejection) or may
+# record none (a filler's own refusal, such as wgpu's compression-family gate),
+# and a null ctx records nothing, as everywhere else.
+fn _gpu_tex_fail(code, msg): i64 {
+    _gpu_err_record(code, msg, 1);
+    return 0;
+}
+
+# A create whose backend slot is empty (NVIDIA fills only the RGBA8 one).
+fn _gpu_tex_no_slot(msg): i64 {
+    return _gpu_tex_fail(GPU_ERR_NOT_IMPLEMENTED, msg);   #skip-lint
+}
+
+# 0 when width x height is a size the creates take (each side 1..8192), else
+# the refusal recorded and GPU_ERR_TEXTURE returned.
+fn _gpu_tex_dims_check(width, height): i64 {
+    var why = 0;
+    if (width <= 0) { why = "texture: a dimension is not positive"; }
+    if (height <= 0) { why = "texture: a dimension is not positive"; }
+    if (why == 0) {
+        if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
+            why = "texture: a dimension is past 8192";
+        }
+    }
+    if (why == 0) { return 0; }
+    _gpu_tex_fail(GPU_ERR_TEXTURE, why);
+    return GPU_ERR_TEXTURE;
+}
+
+# 0 when gpu_texture_create_* takes `fmt` (every known id), else the refusal
+# recorded and GPU_ERR_FORMAT_UNSUPPORTED returned.
+fn _gpu_tex_fmt_check(fmt): i64 {
+    if (mabda_texfmt_texture_ready(fmt) == 1) { return 0; }
+    _gpu_tex_fail(GPU_ERR_FORMAT_UNSUPPORTED, "texture: unknown format id");
+    return GPU_ERR_FORMAT_UNSUPPORTED;
+}
 
 fn gpu_texture_create_2d_rgba8(ctx, width, height): i64 {
     if (ctx == 0) { return 0; }
@@ -246,57 +317,47 @@ fn gpu_texture_create_2d_rgba8(ctx, width, height): i64 {
     # dims so an unvalidated width*height*4 never reaches the native
     # GEM_CREATE ioctl + mmap. The 8192 cap also bounds the multiply
     # (8192*8192*4 = 268 MiB — no i64 overflow).
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8);
-    if (slot == 0) { return 0; }
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no RGBA8 create"); }
     return fncall3(slot, ctx, width, height);
 }
 
 # v3.2 [T.5]: format-parameterized 2D texture create. `fmt` is a
 # MABDA_TEXFMT_* id. Returns an opaque backend tex_ptr, or 0 on invalid
-# input. Validates dims (same guards as the rgba8 path) plus that `fmt` is
-# a known format id (block_bytes != 0 — the format-supported guard; an
+# input (the reason recorded, 4.5.3). Validates dims (same guards as the rgba8
+# path) plus that `fmt` is a known format id (mabda_texfmt_texture_ready: an
 # unknown id is rejected before the FFI). Adapter-FAMILY support (does
 # this adapter advertise BC/ETC2/ASTC) is the consumer's check via
 # gpu_caps_supports_format; the wgpu backend slot (T.6) also rejects a
-# family the adapter lacks. wgpu samples compressed; native stores +
-# reads compressed but cannot sample it until Phase TS.
+# family the adapter lacks. wgpu samples what this creates; native AMD stores it
+# and reads it back, LINEAR with no T# (a texture native AMD samples comes
+# from gpu_texture_create_2d_sampleable, for a format native_texfmt_sampleable
+# takes). NVIDIA has no slot for it.
 fn gpu_texture_create_2d(ctx, width, height, fmt): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
-    if (mabda_texfmt_texture_ready(fmt) == 0) { return 0; }   # unknown id or a render-only format
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_FMT);
-    if (slot == 0) { return 0; }
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no format create"); }
     return fncall4(slot, ctx, width, height, fmt);
 }
 
 # v3.2 TS.3 — create a 2D texture that can be SAMPLED in a fragment shader
 # (not just stored). Same validation as gpu_texture_create_2d; routes through
-# the sampleable backend slot. On native: a tiled-or-linear BO + a T#/S#
+# the sampleable backend slot. On native AMD: a tiled-or-linear BO + a T#/S#
 # descriptor BO (TS.5/TS.7). On wgpu: a TEXTURE_BINDING view. Returns an
 # opaque tex_ptr, or 0 on invalid dims/format or an unfilled backend slot
-# (the slot's fillers land in TS.5, so this returns 0 until then).
+# (native AMD and wgpu fill it; NVIDIA does not), the reason recorded (4.5.3).
 fn gpu_texture_create_2d_sampleable(ctx, width, height, fmt): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
-    if (mabda_texfmt_texture_ready(fmt) == 0) { return 0; }   # unknown id or a render-only format
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE);
-    if (slot == 0) { return 0; }
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no sampleable create"); }
     return fncall4(slot, ctx, width, height, fmt);
 }
 
@@ -304,89 +365,89 @@ fn gpu_texture_create_2d_sampleable(ctx, width, height, fmt): i64 {
 # is a single level (same as gpu_texture_create_2d_rgba8); mip_count == 0
 # means "full chain" (floor(log2(max(w,h))) + 1). Levels are allocated but
 # only level 0 is defined until gpu_texture_generate_mipmaps runs. Returns
-# an opaque backend tex_ptr, or 0 on invalid input. Validates dims (same
-# guards as the single-level path) plus the mip-count bound.
+# an opaque backend tex_ptr, or 0 on invalid input (the reason recorded, 4.5.3)
+# or an unfilled slot (NVIDIA). Validates dims (same guards as the single-level
+# path) plus the mip-count bound.
 fn gpu_texture_create_2d_rgba8_mipped(ctx, width, height, mip_count): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
     var full = mip_level_count(width, height);
     var mc = mip_count;
     if (mc == 0) { mc = full; }       # 0 = full chain
-    if (mc < 1) { return 0; }
-    if (mc > full) { return 0; }      # can't exceed the natural chain length
+    if (mc < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: a negative mip_count"); }
+    if (mc > full) {                  # can't exceed the natural chain length
+        return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: mip_count is past the natural chain");
+    }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8_MIPPED);
-    if (slot == 0) { return 0; }
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no mipped RGBA8 create"); }
     return fncall4(slot, ctx, width, height, mc);
 }
 
 # v3.3 AL.2 — create a mipped 2D texture of ANY MABDA_TEXFMT_* (RGBA8 + the
 # BC/ETC2/ASTC families), mip_count levels (0 = full chain). The asset
-# loaders (KTX2/DDS) create the container's texture this way, then fill each
-# level via gpu_texture_write_level. Generalizes gpu_texture_create_2d_rgba8_mipped
-# (which stays for the RGBA8-storage-binding mipmap-generate path). Returns a
-# texture handle or 0 (invalid fmt/dims/mip_count, or an adapter that lacks
-# the format's compression family on wgpu). # @public
+# loaders (KTX2/DDS) create a container's mip chain this way, then fill each
+# level via gpu_texture_write_level (since 4.5.3 a single-level container is
+# created with gpu_texture_create_2d_sampleable). On native AMD this is LINEAR
+# storage with no T#: written and read back, not bound for sampling. Generalizes
+# gpu_texture_create_2d_rgba8_mipped (which stays for the RGBA8-storage-binding
+# mipmap-generate path). Returns a texture handle or 0 (invalid fmt/dims/mip_count,
+# or an adapter that lacks the format's compression family on wgpu); a refusal
+# here, or an unfilled slot (NVIDIA), records why (4.5.3). # @public
 fn gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mip_count): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (mabda_texfmt_texture_ready(fmt) == 0) { return 0; }   # unknown id or a render-only format
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
     var full = mip_level_count(width, height);
     var mc = mip_count;
     if (mc == 0) { mc = full; }       # 0 = full chain
-    if (mc < 1) { return 0; }
-    if (mc > full) { return 0; }      # can't exceed the natural chain length
+    if (mc < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: a negative mip_count"); }
+    if (mc > full) {                  # can't exceed the natural chain length
+        return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: mip_count is past the natural chain");
+    }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED);
-    if (slot == 0) { return 0; }
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no mipped format create"); }
     return fncall5(slot, ctx, width, height, fmt, mc);
 }
 
 # v3.4 AA.0 — create a 2D ARRAY texture: `layers` slices of (width x height) in
-# `fmt`, single-level (mipped arrays ride write_layer_level per level later).
-# Returns a texture handle or 0 (invalid args, or the backend slot unfilled —
-# the create primitive lands in AA.1 native / AA.3 wgpu). # @public
+# `fmt`, single-level. A mipped array needs a mip count here: open work, with the
+# loaders' mipped arrays / cubes (docs/development/roadmap.md, "mipped array / cube loads").
+# Returns a texture handle or 0 (invalid args, or the backend slot unfilled:
+# native AMD and wgpu fill it, NVIDIA does not), the reason recorded (4.5.3). # @public
 fn gpu_texture_create_2d_array(ctx, width, height, fmt, layers): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
-    if (layers < 1)  { return 0; }
-    if (layers > MABDA_MAX_TEXTURE_ARRAY_LAYERS) { return 0; }   # untrusted-layer bound
-    if (mabda_texfmt_texture_ready(fmt) == 0) { return 0; }       # unknown id or a render-only format
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
+    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
+    if (layers < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: an array needs at least 1 layer"); }
+    if (layers > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {   # untrusted-layer bound
+        return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: layers is past MABDA_MAX_TEXTURE_ARRAY_LAYERS (256)");
     }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY);
-    if (slot == 0) { return 0; }   # filler wired in AA.1/AA.3 (3-4 punchlist)
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no array create"); }
     return fncall5(slot, ctx, width, height, fmt, layers);
 }
 
 # v3.4 AA.0 — create a CUBEMAP texture: 6 faces of (size x size) in `fmt`,
 # mip_count levels (0 = full chain). Faces are +X,-X,+Y,-Y,+Z,-Z. Returns a
-# handle or 0 (invalid args / slot unfilled — cube create lands in AA.5). # @public
+# handle or 0 (invalid args, or the slot unfilled: native AMD and wgpu fill it,
+# NVIDIA does not), the reason recorded (4.5.3). Native AMD cubes are single-level:
+# pass 1 there. The default 0 is the full chain, which native refuses for any size
+# above 1 (the not-impl error, with the reason recorded since 4.5.3); a mipped cube is
+# open work (docs/development/roadmap.md, "mipped array / cube loads"). # @public
 fn gpu_texture_create_cube(ctx, size, fmt, mip_count): i64 {
     if (ctx == 0) { return 0; }
-    if (size <= 0) { return 0; }
-    if (mabda_texfmt_texture_ready(fmt) == 0) { return 0; }   # unknown id or a render-only format
-    if (validate_dimensions(size, size, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
-    }
+    if (_gpu_tex_dims_check(size, size) != 0) { return 0; }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
     var full = mip_level_count(size, size);
     var mc = if (mip_count == 0) { full } else { mip_count };
-    if (mc < 1) { return 0; }
-    if (mc > full) { return 0; }
+    if (mc < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: a negative mip_count"); }
+    if (mc > full) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: mip_count is past the natural chain"); }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_CUBE);
-    if (slot == 0) { return 0; }   # filler wired in AA.5 (3-4 punchlist)
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no cube create"); }
     return fncall4(slot, ctx, size, fmt, mc);
 }
 
@@ -406,12 +467,23 @@ fn gpu_texture_write_layer_level(ctx, tex, layer, level, src, n): i64 {
     return fncall6(slot, ctx, tex, layer, level, src, n);
 }
 
-# v3.1 [M.6b]: fill mip levels 1..N-1 of `tex` by a GPU 2x2 box-filter
-# downsample from level 0, which must already be written. Native: one compute
-# dispatch per level (an RGBA8 texture from gpu_texture_create_2d_rgba8_mipped).
-# wgpu (4.3.1, MB3): a render blit per level and per layer, for any uncompressed
-# colour format (RGBA8, sRGB, BGRA8, RGBA16F) and any mipped texture, array or
-# cube (_backend_wgpu_texture_generate_mipmaps). Returns 0 or a GPU_ERR_*.
+# v3.1 [M.6b]: fill mip levels 1..N-1 of `tex` by a 2x2 box-filter downsample
+# from level 0, which must already be written. Native AMD (4.5.3): RGBA8 and BGRA8
+# single-layer chains only (gpu_texture_create_2d_rgba8_mipped, or _fmt_mipped): any
+# other format (the sRGB ones too) is GPU_ERR_FORMAT_UNSUPPORTED, even with one level
+# (the kernel's 4-byte addressing ran other chains past their BO), and a released
+# texture GPU_ERR_TEXTURE, the reason recorded. Before the first level it waits for the
+# context's queued GPU work to retire, so every level, GPU or CPU, reads a finished
+# level 0; a failed wait is the call's error. A level whose source is exactly twice
+# its width (and at least twice its height) is one GPU compute dispatch; any other (an
+# odd source width, a source one texel wide or tall) is box-filtered on the CPU
+# through the chain's mapping, with the same arithmetic ((a + b + c + d) >> 2 a
+# channel; a one-texel edge repeats, an odd last column or row is dropped).
+# wgpu (4.3.1, MB3): a render blit per level and per layer, for RGBA8, RGBA8 sRGB,
+# BGRA8, BGRA8 sRGB and RGBA16F (the blit has no pipeline for RGB10A2, R8 or R16F,
+# nor a compressed or depth format) and any mipped texture, array or cube
+# (_backend_wgpu_texture_generate_mipmaps). NVIDIA has no slot (the not-impl
+# error). Returns 0 or a GPU_ERR_*.
 fn gpu_texture_generate_mipmaps(ctx, tex): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (tex == 0) { return GPU_ERR_OTHER; }
@@ -421,20 +493,32 @@ fn gpu_texture_generate_mipmaps(ctx, tex): i64 {
     return fncall2(slot, ctx, tex);
 }
 
+# Upload `n` bytes into layer 0, level 0 of `tex`. `n` is that level's tight data
+# size: mabda_texfmt_data_size(fmt, width, height), width x height x 4 for RGBA8; a
+# mipped texture's other levels go through gpu_texture_write_level, an array's other
+# layers through gpu_texture_write_layer_level. Any other `n`, a null `src`, or `n` of
+# 0 or less is GPU_ERR_BUFFER, on every backend (4.5.3, audit #473: native AMD took
+# only a mipped texture's whole chain, and NVIDIA any prefix of the texture, with
+# GPU_ERR_TEXTURE for a bad `src` or `n`). Native AMD also still takes the size it
+# stores, for a mipped texture the whole padded chain (its pre-4.5.3 contract;
+# deprecated, native only). Returns 0 or a GPU_ERR_*: GPU_ERR_OTHER for a null ctx or
+# a ctx with no backend, the not-impl error for an unfilled slot (4.5.3 audit: it was
+# GPU_ERR_OTHER, unlike gpu_texture_write_level and the other texture dispatchers).
 fn gpu_texture_write(ctx, tex, src, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
-    var slot = backend_get_slot(gpu_ctx_backend(ctx),
-      BACKEND_SLOT_TEXTURE_WRITE);
-    if (slot == 0) { return GPU_ERR_OTHER; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return GPU_ERR_OTHER; }
+    var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_WRITE);
+    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
     return fncall4(slot, ctx, tex, src, n);
 }
 
 # v3.3 AL.1 — upload `n` bytes into a single mip `level` of `tex`. The
 # asset loaders (KTX2/DDS) place each level's bytes separately; whole-
 # texture gpu_texture_write can't. Thin dispatcher: `tex` is an opaque
-# backend handle here (a NativeTexture* on native, a WGPUTexture on wgpu),
-# so the level-bounds + per-level-size validation lives in the fillers
-# that know the texture's representation. Returns 0|GPU_ERR_*.
+# backend record here (a NativeTexture on native AMD, the WGPU_TEX_SIZE
+# record on wgpu), so the level-bounds + per-level-size validation lives in
+# the fillers that know the texture's representation. Returns 0|GPU_ERR_*.
 fn gpu_texture_write_level(ctx, tex, level, src, n): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (level < 0) { return GPU_ERR_TEXTURE; }
@@ -444,11 +528,17 @@ fn gpu_texture_write_level(ctx, tex, level, src, n): i64 {
     return fncall5(slot, ctx, tex, level, src, n);
 }
 
+# Read layer 0, level 0 of `tex` back into `n` bytes at `dst`: the byte counts and
+# codes of gpu_texture_write (4.5.3, audit #473; native AMD read a mipped texture's
+# whole chain only, NVIDIA any prefix). wgpu does not read back a compressed format
+# (the not-impl error). Returns 0 or a GPU_ERR_*, as gpu_texture_write: GPU_ERR_OTHER
+# for a null ctx or no backend, the not-impl error for an unfilled slot (4.5.3).
 fn gpu_texture_read(ctx, tex, dst, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
-    var slot = backend_get_slot(gpu_ctx_backend(ctx),
-      BACKEND_SLOT_TEXTURE_READ);
-    if (slot == 0) { return GPU_ERR_OTHER; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return GPU_ERR_OTHER; }
+    var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_READ);
+    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
     return fncall4(slot, ctx, tex, dst, n);
 }
 
@@ -477,21 +567,30 @@ fn _gpu_texture_info(ctx, t, out): i64 {
     return fncall3(slot, ctx, t, out);
 }
 
-# Width in texels, or 0 for a null or released handle.
+# A released handle reads as released only for a while. Its record goes back to its
+# pool (src/resource.cyr; on wgpu since 4.5.2, on native AMD and NVIDIA since 4.5.3,
+# whose records were never reused before): it reads as released until the pool hands
+# it out again (a take once 16 later releases are queued behind it), and then reads as
+# the record's next owner. Read a handle while live. A wgpu surface frame
+# (gpu_surface_acquire_target) answers only while it is acquired: after
+# gpu_surface_present, gpu_surface_resize or gpu_surface_configure_of it gives 0 / -1,
+# as a released handle does (4.5.3).
+
+# Width in texels, or 0 for a null or released handle (see above).
 fn gpu_texture_width(ctx, t): i64 {
     var info[24];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
     return load64(&info);
 }
 
-# Height in texels, or 0 for a null or released handle.
+# Height in texels, or 0 for a null or released handle (see above).
 fn gpu_texture_height(ctx, t): i64 {
     var info[24];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
     return load64(&info + 8);
 }
 
-# The MABDA_TEXFMT_* id, or -1 for a null or released handle (0 is RGBA8).
+# The MABDA_TEXFMT_* id, or -1 for a null or released handle (0 is RGBA8; see above).
 fn gpu_texture_format(ctx, t): i64 {
     var info[24];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0 - 1; }

@@ -1,10 +1,11 @@
 # @internal — wgpu backend, Wayland window surfaces (v4.3.1, MB5)
-# backend_wgpu_surface.cyr — fills the surface block of Backend slots
-# (src/backend.cyr 592..632) for wgpu: a WGPUSurface from a Wayland
-# wl_display + wl_surface (launcher slot 78, the chained-descriptor shim), its
-# capabilities (slot 79), configuration in any format the surface lists with the
-# present mode resolved against it, the frame as a texture object, and resize.
-# The public side is src/surface_v3.cyr.
+# backend_wgpu_surface.cyr — fills the surface blocks of Backend slots
+# (src/backend.cyr 592..656, 8 slots: MB5's 592..632 and the 4.5.1 window-surface
+# block 632..656; this header named only the first until 4.5.3) for wgpu: a WGPUSurface
+# from a Wayland wl_display + wl_surface (launcher slot 78, the chained-descriptor
+# shim), its capabilities (slot 79), configuration in any format the surface lists
+# with the present mode resolved against it, the frame as a texture object, resize,
+# and (4.5.1) window surfaces of their own. The public side is src/surface_v3.cyr.
 #
 # Surface record (WGPU_SURFACE_STATE_SIZE = 104 bytes): a SurfaceState
 # (src/surface.cyr) for its first 48 bytes, so the older surface_state_* calls and
@@ -15,10 +16,22 @@
 #   +64: the frame record (a WGPU_TEX_SIZE texture object of kind SURFACE, made
 #        once and refilled each frame)   +72: the configured WGPUTextureUsage
 #   +80: the older path's acquired texture (surface_state_acquire), released at present
-#        (4.4.0; 0 on a gpu_surface_configure surface, whose frame record owns its texture)
+#        (4.4.0; 0 on a kind 1 or 2 record, whose frame record owns its texture; dropping
+#        its frame drops one a direct surface_state_acquire left here too, 4.5.3)
 #   +88: the configured alpha mode, a GPU_ALPHA_* (4.5.1; AUTO for kind 1)
-#   +96: configured: 1 once gpu_surface_configure_of succeeded on it (4.5.1; kind 2
-#        needs it before a frame is acquired, presented or resized)
+#   +96: configured: 1 once gpu_surface_configure / _configure_of succeeded on it (4.5.1;
+#        kinds 1 and 2 need it, and a WGPUSurface at +0, before a frame is acquired,
+#        presented or resized: 4.5.3 for kind 1)
+# 4.5.3: the context's WGPUSurface (gpu_ctx_wgpu_surface_handle) has one owner, the
+# newest kind 0 or 1 record made on it, kept in the render state (_WGPU_RS_SURFACE);
+# releasing the owner releases the WGPUSurface. The render state also lists every kind 0
+# or 1 record that still holds its WGPUSurface (_WGPU_RS_SURF_LIVE: one a WGPUSurface, 16
+# WGPUSurfaces at most). A later configuration of a WGPUSurface supersedes the record listed
+# on it, whichever record owned the context's surface in between: its unpresented frame is
+# dropped before wgpu configures, its +0 and +96 are zeroed, so every call refuses it, and
+# its release frees only its record. Before, every record kept the WGPUSurface, and
+# whichever was released first freed it under the others (a use after free inside
+# wgpu-native on their next frame).
 const WGPU_SURFACE_STATE_SIZE = 104;
 
 fn _wgpu_surface_fail(code, msg): i64 {
@@ -36,6 +49,9 @@ fn _backend_wgpu_surface_create_wayland(ctx, wl_display, wl_surface): i64 {
         return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
           "surface: the context already has one (gpu_surface_release it first)");
     }
+    # 4.5.3 audit (finding 1025): the pinned wgpu-native aborts on a surface it cannot make
+    # rather than return NULL (src/surface_v3.cyr, gpu_surface_create_wayland). The branch
+    # stays for a wgpu-native build that returns NULL.
     var surf = wgpu_instance_create_surface_wayland(gpu_ctx_instance(ctx), wl_display, wl_surface);
     if (surf == 0) {
         return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
@@ -70,22 +86,34 @@ fn _wgpu_surface_caps(ctx, out): i64 {
     return _wgpu_surface_caps_of(ctx, surf, out);
 }
 
-# 1 when the record `ss` is a configured MB5 surface (kind 1, or kind 2 after a
-# successful gpu_surface_configure_of): a frame can be acquired, presented, resized.
+# 1 when the record `ss` is a configured MB5 surface (kind 1 or 2, after a successful
+# gpu_surface_configure / _configure_of): a frame can be acquired, presented, resized.
+# 4.5.3: kind 1 too needs +96 and a WGPUSurface, so a superseded record (both zeroed)
+# is not one (it answered 1 for any kind 1 record, even one whose surface was released).
 fn _wgpu_surface_mb5_ready(ss): i64 {
     var kind = load64(ss + 56);
-    if (kind == 1) { return 1; }
-    if (kind == 2) {
-        if (load64(ss + 96) == 1) { return 1; }
+    if (kind != 1) {
+        if (kind != 2) { return 0; }
     }
+    if (load64(ss) == 0) { return 0; }
+    if (load64(ss + 96) == 1) { return 1; }
     return 0;
 }
 
+# 4.5.3: GPU_ERR_SURFACE_CONFIG (recorded) for a record with no WGPUSurface (released: the
+# pool zeroed it; or superseded by a later configuration of the context's surface), else 0.
+# wgpu-native aborts on a NULL WGPUSurface, so every call that hands +0 to wgpu asks first.
+fn _wgpu_surface_gone(ss): i64 {
+    if (load64(ss) != 0) { return 0; }
+    return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: released, or superseded by a later configuration");
+}
+
 # Checks a configuration against the WGPUSurface `surf`'s capabilities: `fmt` listed,
-# `mode` resolvable, `alpha` AUTO or listed. 0 with the resolved present mode at
-# out_pm and the usage at out_usage (RENDER_ATTACHMENT always; COPY_SRC too when the
-# surface allows it, so a frame can be read back before it is presented), or the
-# GPU_ERR_* (recorded).
+# `mode` resolvable, `alpha` listed, or AUTO with Opaque or Inherit listed (wgpu picks
+# one of the two, and with neither listed it panics: an abort in wgpu-native, 4.5.3).
+# 0 with the resolved present mode at out_pm and the usage at out_usage
+# (RENDER_ATTACHMENT always; COPY_SRC too when the surface allows it, so a frame can be
+# read back before it is presented), or the GPU_ERR_* (recorded).
 fn _wgpu_surface_check(ctx, surf, fmt, mode, alpha, out_pm, out_usage): i64 {
     var caps[168];
     memset(&caps, 0, 168);
@@ -102,6 +130,13 @@ fn _wgpu_surface_check(ctx, surf, fmt, mode, alpha, out_pm, out_usage): i64 {
     if (alpha != GPU_ALPHA_AUTO) {
         if (gpu_surface_caps_has_alpha_mode(&caps, alpha) == 0) {
             return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: the surface does not offer this alpha mode");
+        }
+    } else {
+        if (gpu_surface_caps_has_alpha_mode(&caps, GPU_ALPHA_OPAQUE) == 0) {
+            if (gpu_surface_caps_has_alpha_mode(&caps, GPU_ALPHA_INHERIT) == 0) {
+                return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
+                  "surface: AUTO alpha needs Opaque or Inherit listed (configure_of takes a listed mode)");
+            }
         }
     }
     var usage = WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
@@ -146,7 +181,14 @@ fn _backend_wgpu_surface_capabilities(ctx, out): i64 {
 # offsetof): device +8, format +16, usage +24 (u64), width +32, height +36,
 # viewFormatCount +40, viewFormats +48, alphaMode +56 (the record's +88; 0 = Auto),
 # presentMode +60.
-# Error-scoped: wgpu reports a refused configuration as a device error.
+# 4.5.3: the pinned wgpu-native (v29.0.1.1) does NOT report a refused configuration as a
+# device error. wgpuSurfaceConfigure, like wgpuSurfaceGetCurrentTexture, aborts the process
+# on any refusal (handle_error_fatal), whatever scope is open. So mabda checks what it can
+# first: the format, present mode and alpha mode against the surface's capabilities
+# (_wgpu_surface_check), and no frame of the WGPUSurface still out (wgpu refuses a configure
+# then; every caller drops them first). A lost device or a driver's refusal can't be checked
+# and still aborts. The scope stays for a wgpu that reports instead: what it catches returns
+# the GPU_ERR_*, and the callers' refusal paths handle that.
 fn _wgpu_surface_apply(ctx, ss): i64 {
     var device = gpu_ctx_device(ctx);
     var cfg[64];
@@ -177,28 +219,135 @@ fn _backend_wgpu_surface_configure_ex(ctx, w, h, fmt, mode): i64 {
     var pm = 0;
     var usage = 0;
     if (_wgpu_surface_check(ctx, surf, fmt, mode, GPU_ALPHA_AUTO, &pm, &usage) != 0) { return 0; }
+    var rs = _wgpu_render_state(ctx);   # 4.5.3: it keeps the surface's owner and live records
+    if (rs == 0) {
+        _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the context's render state");
+        return 0;
+    }
+    if (_wgpu_surface_live_room(rs, surf) != 0) { return 0; }   # 4.5.3: the reason recorded
     var ss = _wgpu_surface_record_new();
-    if (ss == 0) { return 0; }
+    if (ss == 0) {   # 4.5.3: the reason recorded, as gpu_surface_wayland_new records it
+        _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the surface record");
+        return 0;
+    }
     store64(ss + 0, surf);
     store64(ss + 56, 1);
     # 4.5.2: a refused configuration gives its record (and frame record) back; the
-    # WGPUSurface stays the context's.
+    # WGPUSurface stays the context's, and (4.5.3) the previous record its owner.
     if (_wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, GPU_ALPHA_AUTO) != 0) {
         _wgpu_surface_record_free(ss);
         return 0;
     }
+    _wgpu_surface_live_drop_frames(rs, surf);   # 4.5.3: no frame of the surface out
     if (_wgpu_surface_apply(ctx, ss) != 0) {
         _wgpu_surface_record_free(ss);
         return 0;
     }
+    _wgpu_surface_own(rs, ss, surf);   # 4.5.3: supersedes the record listed on it
     store64(ss + 96, 1);
     return ss;
+}
+
+# 4.5.3 — the owner of the context's WGPUSurface and the live kind 0 / 1 records (the
+# record header above). The audit's 90: only the previous owner was superseded, so with
+# ra on 0x5F, then rb on 0x6F (the owner; ra keeps 0x5F), then rc on 0x5F, ra stayed live
+# beside rc: wgpu configured 0x5F with ra's frame out (an abort in wgpu-native), and rc's
+# release freed 0x5F under ra.
+const _WGPU_SURF_LIVE_N = 16;   # _WGPU_RS_SURF_LIVE's entries
+
+# The record that owns the context's WGPUSurface, or 0. Reads the render state without
+# making it.
+fn _wgpu_surface_owner(ctx): i64 {
+    var rs = load64(ctx + CTX_OFF_RENDER_STATE);
+    if (rs == 0) { return 0; }
+    return load64(rs + _WGPU_RS_SURFACE);
+}
+
+# 1 when the listed record `r` still holds a WGPUSurface as a kind 0 or 1 record, else 0:
+# its entry counts as free. Superseding and releasing clear a record's entry; one released
+# some other way (through another context, or surface_state_release on it) reads its zeroed
+# +0 here, and a pooled record taken again for a window surface of its own reads kind 2.
+fn _wgpu_surface_live(r): i64 {
+    if (r == 0) { return 0; }
+    if (load64(r) == 0) { return 0; }
+    if (load64(r + 56) > 1) { return 0; }
+    return 1;
+}
+
+# Before `surf` is configured for a new kind 0 or 1 record: 0 when the list has an entry
+# for it (the record on `surf`, which the new one supersedes, or a free one), else
+# GPU_ERR_SURFACE_CONFIG (recorded): 16 other WGPUSurfaces have live records.
+fn _wgpu_surface_live_room(rs, surf): i64 {
+    for (var i = 0; i < _WGPU_SURF_LIVE_N; i = i + 1) {
+        var r = load64(rs + _WGPU_RS_SURF_LIVE + i * 8);
+        if (_wgpu_surface_live(r) == 0) { return 0; }
+        if (load64(r) == surf) { return 0; }
+    }
+    return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
+      "surface: 16 WGPUSurfaces have live records on this context (gpu_surface_release one)");
+}
+
+# Before `surf` is configured: the unpresented frame of the record listed on it is dropped
+# (wgpu refuses a configure while a frame of the surface is out, and wgpu-native aborts on
+# the refusal), whichever record owns the context's surface.
+fn _wgpu_surface_live_drop_frames(rs, surf): i64 {
+    for (var i = 0; i < _WGPU_SURF_LIVE_N; i = i + 1) {
+        var r = load64(rs + _WGPU_RS_SURF_LIVE + i * 8);
+        if (_wgpu_surface_live(r) == 1) {
+            if (load64(r) == surf) { _wgpu_surface_drop_frame(r); }
+        }
+    }
+    return 0;
+}
+
+# After `surf` was configured for the record `ss` (kind 0 or 1): the record listed on
+# `surf` is superseded (its frame dropped, its +0 and +96 zeroed, its entry cleared), and
+# `ss` is listed and owns the context's WGPUSurface. Records on other WGPUSurfaces stay
+# listed; the previous owner among them (the context's handle was replaced since, by
+# gpu_surface_configure_wgpu) keeps its surface and loses only the ownership: its release
+# releases nothing, as before 4.5.3. _wgpu_surface_live_room found the entry first.
+fn _wgpu_surface_own(rs, ss, surf): i64 {
+    var room = 0;
+    for (var i = 0; i < _WGPU_SURF_LIVE_N; i = i + 1) {
+        var e = rs + _WGPU_RS_SURF_LIVE + i * 8;
+        var r = load64(e);
+        if (r == ss) { r = 0; }
+        if (_wgpu_surface_live(r) == 1) {
+            if (load64(r) == surf) {
+                _wgpu_surface_drop_frame(r);
+                store64(r, 0);
+                store64(r + 96, 0);
+                r = 0;
+            }
+        } else {
+            r = 0;
+        }
+        if (r == 0) {
+            store64(e, 0);
+            if (room == 0) { room = e; }
+        }
+    }
+    if (room != 0) { store64(room, ss); }
+    store64(rs + _WGPU_RS_SURFACE, ss);
+    return 0;
+}
+
+# At the release of the record `ss` (kind 0 or 1) through `ctx`: its entry cleared.
+fn _wgpu_surface_unlist(ctx, ss): i64 {
+    var rs = load64(ctx + CTX_OFF_RENDER_STATE);
+    if (rs == 0) { return 0; }
+    for (var i = 0; i < _WGPU_SURF_LIVE_N; i = i + 1) {
+        var e = rs + _WGPU_RS_SURF_LIVE + i * 8;
+        if (load64(e) == ss) { store64(e, 0); }
+    }
+    return 0;
 }
 
 # 4.5.2 (soorat's L41): the kind 1 and 2 records come from a pool and go back at
 # gpu_surface_release with their frame record (a _wgpu_tex_new record), instead of
 # staying allocated (104 + 80 bytes a surface). A surface_state_new record (kind 0)
-# is not the pool's, and giving it is refused.
+# is not the pool's and is never offered to it (4.5.3: the offer read the pool's mark
+# 8 to 16 bytes past the record's 104-byte allocation, to refuse it).
 var _wgpu_surface_pool = 0;
 fn _wgpu_surface_record_new(): i64 {
     if (_wgpu_surface_pool == 0) { _wgpu_surface_pool = _recpool_new(WGPU_SURFACE_STATE_SIZE); }
@@ -206,8 +355,10 @@ fn _wgpu_surface_record_new(): i64 {
 }
 
 # Give back the record `ss` and its frame record, after their wgpu objects are released.
+# A kind 0 record is left alone: surface_state_new's, or one the pool zeroed (released).
 fn _wgpu_surface_record_free(ss): i64 {
     if (ss == 0) { return 0; }
+    if (load64(ss + 56) == 0) { return 0; }
     var frame = load64(ss + 64);
     if (frame != 0) {
         store64(ss + 64, 0);
@@ -228,7 +379,7 @@ fn _backend_wgpu_surface_wayland_new(ctx, wl_display, wl_surface): i64 {
         return 0;
     }
     var surf = wgpu_instance_create_surface_wayland(gpu_ctx_instance(ctx), wl_display, wl_surface);
-    if (surf == 0) {
+    if (surf == 0) {   # defensive (finding 1025, _backend_wgpu_surface_create_wayland)
         _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: wgpu made no surface from the wl_display / wl_surface");
         return 0;
     }
@@ -252,8 +403,14 @@ fn _backend_wgpu_surface_capabilities_of(ctx, ss, out): i64 {
     return _wgpu_surface_caps_of(ctx, load64(ss), out);
 }
 
-# (Re)configures the MB5 record `ss` (kind 1 or 2) in place: an unpresented frame is
-# dropped first. On a refusal a kind 2 record is left unconfigured.
+# (Re)configures the MB5 record `ss` (kind 1 or 2) in place. A configuration the checks
+# refuse (_wgpu_surface_check: the surface's capabilities) leaves the record as it was,
+# its configuration and any unpresented frame kept; one that passes drops an unpresented
+# frame first. A released or superseded record is refused (4.5.3: a superseded one is made
+# ready again no more). 4.5.3 (audit finding 407): this said a refusal left a kind 2
+# record unconfigured. Only a refusal after the frame is dropped does, and that branch is
+# defensive: a kind 2 record without a frame record is not configured yet, and the pinned
+# wgpu-native aborts on a configuration it refuses rather than report it (_wgpu_surface_apply).
 fn _backend_wgpu_surface_configure_of(ctx, ss, w, h, fmt, mode, alpha): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (ss == 0) { return GPU_ERR_OTHER; }
@@ -264,8 +421,9 @@ fn _backend_wgpu_surface_configure_of(ctx, ss, w, h, fmt, mode, alpha): i64 {
               "surface: configure_of needs a gpu_surface_wayland_new or gpu_surface_configure surface");
         }
     }
+    var gone = _wgpu_surface_gone(ss);
+    if (gone != 0) { return gone; }
     var surf = load64(ss);
-    if (surf == 0) { return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: released"); }
     var pm = 0;
     var usage = 0;
     var rc = _wgpu_surface_check(ctx, surf, fmt, mode, alpha, &pm, &usage);
@@ -274,7 +432,7 @@ fn _backend_wgpu_surface_configure_of(ctx, ss, w, h, fmt, mode, alpha): i64 {
     rc = _wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, alpha);
     if (rc == 0) { rc = _wgpu_surface_apply(ctx, ss); }
     if (rc != 0) {
-        if (kind == 2) { store64(ss + 96, 0); }
+        if (kind == 2) { store64(ss + 96, 0); }   # defensive (above): unconfigured
         return rc;
     }
     store64(ss + 96, 1);
@@ -282,8 +440,11 @@ fn _backend_wgpu_surface_configure_of(ctx, ss, w, h, fmt, mode, alpha): i64 {
 }
 
 # Release the acquired frame's view and texture reference (both returned to the
-# caller by wgpuSurfaceGetCurrentTexture / the view create).
+# caller by wgpuSurfaceGetCurrentTexture / the view create). Any kind: 4.5.3 drops an
+# older-path texture at +80 too (a direct surface_state_acquire on a kind 1 or 2
+# record), so a configure that follows never meets a frame still out.
 fn _wgpu_surface_drop_frame(ss): i64 {
+    _surface_state_drop_frame(ss);
     var frame = load64(ss + 64);
     if (frame == 0) { return 0; }
     if (load64(frame + 8) != 0) { wgpu_texture_view_release(load64(frame + 8)); }
@@ -293,16 +454,12 @@ fn _wgpu_surface_drop_frame(ss): i64 {
     return 0;
 }
 
-fn _wgpu_surface_status_err(status): i64 {
-    if (status == WGPU_SURFACE_STATUS_TIMEOUT) { return GPU_ERR_SURFACE_TIMEOUT; }
-    if (status == 4) { return GPU_ERR_SURFACE_OUTDATED; }   # WGPUSurfaceGetCurrentTextureStatus_Outdated
-    return GPU_ERR_SURFACE_LOST;                             # Lost (5), Error (6)
-}
-
-# WGPUSurfaceTexture (24 B, offsetof): texture +8, status +16.
+# WGPUSurfaceTexture (24 B, offsetof): texture +8, status +16. A failed status's GPU_ERR_*
+# is _wgpu_surface_status_err's (src/surface.cyr, shared with the older path since 4.5.3).
 fn _backend_wgpu_surface_acquire_target(ctx, ss): i64 {
     if (ctx == 0) { return 0; }
     if (ss == 0) { return 0; }
+    if (_wgpu_surface_gone(ss) != 0) { return 0; }   # 4.5.3: released, or superseded
     if (_wgpu_surface_mb5_ready(ss) == 0) {
         _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG,
           "surface: acquire_target needs a configured surface (gpu_surface_configure / _configure_of)");
@@ -342,6 +499,10 @@ fn _backend_wgpu_surface_acquire_target(ctx, ss): i64 {
 fn _backend_wgpu_surface_resize(ctx, ss, w, h): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (ss == 0) { return GPU_ERR_OTHER; }
+    # 4.5.3: a released record reads kind 0 (the pool zeroed it) and went to the older
+    # path, which configured its NULL WGPUSurface (wgpu-native aborts). Refused first.
+    var gone = _wgpu_surface_gone(ss);
+    if (gone != 0) { return gone; }
     if (load64(ss + 56) == 0) { return surface_state_resize(ss, w, h); }
     if (_wgpu_surface_mb5_ready(ss) == 0) {
         return _wgpu_surface_fail(GPU_ERR_SURFACE_CONFIG, "surface: resize needs a configured surface");
@@ -352,8 +513,8 @@ fn _backend_wgpu_surface_resize(ctx, ss, w, h): i64 {
     return _wgpu_surface_apply(ctx, ss);
 }
 
-# Present the acquired frame and drop it (a gpu_surface_configure surface); the
-# older surface_state path presents as before.
+# Present the acquired frame and drop it (a kind 1 or 2 surface; a superseded record's
+# frame was dropped, so it is refused here); the older surface_state path presents as before.
 fn _wgpu_surface_present_ex(ctx, ss): i64 {
     var frame = load64(ss + 64);
     if (frame == 0) {   # 4.5.1: a gpu_surface_wayland_new surface never configured

@@ -14,6 +14,7 @@
 #   +24: depth_clear (f32 bit pattern — default 1.0)
 #   +28: depth_load_op (u32 — Clear or Load)
 #   +32: stencil_clear (u32)
+# +16..+32 are recorded and never read: rpb_pass_begin attaches no depth (see there).
 #
 # ColorAttachment (72 bytes — matches v29 WGPURenderPassColorAttachment):
 #   +0:  nextInChain (8) — always 0
@@ -75,13 +76,14 @@ fn rpb_pass_color_msaa(b, render_view, resolve_view, clear_color): i64 {
     return b;
 }
 
-# Set depth attachment
+# Record a depth attachment. rpb_pass_begin ignores it (it attaches no depth): a depth pass
+# is gpu_pass_desc_depth + gpu_render_pass_begin_desc (src/gpu_target.cyr).
 fn rpb_pass_depth(b, depth_view): i64 {
     store64(b + 16, depth_view);
     return b;
 }
 
-# Set depth load op (LOAD instead of CLEAR)
+# Record a depth load op (LOAD instead of CLEAR); ignored like rpb_pass_depth.
 fn rpb_pass_depth_load(b): i64 {
     store32(b + 28, WGPU_LOAD_OP_LOAD);
     return b;
@@ -109,8 +111,8 @@ fn rpb_pass_color_array(b): i64 {
 # Open a wgpu render pass against `encoder` from the configured builder `b`.
 # Allocates a WgpuBeginPassArgs (40 bytes) that the C shim consumes — the
 # packed color-attachment array is v29-layout-compatible and flows straight
-# through. Returns the WGPURenderPassEncoder handle (0 if encoder is null or
-# no color attachments are configured — wgpu rejects empty descriptors).
+# through. Returns the WGPURenderPassEncoder handle (0 if encoder or the builder is
+# null, or no color attachments are configured — wgpu rejects empty descriptors).
 #
 # WgpuBeginPassArgs layout (40 bytes, mirrors deps/wgpu_main.c):
 #   +0:  color_attachments      (ptr)
@@ -120,6 +122,10 @@ fn rpb_pass_color_array(b): i64 {
 #   +32: label                  (cstr or 0)
 fn rpb_pass_begin(encoder, b): i64 {
     if (encoder == 0) { return 0; }
+    # 4.5.3: a null builder begins no pass (it read address 8). The render graph refuses a
+    # render node with no builder before it gets here (_rg_encode_render); a direct caller
+    # can still pass 0.
+    if (b == 0) { return 0; }
     var count = rpb_pass_color_count(b);
     if (count == 0) { return 0; }
     var arr = rpb_pass_color_array(b);
@@ -127,11 +133,12 @@ fn rpb_pass_begin(encoder, b): i64 {
     memset(args, 0, 40);
     store64(args + 0,  arr);
     store64(args + 8,  count);
-    # depth_stencil + timestamp_writes left NULL — out of scope here (see docs/development/roadmap.md)
-    # (depth attachment storage in the builder is retained for v2.5 usage;
-    # the dispatcher will grow a depth-stencil pack when the render graph
-    # consumes it).
-    store64(args + 32, load64(b));  # label
+    # depth_stencil (+16) and timestamp_writes (+24) stay NULL: this builder attaches no
+    # depth and no timestamps. rpb_pass_depth / rpb_pass_depth_load are recorded and
+    # ignored, and the pipelines rpb_build makes have no depth state, which a depth
+    # attachment would have to match. The render graph's wgpu executor begins its passes
+    # here too. A depth pass is gpu_pass_desc_depth + gpu_render_pass_begin_desc (wgpu).
+    store64(args + 32, load64(b));  # label (bounded in wgpu_command_encoder_begin_render_pass)
     return wgpu_command_encoder_begin_render_pass(encoder, args);
 }
 
@@ -139,11 +146,18 @@ fn rpb_pass_begin(encoder, b): i64 {
 # v3 public dispatchers — Backend-routed render-pass API (Step 6.9)
 # ================================================================
 # These dispatch through ctx->backend->render_pass_* slots. They
-# coexist with the v2.x rpb_pass_* builder path. The v2 slot
-# interface clears on every pass-begin (load_op = preserve is a
-# v2.1 expansion); for the v2.x preserve case use rpb_pass_color
-# with clear_color = 0 instead. clear_color_ptr is a 32-byte f64
-# RGBA block (mabda Color shape — same as WGPUColor in webgpu.h v29).
+# coexist with the v2.x rpb_pass_* builder path. gpu_render_pass_begin
+# always asks for a clear: clear_color_ptr is a 32-byte f64 RGBA block
+# (mabda Color shape — same as WGPUColor in webgpu.h v29), and wgpu
+# clears the target to it at begin. Both native backends apply it too
+# (4.5.3: the audit found both stored the colour and never applied it, so
+# the target kept its previous contents): the begin keeps it by value and
+# the pass's first draw, or its end when it drew nothing, fills the target
+# with it (see each render_pass_begin slot, src/backend_native.cyr,
+# src/backend_nvidia.cyr). To keep a target's contents, begin with
+# gpu_render_pass_begin_desc and a GPU_LOAD_LOAD colour attachment (wgpu;
+# the native render tier takes GPU_LOAD_CLEAR only) or, on the v2 builder,
+# rpb_pass_color with clear_color = 0.
 # Slot signatures from docs/archive/proposals/v3-backend-interface.md v2.1.
 
 fn gpu_render_pass_begin(ctx, rt, clear_color_ptr): i64 {
@@ -157,10 +171,29 @@ fn gpu_render_pass_begin(ctx, rt, clear_color_ptr): i64 {
     return fncall3(slot, ctx, rt, clear_color_ptr);
 }
 
+# Draw vertex_count vertices x instance_count instances with `pipe` (a gpu_render_pipeline_create
+# pipeline has no vertex buffers: its shader makes the positions). 4.5.3 (audit): the counts
+# are checked here, before the slot. The GPU APIs take them as u32: on wgpu a vertex_count of
+# -1 arrived as 0xFFFFFFFF, a ~4.3-billion-vertex draw that no vertex buffer bounded, and
+# 2^32 + 3 drew 3; the native slots refused the negative counts but truncated a vertex_count
+# past 32 bits too. A count below 0 or past 0xFFFFFFFF is GPU_ERR_OTHER on every backend,
+# with the reason recorded. A count of 0 still reaches the slot: a draw of nothing on wgpu
+# (WebGPU's semantics, which gpu_render_pass_draw_vertices keeps too); the native slots
+# refuse it.
 fn gpu_render_pass_draw(ctx, pass, pipe, vertex_count, instance_count): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (pipe == 0) { return GPU_ERR_OTHER; }
+    var bad = 0;
+    if (vertex_count < 0)            { bad = 1; }
+    if (vertex_count > 0xFFFFFFFF)   { bad = 1; }
+    if (instance_count < 0)          { bad = 1; }
+    if (instance_count > 0xFFFFFFFF) { bad = 1; }
+    if (bad == 1) {
+        _gpu_err_record(GPU_ERR_OTHER,
+          "gpu_render_pass_draw: vertex_count and instance_count must be 0 .. 0xFFFFFFFF", 1);
+        return GPU_ERR_OTHER;
+    }
     var b = gpu_ctx_backend(ctx);
     if (b == 0)    { return GPU_ERR_OTHER; }
     var slot = backend_get_slot(b, BACKEND_SLOT_RENDER_PASS_DRAW);
@@ -168,6 +201,13 @@ fn gpu_render_pass_draw(ctx, pass, pipe, vertex_count, instance_count): i64 {
     return fncall5(slot, ctx, pass, pipe, vertex_count, instance_count);
 }
 
+# End the pass. Returns 0 or a GPU_ERR_*. wgpu: the launcher's refusal of the frame's
+# command buffer (GPU_ERR_VALIDATION by default, GPU_ERR_DEVICE_LOST once the device is
+# lost; the launcher's reason recorded when it gave one), or GPU_ERR_OTHER (recorded) for
+# a compute pass, left as it is. Native AMD (4.5.3): the failure of a clear still pending
+# from the begin, one no draw applied (queued GPU work that did not retire, or an
+# attachment its check refuses; the reason recorded); the pass ends either way. A null
+# ctx or pass, or a context with no backend or no end slot, is 0.
 fn gpu_render_pass_end(ctx, pass): i64 {
     if (ctx == 0) { return 0; }
     if (pass == 0) { return 0; }
@@ -181,9 +221,10 @@ fn gpu_render_pass_end(ctx, pass): i64 {
 # v3.2 TS.3 — bind a sampleable texture + sampler into a render pass so the
 # bound pipeline's FS samples it. `tex` is from gpu_texture_create_2d_sampleable,
 # `sampler` from gpu_sampler_create. Routes through the bind_for_sample slot:
-# native stashes the bound tex on the pass (NATIVE_PASS_FIELD_BOUND_TEX) so the
-# next draw emits the PS USER_DATA SET_SH_REG (descriptor VA) + adds the surface
-# BO to residency; wgpu builds the bind group. Returns 0|GPU_ERR_*.
+# native stashes the bound tex, sampler and layer on the pass (4.5.3: per pass,
+# as wgpu does) so the next draw builds its descriptor block from them, emits the
+# PS USER_DATA SET_SH_REG (that block's VA) + adds the surface BO to residency;
+# wgpu's draw builds the bind group from them. Returns 0|GPU_ERR_*.
 fn gpu_render_pass_bind_texture(ctx, pass, tex, sampler): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
@@ -198,13 +239,27 @@ fn gpu_render_pass_bind_texture(ctx, pass, tex, sampler): i64 {
 # v3.4 AA.2 — bind an array/cube texture selecting which `layer` (array slice /
 # cube face) the next draw samples. The plain gpu_render_pass_bind_texture fixes
 # layer 0; this routes the layer through the bind-layer slot (native records it
-# in the descriptor tail the sampling FS reads). One sampled layer per draw
+# on the pass, and the draw writes it into the descriptor block the sampling FS
+# reads). One sampled layer per draw
 # (layered render is a later arc — 3-4 punchlist). Returns 0|GPU_ERR_*. # @public
+# 4.5.3 (planner R1-12): `layer` is bounded here, for every backend, before the slot: one
+# below 0 or at MABDA_MAX_TEXTURE_ARRAY_LAYERS (256) or past it is GPU_ERR_TEXTURE with the
+# reason recorded. Only a negative layer was refused here, with no reason; wgpu's slot
+# refused 256 and up, but native AMD wrote any layer into the descriptor its sampling
+# shader reads, so the backends disagreed on the same call. The texture's own layer count
+# is not checked here.
 fn gpu_render_pass_bind_texture_layer(ctx, pass, tex, sampler, layer): i64 {
     if (ctx == 0)   { return GPU_ERR_OTHER; }
     if (pass == 0)  { return GPU_ERR_OTHER; }
     if (tex == 0)   { return GPU_ERR_TEXTURE; }
-    if (layer < 0)  { return GPU_ERR_TEXTURE; }
+    var bad = 0;
+    if (layer < 0) { bad = 1; }
+    if (layer >= MABDA_MAX_TEXTURE_ARRAY_LAYERS) { bad = 1; }
+    if (bad == 1) {
+        _gpu_err_record(GPU_ERR_TEXTURE,
+          "gpu_render_pass_bind_texture_layer: layer must be 0 .. MABDA_MAX_TEXTURE_ARRAY_LAYERS - 1 (255)", 1);
+        return GPU_ERR_TEXTURE;
+    }
     var b = gpu_ctx_backend(ctx);
     if (b == 0)     { return GPU_ERR_OTHER; }
     var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER);

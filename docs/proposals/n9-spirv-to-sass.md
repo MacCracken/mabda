@@ -46,7 +46,9 @@ with its byte length, capacities derived):
 
 - `src/sm75_encode.cyr` — the 128-bit instruction builder and one encoder per instruction form.
 - `src/sm75_isel.cyr` — MIR → SM75 instruction records (the 48-byte GISEL record shape, SM75 op tags).
-- `src/sm75_regalloc.cyr` — one GPR file (R0..R254, RZ = R255) plus predicates.
+- `src/sm75_regalloc.cyr` — one GPR file (R0..R252, RZ = R255) plus predicates. (4.5.3: R0..R254
+  before; the QMD's REGISTER_COUNT adds the two program-counter registers and stops at 255, NAK's
+  `255 - hw_reserved_gprs`, so R253 / R254 gave 256 / 257.)
 - `src/sm75_compile.cyr` — emission with the control words (stall / yield / scoreboards / wait
   mask; the v1 schedule is small enough to live with the emitter rather than in a separate
   `sm75_sched.cyr`), the driver `sm75_compile(cc, spirv, n, sass, sass_len, desc)`, and
@@ -174,19 +176,38 @@ every control word from the Turing tables NAK carries, for the subset `sm75_isel
   - any coupled op → a decoupled reader 6;
 - predicates: ISETP → SEL 4, and ISETP → a guarded BRA 12;
 - uniform registers: ULDC → LDG/STG 2;
-- write-after-write: a coupled write followed by a decoupled write of the same register, 6.
+- write-after-write: a coupled write followed by a decoupled write of the same register, 6;
+- f64 (4.4.0's f64 follow-on; NAK's RedirectedFP64, which on SM75 takes a scoreboard and a
+  delay): an f64 result → a coupled or decoupled reader 9, → another f64 op 8; a coupled result →
+  an f64 reader 6; DSETP → SEL 9, and DSETP → a guarded BRA 15; a coupled write followed by an
+  f64 write of the same register, 6 (NAK's 2, rounded up to the decoupled row);
+- (4.5.3) write-after-read: a coupled read, then a decoupled or f64 write of the same register,
+  2; and a DSETP writes a predicate no sooner than 2 after a SEL read it or an ISETP wrote it
+  (NAK's `write_after_read`, `pred_write_after_read` and `pred_write_after_write`).
+
+The 4.5.3 audit checked these rows against `sm75_instr_latencies.rs` at Mesa `ef5fe8c047f0`, the
+file's last change on main when it was fetched (2026-12-07; git blob `a59ad5e49726`).
 
 Decoupled results take a scoreboard, which is waited on at the first reader or overwriter. A
 forward look gives an op a read scoreboard when a source is overwritten before its result is
 waited on, and gives a STG one when a branch follows it. A scoreboard is waited on no sooner
 than 2 cycles after it is set. Every branch and EXIT waits on all scoreboards, and its stall
-drains coupled writes (6), so no hazard crosses a block boundary. Yield stays clear (NAK's
-default).
+drains coupled writes (6) — and, since 4.5.3, f64 writes (9) — so no hazard crosses a block
+boundary. Yield stays clear (NAK's default; NAK and ptxas set it on BSYNC, a 4.5.3 audit item
+the verifier judged not needed for correctness, left to the maintainer).
 
 How it is checked:
 - **Independent checker:** the CPU suite decodes the emitted SASS and re-derives every hazard
-  with its own latency table (`_ck_sched` in `tests/tcyr/sm75_compile.tcyr`). Every
-  control-flow and ranga kernel passes, and three injected faults are caught.
+  (`_ck_sched` in `tests/tcyr/sm75_compile.tcyr`). Its operands come from the words, not from
+  `sm75_schedule`'s tables. Until 4.5.3 its numbers were the scheduler's own condensed copy, with
+  the f64 ops folded into "decoupled" (only their scoreboards checked) and no write-after-read
+  rows, so a wrong or missing row passed both. Since 4.5.3 it carries its own transcription of
+  NAK's table (`sm75_instr_latencies.rs` at Mesa `ef5fe8c047f0`, git blob `a59ad5e49726`, so
+  `git show ef5fe8c047f0:src/nouveau/compiler/nak/sm75_instr_latencies.rs` re-checks every row),
+  function by function and by NAK's categories: read-after-write, write-after-write,
+  write-after-read, the predicate rows and each writer's branch drain. Every control-flow, ranga,
+  f64 and probe kernel passes, and the injected faults it catches include the f64 rows the old
+  checker missed.
 - **Pinned values:** a hand-built program pins each table value.
 - **Hardware:** on the TU116 every lane check and golden still matches. The minimum gaps are
   exercised: of the 33 compiled kernels, 157 ALU→ALU pairs, 135 ALU→decoupled, 86 FMA→FMA and
@@ -220,6 +241,17 @@ Every encoder is verified two ways on `chew` (CUDA 13.4 at `/opt/cuda/bin`):
    capture doctrine (ADR 007), one instruction at a time.
 2. **Round trip.** Whole compiled programs go through `nvdisasm -b SM75`. `scripts/disasm-sass.sh`
    gains a file mode. A decode error or an unexpected mnemonic fails.
+
+**Pending on chew (4.5.3).** Two tests in `tests/tcyr/sm75_encode.tcyr` pin rows taken from a
+golden with one field set to NAK's value, and `nvdisasm` has not decoded them yet:
+`test_sm75_signed_forms` (the signed `ISETP.LT`, .I32 bit 73, and `SHF.R.W.S32.HI`, type 2, from
+the .U32 goldens) and `test_sm75_mufu_functions` (`MUFU.SQRT` / `RCP64H` / `RSQ64H`, functions
+8 / 6 / 7, from the `MUFU.RCP` golden). The 4.5.3 closeout decodes each word with
+`nvdisasm -b SM75` on chew and, on a match, cites nvdisasm as the rows' provenance. The hardware
+runs RCP64H / RSQ64H (the f64 kernels gate) and the signed ISETP (the f64 ldexp clamps) already;
+SQRT, SHF.S32 and the signed divisions first run in the NVIDIA probes
+(`tests/tcyr/spirv_nv_probes.cyr`), which `make test-nvidia-spirv-compute-e2e` lane-checks on
+chew.
 
 CUDA stays a build- and verify-time tool, as for the captured kernels. Nothing at runtime depends
 on it.

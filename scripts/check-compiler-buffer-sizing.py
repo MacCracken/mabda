@@ -16,6 +16,7 @@ WITH ITS LENGTH IN BYTES, and derives its capacity from the length:
     gfx9_regalloc(m, isel, n, sb, vb, sc, vc, alloc, alloc_len, hw) src/gfx9_regalloc.cyr
     gfx9_waitcnt(m, in, n, out, out_len)                           src/gfx9_waitcnt.cyr
     gfx9_emit_program(m, isel, n, alloc, abi, buf, pos, buf_len)
+    gfx9_emit_program_ex(m, isel, n, alloc, abi, buf, pos, buf_len, scratch_out)
     gfx9_compile(cc, spirv, n, isa, isa_len, desc)
     gfx9_cc_buf(cc, CC_X, buf, len)                                src/gfx9_compile.cyr
     sm75_isel(m, out, out_len)                                     src/sm75_isel.cyr (N9)
@@ -74,6 +75,7 @@ CONTRACT = {
     "gfx9_regalloc": (10, [(7, 8)]),
     "gfx9_waitcnt": (5, [(3, 4)]),
     "gfx9_emit_program": (8, [(5, 7)]),
+    "gfx9_emit_program_ex": (9, [(5, 7)]),   # 4.5.3: + the scratch-report out-param
     "gfx9_compile": (6, [(3, 4)]),
     "gfx9_cc_buf": (4, [(2, 3)]),
     "sm75_isel": (3, [(1, 2)]),

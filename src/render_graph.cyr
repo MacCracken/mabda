@@ -3,13 +3,16 @@
 #
 # First feature module of the v2.5.x line. Builds a directed acyclic
 # graph of GPU passes (compute / render / copy) over a shared set of
-# transient resources, topo-sorts the graph, and executes every pass
-# into a SINGLE wgpu command encoder with ONE queue submit at the end.
+# transient resources, topo-sorts the graph, and executes it: on wgpu
+# every pass goes into a SINGLE command encoder with ONE queue submit at
+# the end (rg_execute); on native AMD each node is its own submit on its
+# queue's ring (rg_execute_mq, v3.2.14).
 #
-# The module owns ORDERING. Synchronization and layout transitions are
-# handled by wgpu-native; in v3.0 when we swap in a native backend,
-# only the dispatch implementation underneath changes — the public
-# builder API stays intact.
+# The module owns ORDERING. On wgpu, synchronization and layout
+# transitions are wgpu-native's; the native AMD executor orders its rings
+# with timeline waits (_rg_native_waits). The public builder API is the
+# same on every backend. Native NVIDIA and Intel have no graph executor
+# (GPU_ERR_NOT_IMPLEMENTED; see docs/development/roadmap.md).
 #
 # Design notes:
 # - Every struct is heap-allocated and stores field offsets in its
@@ -29,7 +32,7 @@
 #
 # Struct layouts:
 #
-# RenderGraph (80 bytes — grew 40→48 at v3.2.13 R.3, 48→80 at v4.5.0, append-only):
+# RenderGraph (88 bytes — grew 40→48 at v3.2.13 R.3, 48→80 at v4.5.0, 80→88 at v4.5.3, append-only):
 #   +0:  nodes         (vec ptr, 8)   — vec of Node*
 #   +8:  transients    (vec ptr, 8)   — vec of TransientResource*
 #   +16: built_flag    (i64)          — 0 before rg_build, 1 after
@@ -47,6 +50,19 @@
 #                                       `nodes` in place, so a node id only indexes this
 #                                       one after the build: every id-taking accessor
 #                                       resolves through it (_rg_node_by_id).
+#   +80: scratch       (ptr, 8)       — RgScratch* (below): the build's and the planner's
+#                                       scratch vecs (_rg_scratch), 0 until the first
+#                                       build or plan. 4.5.3.
+#
+# RgScratch (56 bytes, _RG_SCRATCH_SIZE = _RG_SCRATCH_COUNT x 8; RenderGraph +80, 4.5.3):
+# one vec ptr per _RG_SCRATCH_* index, at index x 8, each 0 until its first use:
+#   +0:  sorted        (vec ptr, 8)   — rg_build's toposort output (_RG_SCRATCH_SORTED)
+#   +8:  queue         (vec ptr, 8)   — its Kahn drain queue (_RG_SCRATCH_QUEUE)
+#   +16: live          (vec ptr, 8)   — _rg_plan_kind's live transients (_RG_SCRATCH_LIVE)
+#   +24: slot_off      (vec ptr, 8)   — its slot offsets (_RG_SCRATCH_SLOT_OFF)
+#   +32: slot_size     (vec ptr, 8)   — its slot sizes (_RG_SCRATCH_SLOT_SIZE)
+#   +40: slot_until    (vec ptr, 8)   — its slot occupants' last uses (_RG_SCRATCH_SLOT_UNTIL)
+#   +48: slot_owner    (vec ptr, 8)   — its slot occupants' res_ids (_RG_SCRATCH_SLOT_OWNER)
 #
 # Node (80 bytes — grew 72→80 at v3.2.13 R.1, append-only):
 #   +0:  kind            (i64 — NODE_* enum)
@@ -58,36 +74,44 @@
 #   +48: sort_idx        (i64 — index after rg_build; -1 if unsorted)
 #   +56: queue_kind      (i64 — QUEUE_KIND_* affinity; reuses 8 of the
 #                         old reserved-16 tail. Default per node kind:
-#                         compute→QUEUE_KIND_COMPUTE, render/copy→
-#                         QUEUE_KIND_GRAPHICS — the v3.0 "default queue
-#                         per op kind" rule. rg_node_queue overrides it.)
+#                         compute→QUEUE_KIND_COMPUTE, render→QUEUE_KIND_GRAPHICS,
+#                         copy→QUEUE_KIND_TRANSFER (4.5.3; it was GRAPHICS) —
+#                         the v3.0 "default queue per op kind" rule.
+#                         rg_node_queue overrides it.)
 #   +64: batch_idx       (i64 — scheduler scratch: which per-queue batch
 #                         this node lands in; -1 before rg_schedule. R.3.)
 #   +72: node_id         (i64 — the id rg_add_* returned, its insertion index; 4.5.0)
 #
 # ComputePayload (32 bytes):
 #   +0:  pipeline    (WGPUComputePipeline struct ptr from compute.cyr)
-#   +8:  bind_group  (WGPUBindGroup handle)
+#   +8:  bind_group  (WGPUBindGroup handle; native AMD: the bindings array (bp)
+#                     gpu_compute_dispatch takes. rg_node_set_bind_group replaces it,
+#                     after the build too, 4.5.3)
 #   +16: dim_x       (u32)
 #   +20: dim_y       (u32)
 #   +24: dim_z       (u32)
 #   +28: pad (4)
 #
 # RenderPayload (24 bytes):
-#   +0:  pass_builder (RenderPassBuilder*)
-#   +8:  pipeline     (WGPURenderPipeline handle or 0 for clear-only)
-#   +16: draw_verts   (i64 — 0 = clear-only, else vertex_count)
+#   +0:  pass_builder (wgpu: a RenderPassBuilder* from rpb_pass_new; native AMD: a
+#                      gpu_render_pass_begin pass. 0 until rg_node_set_pass gives one;
+#                      a render node still without one is refused at execute, 4.5.3)
+#   +8:  pipeline     (WGPURenderPipeline handle or 0 for clear-only; native AMD: a
+#                      NativeRenderPipeline)
+#   +16: draw_verts   (i64 — 0 = clear-only on wgpu (native AMD's draw refuses 0), else
+#                      vertex_count; a u32 on the GPU, so one outside 0 .. 0xFFFFFFFF is
+#                      refused at execute, 4.5.3)
 #
-# CopyBufBufPayload (40 bytes):
-#   +0:  src          (WGPUBuffer)
+# CopyBufBufPayload (40 bytes; rg_node_set_copy replaces +0 / +16, after the build too, 4.5.3):
+#   +0:  src          (WGPUBuffer; native AMD: a NativeBuf)
 #   +8:  src_off      (u64)
-#   +16: dst          (WGPUBuffer)
+#   +16: dst          (WGPUBuffer; native AMD: a NativeBuf)
 #   +24: dst_off      (u64)
 #   +32: size         (u64)
 #
 # CopyTexBufPayload (72 bytes — matches WgpuCopyTexToBufArgs in
 # deps/wgpu_main.c, so we can pass the payload pointer directly to
-# the FFI):
+# the FFI; rg_node_set_copy replaces +0 / +32, after the build too, 4.5.3):
 #   +0:  src_texture        (WGPUTexture)
 #   +8:  src_mip_level      (u32)
 #   +12: src_origin_x       (u32)
@@ -104,7 +128,8 @@
 #   +64: copy_depth         (u32)
 #   +68: pad (4)
 #
-# TransientResource (112 bytes; 56 → 72 at v3 for the aliasing planner, 72 → 112 at v4.5.0):
+# TransientResource (128 bytes, RG_RES_SIZE; 56 → 72 at v3 for the aliasing planner, 72 → 112
+# at v4.5.0, 112 → 128 at the 4.5.0 audit closeout for plan_first / plan_last):
 #   +0:  kind         (i64 — RES_BUFFER or RES_TEXTURE)
 #   +8:  handle       (wgpu: WGPUBuffer / WGPUTexture; native AMD: a NativeBuf /
 #                      NativeTexture view into the backing — set at build, 0 before.
@@ -115,9 +140,11 @@
 #   +40: format_usage (u64 — WGPUTextureFormat << 32 | usage_flags)
 #   +48: first_use    (i64 — node sort_idx of first user, -1 before scan)
 #   +56: last_use     (i64 — node sort_idx of last user, -1 before scan)
-#   +64: offset       (i64 — byte offset into the backing block, set by planner)
+#   +64: offset       (i64 — byte offset into the backing block, set by planner; 0 before it)
 #   +72: alias_of     (i64 — the res_id whose slot this transient took over, -1 = none) 4.5.0
 #   +80: plan_bytes   (i64 — the planned (aligned) size, 0 before the planner) 4.5.0
+#                     (4.5.3: rg_build resets +64 / +72 / +80 with the lifetimes, so a
+#                     rebuild the planner does not run on reports no plan, not the last one)
 #   +88: target       (native AMD: a NativeRT view over a RENDER_ATTACHMENT texture, else 0) 4.5.0
 #   +96: user_queues  (i64 — bitmask of 1 << QUEUE_KIND_* over the nodes using it) 4.5.0
 #   +104: label       (cstr) 4.5.0
@@ -125,7 +152,7 @@
 #                      so its contents come from before the graph; else first_use) 4.5.0
 #   +120: plan_last   (i64 — the planner's end: the last node for an OUTPUT, whose last user
 #                      writes it, so its contents are read after the graph; else last_use) 4.5.0
-const RG_STRUCT_SIZE  = 80;
+const RG_STRUCT_SIZE  = 88;
 const RG_RES_SIZE     = 128;
 
 const NODE_COMPUTE     = 1;
@@ -149,8 +176,17 @@ fn rg_new(): i64 {
     return g;
 }
 
-fn rg_label(g, label): i64 { store64(g + 32, label); return g; }
-fn rg_aliasing(g, on): i64 { store64(g + 24, on); return g; }
+# Both return `g`; a null graph is left alone (4.5.3 audit: they stored through it).
+fn rg_label(g, label): i64 {
+    if (g == 0) { return 0; }
+    store64(g + 32, label);
+    return g;
+}
+fn rg_aliasing(g, on): i64 {
+    if (g == 0) { return 0; }
+    store64(g + 24, on);
+    return g;
+}
 
 fn rg_node_count(g): i64 {
     if (g == 0) { return 0; }
@@ -184,10 +220,30 @@ fn _rg_node_by_id(g, node_id): i64 {
     return vec_get(by_id, node_id);
 }
 
+# The guard every rg_add_* runs first (4.5.3 audit): true for a null graph, or a built one
+# (until rg_release unbuilds it). A node or transient added after the build had no place in
+# the lifetimes, queue masks, waits or cached schedule the build made: native AMD still
+# dispatched such a node, but drained only the scheduled queues, so it could outlive
+# rg_execute_mq. rg_node_reads / _writes / _queue have refused a built graph since 4.5.0.
+# A transient's handle exists only after the build, so a node that uses one is added before
+# it and given the handle after it: rg_node_set_pass (a render node), rg_node_set_bind_group
+# (a compute node) and rg_node_set_copy (a copy node). Before 4.5.3 a wgpu consumer added
+# such compute and copy nodes after the build instead, where they ran last, outside the sort.
+fn _rg_add_refused(g): bool {
+    if (g == 0) { return true; }
+    return rg_is_built(g);
+}
+
 # Add a compute node. `dims_xyz` is a 12-byte packed (x, y, z) u32 triple.
 # Returns the node_id (0-indexed); callers pass this to rg_node_reads /
 # rg_node_writes to declare resource dependencies.
+# Every rg_add_* returns -1, allocating nothing, for a null or built graph (4.5.3:
+# _rg_add_refused), and rg_add_compute also for a null `dims_xyz` (it was read).
+# A `bind_group` over a transient is made after the build: add the node with 0 and give
+# it the bind group with rg_node_set_bind_group (4.5.3).
 fn rg_add_compute(g, pipeline, bind_group, dims_xyz, label): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
+    if (dims_xyz == 0) { return 0 - 1; }
     var node = _rg_node_new(NODE_COMPUTE, label);
     var pl = alloc(32);
     memset(pl, 0, 32);
@@ -203,8 +259,14 @@ fn rg_add_compute(g, pipeline, bind_group, dims_xyz, label): i64 {
 # Add a render node. `pass_builder` is the RenderPassBuilder that drives
 # the pass (see src/render_pass.cyr). `pipeline` is optional; pass 0 for
 # a clear-only pass. `draw_verts` is the vertex count to submit (0 for
-# clear-only).
+# clear-only). A `pass_builder` of 0 is allowed here (native sets the pass after the
+# build: rg_node_set_pass); a render node still without one is refused at execute.
+# On wgpu the pass begins with rpb_pass_begin, which attaches the builder's colour
+# attachments only: a depth attachment recorded with rpb_pass_depth is ignored. A
+# `draw_verts` outside 0 .. 0xFFFFFFFF (the GPU takes a u32 vertex count) is refused at
+# execute by both executors (4.5.3: _rg_draw_verts_refused), not here.
 fn rg_add_render(g, pass_builder, pipeline, draw_verts, label): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
     var node = _rg_node_new(NODE_RENDER, label);
     var pl = alloc(24);
     memset(pl, 0, 24);
@@ -215,8 +277,10 @@ fn rg_add_render(g, pass_builder, pipeline, draw_verts, label): i64 {
     return _rg_append_node(g, node);
 }
 
-# Add a buffer→buffer copy node.
+# Add a buffer→buffer copy node. A transient `src` or `dst` has a handle only after the
+# build: add the node with 0 there and give it both with rg_node_set_copy (4.5.3).
 fn rg_add_copy_buf_buf(g, src, src_off, dst, dst_off, size): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
     var node = _rg_node_new(NODE_COPY_BUF_BUF, 0);
     var pl = alloc(40);
     store64(pl + 0,  src);
@@ -230,8 +294,12 @@ fn rg_add_copy_buf_buf(g, src, src_off, dst, dst_off, size): i64 {
 
 # Add a texture→buffer copy node. `args` points to a 72-byte buffer
 # matching WgpuCopyTexToBufArgs from deps/wgpu_main.c — see the header
-# comment at the top of this file for the layout.
+# comment at the top of this file for the layout. A null `args` returns -1 (4.5.3: it
+# was copied from address 0). The args are copied, so a transient texture or buffer
+# (a handle only after the build) is given with rg_node_set_copy (4.5.3).
 fn rg_add_copy_tex_buf(g, args): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
+    if (args == 0) { return 0 - 1; }
     var node = _rg_node_new(NODE_COPY_TEX_BUF, 0);
     var pl = alloc(72);
     memcpy(pl, args, 72);
@@ -240,8 +308,8 @@ fn rg_add_copy_tex_buf(g, args): i64 {
 }
 
 # Declare that `node_id` reads `res_id` during execution. Used for
-# toposort edge inference (if any earlier node WROTE this resource,
-# the current node depends on it).
+# toposort edge inference: the node sorts after EVERY node that writes
+# this resource, whatever their insertion order (v3.4.3; see rg_build).
 # 4.5.0: returns 1, changing nothing, for a bad id or a built graph (a dependency added after
 # the build would leave its lifetimes, queue masks and waits stale); it returned 0 for both.
 fn rg_node_reads(g, node_id, res_id): i64 {
@@ -262,8 +330,10 @@ fn rg_node_writes(g, node_id, res_id): i64 {
 
 # Declare the queue a node runs on (v3.2.13 R.1). `kind` is a
 # QUEUE_KIND_* value (GRAPHICS / COMPUTE / TRANSFER). Omitting this call
-# keeps the per-kind default (compute→COMPUTE, render/copy→GRAPHICS),
-# which reproduces v2.5 ordering. Must be called before rg_build. On the
+# keeps the per-kind default (compute→COMPUTE, render→GRAPHICS, copy→TRANSFER),
+# which reproduces v2.5 ordering. 4.5.3 (audit): a copy defaulted to GRAPHICS,
+# where native AMD refuses every copy (it copies on the SDMA ring, TRANSFER), so a
+# copy node left at its default stopped the graph. Must be called before rg_build. On the
 # wgpu backend affinity is informational (one device queue); on native
 # it routes the node to the matching HW ring (consumed by the R.2/R.3
 # scheduler). Returns 0 on success, 1 on a bad node_id or kind, or (4.5.0) a built graph.
@@ -287,7 +357,8 @@ fn rg_node_queue_get(g, node_id): i64 {
 
 # Transient resources — the graph owns them between rg_build and
 # rg_release. Size/format/usage are recorded here; actual GPU
-# creation happens inside rg_build.
+# creation happens inside rg_build. Both adders return the res_id, or -1
+# for a null or built graph (4.5.3: _rg_add_refused).
 
 fn _rg_res_new(kind, label): i64 {
     var r = alloc(RG_RES_SIZE);
@@ -301,6 +372,7 @@ fn _rg_res_new(kind, label): i64 {
 }
 
 fn rg_add_transient_buffer(g, size, usage, label): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
     var r = _rg_res_new(RES_BUFFER, label);
     store64(r + 24, size);
     store64(r + 40, usage);
@@ -310,11 +382,19 @@ fn rg_add_transient_buffer(g, size, usage, label): i64 {
 }
 
 fn rg_add_transient_texture(g, width, height, format, usage, label): i64 {
+    if (_rg_add_refused(g)) { return 0 - 1; }
     var r = _rg_res_new(RES_TEXTURE, label);
     store64(r + 24, width);
     store64(r + 32, height);
-    # Pack (format << 32) | usage so both fit in one field.
-    store64(r + 40, (format * 0x100000000) | usage);
+    # Pack (format << 32) | usage so both fit in one field. 4.5.3 (audit, round 3): a format or
+    # usage outside 0 .. 0xFFFFFFFF spilled into the other half (a usage bit 32 changed the
+    # format); it is stored as -1, which the build refuses with its reason.
+    var fits = 1;
+    if (format < 0) { fits = 0; }
+    if (format > 0xFFFFFFFF) { fits = 0; }
+    if (usage < 0) { fits = 0; }
+    if (usage > 0xFFFFFFFF) { fits = 0; }
+    if (fits == 1) { store64(r + 40, (format * 0x100000000) | usage); } else { store64(r + 40, 0 - 1); }
     var res_id = vec_len(load64(g + 8));
     vec_push(load64(g + 8), r);
     return res_id;
@@ -362,14 +442,62 @@ fn rg_backing_bytes(g): i64 {
 # Set (or replace) a render node's pass after the build (4.5.0). On native a pass
 # is created from a render target (gpu_render_pass_begin), and a transient's target
 # exists only once rg_build_ctx has backed it, so its node is added with pass 0 and
-# given the pass here. Returns 0, or 1 for a bad node id or a node that is not a
-# render node.
+# given the pass here. Native AMD clears the pass's target when the node runs (the
+# pass's first draw, in graph order, after the nodes before it retired; 4.5.3), not
+# at the begin, so under rg_aliasing a transient the target's bytes reuse may be
+# uploaded before the begin and is still read by its nodes first. A begun pass is
+# cleared once: a graph run again with the same pass draws over the last run's
+# pixels (wgpu begins the node's pass from its builder on every run, so a clearing
+# attachment clears every run). Returns 0, or 1 for a bad node id or a node that is
+# not a render node. On wgpu `pass` is an rpb_pass_new builder, as rg_add_render's
+# pass_builder is (4.5.3): a gpu_render_pass_begin pass there is a different record,
+# and the wgpu executor would read it as a builder.
 fn rg_node_set_pass(g, node_id, pass): i64 {
     var node = _rg_node_by_id(g, node_id);
     if (node == 0) { return 1; }
     if (load64(node + 0) != NODE_RENDER) { return 1; }
     store64(load64(node + 8) + 0, pass);
     return 0;
+}
+
+# Set (or replace) a compute node's bind group, rg_add_compute's `bind_group` (4.5.3): a
+# WGPUBindGroup on wgpu, the bindings array gpu_compute_dispatch takes on native AMD. Every
+# rg_add_* refuses a built graph and a transient has a handle only after the build, so a node
+# that binds a transient is added before the build and given its bind group here after it,
+# as rg_node_set_pass gives a render node its pass (on wgpu, a bind group made over
+# rg_transient_handle). A rebuild after rg_release makes new transients: set it again.
+# Returns 0, or 1 for a bad node id or a node that is not a compute node.
+fn rg_node_set_bind_group(g, node_id, bind_group): i64 {
+    var node = _rg_node_by_id(g, node_id);
+    if (node == 0) { return 1; }
+    if (load64(node + 0) != NODE_COMPUTE) { return 1; }
+    store64(load64(node + 8) + 8, bind_group);
+    return 0;
+}
+
+# Set (or replace) a copy node's source and destination (4.5.3), after the build too, as
+# rg_node_set_bind_group sets a compute node's bind group: a buffer copy's `src` and `dst`
+# buffers (rg_add_copy_buf_buf's), or a texture-to-buffer copy's `src` texture and `dst`
+# buffer (its args' +0 and +32). The offsets, size and extent stay as added. A transient is
+# given with rg_transient_handle (on native AMD, the NativeBuf view rg_build_ctx made); a
+# rebuild after rg_release makes new transients, so set them again. One still 0 when the graph
+# executes is refused. Returns 0, or 1 for a bad node id or a node that is not a copy node.
+fn rg_node_set_copy(g, node_id, src, dst): i64 {
+    var node = _rg_node_by_id(g, node_id);
+    if (node == 0) { return 1; }
+    var kind = load64(node + 0);
+    var pl = load64(node + 8);
+    if (kind == NODE_COPY_BUF_BUF) {
+        store64(pl + 0, src);
+        store64(pl + 16, dst);
+        return 0;
+    }
+    if (kind == NODE_COPY_TEX_BUF) {
+        store64(pl + 0, src);
+        store64(pl + 32, dst);
+        return 0;
+    }
+    return 1;
 }
 
 # ================================================================
@@ -379,13 +507,67 @@ fn rg_node_set_pass(g, node_id, pass): i64 {
 # nodes with zero remaining in-degree, decrement their successors,
 # repeat. Cycle is signalled by drain length < node count — we
 # return 1 (error); callers should treat that like `is_err_result`.
+# 4.5.3: a null graph returns 1 as well (it read address 0).
 #
-# After toposort, transient resources are walked in sorted order to
-# allocate their GPU-backed handles. Alias pass is reserved (flag is
-# checked but does nothing until a consumer asks for aliasing).
+# The edges (v3.4.3; stated here at 4.5.3): a node that reads a resource sorts
+# after EVERY node that writes it, whatever the insertion order. So a node that
+# overwrites what another node reads runs BEFORE that reader, inserted after it or
+# not (a "read the old value, then overwrite it" pair runs the writer first, and the
+# reader sees the new value): A writes r0, B reads r0, C writes r0 builds as A, C, B.
+# One node may read and write the same resource (it is not its own dependency). Two
+# nodes that each write something the other reads must each sort first, a cycle
+# (rg_build returns 1): two nodes that each read and write one resource, or an
+# alternating pair (A reads r0 / writes r1, B reads r1 / writes r0); a longer loop
+# through other nodes is one too. Give each step its own resource (r0 -> r1 -> r2)
+# or split the chain across graphs. v3.4.2 drew an edge only from an earlier-inserted
+# writer, so it built those chains in insertion order and never reported a cycle.
+# Nodes with no edge between them (two writers with no read between them, say) keep
+# the drain order of Kahn's FIFO queue, which is not always the insertion order.
+# render.tcyr's test_rg_build_edge_contract pins each case.
+#
+# After toposort, transient resources are walked in res_id (insertion) order
+# to allocate their GPU-backed handles. A device build stops at the first one
+# wgpu refuses: those before it are released with it, those after it are never
+# created. With aliasing on (rg_aliasing), the build then runs the alias
+# planner (v3.4.3, below): each transient's shared offset is computed and
+# stored for rg_transient_offset (and rg_transient_alias_of).
+#
+# With a device (wgpu) the build creates every transient, after checking them all
+# (4.5.3 audit, _rg_wgpu_validate) and so returns, beyond the 0 and 1 above, a
+# GPU_ERR_* with the reason recorded: _BUFFER for a buffer whose size is not positive
+# or whose usage has a bit past QUERY_RESOLVE (0x200), _TEXTURE_DIMENSION for a texture
+# side outside 1 .. MABDA_MAX_TEXTURE_DIM_2D, _TEXTURE for a texture usage bit past
+# RENDER_ATTACHMENT (0x10), the code wgpu's error scope caught (GPU_ERR_VALIDATION, or
+# _DEVICE_LOST / _OUT_OF_MEMORY by wgpu's message) for a create wgpu refuses (a buffer
+# past maxBufferSize, a texture usage of 0, a format and usage it does not pair), and
+# _OUT_OF_MEMORY when wgpu creates nothing for a transient. The ones made are released
+# and the graph is left unbuilt. Before 4.5.3 the sizes went to wgpu unchecked (the
+# descriptor takes a side as a u32, so 0x100000040 made a 64-wide texture), and a NULL
+# or refused create still built: wgpu hands back a handle for a create it refuses, and
+# its error surfaced only at rg_execute's finish. A scope open on a context sees the
+# refusal only through rg_build_ctx (rg_build has none to tell: its own scope takes
+# wgpu's error, as the context-less v2 builders' do, src/error_scope.cyr). Without a
+# device (CPU planning, and rg_build_ctx on native AMD, which checks the transients
+# against its own backing) nothing is created and nothing is checked here. A build
+# allocates no descriptors (they are on the stack) and, after the graph's first build,
+# no sort or plan scratch (_rg_scratch): 4.5.3 audit, each build made 2 vecs (10 more
+# with aliasing on) and 48 to 144 bytes of descriptors a transient, none ever freed.
 
 fn rg_build(g, device): i64 {
+    return _rg_build(g, device, 0, 1);
+}
+
+# rg_build's body (4.5.3 audit). A create wgpu refuses is noted on an error scope open on
+# `ctx` (rg_build_ctx's wgpu branch passes its context; rg_build has none, 0). `plan` 0
+# skips the build-time aliasing plan: rg_build_ctx's native AMD branch, whose backing
+# (_rg_native_back) plans the same graph next with the same inputs (it planned it twice).
+fn _rg_build(g, device, ctx, plan): i64 {
+    if (g == 0) { return 1; }
     if (rg_is_built(g) == 1) { return 0; }
+    if (device != 0) {
+        var vr = _rg_wgpu_validate(g);
+        if (vr != 0) { return vr; }
+    }
 
     var nodes = load64(g + 0);
     var n = vec_len(nodes);
@@ -403,10 +585,10 @@ fn rg_build(g, device): i64 {
         i = i + 1;
     }
 
-    # --- Build in-degree. For every ordered pair (writer, reader)
-    #     where writer precedes reader only in insertion order,
-    #     we count the edge. We scan O(n^2) which is fine for the
-    #     graph sizes consumers will build (dozens of nodes).
+    # --- Build in-degree. For every pair of distinct nodes (writer, reader),
+    #     in either insertion order, we count one edge per resource the
+    #     writer writes and the reader reads. We scan O(n^2) which is fine for
+    #     the graph sizes consumers will build (dozens of nodes).
     var writer_i = 0;
     while (writer_i < n) {
         var writer = vec_get(nodes, writer_i);
@@ -428,9 +610,14 @@ fn rg_build(g, device): i64 {
                             # (writer writes R, reader reads R) pair, independent
                             # of insertion order — so a graph built with a reader
                             # inserted before its writer toposorts correctly (the
-                            # v2.5 insertion-order-only limitation). In-order
-                            # graphs are a subset: same edge set, same result. The
-                            # Kahn drain below mirrors this (scans all nodes), so
+                            # v2.5 insertion-order-only limitation). v3.4.2 counted
+                            # only a writer inserted before the reader, which is the
+                            # same edge set when every writer of a resource precedes
+                            # its readers. A writer inserted after a reader of what it
+                            # writes adds a backward edge (it sorts first), and if the
+                            # reader also writes something it reads, the pair is a
+                            # cycle (see the rg_build header).
+                            # The Kahn drain below mirrors this (scans all nodes), so
                             # in-degree counts and decrements stay balanced.
                             store64(reader + 40,
                               load64(reader + 40) + 1);
@@ -446,12 +633,12 @@ fn rg_build(g, device): i64 {
     }
 
     # --- Kahn's: process nodes with in_degree == 0, decrement
-    #     successors as they are drained. Sorted order is stored
-    #     in a fresh vec appended to the graph (we reuse the
-    #     existing nodes vec after clearing it — no, we'd lose
-    #     the node pointers. Use a side vec instead, then swap.)
-    var sorted = vec_new();
-    var queue = vec_new();
+    #     successors as they are drained. Sorted order is built in a
+    #     side vec (clearing `nodes` first would lose the node pointers),
+    #     then copied back. The side vec and the drain queue are the
+    #     graph's scratch (4.5.3: two new vecs every build before).
+    var sorted = _rg_scratch(g, _RG_SCRATCH_SORTED);
+    var queue = _rg_scratch(g, _RG_SCRATCH_QUEUE);
     i = 0;
     while (i < n) {
         var node = vec_get(nodes, i);
@@ -526,11 +713,16 @@ fn rg_build(g, device): i64 {
     var transients = load64(g + 8);
     var t = vec_len(transients);
     # 4.5.0: start every lifetime fresh, so a rebuild after rg_release (which may sort the
-    # nodes differently) does not mix in the previous build's indices.
+    # nodes differently) does not mix in the previous build's indices. 4.5.3 (audit): the
+    # planner's outputs too (offset, alias_of, plan_bytes; a fresh transient's values), so
+    # a rebuild the planner does not run on (aliasing turned off) reports no plan.
     for (var tr = 0; tr < t; tr = tr + 1) {
         var r0 = vec_get(transients, tr);
         store64(r0 + 48, 0 - 1);
         store64(r0 + 56, 0 - 1);
+        store64(r0 + 64, 0);
+        store64(r0 + 72, 0 - 1);
+        store64(r0 + 80, 0);
         store64(r0 + 96, 0);
     }
     var ni = 0;
@@ -602,17 +794,25 @@ fn rg_build(g, device): i64 {
         }
     }
 
-    # --- Allocate GPU resources per transient. Each transient gets its own
-    #     handle. The render graph does NOT own resource binding (consumers
-    #     build their own bind groups), so it cannot transparently share a
-    #     backing allocation here; fully-transparent backing reuse needs a
-    #     native transient subsystem (tracked, future arc). The aliasing flag
-    #     instead drives the planner below, whose per-transient offsets are the
-    #     reuse PLAN a consumer applies to its own backing store.
+    # --- Allocate GPU resources per transient (with a device; none without one).
+    #     On wgpu each transient gets its own resource: wgpu's safe API has no
+    #     placed or aliased resources, so the planner the aliasing flag drives
+    #     below gives a reuse PLAN, the per-transient offsets a consumer applies to
+    #     its own backing store. On native AMD, rg_build_ctx (4.5.0) builds with no
+    #     device and then backs every transient with ONE allocation laid out by the
+    #     planner (_rg_native_back), so there the bytes are shared for real.
     var ti = 0;
     while (ti < t) {
         var r = vec_get(transients, ti);
-        _rg_alloc_transient(r, device);
+        var ar = _rg_alloc_transient(r, device, ctx);
+        if (ar != 0) {
+            # 4.5.3 (audit): wgpu created nothing for this transient, or refused it (the
+            # reason is recorded). The build fails: rg_release releases the transients
+            # made so far, this one's too, and leaves the graph unbuilt (its context
+            # field is still 0 here).
+            rg_release(g);
+            return ar;
+        }
         ti = ti + 1;
     }
 
@@ -624,18 +824,59 @@ fn rg_build(g, device): i64 {
     # same kind get a SHARED offset; a consumer sub-allocates one backing buffer
     # of rg_plan_aliasing_stats' aliased_bytes and binds each transient at its
     # offset. Safe (pure CPU planning; allocation above is unchanged).
-    if (load64(g + 24) == 1) {
-        var alias_stats[24];
-        _rg_plan(g, &alias_stats, 1, 1);
+    if (plan == 1) {
+        if (load64(g + 24) == 1) {
+            var alias_stats[24];
+            _rg_plan(g, &alias_stats, 1, 1);
+        }
     }
     return 0;
+}
+
+# The graph's scratch vecs (RenderGraph +80, the RgScratch block in the struct layouts above;
+# 4.5.3 audit): rg_build's sort (`sorted` and the drain `queue`) and the planner's (`live` and
+# its four slot vecs; the buffer and texture plans run one after the other and share them).
+# The block is made, zeroed, at the graph's first build or plan, and each vec at its first
+# use, so a build with aliasing off (it never plans) makes only the sort's two. Every later
+# use takes the vec truncated to 0 (vec_truncate keeps the capacity). Each build and each
+# _rg_plan_kind made fresh vecs (152 bytes each) from alloc, which never frees: 1520 bytes an
+# rg_plan_aliasing_stats call, 1824 a rebuild with aliasing on. Returns scratch vec `i` (a
+# _RG_SCRATCH_* index), empty.
+const _RG_SCRATCH_SORTED     = 0;
+const _RG_SCRATCH_QUEUE      = 1;
+const _RG_SCRATCH_LIVE       = 2;
+const _RG_SCRATCH_SLOT_OFF   = 3;
+const _RG_SCRATCH_SLOT_SIZE  = 4;
+const _RG_SCRATCH_SLOT_UNTIL = 5;
+const _RG_SCRATCH_SLOT_OWNER = 6;
+const _RG_SCRATCH_COUNT      = 7;
+const _RG_SCRATCH_SIZE       = 56;   # _RG_SCRATCH_COUNT x 8
+
+fn _rg_scratch(g, i): i64 {
+    var block = load64(g + 80);
+    if (block == 0) {
+        block = alloc(_RG_SCRATCH_SIZE);
+        memset(block, 0, _RG_SCRATCH_SIZE);
+        store64(g + 80, block);
+    }
+    var v = load64(block + i * 8);
+    if (v == 0) {
+        v = vec_new();
+        store64(block + i * 8, v);
+        return v;
+    }
+    vec_truncate(v, 0);
+    return v;
 }
 
 # ================================================================
 # rg_build_ctx — build on a context; native AMD backs the transients (4.5.0)
 # ================================================================
 # rg_build_ctx(g, ctx) does what rg_build does, against `ctx`'s backend:
-#   - wgpu: exactly rg_build(g, gpu_ctx_device(ctx)) — one resource per transient;
+#   - wgpu: rg_build(g, gpu_ctx_device(ctx)) — one resource per transient, each
+#     checked before any is created (4.5.3; rg_build's GPU_ERR_* pass through), and a
+#     create wgpu refuses is also noted on an error scope open on `ctx` (4.5.3: the
+#     build's own scope takes wgpu's error, so a consumer scope sees it only this way);
 #     with aliasing on, the plan stays the consumer's to apply (wgpu's safe API has
 #     no placed or aliased resources).
 #   - native AMD: the transients get ONE backing allocation (a GTT BO), laid out as
@@ -653,8 +894,13 @@ fn rg_build(g, device): i64 {
 #     executor there; see docs/development/roadmap.md).
 # Returns 0; 1 for a dependency cycle (as rg_build); else a GPU_ERR_*: _OTHER for a
 # null g / ctx, _FORMAT_UNSUPPORTED, _TEXTURE_DIMENSION or _BUFFER for a transient
-# the native backing cannot hold, _OUT_OF_MEMORY when the allocation fails. On a
-# failure the graph is left unbuilt. A built graph returns 0 at once.
+# the native backing (or wgpu, 4.5.3) cannot hold, _OUT_OF_MEMORY when the allocation
+# (on wgpu, a transient's create) fails, and on wgpu rg_build's others (_TEXTURE, and
+# the code wgpu's error scope caught for a create it refuses, 4.5.3). On a
+# failure the graph is left unbuilt. A built graph returns 0 at once. The 1 is the
+# render graph's own refusal code (rg_build, rg_schedule, rg_execute and rg_execute_mq
+# return it too), not GPU_ERR_ADAPTER_NOT_FOUND, which has the same value: do not
+# name it through gpu_err_name.
 fn rg_build_ctx(g, ctx): i64 {
     if (g == 0) { return GPU_ERR_OTHER; }
     if (ctx == 0) { return GPU_ERR_OTHER; }
@@ -665,13 +911,13 @@ fn rg_build_ctx(g, ctx): i64 {
     if (kind == BACKEND_KIND_NVIDIA) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
     if (kind == BACKEND_KIND_INTEL) { return GPU_ERR_NOT_IMPLEMENTED; }    #skip-lint
     if (kind != BACKEND_KIND_AMD) {
-        var rc = rg_build(g, gpu_ctx_device(ctx));
+        var rc = _rg_build(g, gpu_ctx_device(ctx), ctx, 1);
         if (rc == 0) { store64(g + 48, ctx); }
         return rc;
     }
     var vr = _rg_native_validate(g);
     if (vr != 0) { return vr; }
-    var brc = rg_build(g, 0);
+    var brc = _rg_build(g, 0, 0, 0);   # no plan here: _rg_native_back plans it
     if (brc != 0) { return brc; }
     store64(g + 48, ctx);
     var nr = _rg_native_back(g, ctx);
@@ -680,6 +926,73 @@ fn rg_build_ctx(g, ctx): i64 {
         store64(g + 48, 0);
     }
     return nr;
+}
+
+# What wgpu can be given for each transient (4.5.3 audit), checked by rg_build with a
+# device before anything is sorted or created. Returns 0 or the GPU_ERR_* recorded:
+#   - a buffer: GPU_ERR_BUFFER for a size <= 0 (wgpu's u64 size read -1 as 2^64 - 1;
+#     a zero-size buffer is refused as gpu_buffer_create and native refuse it) or a
+#     usage bit past QUERY_RESOLVE (0x200), a negative usage too, as gpu_buffer_create
+#     refuses it (wgpu-native's create panics on 0x1000 and up, an abort no scope catches);
+#   - a texture: GPU_ERR_TEXTURE_DIMENSION for a side outside 1 .. MABDA_MAX_TEXTURE_DIM_2D,
+#     as rtb_build and native refuse it. The descriptor stores each side with store32, so
+#     a side past 32 bits was created truncated, and validate_dimensions alone checks
+#     only the upper bound: a negative side that truncates to 64 passed it. And
+#     GPU_ERR_TEXTURE for a usage bit past RENDER_ATTACHMENT (0x10), the last of the five
+#     usages mabda names (4.5.3, audit finding 387). That refuses webgpu.h's
+#     TransientAttachment (0x20) and wgpu's native bits (STORAGE_ATOMIC 1 << 16, TRANSIENT
+#     1 << 17) as well as bits nothing defines: wgpu-native's texture create aborts the
+#     process on a usage bit it cannot convert, an abort no scope catches, so mabda refuses
+#     every bit it does not support, as the buffer check refuses 0x400 and 0x800.
+# 4.5.3 (audit, round 3) — the WGPUTextureFormat values wgpu-native v29 converts: webgpu.h's
+# 0x01 .. 0x65 and wgpu.h's NV12 / P010 (0x30007 / 0x30008). wgpuDeviceCreateTexture panicked
+# across the C ABI on any other (Undefined, 0, included) and aborted the process.
+const _RG_FMT_BAD = "render graph: a transient texture's format is unknown to wgpu-native (0x01..0x65, NV12, P010)";
+fn _rg_wgpu_format_known(fmt): bool {
+    if (fmt >= 1) {
+        if (fmt <= 0x65) { return true; }
+    }
+    if (fmt == 0x30007) { return true; }
+    return fmt == 0x30008;
+}
+
+fn _rg_wgpu_validate(g): i64 {
+    var transients = load64(g + 8);
+    var t = vec_len(transients);
+    for (var i = 0; i < t; i = i + 1) {
+        var r = vec_get(transients, i);
+        if (load64(r + 0) == RES_BUFFER) {
+            if (load64(r + 24) <= 0) {
+                return _rg_fail(GPU_ERR_BUFFER, "render graph: a transient buffer's size must be positive");
+            }
+            if ((load64(r + 40) & (0 - 0x400)) != 0) {
+                return _rg_fail(GPU_ERR_BUFFER, "render graph: a transient buffer's usage bit is not WebGPU's");
+            }
+        }
+        if (load64(r + 0) == RES_TEXTURE) {
+            var w = load64(r + 24);
+            var h = load64(r + 32);
+            var bad = 0;
+            if (w < 1) { bad = 1; }
+            if (h < 1) { bad = 1; }
+            if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { bad = 1; }
+            if (bad == 1) {
+                return _rg_fail(GPU_ERR_TEXTURE_DIMENSION, "render graph: a transient texture's side is not 1 .. 8192");
+            }
+            if (load64(r + 40) == 0 - 1) {
+                return _rg_fail(GPU_ERR_TEXTURE,
+                  "render graph: a transient texture's format or usage does not fit 32 bits");
+            }
+            if (!_rg_wgpu_format_known(load64(r + 40) >> 32)) {
+                return _rg_fail(GPU_ERR_TEXTURE, _RG_FMT_BAD);
+            }
+            if ((load64(r + 40) & 0xFFFFFFFF & (0 - 0x20)) != 0) {   # the usage half of format << 32 | usage
+                return _rg_fail(GPU_ERR_TEXTURE,
+                  "render graph: a transient texture's usage has a bit past RENDER_ATTACHMENT (0x10)");
+            }
+        }
+    }
+    return 0;
 }
 
 # The native backing's limits on each transient (checked before anything is built
@@ -723,7 +1036,7 @@ fn _rg_native_validate(g): i64 {
 # then one 64-byte descriptor per texture past it. Returns 0 or a GPU_ERR_*.
 fn _rg_native_back(g, ctx): i64 {
     var stats[24];
-    _rg_plan(g, &stats, load64(g + 24), 1);
+    _rg_plan_rows(g, &stats, load64(g + 24), 1, NATIVE_LINEAR_PITCH_ALIGN);   # 4.5.3: padded rows (#290)
     var end = load64(&stats + 16);
     var transients = load64(g + 8);
     var t = vec_len(transients);
@@ -777,7 +1090,7 @@ fn _rg_native_back(g, ctx): i64 {
                     store64(rt + NATIVE_RT_FIELD_HANDLE, bh);
                     store64(rt + NATIVE_RT_FIELD_VA, bva + off);
                     store64(rt + NATIVE_RT_FIELD_ADDR, baddr + off);
-                    store64(rt + NATIVE_RT_FIELD_SIZE, w * h * 4);
+                    store64(rt + NATIVE_RT_FIELD_SIZE, native_rt_pitch_bytes(w) * h);   # 4.5.3: rows padded (#290)
                     store32(rt + NATIVE_RT_FIELD_WIDTH, w);
                     store32(rt + NATIVE_RT_FIELD_HEIGHT, h);
                     store64(rr + 88, rt);
@@ -795,10 +1108,11 @@ fn _rg_native_back(g, ctx): i64 {
 # ================================================================
 # Computes how much backing memory the transient set would occupy
 # under optimal aliasing (disjoint-lifetime transients sharing a
-# backing slot). Pure analysis; does not mutate the graph's GPU
-# allocation. Phase B's native backend will call this during rg_build
-# when rg_aliasing(g, 1) is set and place transients at the computed
-# offsets inside a single BO.
+# backing slot). Pure analysis; it allocates no GPU memory. rg_build
+# runs it when rg_aliasing(g, 1) is set (v3.4.3), and on native AMD
+# rg_build_ctx lays the graph's one backing BO out with it (4.5.0,
+# _rg_native_back): with aliasing on, the transients sit at the
+# computed offsets inside that BO.
 #
 # Algorithm: greedy interval coloring, per kind (buffers cannot alias
 # textures and vice versa at the memory-type level). For each
@@ -819,14 +1133,23 @@ fn _rg_native_back(g, ctx): i64 {
 # WGPUTextureFormat); a format mabda has no id for is sized at 16 bytes a
 # texel, the largest uncompressed WebGPU colour format (RGBA32 float), so
 # the plan never undersizes it. Until 4.5.0 every texture was sized as
-# RGBA8 (width * height * 4), which undersized RGBA16F by half.
+# RGBA8 (width * height * 4), which undersized RGBA16F by half. Since 4.5.3
+# (audit #290) the plan of a graph with a native AMD backing sizes an
+# uncompressed texture's rows at `row_align` (NATIVE_LINEAR_PITCH_ALIGN, 256)
+# multiples, the pitch its views are laid out at (the TA and the CB take
+# 256-byte rows); any other plan passes 1. A texture whose rows are already
+# 256-byte multiples (any 64-texel-wide RGBA8 one) is sized the same either way.
 #
 # Alignment: 256 bytes, matches typical GPU storage-buffer binding
 # alignment. Both naive and aliased totals respect it, so the reclaim
-# ratio is apples-to-apples.
+# ratio is apples-to-apples. It is also a hardware floor on native AMD
+# (4.5.3, audit): a render-graph RT view's CB_COLOR0_BASE and a texture
+# view's T# base address both take the VA >> 8, so every view offset must
+# be a multiple of 256. Do not lower it; the native draw refuses an
+# attachment off a 256-byte boundary (_native_rt_attachment_check).
 const _RG_PLAN_ALIGN = 256;
 
-fn _rg_plan_transient_bytes(r): i64 {
+fn _rg_plan_transient_bytes(r, row_align): i64 {
     var kind = load64(r + 0);
     if (kind == RES_BUFFER) {
         var size = load64(r + 24);
@@ -842,6 +1165,10 @@ fn _rg_plan_transient_bytes(r): i64 {
     if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return 0; }   # dims capped: no overflow
     var fmt = mabda_texfmt_from_wgpu(load64(r + 40) / 0x100000000);
     if (fmt >= 0) {
+        if (mabda_texfmt_compression_family(fmt) == 0) {
+            var row = mabda_texfmt_data_size(fmt, w, 1);
+            if (row > 0) { return _rg_plan_align_up(row, row_align) * h; }
+        }
         var sz = mabda_texfmt_data_size(fmt, w, h);
         if (sz > 0) { return sz; }
     }
@@ -862,14 +1189,15 @@ fn _rg_plan_align_up(n, align): i64 {
 #   slot_owner  (i64 — res_id of the current occupant; 4.5.0)
 # `reuse` 0 gives every transient its own slot (the native layout with
 # aliasing off); `apply` 0 computes the totals without writing the
-# transients' offset / alias_of / plan_bytes (4.5.0).
-fn _rg_plan_kind(g, kind, start_offset, out_slot_count, reuse, apply): i64 {
+# transients' offset / alias_of / plan_bytes (4.5.0). `live` and the slot
+# vecs are the graph's scratch (_rg_scratch; 4.5.3: five new vecs a call).
+fn _rg_plan_kind(g, kind, start_offset, out_slot_count, reuse, apply, row_align): i64 {
     var transients = load64(g + 8);
     var t = vec_len(transients);
     if (t == 0) { store64(out_slot_count, 0); return start_offset; }
 
     # Collect live transients of this kind (first_use != -1), by res_id.
-    var live = vec_new();
+    var live = _rg_scratch(g, _RG_SCRATCH_LIVE);
     var ti = 0;
     while (ti < t) {
         var r = vec_get(transients, ti);
@@ -905,10 +1233,10 @@ fn _rg_plan_kind(g, kind, start_offset, out_slot_count, reuse, apply): i64 {
     # Greedy interval coloring: walk transients in first_use order,
     # reuse a slot whose occupant's last_use < this.first_use and
     # whose size >= this.size (tightest-fit), else open a new slot.
-    var slot_offsets = vec_new();
-    var slot_sizes   = vec_new();
-    var slot_until   = vec_new();
-    var slot_owner   = vec_new();
+    var slot_offsets = _rg_scratch(g, _RG_SCRATCH_SLOT_OFF);
+    var slot_sizes   = _rg_scratch(g, _RG_SCRATCH_SLOT_SIZE);
+    var slot_until   = _rg_scratch(g, _RG_SCRATCH_SLOT_UNTIL);
+    var slot_owner   = _rg_scratch(g, _RG_SCRATCH_SLOT_OWNER);
     var cursor = start_offset;
 
     var si = 0;
@@ -917,7 +1245,7 @@ fn _rg_plan_kind(g, kind, start_offset, out_slot_count, reuse, apply): i64 {
         var r2 = vec_get(transients, id2);
         var fu2 = load64(r2 + 112);   # the planner's interval (inputs from 0, outputs to the end)
         var lu2 = load64(r2 + 120);
-        var sz2 = _rg_plan_align_up(_rg_plan_transient_bytes(r2), _RG_PLAN_ALIGN);
+        var sz2 = _rg_plan_align_up(_rg_plan_transient_bytes(r2, row_align), _RG_PLAN_ALIGN);
 
         var best = 0 - 1;
         var best_size = 0 - 1;
@@ -970,16 +1298,33 @@ fn _rg_plan_kind(g, kind, start_offset, out_slot_count, reuse, apply): i64 {
 #   +16: aliased_bytes (i64) — total block size under aliasing
 # Sets each live transient's offset field as a side effect — except on a
 # graph with a native backing (rg_build_ctx, 4.5.0), whose offsets are
-# the layout the backing was built with and stay as they are.
+# the layout the backing was built with and stay as they are. On that graph
+# the texture sizes are the padded-row sizes the backing was laid out with
+# (4.5.3, #290: 256-byte rows), so its numbers grow for a texture whose rows
+# are not a multiple of 256 bytes.
 # Returns 0 on success, 1 if the graph is not yet built.   #skip-lint
+# 4.5.3: 1 as well for a null `out` (the stats were stored through it). The planner works
+# in the graph's scratch vecs (_rg_scratch), so only the first call on a built graph can
+# allocate (the vecs, or room in them); later ones allocate nothing (4.5.3 audit: ten new
+# vecs a call, about 1.5 KB never freed, so a query every frame grew the heap unbounded).
 fn rg_plan_aliasing_stats(g, out): i64 {
     if (rg_is_built(g) == 0) { return 1; }
+    if (out == 0) { return 1; }
     var apply = if (load64(g + 56) != 0) { 0 } else { 1 };
     return _rg_plan(g, out, 1, apply);
 }
 
-# The planner over both kinds (`reuse` / `apply` as in _rg_plan_kind). Returns 0.
+# The planner over both kinds (`reuse` / `apply` as in _rg_plan_kind). Returns 0. A graph
+# with a native AMD backing (rg_build_ctx) is planned with its rows padded, as the
+# backing was laid out (4.5.3, #290); any other at the format's tight rows.
 fn _rg_plan(g, out, reuse, apply): i64 {
+    var row_align = 1;
+    if (load64(g + 56) != 0) { row_align = NATIVE_LINEAR_PITCH_ALIGN; }
+    return _rg_plan_rows(g, out, reuse, apply, row_align);
+}
+
+# _rg_plan with the texture rows sized at `row_align` multiples (_rg_plan_transient_bytes).
+fn _rg_plan_rows(g, out, reuse, apply, row_align): i64 {
     store64(out + 0, 0);
     store64(out + 8, 0);
     store64(out + 16, 0);
@@ -992,7 +1337,7 @@ fn _rg_plan(g, out, reuse, apply): i64 {
     while (ti < t) {
         var r = vec_get(transients, ti);
         if (load64(r + 48) != 0 - 1) {
-            naive = naive + _rg_plan_align_up(_rg_plan_transient_bytes(r), _RG_PLAN_ALIGN);
+            naive = naive + _rg_plan_align_up(_rg_plan_transient_bytes(r, row_align), _RG_PLAN_ALIGN);
         }
         ti = ti + 1;
     }
@@ -1003,11 +1348,11 @@ fn _rg_plan(g, out, reuse, apply): i64 {
     # bufferImageGranularity handling that lives in Phase B.
     var buf_slots[8];
     store64(&buf_slots, 0);
-    var buf_end = _rg_plan_kind(g, RES_BUFFER, 0, &buf_slots, reuse, apply);
+    var buf_end = _rg_plan_kind(g, RES_BUFFER, 0, &buf_slots, reuse, apply, row_align);
 
     var tex_slots[8];
     store64(&tex_slots, 0);
-    var tex_end = _rg_plan_kind(g, RES_TEXTURE, buf_end, &tex_slots, reuse, apply);
+    var tex_end = _rg_plan_kind(g, RES_TEXTURE, buf_end, &tex_slots, reuse, apply, row_align);
 
     store64(out + 0, load64(&buf_slots) + load64(&tex_slots));
     store64(out + 8, naive);
@@ -1015,8 +1360,12 @@ fn _rg_plan(g, out, reuse, apply): i64 {
     return 0;
 }
 
-# Accessor: byte offset assigned by the planner for a transient.
-# Returns -1 if the graph isn't built or the planner hasn't run.
+# Accessor: byte offset assigned by the planner for a transient, or -1 for a bad
+# res_id. The planner runs at rg_build with rg_aliasing on, in rg_plan_aliasing_stats,
+# and in rg_build_ctx on native AMD. Until it runs on the graph's build the offset is 0,
+# which is also a real offset (the first slot): a consumer applying the plan knows
+# whether it ran. Each rg_build starts it from 0 again (4.5.3). (This comment said -1
+# before the planner ran; the code has returned 0 since Phase A, and a test pins it.)
 fn rg_transient_offset(g, res_id): i64 {
     if (res_id < 0) { return 0 - 1; }
     if (res_id >= rg_transient_count(g)) { return 0 - 1; }
@@ -1055,8 +1404,10 @@ fn rg_transient_last_use(g, res_id): i64 {
 # with a late consumer would submit the consumer's batch before a
 # producer on another queue). The batches here exist for per-queue
 # grouping (which queues to gpu_queue_get / gpu_queue_wait_idle) and the
-# R.3 "submit batching" deliverable; the fence edges carry the real
-# cross-queue ordering. (Deviation from the proposal's step 3, recorded
+# R.3 "submit batching" deliverable; the waits the executor records before
+# each node carry the real cross-queue ordering (_rg_native_waits: since
+# 4.5.0 a barrier from every writer's queue, so every fence edge below is
+# one of them). (Deviation from the proposal's step 3, recorded
 # in docs/archive/punchlists/3-2-punchlist.md Phase R.)
 #
 # Schedule (24 bytes):
@@ -1080,9 +1431,12 @@ const BATCH_OFF_MINSORT = 16;
 const BATCH_SIZE      = 24;
 
 # FenceEdge (32 bytes) — a writer→reader dependency whose endpoints sit
-# on different queues. The R.4 executor turns each into a
-# gpu_queue_barrier(producer_queue → consumer_queue) recorded before the
-# consumer node's submit.
+# on different queues, kept for introspection (rg_schedule_fence_*) and
+# rg_to_dot's dashed edges. The executor does not read them: since 4.5.0
+# _rg_native_waits recomputes each node's waits, a
+# gpu_queue_barrier(producer_queue → consumer_queue) for every writer of
+# what the node reads, on any queue (so one per fence edge, and same-ring
+# ones too), plus the waits for a reused transient slot (_rg_alias_waits).
 #   +0:  producer_queue (i64 — QUEUE_KIND_*)
 #   +8:  producer_node  (i64 — producer sort_idx)
 #   +16: consumer_queue (i64 — QUEUE_KIND_*)
@@ -1181,8 +1535,10 @@ fn rg_schedule(g): i64 {
     # --- R.2: cross-queue edge classification. Re-scan writer→reader
     #     dependencies (same inference rg_build uses). A reader always
     #     follows its writer in sort_idx order, so we only look forward.
-    #     Same-queue edges are satisfied by submit order; cross-queue
-    #     edges become fence edges (deduped per producer/consumer pair).
+    #     Cross-queue edges become fence edges (deduped per producer/consumer
+    #     pair); same-queue edges are not recorded here. The native executor
+    #     waits on both kinds (since 4.5.0, _rg_native_waits: successive submits
+    #     on one ring may overlap, so submit order alone did not satisfy them).
     var writer_i = 0;
     while (writer_i < n) {
         var writer = vec_get(nodes, writer_i);
@@ -1213,16 +1569,21 @@ fn rg_schedule(g): i64 {
     return 0;
 }
 
-# 1 if rg_schedule has run on this graph, else 0.
+# 1 if rg_schedule has run on this graph, else 0 (also for a null graph: 4.5.3).
 fn rg_is_scheduled(g): bool {
+    if (g == 0) { return false; }
     if (load64(g + RG_OFF_SCHEDULE) == 0) { return false; }
     return true;
 }
 
 # --- Schedule accessors (post-rg_schedule). All return 0 / -1 on a bad
-#     index or an unscheduled graph rather than dereferencing null. ---
+#     index or an unscheduled graph rather than dereferencing null, and
+#     (4.5.3) on a null graph: _rg_sched read its address 40. ---
 
-fn _rg_sched(g): i64 { return load64(g + RG_OFF_SCHEDULE); }
+fn _rg_sched(g): i64 {
+    if (g == 0) { return 0; }
+    return load64(g + RG_OFF_SCHEDULE);
+}
 
 # Number of per-queue batches (distinct queues used by the graph).
 fn rg_schedule_batch_count(g): i64 {
@@ -1298,7 +1659,8 @@ fn rg_schedule_fence_consumer_node(g, fi): i64 {
     return load64(f + FENCE_OFF_CN);
 }
 
-# The batch index a node landed in (-1 before rg_schedule or bad id).
+# The batch index a node landed in (-1 before rg_schedule, after rg_release (4.5.3: it
+# kept the dropped schedule's batch) or for a bad id).
 fn rg_node_batch_idx(g, node_id): i64 {
     var node = _rg_node_by_id(g, node_id);
     if (node == 0) { return 0 - 1; }
@@ -1331,9 +1693,15 @@ fn _rg_node_kind_name(k): i64 {
 
 # Append cstr `s` to `buf` at `pos`. Returns the new pos, or -1 if it would
 # exceed `cap`. A negative `pos` propagates (short-circuits the whole build).
+# 4.5.3 audit: `s` is measured up to WGPU_LABEL_MAX_BYTES (4 KiB), the cap every other
+# label scan has (wgpu_string_view, and the launcher's label shims). The graph and node
+# labels are consumer text, and strlen walked to the first NUL however far, past an
+# unterminated label's buffer. A longer label is cut at the cap, as wgpu sees it. The
+# labels now go through _dot_put_escaped (below), which measures them the same way;
+# this one writes the export's own text.
 fn _dot_put(buf, cap, pos, s): i64 {
     if (pos < 0) { return 0 - 1; }
-    var len = strlen(s);
+    var len = _wgpu_strnlen(s, WGPU_LABEL_MAX_BYTES);
     if (pos + len > cap) { return 0 - 1; }
     memcpy(buf + pos, s, len);
     return pos + len;
@@ -1349,12 +1717,48 @@ fn _dot_put_int(buf, cap, pos, n): i64 {
     return pos + len;
 }
 
+# Append consumer label `s` as the inside of a DOT quoted string (4.5.3 audit): each `"`
+# is written `\"` and each `\` is written `\\`. Labels went in raw, so a quote ended the
+# quoted ID early (invalid DOT, or injected attributes), a trailing backslash escaped the
+# closing quote, and \N, \G, \l and the like in a node label became graphviz
+# substitutions. Raw LF and CR are legal inside a quoted string and stay as they are.
+# `s` is measured up to WGPU_LABEL_MAX_BYTES, as _dot_put does, and the escaped length
+# is checked against `cap` before anything is written: the same overflow contract.
+fn _dot_put_escaped(buf, cap, pos, s): i64 {
+    if (pos < 0) { return 0 - 1; }
+    var len = _wgpu_strnlen(s, WGPU_LABEL_MAX_BYTES);
+    var out = len;
+    for (var i = 0; i < len; i = i + 1) {
+        if (_dot_escaped(load8(s + i))) { out = out + 1; }
+    }
+    if (pos + out > cap) { return 0 - 1; }
+    var p = buf + pos;
+    for (var j = 0; j < len; j = j + 1) {
+        var ch = load8(s + j);
+        if (_dot_escaped(ch)) {
+            store8(p, 92);
+            p = p + 1;
+        }
+        store8(p, ch);
+        p = p + 1;
+    }
+    return pos + out;
+}
+
+# True for the two bytes a DOT quoted string escapes: `"` (34) and `\` (92).
+fn _dot_escaped(ch): bool {
+    if (ch == 34) { return true; }
+    return ch == 92;
+}
+
 # Write a graphviz `digraph` for `g` into the caller-owned `out_buf` (cap
 # bytes). Returns the number of bytes written (excluding the NUL terminator,
 # which is added when there is room), or -1 if the buffer is too small or
 # `g`/`out_buf` is null. Nodes are `n<idx> [label="<name> [kind/queue]"]`;
 # edges are writer→reader (a write of resource R, then a read of R); a
 # cross-queue edge is dashed (it becomes a gpu_queue_barrier at execute).
+# The graph and node labels are escaped (4.5.3: _dot_put_escaped), so any label
+# gives valid DOT; a label with a `"` or `\` takes one more byte for each.
 fn rg_to_dot(g, out_buf, out_cap): i64 {
     if (g == 0)        { return 0 - 1; }
     if (out_buf == 0)  { return 0 - 1; }
@@ -1364,7 +1768,7 @@ fn rg_to_dot(g, out_buf, out_cap): i64 {
     var pos = 0;
     pos = _dot_put(out_buf, out_cap, pos, "digraph \"");
     var glabel = load64(g + 32);
-    if (glabel != 0) { pos = _dot_put(out_buf, out_cap, pos, glabel); }
+    if (glabel != 0) { pos = _dot_put_escaped(out_buf, out_cap, pos, glabel); }
     if (glabel == 0) { pos = _dot_put(out_buf, out_cap, pos, "render_graph"); }
     pos = _dot_put(out_buf, out_cap, pos, "\" {\n  rankdir=LR;\n");
     # node declarations
@@ -1375,7 +1779,7 @@ fn rg_to_dot(g, out_buf, out_cap): i64 {
         pos = _dot_put_int(out_buf, out_cap, pos, i);
         pos = _dot_put(out_buf, out_cap, pos, " [label=\"");
         var nl = load64(node + 32);
-        if (nl != 0) { pos = _dot_put(out_buf, out_cap, pos, nl); }
+        if (nl != 0) { pos = _dot_put_escaped(out_buf, out_cap, pos, nl); }
         if (nl == 0) { pos = _dot_put(out_buf, out_cap, pos, "node"); }
         pos = _dot_put(out_buf, out_cap, pos, " [");
         pos = _dot_put(out_buf, out_cap, pos, _rg_node_kind_name(load64(node + 0)));
@@ -1417,12 +1821,29 @@ fn rg_to_dot(g, out_buf, out_cap): i64 {
 # ================================================================
 # Execute — encode every node into one command encoder, submit once.
 # ================================================================
+# Returns 0, or 1 on error: an unbuilt graph, a null device or queue, no encoder, a
+# node that cannot be encoded (4.5.3: the reason recorded and nothing submitted; see
+# _rg_encode_node) or a command buffer wgpu refuses at finish (4.5.3: wgpu's reason taken
+# into gpu_last_error; see _rg_finish_refused). 4.5.3: the command encoder is released on
+# every path, and each compute pass encoder after its end (launcher slot 81; an 81-slot
+# launcher has no release to call).
 
 fn rg_execute(g, device, queue): i64 {
+    if (_rg_execute_wgpu(g, device, queue) != 0) { return 1; }
+    return 0;
+}
+
+# rg_execute's body (4.5.3). Returns 0; 1 when it stopped before the finish (nothing
+# submitted, and the launcher's error record left alone); or, for a command buffer wgpu
+# refused at finish, the GPU_ERR_* _rg_finish_refused recorded (VALIDATION, OUT_OF_MEMORY
+# or OTHER, never 1), which rg_execute_mq also notes on the context's open error scope.
+fn _rg_execute_wgpu(g, device, queue): i64 {
     if (rg_is_built(g) == 0) { return 1; }
-    # Refuse null device/queue rather than letting fncallN dereference
-    # an uninitialized fn-table slot. CPU-only tests exercise the error
-    # path via this guard.
+    # Refuse a null device or queue before any wgpu call: slot 26 creates the encoder
+    # on the device and slot 35 submits on the queue, and wgpu-native panics on a NULL
+    # handle (an abort across the C ABI). render.tcyr's test_rg_execute_guards_each_refuse
+    # runs each of these three refusals alone (4.5.3 audit: every test passed device 0
+    # and queue 0 together, so each guard was masked by another).
     if (device == 0) { return 1; }
     if (queue == 0)  { return 1; }
     var nodes = load64(g + 0);
@@ -1437,28 +1858,20 @@ fn rg_execute(g, device, queue): i64 {
     var i = 0;
     while (i < n) {
         var node = vec_get(nodes, i);
-        var kind = load64(node + 0);
         # v3.4.3: wrap each node's encoding in a debug group named after the node
         # so GPU profilers (RenderDoc / RGP / PIX) show the graph structure. The
-        # debug_* fns are no-ops until the encoder debug-group FFI lands (see
-        # src/debug.cyr); the wrapping is in place + harmless until then.
+        # groups go through launcher slot 80 (4.3.0); with an older launcher the
+        # debug_* fns call nothing (src/debug.cyr).
         var dbg_label = load64(node + 32);
         if (dbg_label == 0) { dbg_label = "rg_node"; }
         debug_push(encoder, dbg_label);
-        if (kind == NODE_COMPUTE) {
-            _rg_encode_compute(encoder, node);
-        } else {
-            if (kind == NODE_RENDER) {
-                _rg_encode_render(encoder, node);
-            } else {
-                if (kind == NODE_COPY_BUF_BUF) {
-                    _rg_encode_copy_buf_buf(encoder, node);
-                } else {
-                    if (kind == NODE_COPY_TEX_BUF) {
-                        _rg_encode_copy_tex_buf(encoder, node);
-                    }
-                }
-            }
+        # 4.5.3 audit: a node that cannot be encoded abandons the execute. The encoder is
+        # released unfinished, so nothing is submitted (the nodes before it included), and
+        # the reason is recorded (gpu_last_error). Only a compute node's result was
+        # checked; a render or copy node's was ignored.
+        if (_rg_encode_node(encoder, node) != 0) {
+            wgpu_command_encoder_release(encoder);
+            return 1;
         }
         debug_pop(encoder);
         i = i + 1;
@@ -1466,9 +1879,48 @@ fn rg_execute(g, device, queue): i64 {
 
     var cmd_label = if (label == 0) { "render_graph_cmd" } else { label };
     var cmd = wgpu_command_encoder_finish(encoder, cmd_label);
-    if (cmd == 0) { return 1; }
+    # 4.5.3 audit: released here, on both paths (every execute leaked one encoder).
+    # The command buffer is a separate object; slot 35 releases it after the submit.
+    wgpu_command_encoder_release(encoder);
+    if (cmd == 0) { return _rg_finish_refused(); }
     wgpu_queue_submit_one(queue, cmd);
     return 0;
+}
+
+# Encode one node by its kind. 0, or the GPU_ERR_* (recorded) that stops the execute.
+fn _rg_encode_node(encoder, node): i64 {
+    var kind = load64(node + 0);
+    if (kind == NODE_COMPUTE)      { return _rg_encode_compute(encoder, node); }
+    if (kind == NODE_RENDER)       { return _rg_encode_render(encoder, node); }
+    if (kind == NODE_COPY_BUF_BUF) { return _rg_encode_copy_buf_buf(encoder, node); }
+    if (kind == NODE_COPY_TEX_BUF) { return _rg_encode_copy_tex_buf(encoder, node); }
+    return 0;
+}
+
+# The graph's command buffer was refused at finish (4.5.3 audit): the launcher's finish
+# shim ran it under a Validation scope, returned NULL and recorded why (slot 75 reads it).
+# The executor returned 1 and left that there, where the next unrelated take reported it.
+# Moved into the GPU error record, as _read_buffer_refused does for the v2 readback, so
+# gpu_last_error_message() says why the frame was dropped. Returns the GPU_ERR_* recorded
+# (GPU_ERR_VALIDATION when the launcher had none). Called only after a refused finish: the
+# refusals before it leave the launcher's record to whatever call left it.
+fn _rg_finish_refused(): i64 {
+    var scratch = _gpu_err_scratch_buf();
+    var cnt[8];
+    store64(&cnt, 0);
+    var t = wgpu_take_uncaptured_error(scratch, GPU_ERROR_MESSAGE_CAP, &cnt);
+    var code = _gpu_err_from_wgpu_type(t);
+    if (code == 0) {
+        return _rg_fail(GPU_ERR_VALIDATION, "render graph: wgpu refused the graph's command buffer");
+    }
+    _gpu_err_record(code, scratch, load64(&cnt));
+    return code;
+}
+
+# Record `code` with `msg` as the reason (gpu_last_error / _message) and return it.
+fn _rg_fail(code, msg): i64 {
+    _gpu_err_record(code, msg, 1);
+    return code;
 }
 
 # ================================================================
@@ -1477,14 +1929,24 @@ fn rg_execute(g, device, queue): i64 {
 # rg_execute_mq(g, ctx) is the ctx-taking, queue-aware executor. It runs
 # rg_schedule (R.2/R.3) then routes by backend: native AMD takes the real
 # multi-queue executor (_rg_execute_native_mq — per-ring timeline submits +
-# cross-ring fence edges, R.4–R.6); wgpu (one device queue) stays on the v2.5
+# the waits before each node, R.4–R.6); wgpu (one device queue) stays on the v2.5
 # single-encoder/single-submit path, serialized-equivalent with the identical
-# command stream (affinity honored as ordering only). Returns 0 on success,
-# non-zero on error (GPU_ERR_* on native, 1 on wgpu). # @public
+# command stream (affinity honored as ordering only). Returns 0 on success, else:
+#   1 for a null ctx or an unbuilt (or null) graph on any backend, and for every
+#     wgpu-path failure (rg_execute's); a command buffer wgpu refused at finish is
+#     also noted on an error scope open on the ctx, with wgpu's reason in
+#     gpu_last_error_message() (4.5.3);
+#   GPU_ERR_OTHER for a graph rg_build_ctx built on another context;
+#   GPU_ERR_NOT_IMPLEMENTED on native NVIDIA / Intel;   #skip-lint
+#   native AMD's GPU_ERR_* otherwise.
+# It leaves the context's current-queue stash (gpu_ctx_set_current_queue) as the caller
+# set it, on every backend (4.5.3: native AMD cleared it to 0).
+# The 1 is the render graph's own refusal code, not GPU_ERR_ADAPTER_NOT_FOUND. # @public
 #
-# Dispatch one node natively, reinterpreting its byte-polymorphic payload as
-# native objects — the same backend-boundary polymorphism gpu_shader_module_create
-# uses (wgpu reads WGSL bytes, native reads GFX9 ISA). The node's queue is
+# Dispatch one node natively, reinterpreting its payload as native objects: a
+# compute node's +0 is a native shader module (gpu_shader_module_create_spirv's, or
+# a legacy (BO handle, VA) pair) with its bindings at +8; a render node's +0 / +8
+# are a native pass and pipeline. The node's queue is
 # already stashed as current, so each backend dispatch slot routes through its
 # timeline (async) path onto that ring. Returns 0|GPU_ERR_*.
 fn _rg_native_dispatch_node(ctx, node): i64 {
@@ -1499,6 +1961,9 @@ fn _rg_native_dispatch_node(ctx, node): i64 {
         # RenderPayload natively: +0 NativePass, +8 NativeRenderPipeline, +16
         # draw_verts. The render_pass_draw slot is queue-aware (R.6), so with a
         # current queue stashed it routes through native_render_dispatch_timeline.
+        # 4.5.3: draw_verts is bounded first; the slot stored it as a u32.
+        var dv = _rg_draw_verts_refused(load64(pl + 16));
+        if (dv != 0) { return dv; }
         var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_RENDER_PASS_DRAW);
         if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
         return fncall5(slot, ctx, load64(pl + 0), load64(pl + 8), load64(pl + 16), 1);
@@ -1507,8 +1972,9 @@ fn _rg_native_dispatch_node(ctx, node): i64 {
         # CopyBufBufPayload natively: +0 src NativeBuf, +16 dst NativeBuf, +32
         # size. The native whole-buffer copy slot has no offset args, so a
         # non-zero src/dst offset fails loud rather than silently mis-copying.
-        # The copy node must be TRANSFER-affined (the SDMA ring); a GFX/COMPUTE
-        # queue is rejected inside the buffer_copy slot (GPU_ERR_TRANSFER).
+        # The copy runs on the SDMA ring, a TRANSFER queue: a copy node's default
+        # since 4.5.3 (it was GRAPHICS). A node moved to GRAPHICS / COMPUTE with
+        # rg_node_queue is refused inside the buffer_copy slot (GPU_ERR_TRANSFER).
         if (load64(pl + 8) != 0)  { return GPU_ERR_BUFFER; }
         if (load64(pl + 24) != 0) { return GPU_ERR_BUFFER; }
         return gpu_queue_transfer_copy(ctx, gpu_ctx_current_queue(ctx),
@@ -1519,16 +1985,6 @@ fn _rg_native_dispatch_node(ctx, node): i64 {
     return GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
 }
 
-# v3.2.14 R.6 — native multi-queue executor. Consumes the Schedule (R.2/R.3):
-# acquires the logical queue per used kind, walks nodes in GLOBAL sort_idx
-# order (the toposort guarantee that every producer submits before its
-# consumer — see the rg_schedule submission-order note), inserts a
-# gpu_queue_barrier for each incoming cross-queue fence edge before the
-# consumer's dispatch (in-CS timeline wait, no CPU stall), stashes the node's
-# queue as current so the native dispatch slots take their timeline paths,
-# advances the IB staging slice per node (R.5; no shared-IB clobber), and
-# finally gpu_queue_wait_idle's every used queue so results are readable on
-# return (the v2.5 completion contract). Returns 0|GPU_ERR_*.
 # The waits node `i` needs before it is dispatched on `q` (4.5.0), recorded with
 # gpu_queue_barrier, which waits for everything the source queue has submitted:
 #   - every earlier node that writes a resource node i reads, on ANY queue. A
@@ -1586,14 +2042,37 @@ fn _rg_alias_waits(g, ctx, ids, q): i64 {
     return 0;
 }
 
+# v3.2.14 R.6 — native multi-queue executor. Consumes the Schedule (R.2/R.3):
+# acquires the logical queue of every batch, walks nodes in GLOBAL sort_idx
+# order (the toposort guarantee that every producer submits before its
+# consumer — see the rg_schedule submission-order note), records the waits
+# _rg_native_waits gives before each node's dispatch (since 4.5.0, not the
+# schedule's fence edges: a barrier from the queue of every earlier writer of
+# what the node reads, on another ring or its own, and from every queue that
+# used a slot the node reuses; in-CS timeline waits, no CPU stall; but since 4.5.3
+# a render node's pass applies its clear at its first draw, a CPU fill that first
+# waits out the context's queued work), stashes the node's queue as current so the
+# native dispatch slots take their timeline paths, leaves IB staging to the submits
+# themselves (each claims a slice and waits out its previous owner, 4.5.3; R.5
+# advanced the slice here), and finally gpu_queue_wait_idle's every used queue so
+# results are readable on return (the v2.5 completion contract). Returns 0|GPU_ERR_*.
+# The context's current-queue stash is the caller's again on return, whatever the
+# result (4.5.3 audit: it was cleared to 0, so a queue the consumer had stashed with
+# gpu_ctx_set_current_queue was lost and its later dispatches left that queue).
 fn _rg_execute_native_mq(g, ctx): i64 {
     var nodes = load64(g + 0);
     var n = vec_len(nodes);
     if (n == 0) { return 0; }
     rg_schedule(g);                  # idempotent; safe if called directly
-    native_ctx_ib_reset_slots(ctx);  # deterministic per-execution start
 
     var sched = _rg_sched(g);
+    # 4.5.3 (audit): a schedule made for another node count is refused before anything is
+    # dispatched. A node added after the schedule was cached ran, but its queue was in no
+    # batch, so it was never drained and could outlive the execute. rg_add_* now refuses a
+    # built graph, so this is defense in depth (the count was stored and never read).
+    if (load64(sched + SCHED_OFF_NODECOUNT) != n) {
+        return _rg_fail(GPU_ERR_OTHER, "render graph: the schedule is stale (nodes changed after the build)");
+    }
     var batches = load64(sched + SCHED_OFF_BATCHES);
     var nb = vec_len(batches);
 
@@ -1606,6 +2085,7 @@ fn _rg_execute_native_mq(g, ctx): i64 {
         bi = bi + 1;
     }
 
+    var prev_q = gpu_ctx_current_queue(ctx);   # the caller's, put back below
     var rc = 0;
     var i = 0;
     while (i < n) {
@@ -1623,18 +2103,16 @@ fn _rg_execute_native_mq(g, ctx): i64 {
         gpu_ctx_set_current_queue(ctx, q);
         var dr = _rg_native_dispatch_node(ctx, node);
         if (dr != 0) { rc = dr; break; }
-        # Next node stages into a fresh IB slice. 4.5.0: when the cursor wraps to slice 0, the
-        # slices are about to be reused, so every queue drains first (a pending submit still
-        # reads its slice; reusing it would hand the GPU a half-overwritten stream).
-        if (native_ctx_ib_advance(ctx) == 0) {
-            var dw = _rg_wait_queues(ctx, batches, nb);
-            if (dw != 0) { rc = dw; break; }
-        }
+        # Each submit claims its own IB slice and waits out the slice's previous owner
+        # (4.5.3, _native_ib_claim). Until 4.5.3 the executor advanced the cursor here and
+        # drained every queue when it wrapped (4.5.0 MED-4); submits outside the executor
+        # had no such protection.
         i = i + 1;
     }
 
-    # Clear the stash and retire every used queue before returning.
-    gpu_ctx_set_current_queue(ctx, 0);
+    # Put the caller's stash back (4.5.3; it was cleared to 0) and retire every used
+    # queue before returning. The waits name their queues and never read the stash.
+    gpu_ctx_set_current_queue(ctx, prev_q);
     var wr = _rg_wait_queues(ctx, batches, nb);
     if (rc == 0) { rc = wr; }
     return rc;
@@ -1659,14 +2137,15 @@ fn rg_execute_mq(g, ctx): i64 {
     var built_on = load64(g + 48);
     if (built_on != 0) { if (built_on != ctx) { return GPU_ERR_OTHER; } }
     # Run the scheduler pass (R.2/R.3) — idempotent; produces the per-queue
-    # batches + cross-queue fence edges both executors read.
+    # batches (the queues the native executor acquires and drains) and the
+    # fence edges (introspection: rg_schedule_fence_*). The wgpu path reads neither.
     rg_schedule(g);
     # Native AMD gets the real multi-queue executor (per-ring timeline submits
-    # + cross-ring fence edges, R.6). wgpu has one device queue, so it stays on
+    # + the waits before each node, R.6). wgpu has one device queue, so it stays on
     # the v2.5 single-encoder/single-submit path — serialized-equivalent, the
     # identical command stream (the affinity is honored as ordering only). A
-    # null backend ptr (or any non-AMD kind) falls through to the wgpu path
-    # rather than dereferencing it.
+    # null backend ptr (a context never given one) takes the wgpu path rather than
+    # dereferencing it; native NVIDIA and Intel are refused below (4.5.0).
     var b = gpu_ctx_backend(ctx);
     if (b != 0) {
         if (backend_kind(b) == BACKEND_KIND_AMD) {
@@ -1677,12 +2156,21 @@ fn rg_execute_mq(g, ctx): i64 {
         if (backend_kind(b) == BACKEND_KIND_NVIDIA) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
         if (backend_kind(b) == BACKEND_KIND_INTEL) { return GPU_ERR_NOT_IMPLEMENTED; }    #skip-lint
     }
-    return rg_execute(g, gpu_ctx_device(ctx), gpu_ctx_queue(ctx));
+    # 4.5.3 (audit): a refused command buffer is noted on the consumer's open error scope,
+    # as every other wgpu finish site does (_wgpu_finish_submit); the scope popped 0 for a
+    # dropped frame. The return stays rg_execute's 1.
+    var rc = _rg_execute_wgpu(g, gpu_ctx_device(ctx), gpu_ctx_queue(ctx));
+    if (rc == 0) { return 0; }
+    if (rc != 1) { _gpu_scope_note_pending(ctx, rc); }
+    return 1;
 }
 
 # ================================================================
 # Teardown
 # ================================================================
+# rg_release(g) releases the transients (wgpu: each resource; native AMD: the one backing,
+# its views zeroed) and unbuilds the graph. Returns 0. 4.5.3: on wgpu a copy node's source
+# or destination that names a released transient is zeroed too (_rg_forget_copy_handle).
 
 fn rg_release(g): i64 {
     if (g == 0) { return 0; }
@@ -1723,6 +2211,7 @@ fn rg_release(g): i64 {
         if (handle != 0) {
             if (kind == RES_BUFFER)  { wgpu_buffer_release(handle); }
             if (kind == RES_TEXTURE) { wgpu_texture_release(handle); }
+            _rg_forget_copy_handle(g, handle);   # 4.5.3: rg_node_set_copy may have given it
         }
         # 4.5.0: cleared, so a second rg_release does not release them again.
         store64(r + 8, 0);
@@ -1730,17 +2219,50 @@ fn rg_release(g): i64 {
         ti = ti + 1;
     }
     _rg_unbuild(g);
-    # Node payloads and vecs are bump-allocated; the arena reset
-    # reclaims them en masse. Nothing else to free per-node.
+    # Nothing else is freed. The graph record, its nodes, payloads, transient records
+    # and vecs (and the schedule rg_schedule makes again after each build, and on native
+    # AMD each build's views) come from alloc(), which never frees: mabda has no arena,
+    # and alloc_reset frees everything, the context included. So build a graph once and
+    # execute it every frame (a built graph runs again) rather than making or rebuilding
+    # one per frame. The sort and planner scratch is the graph's own (_rg_scratch) and the
+    # wgpu descriptors are on the stack (4.5.3 audit), so those cost a rebuild nothing.
+    return 0;
+}
+
+# Zero every copy node's source or destination that is `h` (4.5.3), a wgpu transient handle
+# rg_release is releasing. A copy node is given a transient with rg_node_set_copy; built again
+# and executed before it was given the new handle, it handed wgpu-native the released one.
+# Now that copy is refused at execute (GPU_ERR_BUFFER / GPU_ERR_TEXTURE). Native AMD needs no
+# scrub: its released views are zeroed records, which its copy refuses.
+fn _rg_forget_copy_handle(g, h): i64 {
+    var nodes = load64(g + 0);
+    var n = vec_len(nodes);
+    for (var i = 0; i < n; i = i + 1) {
+        var node = vec_get(nodes, i);
+        var kind = load64(node + 0);
+        var dst = 0;
+        if (kind == NODE_COPY_BUF_BUF) { dst = 16; }
+        if (kind == NODE_COPY_TEX_BUF) { dst = 32; }
+        if (dst != 0) {
+            var pl = load64(node + 8);
+            if (load64(pl + 0) == h) { store64(pl + 0, 0); }
+            if (load64(pl + dst) == h) { store64(pl + dst, 0); }
+        }
+    }
     return 0;
 }
 
 # 4.5.0: a released graph is unbuilt (rg_execute / rg_execute_mq refuse it; rg_build may
-# build it again) and no longer bound to a context or schedule.
+# build it again) and no longer bound to a context or schedule. 4.5.3 (audit): every node's
+# batch_idx goes back to -1 with the schedule (rg_node_batch_idx: "-1 before rg_schedule");
+# it kept the dropped schedule's batch.
 fn _rg_unbuild(g): i64 {
     store64(g + 16, 0);
     store64(g + 40, 0);
     store64(g + 48, 0);
+    var nodes = load64(g + 0);
+    var n = vec_len(nodes);
+    for (var i = 0; i < n; i = i + 1) { store64(vec_get(nodes, i) + 64, 0 - 1); }
     return 0;
 }
 
@@ -1768,9 +2290,15 @@ fn _rg_node_new(kind, label): i64 {
     store64(node + 24, vec_new());
     store64(node + 32, label);
     store64(node + 48, 0 - 1);
-    # Default queue affinity per node kind (R.1): compute runs on the
-    # COMPUTE ring, render/copy on GRAPHICS. rg_node_queue overrides this.
-    var qk = if (kind == NODE_COMPUTE) { QUEUE_KIND_COMPUTE } else { QUEUE_KIND_GRAPHICS };
+    # Default queue affinity per node kind (R.1): compute runs on the COMPUTE ring and
+    # render on GRAPHICS. A copy runs on TRANSFER (4.5.3 audit), the SDMA ring native AMD
+    # copies on: it defaulted to GRAPHICS, where native's copy refuses every copy
+    # (GPU_ERR_TRANSFER). wgpu's executor never reads the affinity (one device queue).
+    # rg_node_queue overrides this.
+    var qk = QUEUE_KIND_GRAPHICS;
+    if (kind == NODE_COMPUTE) { qk = QUEUE_KIND_COMPUTE; }
+    if (kind == NODE_COPY_BUF_BUF) { qk = QUEUE_KIND_TRANSFER; }
+    if (kind == NODE_COPY_TEX_BUF) { qk = QUEUE_KIND_TRANSFER; }
     store64(node + 56, qk);
     store64(node + 64, 0 - 1);
     return node;
@@ -1785,7 +2313,19 @@ fn _rg_append_node(g, node): i64 {
     return id;
 }
 
-fn _rg_alloc_transient(r, device): i64 {
+# Create one transient's wgpu resources (its sizes and usage were checked: _rg_wgpu_validate).
+# Returns 0, or a GPU_ERR_* with the reason recorded: the code wgpu's error scope caught for
+# a create it refuses, noted on a scope open on `ctx` too (0: none), or GPU_ERR_OUT_OF_MEMORY
+# when wgpu creates nothing (4.5.3 audit: a NULL handle was stored and the build still
+# succeeded). What it did create is stored, so rg_build's failure path (rg_release) releases
+# it. 4.5.3 audit (finding 387): the creates are error-scoped, as _wgpu_tex_make's and
+# _backend_wgpu_buffer_create's are. wgpu hands back a handle for a create it refuses (a
+# buffer past maxBufferSize, a texture usage of 0), so the build reported success and the
+# error waited in the launcher's uncaptured record until rg_execute's finish was refused. The
+# descriptors are on the stack (wgpu copies them): the v2 builders bump-allocated 48 bytes a
+# buffer and 144 a texture on every build. With a launcher older than 4.3.0 (no scope slots)
+# the creates run unscoped, as before.
+fn _rg_alloc_transient(r, device, ctx): i64 {
     # Tests and CPU-only consumers can build a graph with a null device;
     # we skip allocation in that case so rg_build is side-effect-free on
     # the GPU side. Real executions pass a live device.
@@ -1793,35 +2333,53 @@ fn _rg_alloc_transient(r, device): i64 {
     var kind = load64(r + 0);
     var label = load64(r + 104);
     if (kind == RES_BUFFER) {
-        var size = load64(r + 24);
-        var usage = load64(r + 40) & 0xFFFFFFFF;
-        var desc = wgpu_buffer_descriptor(label, usage, size, 0);
-        var buf = wgpu_device_create_buffer(device, desc);
+        var bd[48];
+        wgpu_buffer_descriptor_fill(&bd, label, load64(r + 40) & 0xFFFFFFFF, load64(r + 24), 0);
+        var bscoped = _wgpu_scope_open(device);
+        var buf = wgpu_device_create_buffer(device, &bd);
+        var bsc = _wgpu_scope_end(ctx, bscoped, device);
         store64(r + 8,  buf);
         store64(r + 16, 0);
+        if (bsc != 0) { return bsc; }
+        if (buf == 0) { return _rg_fail(GPU_ERR_OUT_OF_MEMORY, "render graph: wgpu created no transient buffer"); }
         return 0;
     }
     if (kind == RES_TEXTURE) {
-        var width  = load64(r + 24);
-        var height = load64(r + 32);
         var packed = load64(r + 40);
         var format = packed / 0x100000000;
-        var usage  = packed & 0xFFFFFFFF;
-        var desc = wgpu_texture_descriptor(label, usage,
-          WGPU_TEXTURE_DIMENSION_2D, width, height, format);
-        var tex = wgpu_device_create_texture(device, desc);
-        store64(r + 8, tex);
+        var td[80];
+        _wgpu_tex_desc_fill(&td, packed & 0xFFFFFFFF, load64(r + 24), load64(r + 32), 1, format, 1, 1);
+        if (label != 0) { wgpu_string_view(&td + 8, label); }
+        var tscoped = _wgpu_scope_open(device);
+        var tex = wgpu_device_create_texture(device, &td);
+        var view = 0;
         if (tex != 0) {
-            var view_desc = wgpu_texture_view_descriptor(0, format,
-              WGPU_TEXTURE_VIEW_DIMENSION_2D);
-            var view = wgpu_texture_create_view(tex, view_desc);
-            store64(r + 16, view);
+            var vd[64];
+            _wgpu_view_desc_fill(&vd, format, WGPU_TEXTURE_VIEW_DIMENSION_2D, 0, 1, 0, 1);
+            view = wgpu_texture_create_view(tex, &vd);
         }
+        var tsc = _wgpu_scope_end(ctx, tscoped, device);
+        store64(r + 8, tex);
+        store64(r + 16, view);
+        if (tsc != 0) { return tsc; }
+        if (tex == 0) { return _rg_fail(GPU_ERR_OUT_OF_MEMORY, "render graph: wgpu created no transient texture"); }
+        if (view == 0) { return _rg_fail(GPU_ERR_OUT_OF_MEMORY, "render graph: wgpu created no transient view"); }
         return 0;
     }
     return 0;
 }
 
+# Encode one compute node: 0, or GPU_ERR_* (recorded) when it cannot be encoded, and
+# rg_execute then abandons the execute. A node with a zero dimension is a no-op (0).
+#
+# 4.5.3 audit: the pass descriptor is on the stack (it was bump-allocated, 32 bytes a
+# node on every execute) and the pass encoder is released after its end (launcher slot
+# 81; with an 81-slot launcher the release calls nothing, as in compute_dispatch). A
+# pipeline of 0 (rg_add_compute takes any value) or one whose handle is 0 (released)
+# is refused before the pass begins: compute_pipeline_handle read address 0 for the
+# first, and wgpu-native takes no NULL pipeline. So is a workgroup count past
+# MABDA_MAX_DISPATCH_DIM (65535), GPU_ERR_WORKGROUP_LIMIT, as compute_dispatch and
+# gpu_compute_pass_dispatch refuse it: wgpu's refusal surfaced only at the finish.
 fn _rg_encode_compute(encoder, node): i64 {
     var pl = load64(node + 8);
     var pipeline   = load64(pl + 0);
@@ -1832,21 +2390,45 @@ fn _rg_encode_compute(encoder, node): i64 {
     if (x <= 0) { return 0; }
     if (y <= 0) { return 0; }
     if (z <= 0) { return 0; }
+    if (validate_dispatch(x, y, z, MABDA_MAX_DISPATCH_DIM) != 0) {
+        return _rg_fail(GPU_ERR_WORKGROUP_LIMIT, "render graph: a compute node's workgroup count is past 65535");
+    }
+    var handle = 0;
+    if (pipeline != 0) { handle = compute_pipeline_handle(pipeline); }
+    if (handle == 0) {
+        return _rg_fail(GPU_ERR_PIPELINE, "render graph: a compute node's pipeline is 0 or released");
+    }
 
-    var pass_desc = wgpu_compute_pass_descriptor(load64(node + 32));
-    var pass = wgpu_command_encoder_begin_compute_pass(encoder, pass_desc);
-    wgpu_compute_pass_set_pipeline(pass, compute_pipeline_handle(pipeline));
+    var pass_desc[32];
+    wgpu_compute_pass_descriptor_fill(&pass_desc, load64(node + 32));
+    var pass = wgpu_command_encoder_begin_compute_pass(encoder, &pass_desc);
+    if (pass == 0) {
+        return _rg_fail(GPU_ERR_OTHER, "render graph: wgpu began no compute pass");
+    }
+    wgpu_compute_pass_set_pipeline(pass, handle);
     wgpu_compute_pass_set_bind_group(pass, 0, bind_group, 0, 0);
     wgpu_compute_pass_dispatch(pass, x, y, z);
     wgpu_compute_pass_end(pass);
+    wgpu_compute_pass_encoder_release(pass);
     return 0;
 }
 
+# Encode one render node: 0, or GPU_ERR_OTHER (recorded) for a node with no pass builder
+# or a draw_verts outside 0 .. 0xFFFFFFFF (_rg_draw_verts_refused).
+# 4.5.3 audit: rg_add_render takes a builder of 0 (native gives the node its pass after
+# the build, rg_node_set_pass), and native's draw refuses a node still without one; wgpu
+# skipped the node and reported success (before 4.5.3, rpb_pass_begin read address 8). A
+# builder with no colour attachment is still skipped (rpb_pass_begin begins no pass).
 fn _rg_encode_render(encoder, node): i64 {
     var pl = load64(node + 8);
     var pb         = load64(pl + 0);
     var pipeline   = load64(pl + 8);
     var draw_verts = load64(pl + 16);
+    if (pb == 0) {
+        return _rg_fail(GPU_ERR_OTHER, "render graph: a render node has no pass (rg_node_set_pass)");
+    }
+    var dv = _rg_draw_verts_refused(draw_verts);
+    if (dv != 0) { return dv; }
 
     var pass = rpb_pass_begin(encoder, pb);
     if (pass == 0) { return 0; }
@@ -1861,8 +2443,27 @@ fn _rg_encode_render(encoder, node): i64 {
     return 0;
 }
 
+# A render node's draw_verts reaches the GPU as a u32 vertex count (4.5.3, planner
+# R1-14). One below 0 or past 0xFFFFFFFF is refused by both executors before the draw,
+# GPU_ERR_OTHER with the reason recorded, as gpu_render_pass_draw refuses it: wgpu drew
+# 0x100000003 as 3 vertices and a negative count as none (a clear-only pass reporting
+# success), and native's draw slot cut it to 32 bits. Returns 0 or GPU_ERR_OTHER.
+fn _rg_draw_verts_refused(draw_verts): i64 {
+    var bad = 0;
+    if (draw_verts < 0) { bad = 1; }
+    if (draw_verts > 0xFFFFFFFF) { bad = 1; }
+    if (bad == 0) { return 0; }
+    return _rg_fail(GPU_ERR_OTHER, "render graph: a render node's draw_verts must be 0 .. 0xFFFFFFFF");
+}
+
+# Encode one buffer copy node: 0, or GPU_ERR_BUFFER (recorded) for a source or destination
+# of 0. 4.5.3 audit: slot 28 is wgpu-native's own entry point, which takes no NULL buffer
+# (native's copy refuses one the same way). A node added with 0 for a transient (whose handle
+# is made at the build) holds 0 until rg_node_set_copy gives it, and again after rg_release.
 fn _rg_encode_copy_buf_buf(encoder, node): i64 {
     var pl = load64(node + 8);
+    if (load64(pl + 0) == 0) { return _rg_fail(GPU_ERR_BUFFER, "render graph: a copy node's source is 0"); }
+    if (load64(pl + 16) == 0) { return _rg_fail(GPU_ERR_BUFFER, "render graph: a copy node's destination is 0"); }
     wgpu_command_encoder_copy_buffer_to_buffer(encoder,
       load64(pl + 0),  load64(pl + 8),
       load64(pl + 16), load64(pl + 24),
@@ -1870,8 +2471,15 @@ fn _rg_encode_copy_buf_buf(encoder, node): i64 {
     return 0;
 }
 
+# Encode one texture-to-buffer copy node: 0, or GPU_ERR_TEXTURE / GPU_ERR_BUFFER (recorded)
+# for a source texture (+0) or destination buffer (+32) of 0. 4.5.3 audit: the slot-64
+# shim hands both to wgpu-native, which takes no NULL handle.
 fn _rg_encode_copy_tex_buf(encoder, node): i64 {
     var pl = load64(node + 8);
+    if (load64(pl + 0) == 0) { return _rg_fail(GPU_ERR_TEXTURE, "render graph: a copy node's source texture is 0"); }
+    if (load64(pl + 32) == 0) {
+        return _rg_fail(GPU_ERR_BUFFER, "render graph: a copy node's destination buffer is 0");
+    }
     wgpu_command_encoder_copy_texture_to_buffer(encoder, pl);
     return 0;
 }

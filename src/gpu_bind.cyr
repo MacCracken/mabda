@@ -17,16 +17,23 @@
 #   var g = gpu_bind_group_new(bgl);
 #   gpu_bg_buffer(g, 0, ubuf, 0, 256);                   # the dynamically-offset window
 #   gpu_bg_texture(g, 1, tex);
-#   gpu_bg_sampler(g, 2, gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE));
+#   var smp = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+#   gpu_bg_sampler(g, 2, smp);
 #   var bg = gpu_bind_group_create(ctx, g);
 #   gpu_bind_group_free(g);
+#   ...
+#   gpu_bind_group_release(ctx, bg);                     # when done with them
+#   gpu_sampler_object_release(ctx, smp);
+#   gpu_bind_group_layout_release(ctx, bgl);
 #
 # The builders (gpu_bind_group_layout_new / gpu_bind_group_new) are plain
 # backend-neutral records; a backend turns one into its own object when it is
-# created. The created layout, group and sampler are opaque handles. A builder may
-# be reused after its create call, and is given back with gpu_bind_group_layout_free /
-# gpu_bind_group_free once no more are made from it (4.5.2, soorat's L41: before,
-# every builder stayed allocated, 776 / 656 bytes each).
+# created. The created layout, group and sampler are opaque handles, each released
+# with its own call (gpu_bind_group_layout_release / gpu_bind_group_release /
+# gpu_sampler_object_release). A builder may be reused after its create call, and is
+# given back with gpu_bind_group_layout_free / gpu_bind_group_free once no more are
+# made from it (4.5.2, soorat's L41: before, every builder stayed allocated, 776 / 656
+# bytes each).
 #
 # Every builder call validates its arguments and returns 0 or a GPU_ERR_* with the
 # reason in the GPU error record (gpu_last_error_message). A create returns 0 when the
@@ -63,8 +70,8 @@ fn gpu_bind_group_layout_new(): i64 {
 
 # 4.5.2 (soorat's L41): give a layout builder back once the layouts it describes
 # are created (a created layout does not need it). 0, or GPU_ERR_OTHER (recorded)
-# for a builder freed already or not made by gpu_bind_group_layout_new. A null
-# builder is ignored.
+# for a builder freed already or made by another gpu_*_new. A null builder is
+# ignored. Give it nothing else: the check reads past the pointer.
 fn gpu_bind_group_layout_free(l): i64 {
     if (l == 0) { return 0; }
     if (_recpool_give(_gpu_bgl_pool, l) == 0) {
@@ -214,8 +221,9 @@ fn gpu_bind_group_new(layout): i64 {
 }
 
 # 4.5.2 (soorat's L41): give a group builder back once its groups are created. 0,
-# or GPU_ERR_OTHER (recorded) for a builder freed already or not made by
-# gpu_bind_group_new. A null builder is ignored.
+# or GPU_ERR_OTHER (recorded) for a builder freed already or made by another
+# gpu_*_new. A null builder is ignored. Give it nothing else: the check reads past
+# the pointer.
 fn gpu_bind_group_free(g): i64 {
     if (g == 0) { return 0; }
     if (_recpool_give(_gpu_bg_pool, g) == 0) {
@@ -261,9 +269,17 @@ fn _gpu_bg_add(g, binding, kind, resource): i64 {
 
 # A buffer range: [offset, offset + size); size 0 binds to the end of the buffer.
 # With a dynamic-offset layout entry this is the window each draw offsets.
+# 4.5.3 audit (finding 1007): `offset` is a multiple of 256 (GPU_DYNAMIC_OFFSET_ALIGN,
+# src/gpu_draw.cyr: the minUniformBufferOffsetAlignment / minStorageBufferOffsetAlignment
+# the device has, which bound a static offset as they bound a dynamic one). wgpu refused
+# any other offset with its own wording; this one records GPU_ERR_BUFFER. A range past
+# the buffer's end is refused at gpu_bind_group_create, which knows the buffer's size.
 fn gpu_bg_buffer(g, binding, buf, offset, size): i64 {
     if (offset < 0) { return _gpu_bind_fail(GPU_ERR_BUFFER, "bg_buffer: negative offset"); }
     if (size < 0) { return _gpu_bind_fail(GPU_ERR_BUFFER, "bg_buffer: negative size"); }
+    if ((offset % GPU_DYNAMIC_OFFSET_ALIGN) != 0) {
+        return _gpu_bind_fail(GPU_ERR_BUFFER, "bg_buffer: offset is not a multiple of 256");
+    }
     var e = _gpu_bg_add(g, binding, GPU_BG_BUFFER, buf);
     if (e == 0) { return GPU_ERR_PIPELINE; }
     store64(e + 16, offset);
@@ -276,7 +292,15 @@ fn gpu_bg_texture(g, binding, tex): i64 {
     return 0;
 }
 
+# A gpu_sampler_object_create sampler. 4.5.3: a gpu_sampler_create intent (the
+# tagged integer gpu_render_pass_bind_texture takes, src/sampler.cyr) is refused
+# here, before it is added: it reached wgpu as a WGPUSampler pointer, a fault inside
+# wgpu-native at gpu_bind_group_create.
 fn gpu_bg_sampler(g, binding, sampler): i64 {
+    if (_gpu_sampler_tagged(sampler)) {
+        return _gpu_bind_fail(GPU_ERR_PIPELINE,
+          "bg_sampler: a gpu_sampler_create intent (bind a gpu_sampler_object_create sampler)");
+    }
     if (_gpu_bg_add(g, binding, GPU_BG_SAMPLER, sampler) == 0) { return GPU_ERR_PIPELINE; }
     return 0;
 }

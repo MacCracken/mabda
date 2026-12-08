@@ -14,6 +14,11 @@
 #       green, blue tints out of one buffer), viewport and scissor; then a
 #       non-indexed draw from first_vertex. Every quadrant is read back. Then 1000
 #       frames of the same loop must allocate 0 bytes of Cyrius heap (L17).
+#   F (4.5.3, audit #31 / #119) — an indexed TRIANGLE_STRIP pipeline with
+#       gpu_pipeline_desc_strip_index_format(GPU_INDEX_UINT16): two 4-vertex strips
+#       split by a 0xFFFF restart index paint the left and right quarters, and the
+#       gap between them stays the clear colour (without the restart the strip would
+#       run on across it; without the format wgpu refuses the draw).
 #
 # Linked with deps/wgpu_main.c via `make test-render-tier-e2e`.
 include "src/lib.cyr"
@@ -349,6 +354,94 @@ fn _check_frame_heap(ctx): i64 {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# Part F — an indexed triangle strip with a restart index (4.5.3)
+# ---------------------------------------------------------------------------
+
+# A full-height strip quad at p, x from x0 to x1 (f32 bit patterns): (x0, -1), (x1, -1),
+# (x0, 1), (x1, 1).
+fn _strip_quad(p, x0, x1): i64 {
+    store32(p, x0);
+    store32(p + 4, 0xBF800000);    # -1.0
+    store32(p + 8, x1);
+    store32(p + 12, 0xBF800000);
+    store32(p + 16, x0);
+    store32(p + 20, 0x3F800000);   # 1.0
+    store32(p + 24, x1);
+    store32(p + 28, 0x3F800000);
+    return 0;
+}
+
+# Two strips in one indexed draw, split by the restart index: x -1 .. -0.5 (pixels
+# 0..15) and x 0.5 .. 1 (pixels 48..63), full height. The indices are 0 1 2 3 0xFFFF
+# 4 5 6 7 (a tenth, 0, pads the buffer to 20 bytes and is not drawn); red through the
+# tint group at dynamic offset 0, into part E's target.
+fn _check_strip_restart(ctx): i64 {
+    gpu_error_clear();
+    var m = gpu_shader_module_create(ctx, _TINT_WGSL, strlen(_TINT_WGSL));
+    if (m == 0) { return _fail("F: tint module"); }
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_uniform(l, 0, FRAG, 1, 16);
+    var bgl = gpu_bind_group_layout_create(ctx, l);
+    if (bgl == 0) { return _fail("F: dynamic-uniform layout"); }
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    gpu_pipeline_desc_fragment(d, m, "fs_paint");
+    gpu_pipeline_desc_vertex_buffer(d, 8, GPU_STEP_VERTEX);
+    gpu_pipeline_desc_vertex_attribute(d, 0, GPU_VERTEX_FLOAT32X2, 0, 0);
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    gpu_pipeline_desc_bind_group_layout(d, 0, bgl);
+    if (gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW) != 0) {
+        return _fail("F: strip topology");
+    }
+    if (gpu_pipeline_desc_strip_index_format(d, GPU_INDEX_UINT16) != 0) { return _fail("F: strip index format"); }
+    var pipe = gpu_render_pipeline_create_desc(ctx, d);
+    if (pipe == 0) { return _fail("F: the strip pipeline"); }
+    _pass("F: a TRIANGLE_STRIP pipeline with a u16 strip index format");
+    var vb = alloc(64);
+    _strip_quad(vb, 0xBF800000, 0xBF000000);        # -1.0 .. -0.5
+    _strip_quad(vb + 32, 0x3F000000, 0x3F800000);   # 0.5 .. 1.0
+    var vbuf = gpu_buffer_create(ctx, 64, GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST);
+    if (vbuf == 0) { return _fail("F: vertex buffer"); }
+    if (gpu_buffer_write(ctx, vbuf, 0, vb, 64) != 0) { return _fail("F: vertex upload"); }
+    var ib[24];
+    memset(&ib, 0, 24);
+    store16(&ib, 0);
+    store16(&ib + 2, 1);
+    store16(&ib + 4, 2);
+    store16(&ib + 6, 3);
+    store16(&ib + 8, 0xFFFF);
+    store16(&ib + 10, 4);
+    store16(&ib + 12, 5);
+    store16(&ib + 14, 6);
+    store16(&ib + 16, 7);
+    var ibuf = gpu_buffer_create(ctx, 20, GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST);
+    if (ibuf == 0) { return _fail("F: index buffer"); }
+    if (gpu_buffer_write(ctx, ibuf, 0, &ib, 20) != 0) { return _fail("F: index upload"); }
+    var black = color_new(F64_0, F64_0, F64_0, F64_1);
+    var pass = gpu_render_pass_begin(ctx, _d_rt, black);
+    if (pass == 0) { return _fail("F: pass"); }
+    var offs[8];
+    store32(&offs, 0);
+    var rc = gpu_render_pass_set_pipeline(ctx, pass, pipe);
+    rc = rc + gpu_render_pass_set_vertex_buffer(ctx, pass, 0, vbuf, 0, 0);
+    rc = rc + gpu_render_pass_set_index_buffer(ctx, pass, ibuf, GPU_INDEX_UINT16, 0, 0);
+    rc = rc + gpu_render_pass_set_bind_group(ctx, pass, 0, _d_bg, 1, &offs);
+    rc = rc + gpu_render_pass_draw_indexed(ctx, pass, 9, 1, 0, 0, 0);
+    rc = rc + gpu_render_pass_end(ctx, pass);
+    if (rc != 0) { return _fail("F: the strip draw or the pass end returned an error"); }
+    _pass("F: draw_indexed of 9 indices with a 0xFFFF restart: rc 0");
+    gpu_device_wait_idle(ctx);
+    if (_px(ctx, 8, 32) != 0xFF0000FF) { return _fail("F: the left strip is not red"); }
+    if (_px(ctx, 56, 32) != 0xFF0000FF) { return _fail("F: the right strip is not red"); }
+    _pass("F: both strips drawn (the left and right quarters red)");
+    if (_px(ctx, 20, 32) != 0x000000FF) { return _fail("F: the gap is painted at x 20 (no restart)"); }
+    if (_px(ctx, 32, 32) != 0x000000FF) { return _fail("F: the gap is painted at x 32 (no restart)"); }
+    if (_px(ctx, 44, 8) != 0x000000FF) { return _fail("F: the gap is painted at x 44 (no restart)"); }
+    _pass("F: the gap between the strips is the black clear: 0xFFFF restarted the strip");
+    gpu_pipeline_desc_free(d);
+    return 0;
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
     var res_tag, res = gpu_context_from_preinit(preinit_ptr);
@@ -363,6 +456,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     if (_check_rejections(ctx) != 0) { return 1; }
     if (_check_draw(ctx) != 0) { return 1; }
     if (_check_frame_heap(ctx) != 0) { return 1; }
+    if (_check_strip_restart(ctx) != 0) { return 1; }
     _e2e_summary();
     return 0;
 }

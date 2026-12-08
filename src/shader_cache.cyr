@@ -9,6 +9,28 @@
 # `_hash_to_heap_key` per-lookup alloc) to `map_u64_*` — the u64 hash
 # becomes the hashmap key directly. No allocation on get/has/set-of-
 # existing-key. See cyrius v5.5.20 CHANGELOG for the stdlib side.
+#
+# 4.5.3 (audit): the key only picks the map slot; a source is identified by its bytes.
+# A hit used to be decided by the key alone, and FNV-1a is not collision-resistant
+# (each step can be inverted, so a few free bytes in a crafted blob give it any key):
+# a blob that shared a source's key was served that source's module, or put its own
+# module where that source would find it. Each map value is now the head of a chain
+# of entries, one per distinct source under that key, and a lookup matches only an
+# entry of the same length and bytes. Entry (_SHADER_CACHE_ENTRY_HDR + len bytes, one
+# allocation; a set of a source the cache already holds allocates nothing):
+#   +0:  next    (the next entry under the same key; 0 ends the chain)
+#   +8:  module  (the cached handle; shader_cache_release releases it and zeroes this)
+#   +16: len     (the source's byte length)
+#   +24: bytes   (the cache's own copy of the source's len bytes)
+# The copy outlives shader_cache_release (mabda's allocator never frees), so a
+# consumer that releases and recompiles pays 24 + len bytes per source again.
+#
+# 4.5.3 (2026-07-01 L3): the key goes through _cache_safe_key (src/pipeline_cache.cyr),
+# as the pipeline and bind-group caches' keys do. The map reserves keys 0 and all-ones,
+# so a source whose hash was one of them could never be cached (the put was refused).
+# The remap gives such a source the key of whatever source hashes to the stand-in;
+# the byte compare tells the two apart, so sharing the key costs a chain step.
+const _SHADER_CACHE_ENTRY_HDR = 24;
 
 # FNV-1a hash for shader source deduplication
 # FNV-1a hash over an EXPLICIT byte length, with the shader-source KIND folded
@@ -16,8 +38,9 @@
 # embedded NUL bytes (it's a u32 word stream) — the NUL-terminated scan below
 # would stop at the first zero and collide wildly. The kind fold seeds the basis
 # with `kind * prime`; SHADER_SRC_WGSL = 0 leaves the basis UNCHANGED, so WGSL
-# keys are byte-identical to the legacy hash, while a WGSL string and a SPIR-V
-# blob can never share a key.
+# keys are byte-identical to the legacy hash. Every step is a bijection of the
+# state, so the same bytes as WGSL and as SPIR-V never share a key; DIFFERENT
+# sources can (above), which the entries' byte compare tells apart.
 fn _shader_hash_n(ptr, byte_len, kind): i64 {
     var hash = 14695981039346656037;        # FNV-1a offset basis (u64)
     hash = hash ^ (kind * 1099511628211);   # kind fold (identity for WGSL=0)
@@ -30,9 +53,10 @@ fn _shader_hash_n(ptr, byte_len, kind): i64 {
     return hash;
 }
 
-# FNV-1a hash for WGSL source dedup (NUL-terminated). Kept for the unchanged
-# WGSL cache callers; delegates to _shader_hash_n folded with SHADER_SRC_WGSL,
-# so existing keys are byte-stable.
+# FNV-1a hash for WGSL source dedup (NUL-terminated); delegates to _shader_hash_n
+# folded with SHADER_SRC_WGSL, so existing keys are byte-stable. The WGSL cache
+# peers call _shader_hash_n themselves with the length they measure (4.5.3); this
+# gives the same key for the same string.
 fn _shader_hash(source): i64 {
     return _shader_hash_n(source, strlen(source), SHADER_SRC_WGSL);
 }
@@ -41,10 +65,52 @@ fn shader_cache_new(): i64 {
     return map_u64_new();
 }
 
+# The entry under `key` whose source is the `len` bytes at `src`, or 0. Both this and
+# _shader_cache_put map the key through _cache_safe_key (4.5.3, above).
+fn _shader_cache_find(cache, key, src, len): i64 {
+    if (len < 0) { return 0; }
+    key = _cache_safe_key(key);
+    var e = map_u64_get(cache, key);
+    while (e != 0) {
+        if (load64(e + 16) == len) {
+            if (memeq(e + _SHADER_CACHE_ENTRY_HDR, src, len) == 1) { return e; }
+        }
+        e = load64(e);
+    }
+    return 0;
+}
+
+# Cache `module` for the `len` bytes at `src` under `key`: the entry of an identical
+# source is overwritten (the newer module wins, as before 4.5.3); any other source gets
+# its own entry at the head of the key's chain. 0, or GPU_ERR_OTHER when nothing could
+# be stored (a negative length, or no memory). A key the map reserves is remapped
+# (4.5.3; it used to be refused here, so that source was never cached).
+fn _shader_cache_put(cache, key, src, len, module): i64 {
+    if (len < 0) { return GPU_ERR_OTHER; }
+    key = _cache_safe_key(key);
+    var e = _shader_cache_find(cache, key, src, len);
+    if (e != 0) {
+        store64(e + 8, module);
+        return 0;
+    }
+    e = alloc(_SHADER_CACHE_ENTRY_HDR + len);
+    if (e == 0) { return GPU_ERR_OTHER; }
+    store64(e, map_u64_get(cache, key));
+    store64(e + 8, module);
+    store64(e + 16, len);
+    gpu_copy_bytes(e + _SHADER_CACHE_ENTRY_HDR, src, len);
+    if (map_u64_set(cache, key, e) != 0) { return GPU_ERR_OTHER; }
+    return 0;
+}
+
 # Release every cached shader module and empty the cache (4.1.4; before this a cached
 # module could never be freed). The cache stays usable. Returns the number released.
 # Walks the u64 map's entry array: [key u64, value u64] per slot, key 0 = empty and
-# all-ones = tombstone (lib/hashmap.cyr).
+# all-ones = tombstone (lib/hashmap.cyr), and each live slot's chain of entries (4.5.3).
+# A released entry's module is zeroed, so no handle is released twice. 4.5.3: each
+# module is first forgotten by every context's gpu_compute_dispatch pipeline cache
+# (src/backend_wgpu_ctier.cyr), so a later module at its address does not run its
+# cached pipeline.
 fn shader_cache_release(cache): i64 {
     if (cache == 0) { return 0; }
     var entries = load64(cache + 0);
@@ -54,10 +120,16 @@ fn shader_cache_release(cache): i64 {
     while (i < cap) {
         var ep = entries + i * 16;
         if (_map_u64_key_reserved(load64(ep)) == 0) {
-            var module = load64(ep + 8);
-            if (module != 0) {
-                wgpu_shader_module_release(module);
-                n = n + 1;
+            var e = load64(ep + 8);
+            while (e != 0) {
+                var module = load64(e + 8);
+                if (module != 0) {
+                    _wgpu_dispatch_forget(0, module);
+                    wgpu_shader_module_release(module);
+                    store64(e + 8, 0);
+                    n = n + 1;
+                }
+                e = load64(e);
             }
         }
         i = i + 1;
@@ -66,26 +138,70 @@ fn shader_cache_release(cache): i64 {
     return n;
 }
 
-# Get a cached shader module or 0 if not cached
+# 4.5.3 audit: every peer below takes a null source as no source (a get or a compile
+# returns 0, a set stores nothing and returns GPU_ERR_OTHER) before anything reads it.
+# The source was hashed first, so a null one faulted: strlen(0) for WGSL, and for SPIR-V
+# a byte loop from address 0 when byte_len > 0.
+
+# Get a cached shader module or 0 if not cached (only for these exact bytes; 4.5.3)
 fn shader_cache_get(cache, wgsl_source): i64 {
-    return map_u64_get(cache, _shader_hash(wgsl_source));
+    if (wgsl_source == 0) { return 0; }   # 4.5.3, above
+    var len = strlen(wgsl_source);
+    var e = _shader_cache_find(cache, _shader_hash_n(wgsl_source, len, SHADER_SRC_WGSL), wgsl_source, len);
+    if (e == 0) { return 0; }
+    return load64(e + 8);
 }
 
-# Store a shader module in the cache
+# Store a shader module in the cache. The cache keeps its own copy of the source.
+# 0, or GPU_ERR_OTHER for a null source or when it could not be stored (see
+# _shader_cache_put).
 fn shader_cache_set(cache, wgsl_source, module): i64 {
-    map_u64_set(cache, _shader_hash(wgsl_source), module);
-    return 0;
+    if (wgsl_source == 0) { return GPU_ERR_OTHER; }   # 4.5.3, above
+    var len = strlen(wgsl_source);
+    return _shader_cache_put(cache, _shader_hash_n(wgsl_source, len, SHADER_SRC_WGSL), wgsl_source, len, module);
 }
 
-# Get or compile: returns cached module or compiles new one
+# Create the module the cache peers below compile, error-scoped (4.5.3). wgpu hands back
+# a handle even for a module it refuses, so an invalid shader used to be cached as a module
+# that does nothing and returned on every later get. A refusal now returns 0 and caches
+# nothing: gpu_last_error_message() has naga's reason and gpu_last_shader_error() is
+# -SHMOD_ERR_VALIDATION, as for gpu_shader_module_create. The scope is mabda's own (no
+# ctx), so a consumer's gpu_error_scope_push / pop around the call does not see the
+# refusal; the 0 return and gpu_last_error() report it.
+fn _shader_cache_create_module(device, desc): i64 {
+    var scoped = _wgpu_scope_open(device);
+    var module = wgpu_device_create_shader_module(device, desc);
+    if (_wgpu_scope_end(0, scoped, device) != 0) {
+        if (module != 0) { wgpu_shader_module_release(module); }
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+        return 0;
+    }
+    if (module != 0) { _gpu_set_last_shader_err(0); }
+    return module;
+}
+
+# Get or compile: returns cached module or compiles new one (0 when wgpu refuses it;
+# see _shader_cache_create_module). 4.5.3: both compile peers build the shader source
+# and the module descriptor on the stack, as the v3 create does; the bump-allocating
+# builders (wgpu_shader_source_wgsl / _spirv, wgpu_shader_module_descriptor) took
+# 56 bytes a miss that were never freed.
 fn shader_cache_get_or_compile(cache, device, wgsl_source, label): i64 {
+    if (wgsl_source == 0) { return 0; }   # 4.5.3, above
     var existing = shader_cache_get(cache, wgsl_source);
     if (existing != 0) { return existing; }
 
-    # Compile new shader
-    var src = wgpu_shader_source_wgsl(wgsl_source);
-    var desc = wgpu_shader_module_descriptor(label, src);
-    var module = wgpu_device_create_shader_module(device, desc);
+    # 4.5.3 audit (findings 1001 / 1002): screened as gpu_shader_module_create's source is,
+    # over the bytes wgpu reads (src/wgpu_descriptors.cyr); a refusal is 0 with the reason
+    # recorded and -SHMOD_ERR_VALIDATION, and nothing is cached.
+    var screened = _wgsl_screen(wgsl_source, _wgpu_strnlen(wgsl_source, WGPU_SHADER_SOURCE_MAX_BYTES));
+    if (screened != 0) { return _shader_screen_refuse(screened); }
+
+    # Compile new shader (the source scan bounded as wgpu_shader_source_wgsl bounds it)
+    var src[32];
+    wgpu_shader_source_wgsl_len_fill(&src, wgsl_source, _wgpu_strnlen(wgsl_source, WGPU_SHADER_SOURCE_MAX_BYTES));
+    var desc[24];
+    wgpu_shader_module_descriptor_fill(&desc, label, &src);
+    var module = _shader_cache_create_module(device, &desc);
 
     if (module != 0) {
         shader_cache_set(cache, wgsl_source, module);
@@ -98,30 +214,52 @@ fn shader_cache_get_or_compile(cache, device, wgsl_source, label): i64 {
 # ================================================================
 # `words_ptr` = u32 word stream; `byte_len` = word_count * 4. The hash folds
 # SHADER_SRC_SPIRV, so a SPIR-V blob never collides with a WGSL string of the
-# same bytes. (wgpu path — SPIR-V→GFX9 native lowering is Phase N.)
+# same bytes. Like the WGSL peers, a hit needs the same length and bytes (4.5.3).
+# (wgpu path: the cache takes a WGPUDevice. The native backends compile SPIR-V
+# through gpu_shader_module_create_spirv.)
 
 fn shader_cache_get_spirv(cache, words_ptr, byte_len): i64 {
-    return map_u64_get(cache, _shader_hash_n(words_ptr, byte_len, SHADER_SRC_SPIRV));
+    if (words_ptr == 0) { return 0; }   # 4.5.3: a null source (above)
+    var key = _shader_hash_n(words_ptr, byte_len, SHADER_SRC_SPIRV);
+    var e = _shader_cache_find(cache, key, words_ptr, byte_len);
+    if (e == 0) { return 0; }
+    return load64(e + 8);
 }
 
+# 0, or GPU_ERR_OTHER for a null source (4.5.3, above).
 fn shader_cache_set_spirv(cache, words_ptr, byte_len, module): i64 {
-    map_u64_set(cache, _shader_hash_n(words_ptr, byte_len, SHADER_SRC_SPIRV), module);
-    return 0;
+    if (words_ptr == 0) { return GPU_ERR_OTHER; }
+    var key = _shader_hash_n(words_ptr, byte_len, SHADER_SRC_SPIRV);
+    return _shader_cache_put(cache, key, words_ptr, byte_len, module);
 }
 
-# Get-or-compile a SPIR-V module. Validates the binary (magic/align/bound) before
-# building the WGPUShaderSourceSPIRV (codeSize = byte_len/4 WORDS); a malformed
-# blob returns 0 without caching. wgpu instance must have the ShaderSourceSPIRV
-# feature (else the create nulls — fail-loud).
+# Get-or-compile a SPIR-V module. Validates the binary (magic/align/bound; since 4.5.3
+# the whole stream) before building the WGPUShaderSourceSPIRV (codeSize = byte_len/4
+# WORDS); a malformed blob returns 0 without caching. wgpu instance must have the
+# ShaderSourceSPIRV feature (else the create nulls — fail-loud). A module wgpu refuses
+# returns 0 and is not cached (4.5.3; see _shader_cache_create_module). 4.5.3 audit
+# (finding 1001): screened as gpu_shader_module_create_spirv's binary is; a name, a
+# variable count or a type depth naga would mis-encode is 0 with the reason recorded and
+# -SHMOD_ERR_VALIDATION. A malformed blob records its reason too, with native's code in
+# gpu_last_shader_error() (_spirv_malformed_refuse: SHMOD_ERR_TOO_SHORT / CMP_ERR_VALIDATE;
+# SHMOD_ERR_NULL_WORDS for no words). It was a bare 0, the slot left at an earlier 0.
 fn shader_cache_get_or_compile_spirv(cache, device, words_ptr, byte_len, label): i64 {
     # Validate BEFORE hashing/caching — never key the cache on a malformed blob
     # (defense-in-depth; Phase S review 2026-06-16).
-    if (_spirv_validate(words_ptr, byte_len) != 0) { return 0; }
+    if (words_ptr == 0) {   # no source (above), as gpu_shader_module_create_spirv's null words
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_NULL_WORDS);
+        return 0;
+    }
+    var screened = _spirv_screen(words_ptr, byte_len);
+    if (screened >= SHADER_SCREEN_UTF8) { return _shader_screen_refuse(screened); }
+    if (screened != 0) { return _spirv_malformed_refuse(screened); }
     var existing = shader_cache_get_spirv(cache, words_ptr, byte_len);
     if (existing != 0) { return existing; }
-    var src = wgpu_shader_source_spirv(words_ptr, byte_len / 4);
-    var desc = wgpu_shader_module_descriptor(label, src);
-    var module = wgpu_device_create_shader_module(device, desc);
+    var src[32];   # on the stack (4.5.3; see shader_cache_get_or_compile)
+    wgpu_shader_source_spirv_fill(&src, words_ptr, byte_len / 4);
+    var desc[24];
+    wgpu_shader_module_descriptor_fill(&desc, label, &src);
+    var module = _shader_cache_create_module(device, &desc);
     if (module != 0) {
         shader_cache_set_spirv(cache, words_ptr, byte_len, module);
     }

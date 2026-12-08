@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# ARCHIVED (4.5.3), kept for the post-mortem record: see docs/archive/scripts/README.md.
+# Do not run it. It hangs the GPU by design (a MODE2 reset per run), it needs
+# build/shader/cl_probe, whose source was never tracked, it reads devcoredump from card0,
+# and it writes into docs/issues/ (its outputs are in docs/archive/issues/session25/).
+#
 # Session 25 — single-shot v3 spike with devcoredump capture.
 #
 # Goal: the v3 (4-chunk Mesa-shape) spike eliminated the 0x66d000 fault in

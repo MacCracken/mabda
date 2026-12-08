@@ -104,6 +104,53 @@ fn test_audit_texture_create_exceeds_max_rejected() {
     return 0;
 }
 
+# Audit LOW-6: texture_from_color clamps each f64 component to [0, 1] before the u8
+# conversion. Unclamped, 1.5 * 255 = 382 stored 0x7E, -0.5 * 255 = -127 stored 0x81 and
+# 2.0 * 255 = 510 stored 0xFE. A mock wgpu table (every other slot traps) captures the texel
+# the upload hands slot 48, wgpuQueueWriteTexture(queue, dest, data, data_size, layout, size).
+var _tfc_wrong = 0;
+var _tfc_writes = 0;
+var _tfc_texel = 0;
+var _tfc_size = 0;
+fn _tfc_trap(a, b, c, d, e, f): i64 { _tfc_wrong = _tfc_wrong + 1; return 0; }
+fn _tfc_create_texture(device, desc): i64 { return 0x7E; }
+fn _tfc_create_view(texture, desc): i64 { return 0x7F; }
+fn _tfc_write_texture(queue, dest, data, data_size, layout, size): i64 {
+    _tfc_writes = _tfc_writes + 1;
+    _tfc_texel = load32(data);
+    _tfc_size = data_size;
+    return 0;
+}
+
+fn test_audit_texture_from_color_clamps() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(&table + i * 8, &_tfc_trap); }
+    store64(&table + 45 * 8, &_tfc_create_texture);
+    store64(&table + 46 * 8, &_tfc_create_view);
+    store64(&table + 48 * 8, &_tfc_write_texture);
+    wgpu_ffi_init_table(&table);
+    mabda_wgpu_launcher_slots(0);   # the legacy table: no scope slots, so only 45 / 46 / 48 run
+    _tfc_wrong = 0;
+    _tfc_writes = 0;
+    var r = f64_add(F64_1, MABDA_F64_HALF);   # 1.5
+    var g = f64_sub(F64_0, MABDA_F64_HALF);   # -0.5
+    var t = texture_from_color(0xD0, 0xD1, color_new(r, g, F64_1, f64_from(2)));
+    assert_nonnull(t, "texture_from_color(1.5, -0.5, 1.0, 2.0): a texture");
+    if (t != 0) {
+        assert_eq(texture_handle(t), 0x7E, "  wgpu's texture");
+        assert_eq(texture_view(t), 0x7F, "  and its view");
+    }
+    assert_eq(_tfc_writes, 1, "  one upload");
+    assert_eq(_tfc_size, 4, "  of one RGBA8 texel");
+    assert_eq(_tfc_texel & 0xFF, 0xFF, "  r 1.5 clamps to 0xFF (unclamped 0x7E)");
+    assert_eq((_tfc_texel >> 8) & 0xFF, 0x00, "  g -0.5 clamps to 0x00 (unclamped 0x81)");
+    assert_eq((_tfc_texel >> 16) & 0xFF, 0xFF, "  b 1.0 is 0xFF");
+    assert_eq((_tfc_texel >> 24) & 0xFF, 0xFF, "  a 2.0 clamps to 0xFF (unclamped 0xFE)");
+    assert_eq(_tfc_wrong, 0, "no other wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
 # v3.1 [M.1]: shared mip math. mip_level_count = floor(log2(max))+1;
 # mip_level_dim halves per level, floors, clamps to 1.
 fn test_mip_level_count() {
@@ -193,8 +240,9 @@ fn test_gpu_texture_create_mipped_dispatch() {
 }
 
 # v3.1 [M.6b]: generate dispatcher routes (ctx, tex) through the slot;
-# null args fail loud. native is the real path (HW-tested in M.7). wgpu's
-# generate stays NOT_IMPLEMENTED until wgpu compute lands (see docs/archive/punchlists/3-2-punchlist.md).
+# null args fail loud. native AMD computes the chain (HW-tested in M.7); wgpu
+# blits it since 4.3.1 (MB3: its null-arg refusal is checked below, the blit on
+# hardware in programs/target_tier_e2e.cyr).
 var _mip_gen_count = 0;
 var _mip_gen_tex = 0;
 fn _mip_gen_capture(ctx, tex) {
@@ -277,12 +325,12 @@ fn test_texfmt_render_formats() {
     assert_eq(mabda_texfmt_texture_ready(MABDA_TEXFMT_BGRA8_SRGB), 1, "BGRA8 sRGB creatable (4.3.1)");
     assert_eq(mabda_texfmt_texture_ready(MABDA_TEXFMT_COUNT), 0, "past the last id: not creatable");
     assert_eq(mabda_texfmt_texture_ready(0 - 1), 0, "negative id: not creatable");
-    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_RGBA16F), 0, "caps: render formats not reported yet");
+    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_RGBA16F), 0, "caps: a render id is gpu_ctx_supports_format's");
     # 4.3.1: the render ids pass the format guard; a context with no backend is
     # refused by the missing-slot path (before 4.3.1 backend_get_slot loaded from
     # address `off` for a null backend: a segfault, found by this test).
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     assert_eq(gpu_texture_create_2d(&ctx, 4, 4, MABDA_TEXFMT_RGBA16F), 0, "create_2d on a backend-less ctx -> 0");
     assert_eq(gpu_texture_create_cube(&ctx, 4, MABDA_TEXFMT_DEPTH32F, 1), 0, "create_cube on a backend-less ctx -> 0");
     assert_eq(gpu_texture_create_2d_rgba8(&ctx, 4, 4), 0, "create_2d_rgba8 on a backend-less ctx -> 0");
@@ -531,6 +579,9 @@ fn test_texfmt_blocks_for_dim() {
     assert_eq(mabda_texfmt_blocks_for_dim(0, 4), 0, "0 dim -> 0");
     assert_eq(mabda_texfmt_blocks_for_dim(0 - 1, 4), 0, "neg dim -> 0");
     assert_eq(mabda_texfmt_blocks_for_dim(8, 0), 0, "0 block -> 0");
+    # 4.5.3 (audit #1048): the two dims above round to 0 without the guard ((0 + 3) / 4,
+    # (-1 + 3) / 4); with 1-texel blocks -1 does not ((-1 + 0) / 1 = -1).
+    assert_eq(mabda_texfmt_blocks_for_dim(0 - 1, 1), 0, "neg dim, 1-texel blocks -> 0");
     return 0;
 }
 
@@ -639,12 +690,14 @@ fn _t5_fmt_create_stub(ctx, w, h, fmt) {
 
 # Byte size of the stack Backend each T.5 test wires: a local `var be[N]` is N BYTES,
 # and _t5_wire memsets BACKEND_SIZE (src/backend.cyr) into it. The declarations say
-# `var be[1024]` literally because cyrius cannot size an array from BACKEND_SIZE (a
-# `var`), nor from an enum declared after src/lib.cyr's first 1024 globals. So:
+# `var be[1024]` literally because, when they were written, cyrius could not size an
+# array from BACKEND_SIZE (then a `var`; a `const` since 4.5.0), nor from an enum
+# declared after src/lib.cyr's first 1024 globals. So:
 # _t5_wire refuses a buffer smaller than BACKEND_SIZE,
 # test_t5_backend_buffer_holds_backend_size fails if BACKEND_SIZE outgrows
 # _T5_BE_BYTES, and scripts/check-stack-array-sizing.py fails if a declaration
-# drifts from what is written into it. Until 4.1.3 both tests declared `var be[256]`
+# drifts from what is written into it (it reads a `const` size since 4.5.3; from
+# 4.5.0 it skipped every write sized by one). Until 4.1.3 both tests declared `var be[256]`
 # against BACKEND_SIZE = 328; that 72 B overrun was this suite's "leading NUL byte"
 # (docs/development/issues/archived/2026-09-16-test-stack-array-overruns.md).
 var _T5_BE_BYTES = 1024;   # 4.3.0: headroom past BACKEND_SIZE (480) for the render tier MB2-MB5
@@ -660,14 +713,14 @@ fn _t5_wire(ctxbuf, bebuf, be_cap) {
 
 fn test_t5_backend_buffer_holds_backend_size() {
     assert(BACKEND_SIZE <= _T5_BE_BYTES, "_T5_BE_BYTES holds BACKEND_SIZE (grow it and be[] together)");
-    var ctx[208];
+    var ctx[216];
     var small[8];
     assert_eq(_t5_wire(&ctx, &small, 8), 0 - 1, "_t5_wire refuses a buffer below BACKEND_SIZE");
     return 0;
 }
 
 fn test_gpu_texture_create_2d_dispatch() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _T5_BE_BYTES
     assert_eq(_t5_wire(&ctx, &be, _T5_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _t5_fmt_count = 0;
@@ -685,7 +738,7 @@ fn test_gpu_texture_create_2d_dispatch() {
 }
 
 fn test_gpu_texture_create_2d_guards() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];   # _T5_BE_BYTES
     assert_eq(_t5_wire(&ctx, &be, _T5_BE_BYTES), 0, "wired a BACKEND_SIZE backend");
     _t5_fmt_count = 0;
@@ -705,7 +758,7 @@ fn test_gpu_texture_create_2d_guards() {
 fn test_ktx2_supercompression_needs_a_decoder() {
     var b = backend_new();
     backend_set_kind(b, BACKEND_KIND_AMD);
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64(&ctx + 32, b);
     var buf[128];
@@ -736,9 +789,249 @@ fn test_ktx2_supercompression_needs_a_decoder() {
     return 0;
 }
 
+# 4.5.3 (audit): a null caps answers 0 for a compressed id; it read the bitset from address
+# 120 (a fault). RGBA8 still answers 1 without reading it.
+fn test_caps_supports_format_null_caps() {
+    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_BC1), 0, "null caps -> 0 for BC1");
+    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_ASTC_4X4_SRGB), 0, "null caps -> 0 for ASTC 4x4 sRGB");
+    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_RGBA8), 1, "null caps: RGBA8 still 1");
+    assert_eq(gpu_caps_supports_format(0, MABDA_TEXFMT_COUNT), 0, "null caps: an invalid id 0");
+    return 0;
+}
+
+# 4.5.3 (audit): every per-format function over every id. The ids were pinned one by one as
+# they were appended (4.3.0, 4.5.0, 4.5.1, 4.5.2), three append-boundary bugs shipped that
+# way (4.3.0, 4.5.0, 4.5.1), and nothing pinned BC6H's family. Each invariant collects the
+# ids that break it as bits (bit n = id n), so a failure names them.
+fn test_texfmt_table_invariants() {
+    assert(MABDA_TEXFMT_COUNT < 63, "an i64 bitmask holds every id");
+    var geo = 0;
+    var size = 0;
+    var wgpu = 0;
+    var ready = 0;
+    var part = 0;
+    var fam = 0;
+    var target = 0;
+    var depth = 0;
+    var render = 0;
+    var twin = 0;
+    for (var id = 0; id < MABDA_TEXFMT_COUNT; id = id + 1) {
+        var bit = 1 << id;
+        var bw = mabda_texfmt_block_width(id);
+        var bh = mabda_texfmt_block_height(id);
+        var bb = mabda_texfmt_block_bytes(id);
+        if (bb <= 0) { geo = geo | bit; }
+        if (bw < 1) { geo = geo | bit; }
+        if (bh < 1) { geo = geo | bit; }
+        if (mabda_texfmt_data_size(id, 1, 1) != bb) { size = size | bit; }
+        if (mabda_texfmt_data_size(id, bw, bh) != bb) { size = size | bit; }
+        var w = mabda_texfmt_to_wgpu(id);
+        if (w == 0) { wgpu = wgpu | bit; }
+        if (mabda_texfmt_from_wgpu(w) != id) { wgpu = wgpu | bit; }   # no two ids share a value
+        if (mabda_texfmt_texture_ready(id) != 1) { ready = ready | bit; }
+        var comp = 0;
+        if (mabda_texfmt_is_compressed(id) == 1) { comp = 1; }
+        var want = 0;
+        if (id != MABDA_TEXFMT_RGBA8) { if (mabda_texfmt_is_render_format(id) == 0) { want = 1; } }
+        if (comp != want) { part = part | bit; }
+        var has_fam = 0;
+        if (mabda_texfmt_compression_family(id) != 0) { has_fam = 1; }
+        if (has_fam != comp) { fam = fam | bit; }
+        if (mabda_texfmt_is_color_target(id) == 1) {
+            if (comp == 1) { target = target | bit; }
+            if (mabda_texfmt_is_depth(id) == 1) { target = target | bit; }
+        }
+        if (mabda_texfmt_is_depth(id) == 1) {
+            if (mabda_texfmt_is_render_format(id) == 0) { depth = depth | bit; }
+        }
+        if (mabda_texfmt_is_render_format(id) == 1) {
+            if (bw != 1) { render = render | bit; }
+            if (bh != 1) { render = render | bit; }
+        }
+        var u = mabda_texfmt_unorm_of(id);
+        if (mabda_texfmt_is_srgb(u) == 1) { twin = twin | bit; }
+        var s = mabda_texfmt_srgb_of(id);
+        if (s >= 0) { if (mabda_texfmt_unorm_of(s) != u) { twin = twin | bit; } }
+        if (mabda_texfmt_is_srgb(id) == 1) {
+            if (u == id) { twin = twin | bit; }
+            if (mabda_texfmt_srgb_of(u) != id) { twin = twin | bit; }
+            if (w != mabda_texfmt_to_wgpu(u) + 1) { twin = twin | bit; }   # webgpu.h: sRGB after UNORM
+            if (mabda_texfmt_compression_family(id) != mabda_texfmt_compression_family(u)) { twin = twin | bit; }
+            if (bw != mabda_texfmt_block_width(u)) { twin = twin | bit; }
+            if (bh != mabda_texfmt_block_height(u)) { twin = twin | bit; }
+            if (bb != mabda_texfmt_block_bytes(u)) { twin = twin | bit; }
+        }
+    }
+    assert_eq(geo, 0, "every id: a block of >= 1 x 1 texels and > 0 bytes (bit = id)");
+    assert_eq(size, 0, "every id: data_size of one block = block_bytes");
+    assert_eq(wgpu, 0, "every id: a wgpu value of its own, mapped back to it");
+    assert_eq(ready, 0, "every id: creatable");
+    assert_eq(part, 0, "every id: compressed exactly when neither RGBA8 nor a render format");
+    assert_eq(fam, 0, "every id: a compression family exactly when compressed");
+    assert_eq(target, 0, "every colour target: neither compressed nor depth");
+    assert_eq(depth, 0, "every depth id: a render format");
+    assert_eq(render, 0, "every render format: a 1 x 1 block");
+    assert_eq(twin, 0, "every id: its sRGB / UNORM twins agree (geometry, family, wgpu value)");
+    # Past either end, every query answers 0 (or -1 for a twin).
+    var bad = 0;
+    var e = 0 - 1;
+    while (e <= MABDA_TEXFMT_COUNT) {
+        var ebit = 1;
+        if (e == MABDA_TEXFMT_COUNT) { ebit = 2; }
+        if (mabda_texfmt_block_width(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_block_height(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_block_bytes(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_data_size(e, 4, 4) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_to_wgpu(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_texture_ready(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_is_compressed(e) == 1) { bad = bad | ebit; }
+        if (mabda_texfmt_is_render_format(e) == 1) { bad = bad | ebit; }
+        if (mabda_texfmt_is_srgb(e) == 1) { bad = bad | ebit; }
+        if (mabda_texfmt_is_depth(e) == 1) { bad = bad | ebit; }
+        if (mabda_texfmt_is_color_target(e) == 1) { bad = bad | ebit; }
+        if (mabda_texfmt_compression_family(e) != 0) { bad = bad | ebit; }
+        if (mabda_texfmt_unorm_of(e) != 0 - 1) { bad = bad | ebit; }
+        if (mabda_texfmt_srgb_of(e) != 0 - 1) { bad = bad | ebit; }
+        e = e + MABDA_TEXFMT_COUNT + 1;   # -1, then COUNT
+    }
+    assert_eq(bad, 0, "ids -1 (bit 1) and COUNT (bit 2): every query answers 0 / -1");
+    return 0;
+}
+
+# 4.5.3 (audit): a create the dispatcher refuses records why, as gpu_render_target_create does;
+# it returned a bare 0, and gpu_last_error_message() showed whatever came before. A slot that
+# returns 0 keeps its own reason, and a null ctx records nothing.
+fn _rr_create_rgba8(ctx, w, h) { return 0xC0; }
+fn _rr_create_refusing(ctx, w, h, fmt) {
+    _gpu_err_record(GPU_ERR_VALIDATION, "mock: the backend refused", 1);
+    return 0;
+}
+fn _rr_last_has(text): i64 {
+    if (strstr(gpu_last_error_message(), text) >= 0) { return 1; }
+    return 0;
+}
+fn test_texture_create_refusals_record_why() {
+    var b = backend_new();
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, b);
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d(&ctx, 9000, 4, MABDA_TEXFMT_RGBA8), 0, "create_2d: a side past 8192 -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  recorded");
+    assert_eq(_rr_last_has("past 8192"), 1, "  with the limit");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_rgba8(&ctx, 4, 0), 0, "create_2d_rgba8: a zero side -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  recorded");
+    assert_eq(_rr_last_has("not positive"), 1, "  as not positive");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_sampleable(&ctx, 4, 4, MABDA_TEXFMT_COUNT), 0, "sampleable: unknown fmt -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  recorded as an unsupported format");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_rgba8_mipped(&ctx, 4, 4, 9), 0, "rgba8_mipped: mip_count past the chain -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  recorded");
+    assert_eq(_rr_last_has("natural chain"), 1, "  as past the chain");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_fmt_mipped(&ctx, 4, 4, MABDA_TEXFMT_BC1, 0 - 2), 0, "fmt_mipped: mips -2 -> 0");
+    assert_eq(_rr_last_has("negative mip_count"), 1, "  recorded as negative");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_array(&ctx, 4, 4, MABDA_TEXFMT_RGBA8, 300), 0, "array: 300 layers -> 0");
+    assert_eq(_rr_last_has("MABDA_MAX_TEXTURE_ARRAY_LAYERS"), 1, "  recorded with the limit");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_array(&ctx, 4, 4, MABDA_TEXFMT_RGBA8, 0), 0, "array: 0 layers -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  recorded");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_cube(&ctx, 9000, MABDA_TEXFMT_RGBA8, 1), 0, "cube: a side past 8192 -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  recorded");
+    # An NVIDIA-shaped backend (the RGBA8 create only): every other create says it has no slot.
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8, &_rr_create_rgba8);
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_rgba8(&ctx, 4, 4), 0xC0, "the RGBA8 create is there");
+    assert_eq(gpu_last_error(), 0, "  and a create that succeeds records nothing");
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    assert_eq(gpu_texture_create_2d_sampleable(&ctx, 4, 4, MABDA_TEXFMT_RGBA8), 0, "no sampleable slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded: no slot");
+    assert_eq(_rr_last_has("no sampleable create"), 1, "  naming the create");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d(&ctx, 4, 4, MABDA_TEXFMT_RGBA8), 0, "no format slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_rgba8_mipped(&ctx, 4, 4, 0), 0, "no mipped RGBA8 slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_fmt_mipped(&ctx, 4, 4, MABDA_TEXFMT_RGBA8, 0), 0, "no mipped slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_array(&ctx, 4, 4, MABDA_TEXFMT_RGBA8, 2), 0, "no array slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_cube(&ctx, 4, MABDA_TEXFMT_RGBA8, 1), 0, "no cube slot -> 0");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    # A slot that refuses keeps its own reason (wgpu's scope records the API's): not overwritten.
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE, &_rr_create_refusing);
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d_sampleable(&ctx, 4, 4, MABDA_TEXFMT_RGBA8), 0, "a refusing slot -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "  its own code kept");
+    assert_eq(_rr_last_has("mock: the backend refused"), 1, "  and its own message");
+    # A null ctx records nothing, as everywhere else.
+    gpu_error_clear();
+    assert_eq(gpu_texture_create_2d(0, 9000, 4, MABDA_TEXFMT_RGBA8), 0, "null ctx -> 0");
+    assert_eq(gpu_last_error(), 0, "  with nothing recorded");
+    return 0;
+}
+
+# 4.5.3 (audit): gpu_texture_write / _read on a backend without the slot answer like their
+# siblings (write_level, write_layer_level, generate_mipmaps): the not-impl error, not
+# GPU_ERR_OTHER, which stays for a null ctx or a ctx with no backend.
+fn test_texture_write_read_missing_slot() {
+    var b = backend_new();
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, b);
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    assert_eq(gpu_texture_write(&ctx, 0x10, 0x20, 4), ni, "write: no slot -> not implemented");
+    assert_eq(gpu_texture_read(&ctx, 0x10, 0x20, 4), ni, "read: no slot -> not implemented");
+    assert_eq(gpu_texture_write_level(&ctx, 0x10, 0, 0x20, 4), ni, "  as write_level answers");
+    store64(&ctx + 32, 0);
+    assert_eq(gpu_texture_write(&ctx, 0x10, 0x20, 4), GPU_ERR_OTHER, "write: no backend -> OTHER");
+    assert_eq(gpu_texture_read(&ctx, 0x10, 0x20, 4), GPU_ERR_OTHER, "read: no backend -> OTHER");
+    assert_eq(gpu_texture_write(0, 0x10, 0x20, 4), GPU_ERR_OTHER, "write: null ctx -> OTHER");
+    return 0;
+}
+
+# 4.5.3 (audit): this suite builds without -D MABDA_PNG / -D MABDA_JPEG, and a PNG / JPEG load
+# here says so on the error channel and in the Err; it read as a corrupt file's decode failure.
+fn test_image_loaders_without_chitra_say_why() {
+    var b = backend_new();
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, b);
+    var buf[16];
+    memset(&buf, 0, 16);
+    store64(&buf, 0x0A1A0A0D474E5089);   # a PNG signature
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_png(&ctx, &buf, 16), 0, "no MABDA_PNG: a PNG load -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_IMAGE_DECODE, "  a decode failure");
+    assert_eq(_rr_last_has("MABDA_PNG"), 1, "  that names the define");
+    var t, r = gpu_texture_load_png_result(&ctx, &buf, 16);
+    var det = gpu_err_detail(r);
+    assert(det != 0, "  the Err carries the reason");
+    if (det != 0) { assert_eq(strstr(det, "MABDA_PNG") >= 0, 1, "  the same one"); }
+    store32(&buf, 0xE0FFD8FF);           # a JPEG SOI + APP0
+    gpu_error_clear();
+    assert_eq(gpu_texture_load(&ctx, &buf, 16), 0, "no MABDA_JPEG: a sniffed JPEG -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_IMAGE_DECODE, "  a decode failure");
+    assert_eq(_rr_last_has("MABDA_JPEG"), 1, "  that names its define");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
+    test_caps_supports_format_null_caps();
+    test_texfmt_table_invariants();
+    test_texture_create_refusals_record_why();
+    test_texture_write_read_missing_slot();
+    test_image_loaders_without_chitra_say_why();
     test_ktx2_supercompression_needs_a_decoder();
     test_texfmt_ids_distinct_and_bounded();
     test_texfmt_rgb10a2();
@@ -763,6 +1056,7 @@ fn main() {
     test_depth_texture_accessors();
     test_audit_texture_upload_zero_dim();
     test_audit_texture_create_exceeds_max_rejected();
+    test_audit_texture_from_color_clamps();
     test_mip_level_count();
     test_mip_level_dim();
     test_frame_resources_track_buffers_and_textures();

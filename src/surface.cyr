@@ -17,6 +17,9 @@
 # The record surface_state_new allocates is the full WGPU_SURFACE_STATE_SIZE
 # (src/backend_wgpu_surface.cyr); its +80 holds the texture surface_state_acquire handed
 # out (4.4.0), which surface_state_submit_present releases.
+# 4.5.3: a record whose surface is 0 (released, superseded, or made with none) is refused
+# by acquire, resize and present (GPU_ERR_SURFACE_CONFIG) before wgpu sees it: wgpu-native
+# aborts on a NULL WGPUSurface ("invalid surface").
 
 # ================================================================
 # Present mode preferences (wgpu-native v29 values)
@@ -32,10 +35,24 @@ const WGPU_PRESENT_MODE_FIFO_RELAXED = 2;
 const WGPU_PRESENT_MODE_IMMEDIATE  = 3;
 const WGPU_PRESENT_MODE_MAILBOX    = 4;
 
-# WGPUSurfaceGetCurrentTextureStatus — v29 values
+# WGPUSurfaceGetCurrentTextureStatus — v29 values (webgpu.h; the last three named 4.5.3)
 const WGPU_SURFACE_STATUS_SUCCESS_OPTIMAL  = 1;
 const WGPU_SURFACE_STATUS_SUCCESS_SUBOPTIMAL = 2;
 const WGPU_SURFACE_STATUS_TIMEOUT          = 3;
+const WGPU_SURFACE_STATUS_OUTDATED         = 4;
+const WGPU_SURFACE_STATUS_LOST             = 5;
+const WGPU_SURFACE_STATUS_ERROR            = 6;
+
+# The GPU_ERR_* a status other than the two successes means, for both acquire paths (the
+# older one here, gpu_surface_acquire_target's in src/backend_wgpu_surface.cyr). Timeout and
+# Outdated are recoverable (acquire again; on Outdated reconfigure first: a resize), Lost and
+# Error are not. 4.5.3 (the audit's 60): moved here from the MB5 path; the older path read
+# every status but Timeout as LOST, so an Outdated surface looked lost for good.
+fn _wgpu_surface_status_err(status): i64 {
+    if (status == WGPU_SURFACE_STATUS_TIMEOUT) { return GPU_ERR_SURFACE_TIMEOUT; }
+    if (status == WGPU_SURFACE_STATUS_OUTDATED) { return GPU_ERR_SURFACE_OUTDATED; }
+    return GPU_ERR_SURFACE_LOST;   # Lost, Error
+}
 
 fn present_mode_to_wgpu(pref): i64 {
     if (pref == PRESENT_VSYNC)     { return WGPU_PRESENT_MODE_FIFO; }
@@ -59,12 +76,21 @@ fn surface_state_present(ss): i64 { return load32(ss + 40); }
 # SurfaceState construction — called by the consumer after they obtain
 # a WGPUSurface handle from their windowing library.
 # ================================================================
+# A record made here directly is not on the context's live-record list (4.5.3,
+# src/backend_wgpu_surface.cyr; gpu_surface_configure_wgpu's records are): present or
+# release it before configuring its WGPUSurface through gpu_surface_configure /
+# gpu_surface_configure_wgpu, which drop only a listed record's unpresented frame (wgpu
+# refuses a configure while a frame is out, and wgpu-native aborts on that refusal).
 fn surface_state_new(surface, device, format, width, height, present_pref): i64 {
     # Audit 2026-06-14 [LOW-3]: reject non-positive dimensions before they
     # truncate to a huge u32 surface extent at the wgpu boundary. Matches
     # the v3 gpu_surface_configure_wgpu guard.
     if (width <= 0)  { return 0; }
     if (height <= 0) { return 0; }
+    # 4.5.3 (the audit's 54): nor past 8192 a side (the reason recorded): wgpu refuses that
+    # configuration and the pinned wgpu-native aborts on the refusal; a side of 2^32 or more
+    # was also cut to its low 32 bits in the configuration while the record kept it whole.
+    if (_gpu_surface_check_size(width, height) != 0) { return 0; }
     # 4.3.1: WGPU_SURFACE_STATE_SIZE (src/backend_wgpu_surface.cyr), zeroed: the
     # tail (+48..) is the MB5 surface's (gpu_surface_configure); 0 here marks a
     # surface made through this older call.
@@ -83,6 +109,7 @@ fn surface_state_new(surface, device, format, width, height, present_pref): i64 
 # Internal: build a SurfaceConfiguration and call wgpuSurfaceConfigure.
 # Used by surface_state_new and surface_state_resize.
 fn _surface_state_configure(ss): i64 {
+    if (surface_state_handle(ss) == 0) { return GPU_ERR_SURFACE_CONFIG; }   # 4.5.3
     var usage = WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
     var cfg = wgpu_surface_configuration(surface_state_device(ss),
       surface_state_format(ss),
@@ -100,6 +127,9 @@ fn _surface_state_configure(ss): i64 {
 fn surface_state_resize(ss, width, height): i64 {
     if (width <= 0) { return 0; }    # Audit [LOW-3]: was == 0; negatives
     if (height <= 0) { return 0; }   # truncated to a huge u32 extent.
+    var big = _gpu_surface_check_size(width, height);   # 4.5.3: past 8192, as surface_state_new
+    if (big != 0) { return big; }
+    if (surface_state_handle(ss) == 0) { return GPU_ERR_SURFACE_CONFIG; }   # 4.5.3: released
     _surface_state_drop_frame(ss);   # a reconfigure invalidates an unpresented frame
     store64(ss + 24, width);
     store64(ss + 32, height);
@@ -112,7 +142,9 @@ fn surface_state_resize(ss, width, height): i64 {
 # ================================================================
 # Returns a GpuResult:
 #   Ok(texture_handle) — success (optimal or suboptimal)
-#   Err(...)           — timeout, outdated, lost, etc.
+#   Err(...)           — GPU_ERR_SURFACE_TIMEOUT, _OUTDATED (surface_state_resize, then
+#                        acquire again) or _LOST; _CONFIG for a record with no WGPUSurface.
+#                        4.5.3: Outdated read as _LOST, which gpu_err_is_recoverable refuses.
 #
 # wgpuSurfaceGetCurrentTexture writes into a WGPUSurfaceTexture struct
 # (24 bytes): +0 nextInChain, +8 texture, +16 status.
@@ -132,6 +164,11 @@ fn surface_state_resize(ss, width, height): i64 {
 fn _surface_state_acquire_raw(ss, err_out): i64 {
     store64(err_out, 0);
     store64(err_out + 8, 0);
+    if (surface_state_handle(ss) == 0) {   # 4.5.3
+        store64(err_out, GPU_ERR_SURFACE_CONFIG);
+        store64(err_out + 8, "surface: released (no WGPUSurface)");
+        return 0;
+    }
     var held = load64(ss + 80);
     if (held != 0) { return held; }
     var out[24];
@@ -153,13 +190,14 @@ fn _surface_state_acquire_raw(ss, err_out): i64 {
     }
     # a failed acquire can still carry a texture reference: release it
     if (texture != 0) { wgpu_texture_release(texture); }
-    if (status == WGPU_SURFACE_STATUS_TIMEOUT) {
-        store64(err_out, GPU_ERR_SURFACE_TIMEOUT);
-        store64(err_out + 8, "surface texture acquire timed out");
-        return 0;
-    }
-    store64(err_out, GPU_ERR_SURFACE_LOST);
+    # 4.5.3 (the audit's 60): the MB5 path's codes (before, Outdated read as LOST here)
+    var code = _wgpu_surface_status_err(status);
+    store64(err_out, code);
     store64(err_out + 8, "surface texture acquire failed");
+    if (code == GPU_ERR_SURFACE_TIMEOUT) { store64(err_out + 8, "surface texture acquire timed out"); }
+    if (code == GPU_ERR_SURFACE_OUTDATED) {
+        store64(err_out + 8, "surface texture acquire: outdated (resize, then acquire again)");
+    }
     return 0;
 }
 
@@ -178,6 +216,7 @@ fn surface_state_acquire(ss): i64 {
 # silently kept only the second definition, breaking `_surface_state_configure`.
 # See docs/audit/2026-04-19-audit.md HIGH-1.
 fn surface_state_submit_present(ss): i64 {
+    if (surface_state_handle(ss) == 0) { return GPU_ERR_SURFACE_CONFIG; }   # 4.5.3: released
     wgpu_surface_present(surface_state_handle(ss));
     _surface_state_drop_frame(ss);
     return 0;
@@ -191,7 +230,10 @@ fn _surface_state_drop_frame(ss): i64 {
     return 0;
 }
 
+# A null `ss` (surface_state_new returns 0 for a refused size) returns 0. 4.5.3
+# (R1-21): it loaded through 0, unlike every v3 release.
 fn surface_state_release(ss): i64 {
+    if (ss == 0) { return 0; }
     _surface_state_drop_frame(ss);
     var h = load64(ss + 0);
     if (h != 0) { wgpu_surface_release(h); }

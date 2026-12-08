@@ -20,7 +20,9 @@ Three kernels are generated here rather than written: if_nest8 (eight nested div
 the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), and oob_label (if_div with its merge
 label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0).
 
-Needs spirv-as / spirv-val (SPIRV-Tools) only to REGENERATE; the generated file is checked in.
+Needs spirv-as / spirv-val (SPIRV-Tools) to regenerate AND to --check: the check re-assembles
+every kernel and compares the result with the checked-in file. CI installs SPIRV-Tools for
+`make check-cf-fixtures`; `make check-fixtures` (test-all) reports the check SKIPPED without them.
 
 USAGE
     scripts/gen-spirv-cf-fixtures.py           write the fixture
@@ -69,8 +71,12 @@ def assemble(text):
         src = os.path.join(td, "k.spvasm")
         out = os.path.join(td, "k.spv")
         open(src, "w").write(text)
-        subprocess.run(["spirv-as", "--target-env", "vulkan1.1", src, "-o", out], check=True)
-        subprocess.run(["spirv-val", "--target-env", "vulkan1.1", out], check=True)
+        try:
+            subprocess.run(["spirv-as", "--target-env", "vulkan1.1", src, "-o", out], check=True)
+            subprocess.run(["spirv-val", "--target-env", "vulkan1.1", out], check=True)
+        except FileNotFoundError as e:
+            raise SystemExit(f"gen-spirv-cf-fixtures: {e.filename} not found — install SPIRV-Tools "
+                             "(needed to regenerate and to --check)") from None
         data = open(out, "rb").read()
     return list(struct.unpack("<%dI" % (len(data) // 4), data))
 
@@ -258,8 +264,7 @@ def build():
     want_fn("cfk_want", lambda name, meta: meta)
     o.append("")
     o.append("# The NVIDIA (SM75) expectations: the shared ones, except where a body says `; nv-want:` /")
-    o.append("# `; nv-refuse:` (an OpReturn in a divergent region and deep nesting are legal there; f64 is")
-    o.append("# not selected for NVIDIA yet).")
+    o.append("# `; nv-refuse:` (an OpReturn in a divergent region and deep nesting are legal there).")
     o.append("fn cfk_nv_refuse(k): i64 {")
     for idx, (name, _, _, (kind, val)) in enumerate(kernels):
         ov = nv.get(name)

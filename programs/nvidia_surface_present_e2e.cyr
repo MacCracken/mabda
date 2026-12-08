@@ -29,9 +29,10 @@
 # Exit codes:
 #   0 success (both phases presented, console restored)
 #   1 no nouveau card / permission   2 SET_MASTER (a compositor holds master)
-#   3 gpu_context_new_native_nvidia   4 gpu_surface_configure_native_kiosk
+#   3 gpu_context_new_native_nvidia   4 gpu_surface_configure_native_kiosk (or no mode)
 #   5 gpu_surface_acquire returned 0   6 gpu_surface_present returned non-zero
 #   7 phase 1 fell back to linear (the kernel refused block-linear; phase 2 still runs)
+#   8 4.5.3: a size other than the connector's mode was not refused (GPU_ERR_SURFACE_CONFIG)
 
 include "src/lib.cyr"
 
@@ -70,14 +71,41 @@ fn _fill_card(addr, w, h, pitch, frame): i64 {
     return 0;
 }
 
-# One phase: configure (force_linear 0 / 1), print the layout, present 180 frames, release.
+# One phase: configure (force_linear 0 / 1) at the connector's preferred mode, print the
+# layout, present 180 frames, release. 4.5.3: the configure refuses any other size, as on AMD
+# (it took the size as a hint, and this asked for a fixed 1920x1080: chew's monitor is
+# 2560x1440), so the mode is read first (native_kms_first_connected_mode, no master needed),
+# and the first phase checks that a different size is refused with GPU_ERR_SURFACE_CONFIG.
 # Returns 0, or the exit code for the step that failed; *layout_out gets NV_SURFACE_LAYOUT.
 fn run_phase(ctx, card_fd, force_linear, label, layout_out): i64 {
+    var wh[16];
+    if (native_kms_first_connected_mode(card_fd, &wh) != 0) {
+        print_cstr("FAIL: no connected connector with a mode\n");
+        return 4;
+    }
+    var mode_w = load64(&wh);
+    var mode_h = load64(&wh + 8);
+    if (force_linear == 0) {
+        gpu_error_clear();
+        if (gpu_surface_configure_native_kiosk(ctx, card_fd, mode_w + 16, mode_h) != 0) {
+            print_cstr("FAIL: a size other than the connector's mode was configured\n");
+            return 8;
+        }
+        if (gpu_last_error() != GPU_ERR_SURFACE_CONFIG) {
+            print_cstr("FAIL: the wrong-size refusal is not GPU_ERR_SURFACE_CONFIG\n");
+            return 8;
+        }
+        print_cstr("a size other than the mode: refused (");
+        print_cstr(gpu_last_error_message());
+        print_cstr(")\n");
+        gpu_error_clear();
+    }
     native_nv_surface_force_linear(force_linear);
-    var surface = gpu_surface_configure_native_kiosk(ctx, card_fd, 1920, 1080);
+    var surface = gpu_surface_configure_native_kiosk(ctx, card_fd, mode_w, mode_h);
     native_nv_surface_force_linear(0);
     if (surface == 0) {
-        print_cstr("FAIL: surface configure (no connected connector / not master?)\n");
+        print_cstr("FAIL: surface configure: "); print_cstr(gpu_last_error_message());
+        print_cstr(" (no connected connector / not master?)\n");
         return 4;
     }
     var w = load32(surface + NV_SURFACE_WIDTH);
@@ -108,7 +136,7 @@ fn run_phase(ctx, card_fd, force_linear, label, layout_out): i64 {
             frame = 180;
         }
         if (fb != 0) {
-            _fill_card(load64(fb + NV_SFB_MAPPED), w, h, pitch, frame);
+            _fill_card(gpu_surface_frame_addr(ctx, surface), w, h, pitch, frame);   # 4.5.3: the accessor
             var pr = gpu_surface_present(ctx, surface);
             if (pr != 0) {
                 print_cstr("FAIL: present rc="); print_i64(pr);

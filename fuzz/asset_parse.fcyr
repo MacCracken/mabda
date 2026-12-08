@@ -1,0 +1,345 @@
+# Fuzz: the DDS and KTX2 loaders on mutated files (4.5.3)
+#
+# A texture file is untrusted input. The container parsers have had a CRITICAL (2026-06-19: a
+# KTX2 level offset that wrapped past the buffer) and a MED (4.5.0: a supercompressed KTX2 that
+# decoded to any size the limits allow), both found by audits, never by CI. This harness builds
+# valid DDS and KTX2 files (2D with a mip chain, a DX10 array, a cube, BC1 / BC7 / RGBA8, KTX2
+# stored and Zstandard / ZLIB supercompressed), mutates their headers and level indexes with a
+# seeded LCG, and loads each mutant through gpu_texture_load_dds_result and
+# gpu_texture_load_ktx2_result, on a stub native-AMD backend that records what it is asked to
+# create, write and release, and with stand-in decoders.
+#
+# Invariants, per mutant and per loader:
+#   (1) the load returns: a crash fails the run, and the fuzz recipe's timeout stops a hang;
+#   (2) the file sits at the end of a mapping whose next page is PROT_NONE, so a read past its
+#       last byte faults;
+#   (3) every write the loader asks of the backend reads only bytes of the file, or of the
+#       level the decoder just produced; and a decoder is given only bytes of the file;
+#   (4) an Err carries a GPU_ERR_* code and leaves every texture it created released; an Ok is
+#       the one texture created and not released.
+# The decoded-bytes budget is set to 1 MiB, so a decode stays small. Every buffer is allocated
+# once, before the loop.
+#
+# Exit codes:
+#   0 — every mutant holds every invariant
+#   1 — the guarded file mapping could not be made
+#   2 — an unmutated file did not load (the run would test nothing)
+#   3 — a write read outside the file and the decoded level, or was empty
+#   4 — a decoder was handed bytes outside the file
+#   5 — an Err with no GPU_ERR_* code, or a texture it created left unreleased
+#   6 — an Ok that is not exactly the one texture created and not released
+
+include "src/lib.cyr"
+
+alloc_init();
+
+var _rng = 1;
+fn rng_seed(s) { _rng = s; return 0; }
+fn rng_next() {
+    _rng = _rng * 6364136223846793005 + 1442695040888963407;
+    return _rng;
+}
+fn rng_below(n) {
+    if (n <= 0) { return 0; }
+    return ((rng_next() >> 33) & 0x7FFFFFFF) % n;
+}
+
+const FZ_FILE_CAP = 16384;   # the largest seed file plus room
+const FZ_TEX      = 0x7E;    # the handle the stub's creates return
+
+# The file mapping: FZ_FILE_CAP bytes, then one PROT_NONE page. A mutant of n bytes is copied
+# to end - n, so its last byte is the last byte before the guard page.
+var fz_map_base = mmap_anon(FZ_FILE_CAP + 4096);
+if (fz_map_base == 0) { syscall(60, 1); }
+if (cyr_mprotect(fz_map_base + FZ_FILE_CAP, 4096, PROT_NONE) != 0) { syscall(60, 1); }
+var fz_map_end = fz_map_base + FZ_FILE_CAP;
+var fz_work = alloc(FZ_FILE_CAP);
+
+# What the current load may read: the file, and the level the decoder last produced.
+var fz_file = 0;
+var fz_len = 0;
+var fz_dec = 0;
+var fz_dec_n = 0;
+var fz_dec_delta = 0;    # what the stand-in decoders add to a full decode: 0, or -1 / +1
+var fz_created = 0;
+var fz_released = 0;
+
+fn in_span(p, n, base, len) {
+    if (n <= 0) { return 0; }
+    if (p < base) { return 0; }
+    if (n > len) { return 0; }
+    if (p - base > len - n) { return 0; }
+    return 1;
+}
+fn readable(p, n) {
+    if (in_span(p, n, fz_file, fz_len) == 1) { return 1; }
+    if (in_span(p, n, fz_dec, fz_dec_n) == 1) { return 1; }
+    return 0;
+}
+
+# The stub backend (BACKEND_KIND_AMD).
+fn fz_create_sampleable(ctx, w, h, fmt) { fz_created = fz_created + 1; return FZ_TEX; }
+fn fz_create_mipped(ctx, w, h, fmt, mc) { fz_created = fz_created + 1; return FZ_TEX; }
+fn fz_create_array(ctx, w, h, fmt, layers) { fz_created = fz_created + 1; return FZ_TEX; }
+fn fz_create_cube(ctx, w, fmt, mc) { fz_created = fz_created + 1; return FZ_TEX; }
+fn fz_write_level(ctx, tex, level, src, n) {
+    if (readable(src, n) == 0) { syscall(60, 3); }
+    return 0;
+}
+fn fz_write_layer_level(ctx, tex, layer, level, src, n) {
+    if (readable(src, n) == 0) { syscall(60, 3); }
+    return 0;
+}
+fn fz_release(ctx, tex) { fz_released = fz_released + 1; return 0; }
+
+# The stand-in decoders: each fills its buffer (a write past it faults on the loader's guard
+# page) and reports dst_cap + fz_dec_delta bytes, so a short or long decode is exercised too.
+fn fz_decoded(src, src_len, dst, dst_cap) {
+    if (in_span(src, src_len, fz_file, fz_len) == 0) { syscall(60, 4); }
+    memset(dst, 0x5A, dst_cap);
+    fz_dec = dst;
+    fz_dec_n = dst_cap;
+    return dst_cap + fz_dec_delta;
+}
+fn fz_zstd(src, src_len, dst, dst_cap) { return fz_decoded(src, src_len, dst, dst_cap); }
+fn fz_zlib(src, src_len, dst, dst_cap, max_out) { return fz_decoded(src, src_len, dst, dst_cap); }
+
+var fz_b = backend_new();
+backend_set_kind(fz_b, BACKEND_KIND_AMD);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE, &fz_create_sampleable);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED, &fz_create_mipped);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY, &fz_create_array);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_CUBE, &fz_create_cube);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, &fz_write_level);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, &fz_write_layer_level);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_RELEASE, &fz_release);
+var fz_ctx = alloc(GPU_CONTEXT_SIZE);
+memset(fz_ctx, 0, GPU_CONTEXT_SIZE);
+store64(fz_ctx + 32, fz_b);
+gpu_ktx2_set_zstd_decoder(&fz_zstd);
+gpu_ktx2_set_zlib_decoder(&fz_zlib);
+gpu_ktx2_set_max_decoded_bytes(1048576);
+
+# --- the seed files ---
+
+fn fill_pattern(p, n) {
+    var i = 0;
+    while (i < n) {
+        store8(p + i, (i * 37 + 11) & 0xFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A DDS with a FourCC (or, with dxgi >= 0, a DX10 header), `faces` 1 or 6, `layers` (DX10),
+# and every level's data. Returns the file's length.
+fn mk_dds(fmt, fourcc, dxgi, w, h, mipc, faces, layers) {
+    memset(fz_work, 0, 148);
+    store32(fz_work + 0, _DDS_MAGIC);
+    store32(fz_work + 4, 124);
+    store32(fz_work + 12, h);
+    store32(fz_work + 16, w);
+    store32(fz_work + 28, mipc);
+    store32(fz_work + 80, _DDPF_FOURCC);
+    store32(fz_work + 84, fourcc);
+    var off = 128;
+    if (dxgi >= 0) {
+        store32(fz_work + 84, _DDS_FOURCC_DX10);
+        store32(fz_work + 128, dxgi);
+        store32(fz_work + 140, layers);
+        off = 148;
+    } elif (faces == 6) {
+        store32(fz_work + 112, _DDSCAPS2_CUBEMAP | _DDSCAPS2_CUBE_ALLFACES);
+    }
+    var images = faces * layers;
+    var l = 0;
+    while (l < mipc) {
+        var ln = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l)) * images;
+        fill_pattern(fz_work + off, ln);
+        off = off + ln;
+        l = l + 1;
+    }
+    return off;
+}
+
+# A KTX2 with its level index and data. `scheme` 0 stores each level; 2 / 3 store a 16-byte
+# stand-in for its compressed bytes (the stand-in decoders do not read them).
+fn mk_ktx2(fmt, vk, w, h, levels, layers, faces, scheme) {
+    memset(fz_work, 0, 80);
+    store32(fz_work + 0, 0x58544BAB);   # _KTX2_ID0..2: the 12-byte identifier
+    store32(fz_work + 4, 0xBB303220);
+    store32(fz_work + 8, 0x0A1A0A0D);
+    store32(fz_work + 12, vk);
+    store32(fz_work + 20, w);
+    store32(fz_work + 24, h);
+    store32(fz_work + 32, layers);
+    store32(fz_work + 36, faces);
+    store32(fz_work + 40, levels);
+    store32(fz_work + 44, scheme);
+    var images = faces;
+    if (layers > 1) { images = images * layers; }
+    var off = 80 + levels * 24;
+    var l = 0;
+    while (l < levels) {
+        var ulen = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l)) * images;
+        var blen = ulen;
+        if (scheme != 0) { blen = 16; }
+        store64(fz_work + 80 + l * 24, off);
+        store64(fz_work + 80 + l * 24 + 8, blen);
+        store64(fz_work + 80 + l * 24 + 16, ulen);
+        fill_pattern(fz_work + off, blen);
+        off = off + blen;
+        l = l + 1;
+    }
+    return off;
+}
+
+const FZ_SEEDS = 9;
+fn mk_seed(k) {
+    if (k == 0) { return mk_dds(MABDA_TEXFMT_BC1, _DDS_FOURCC_DXT1, 0 - 1, 64, 64, 7, 1, 1); }
+    if (k == 1) { return mk_dds(MABDA_TEXFMT_RGBA8, 0, 28, 16, 16, 5, 1, 1); }      # DXGI RGBA8
+    if (k == 2) { return mk_dds(MABDA_TEXFMT_BC1, _DDS_FOURCC_DXT1, 0 - 1, 8, 8, 1, 6, 1); }
+    if (k == 3) { return mk_dds(MABDA_TEXFMT_RGBA8, 0, 28, 4, 4, 1, 1, 3); }        # an array
+    if (k == 4) { return mk_ktx2(MABDA_TEXFMT_RGBA8, 37, 16, 16, 5, 0, 1, 0); }
+    if (k == 5) { return mk_ktx2(MABDA_TEXFMT_BC7, 145, 8, 8, 4, 0, 1, 0); }
+    if (k == 6) { return mk_ktx2(MABDA_TEXFMT_RGBA8, 37, 8, 8, 4, 0, 1, KTX2_SC_ZSTD); }
+    if (k == 7) { return mk_ktx2(MABDA_TEXFMT_RGBA8, 37, 4, 4, 1, 2, 1, KTX2_SC_ZLIB); }
+    return mk_ktx2(MABDA_TEXFMT_RGBA8, 37, 4, 4, 1, 0, 6, 0);                       # a cube
+}
+
+# --- one load, checked ---
+
+var fz_loaded = 0;
+# Load the n bytes at fz_work through one loader (0 DDS, 1 KTX2); returns 1 for an Ok.
+fn load_one(which, n) {
+    fz_file = fz_map_end - n;
+    fz_len = n;
+    memcpy(fz_file, fz_work, n);
+    fz_dec = 0;
+    fz_dec_n = 0;
+    fz_created = 0;
+    fz_released = 0;
+    var r_tag = 0;
+    var r = 0;
+    if (which == 0) {
+        var d_tag, d = gpu_texture_load_dds_result(fz_ctx, fz_file, n);
+        r_tag = d_tag;
+        r = d;
+    } else {
+        var k_tag, kk = gpu_texture_load_ktx2_result(fz_ctx, fz_file, n);
+        r_tag = k_tag;
+        r = kk;
+    }
+    if (is_err_result(r_tag) == 1) {
+        var code = gpu_err_code(r);
+        var known = 0;
+        if (code >= 1) { if (code <= GPU_ERR_OUT_OF_MEMORY) { known = 1; } }
+        if (code == GPU_ERR_OTHER) { known = 1; }
+        if (known == 0) { syscall(60, 5); }
+        if (fz_created != fz_released) { syscall(60, 5); }
+        return 0;
+    }
+    if (r != FZ_TEX) { syscall(60, 6); }
+    if (fz_created != fz_released + 1) { syscall(60, 6); }
+    fz_loaded = fz_loaded + 1;
+    return 1;
+}
+
+# --- mutations ---
+
+fn boundary32(n) {
+    var pick = rng_below(16);
+    if (pick == 0) { return 0; }
+    if (pick == 1) { return 1; }
+    if (pick == 2) { return 2 + rng_below(6); }
+    if (pick == 3) { return 6; }
+    if (pick == 4) { return 0xFF; }
+    if (pick == 5) { return 8191 + rng_below(3); }
+    if (pick == 6) { return 16384; }
+    if (pick == 7) { return 0x7FFFFFFF; }
+    if (pick == 8) { return 0x80000000; }
+    if (pick == 9) { return 0xFFFFFFFF; }
+    if (pick == 10) { return n + rng_below(64) - 32; }
+    if (pick == 11) { return rng_below(256); }
+    if (pick == 12) { return 2048 + rng_below(4096); }
+    return rng_next() & 0xFFFFFFFF;
+}
+fn boundary64(n, cur) {
+    var pick = rng_below(10);
+    if (pick == 0) { return 0; }
+    if (pick == 1) { return n; }
+    if (pick == 2) { return n - 1 - rng_below(8); }
+    if (pick == 3) { return cur + rng_below(33) - 16; }
+    if (pick == 4) { return 0x7FFFFFFFFFFFFFFF; }
+    if (pick == 5) { return 0 - 1; }
+    if (pick == 6) { return 0 - 1 - rng_below(4096); }
+    if (pick == 7) { return rng_below(n * 2 + 1); }
+    if (pick == 8) { return 0x100000000 + rng_below(4096); }
+    return rng_next();
+}
+
+# One mutation of the n-byte file at fz_work; returns its new length.
+fn mutate(n) {
+    if (n < 4) { return n; }
+    var op = rng_below(8);
+    var hdr = n;
+    if (hdr > 192) { hdr = 192; }
+    if (op < 3) {   # a header u32 field: a boundary value
+        var o = rng_below(hdr / 4) * 4;
+        store32(fz_work + o, boundary32(n));
+    } elif (op < 5) {   # a level-index u64 field (KTX2): an offset or a length
+        var o2 = 80 + rng_below(5) * 24 + rng_below(3) * 8;
+        if (o2 + 8 <= n) { store64(fz_work + o2, boundary64(n, load64(fz_work + o2))); }
+    } elif (op == 5) {   # a random byte in the header
+        store8(fz_work + rng_below(hdr), rng_next() & 0xFF);
+    } elif (op == 6) {   # flip a bit anywhere
+        var p = rng_below(n);
+        store8(fz_work + p, load8(fz_work + p) ^ (1 << rng_below(8)));
+    } else {   # truncate, to any length
+        return rng_below(n + 1);
+    }
+    return n;
+}
+
+# Every seed loads unmutated, through its own loader.
+var k = 0;
+while (k < FZ_SEEDS) {
+    var n0 = mk_seed(k);
+    if (n0 > FZ_FILE_CAP) { syscall(60, 2); }
+    var which = 1;
+    if (k < 4) { which = 0; }
+    if (load_one(which, n0) != 1) { syscall(60, 2); }
+    k = k + 1;
+}
+
+var seeds[32];
+store64(&seeds +  0,    1);
+store64(&seeds +  8,   42);
+store64(&seeds + 16,  137);
+store64(&seeds + 24, 9001);
+var mutants_per_seed = 5000;
+
+fz_loaded = 0;
+var seed_i = 0;
+while (seed_i < 4) {
+    rng_seed(load64(&seeds + seed_i * 8));
+    var m = 0;
+    while (m < mutants_per_seed) {
+        var n = mk_seed(rng_below(FZ_SEEDS));
+        var edits = 1 + rng_below(3);
+        while (edits > 0) {
+            n = mutate(n);
+            edits = edits - 1;
+        }
+        fz_dec_delta = 0;
+        if (rng_below(8) == 0) { fz_dec_delta = 1 - 2 * rng_below(2); }
+        load_one(0, n);
+        load_one(1, n);
+        m = m + 1;
+    }
+    seed_i = seed_i + 1;
+}
+println("asset_parse: mutant loads that succeeded (the rest refused):");
+print_num(fz_loaded);
+println("");
+syscall(60, 0);

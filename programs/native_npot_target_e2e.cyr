@@ -1,0 +1,185 @@
+# programs/native_npot_target_e2e.cyr — 4.5.3 (audit #290)
+#
+# GFX9's colour buffer takes a SW_LINEAR target's rows 256 bytes apart (CB_MRT0_EPITCH):
+# a pitch that is not a 256-byte multiple is used as if rounded down. Until 4.5.3 every
+# native AMD render target had tight rows and EPITCH = w - 1, so a draw into a target
+# whose rows were not a multiple of 256 bytes (64 RGBA8 texels) landed on the wrong rows:
+# on the Cezanne a solid draw filled only row 0 of a 36 x 20 target, 2340 of 3600 pixels
+# of a 100 x 36 one and 829356 of 859320 of a 1260 x 682 window. Every native gate drew
+# into 64- or 256-wide targets. Since the fix a target's rows sit native_rt_pitch_bytes(w)
+# apart, the CB is told that pitch, and gpu_render_target_read returns tight rows.
+#
+# For each size below this gate (1) clears a pass to blue that draws nothing (the CPU
+# clear walks the padded rows), then (2) draws a fullscreen solid-red triangle over a
+# green clear, and reads the target back with gpu_render_target_read after each, every
+# pixel compared; it also checks the padding past each row is never written (the
+# sentinel stays) and that the rows sit native_rt_pitch_bytes(w) apart in the mapping.
+#   36 x 20, 50 x 40, 100 x 36, 96 x 64, 2 x 2, 1366 x 768 (a laptop mode),
+#   1260 x 682 (the v3.4.2 window), and 64 x 64 / 256 x 256 (unchanged layouts).
+# Last, a storage RGBA8 texture 36 wide (tight rows the CB cannot take) is refused as
+# an attachment, with the reason recorded.
+#
+# Render node only, no DRM master. Exit codes: 0 pass; 1 ctx; 2 shaders / pipeline;
+#   3 target create; 4 pass begin; 5 draw (TDR?); 6 readback; 7 clear wrong;
+#   8 draw wrong; 9 padding written; 10 the storage attachment was taken
+
+include "src/lib.cyr"
+
+fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
+fn print_i64(n): i64 {
+    var buf[32];
+    memset(&buf, 0, 32);
+    var len = fmt_int_buf(n, &buf);
+    syscall(1, 1, &buf, len);
+    return 0;
+}
+
+const _NT_RED   = 0xFF0000FF;   # solid_red FS: (1, 0, 0, 1), R in byte 0
+const _NT_BLUE  = 0xFFFF0000;
+const _NT_PAD   = 0x5A5A5A5A;
+
+# Count the pixels of the tight readback `rb` (w x h) that are not `want`.
+fn _nt_bad(rb, w, h, want): i64 {
+    var bad = 0;
+    for (var i = 0; i < w * h; i = i + 1) {
+        if (load32(rb + i * 4) != want) { bad = bad + 1; }
+    }
+    return bad;
+}
+
+# Count the padding words (past each row's w texels, up to its pitch) not holding the
+# sentinel: nothing the clear or the draw does may reach them.
+fn _nt_pad_bad(addr, w, h): i64 {
+    var pitch = native_rt_pitch_bytes(w);
+    var bad = 0;
+    for (var y = 0; y < h; y = y + 1) {
+        for (var b = w * 4; b < pitch; b = b + 4) {
+            if (load32(addr + y * pitch + b) != _NT_PAD) { bad = bad + 1; }
+        }
+    }
+    return bad;
+}
+
+fn one(ctx, pipe, w, h): i64 {
+    print_cstr("target "); print_i64(w); print_cstr(" x "); print_i64(h);
+    print_cstr(" (rows of "); print_i64(native_rt_pitch_bytes(w)); print_cstr(" bytes)\n");
+    var rt = gpu_render_target_create_2d_rgba8(ctx, w, h);
+    if (rt == 0) { print_cstr("FAIL: create: "); print_cstr(gpu_last_error_message()); print_cstr("\n"); return 3; }
+    var addr = load64(rt + NATIVE_RT_FIELD_ADDR);
+    var pitch = native_rt_pitch_bytes(w);
+    if (native_tex_row_pitch(rt) != pitch) { print_cstr("FAIL: the target's row pitch\n"); return 3; }
+    memset(addr, 0x5A, pitch * h);   # the sentinel, padding included
+    var n = w * h * 4;
+    var rb = alloc(n);
+    if (rb == 0) { print_cstr("FAIL: readback alloc\n"); return 6; }
+    # (1) a pass that draws nothing: its end applies the clear, on the CPU.
+    var p = gpu_render_pass_begin(ctx, rt, color_from_rgba8(0, 0, 0xFF, 0xFF));
+    if (p == 0) { print_cstr("FAIL: begin\n"); return 4; }
+    gpu_render_pass_end(ctx, p);
+    if (gpu_render_target_read(ctx, rt, rb, n) != 0) { print_cstr("FAIL: readback\n"); return 6; }
+    var cb = _nt_bad(rb, w, h, _NT_BLUE);
+    if (cb != 0) { print_cstr("FAIL: "); print_i64(cb); print_cstr(" pixels not cleared\n"); return 7; }
+    var pb = _nt_pad_bad(addr, w, h);
+    if (pb != 0) { print_cstr("FAIL: the clear wrote "); print_i64(pb); print_cstr(" padding words\n"); return 9; }
+    # (2) a solid-red fullscreen draw over a green clear.
+    p = gpu_render_pass_begin(ctx, rt, color_from_rgba8(0, 0xFF, 0, 0xFF));
+    if (p == 0) { print_cstr("FAIL: begin\n"); return 4; }
+    gpu_render_pass_set_pipeline(ctx, p, pipe);
+    var rc = gpu_render_pass_draw_vertices(ctx, p, 3, 1, 0, 0);
+    gpu_render_pass_end(ctx, p);
+    if (rc != 0) { print_cstr("FAIL: draw rc="); print_i64(rc); print_cstr("\n"); return 5; }
+    if (gpu_render_target_read(ctx, rt, rb, n) != 0) { print_cstr("FAIL: readback\n"); return 6; }
+    var db = _nt_bad(rb, w, h, _NT_RED);
+    if (db != 0) {
+        print_cstr("FAIL: "); print_i64(db); print_cstr(" of "); print_i64(w * h);
+        print_cstr(" pixels not red\n");
+        return 8;
+    }
+    pb = _nt_pad_bad(addr, w, h);
+    if (pb != 0) { print_cstr("FAIL: the draw wrote "); print_i64(pb); print_cstr(" padding words\n"); return 9; }
+    if (load32(addr + (h - 1) * pitch + (w - 1) * 4) != _NT_RED) {
+        print_cstr("FAIL: the last texel is not at (h - 1) * pitch + (w - 1) * 4\n");
+        return 8;
+    }
+    print_cstr("  PASS: cleared, then drawn: all "); print_i64(w * h); print_cstr(" pixels, padding untouched\n");
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    color_init();
+    print_cstr("mabda native NPOT-width render target e2e (4.5.3, audit #290)\n");
+    print_cstr("--------------------------------------------------------------\n");
+    var ctx_res_tag, ctx_res = gpu_context_new_native();
+    if (is_err_result(ctx_res_tag) == 1) { print_cstr("FAIL: ctx\n"); return 1; }
+    var ctx = ctx_res;
+    var fd = native_ctx_fd(ctx);
+    var vs_bo[16];
+    var fs_bo[16];
+    if (native_bo_create_gtt(fd, 4096, &vs_bo) != 0) { print_cstr("FAIL: vs bo\n"); return 2; }
+    if (native_bo_create_gtt(fd, 4096, &fs_bo) != 0) { print_cstr("FAIL: fs bo\n"); return 2; }
+    memset(load64(&vs_bo + 8), 0, 4096);
+    memset(load64(&fs_bo + 8), 0, 4096);
+    native_gfx9_shader_fullscreen_triangle_vs(load64(&vs_bo + 8), 0);
+    native_gfx9_shader_solid_red(load64(&fs_bo + 8), 0);
+    var vs_va = 0xFFFF800100000000;
+    var fs_va = 0xFFFF800100001000;
+    if (native_gem_va_map(fd, load64(&vs_bo), vs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: vs va\n"); return 2; }
+    if (native_gem_va_map(fd, load64(&fs_bo), fs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: fs va\n"); return 2; }
+    var vs_mod[16];
+    var fs_mod[16];
+    native_buf_pair_write(&vs_mod, load64(&vs_bo), vs_va);
+    native_buf_pair_write(&fs_mod, load64(&fs_bo), fs_va);
+    var d = gpu_pipeline_desc_new(&vs_mod, "vs_main");
+    gpu_pipeline_desc_fragment(d, &fs_mod, "fs_main");
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    var pipe = gpu_render_pipeline_create_desc(ctx, d);
+    if (pipe == 0) { print_cstr("FAIL: pipeline\n"); return 2; }
+    print_cstr("PASS: fullscreen VS + solid-red FS pipeline\n");
+
+    var rc = one(ctx, pipe, 36, 20);
+    if (rc == 0) { rc = one(ctx, pipe, 50, 40); }
+    if (rc == 0) { rc = one(ctx, pipe, 100, 36); }
+    if (rc == 0) { rc = one(ctx, pipe, 96, 64); }
+    if (rc == 0) { rc = one(ctx, pipe, 2, 2); }
+    if (rc == 0) { rc = one(ctx, pipe, 1366, 768); }
+    if (rc == 0) { rc = one(ctx, pipe, 1260, 682); }
+    if (rc == 0) { rc = one(ctx, pipe, 64, 64); }
+    if (rc == 0) { rc = one(ctx, pipe, 256, 256); }
+
+    # A storage RGBA8 texture keeps tight rows (shaders address it by VA): 36 wide, the
+    # CB cannot take them, and the begin says so.
+    if (rc == 0) {
+        var st = gpu_texture_create_2d_rgba8(ctx, 36, 20);
+        if (st == 0) { print_cstr("FAIL: storage texture create\n"); rc = 3; }
+        if (rc == 0) {
+            gpu_error_clear();
+            var sp = gpu_render_pass_begin(ctx, st, color_from_rgba8(0, 0, 0, 0xFF));
+            if (sp != 0) {
+                gpu_render_pass_end(ctx, sp);
+                print_cstr("FAIL: a 36-wide storage texture was taken as an attachment\n");
+                rc = 10;
+            } else {
+                print_cstr("PASS: a 36-wide storage texture is refused as an attachment: ");
+                print_cstr(gpu_last_error_message()); print_cstr("\n");
+            }
+            gpu_texture_release(ctx, st);
+        }
+    }
+
+    gpu_render_pipeline_release(ctx, pipe);
+    native_gem_va_unmap(fd, load64(&fs_bo), fs_va, 4096);
+    native_bo_release_gtt(fd, load64(&fs_bo), load64(&fs_bo + 8), 4096);
+    native_gem_va_unmap(fd, load64(&vs_bo), vs_va, 4096);
+    native_bo_release_gtt(fd, load64(&vs_bo), load64(&vs_bo + 8), 4096);
+    gpu_context_release(ctx);
+    if (rc != 0) { return rc; }
+    print_cstr("OK - padded target rows draw, clear and read back right at every width\n");
+    return 0;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

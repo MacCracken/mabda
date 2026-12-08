@@ -124,10 +124,12 @@ fn _wgpu_att_unfit(t, want_depth): i64 {
 }
 
 # Open the pass: encoder, begin (the launcher's begin shim, slot 58), and the
-# pass record (48 B: encoder +0, pass encoder +8, back-reference +16, the
-# bind_for_sample texture +24 / sampler +32 / layer +40). The per-context record
-# is reused; while a pass begun earlier on the context is still open (its
-# encoder is set) a fresh record is taken, so two open passes never share one.
+# pass record (48 B: encoder +0, pass encoder +8, _WGPU_KIND_RENDER +16 (4.5.3:
+# the calls of the other pass kind refuse it; the back-reference kept there before
+# was never read), the bind_for_sample texture +24 / sampler +32 / layer +40). The
+# per-context record is reused; while a pass begun earlier on the context is still
+# open (its encoder is set) a fresh record is taken, so two open passes never share
+# one.
 # 4.5.2 (soorat's L41): that record comes from a pool (_wgpu_pass_pool,
 # src/backend_wgpu.cyr) and goes back at the pass's end
 # (_backend_wgpu_render_pass_end); it stayed allocated, 48 bytes a nested pass.
@@ -136,7 +138,7 @@ fn _wgpu_pass_rec_new(): i64 {
     return _recpool_take(_wgpu_pass_pool);
 }
 
-fn _wgpu_pass_open(ctx, atts, n, datt, label, back): i64 {
+fn _wgpu_pass_open(ctx, atts, n, datt, label): i64 {
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
     var encoder = wgpu_device_create_command_encoder(gpu_ctx_device(ctx), 0);
@@ -167,9 +169,36 @@ fn _wgpu_pass_open(ctx, atts, n, datt, label, back): i64 {
     memset(p, 0, 48);
     store64(p +  0, encoder);
     store64(p +  8, pass);
-    store64(p + 16, back);
+    store64(p + 16, _WGPU_KIND_RENDER);   # 4.5.3
     store64(p + 40, 0 - 1);   # sample layer: none
     return p;
+}
+
+# Why `ro` cannot take the resolve of the colour attachment `t`, or 0 (4.5.3).
+# WebGPU resolves into one level and one layer of a texture made to be rendered
+# into, in exactly the attachment's format (an sRGB twin is refused) and size.
+# Before, a resolve target was only checked for being released or multisampled,
+# and the rest failed when the pass ended.
+fn _wgpu_resolve_unfit(ro, t): i64 {
+    if (_wgpu_tex_fmt(ro) != _wgpu_tex_fmt(t)) {
+        return "render pass: the resolve target's format differs from its attachment's";
+    }
+    if (_wgpu_tex_width(ro) != _wgpu_tex_width(t)) {
+        return "render pass: the resolve target's size differs from its attachment's";
+    }
+    if (_wgpu_tex_height(ro) != _wgpu_tex_height(t)) {
+        return "render pass: the resolve target's size differs from its attachment's";
+    }
+    if ((_wgpu_tex_usage_of(ro) & WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT) == 0) {
+        return "render pass: the resolve target was not created to be rendered into";
+    }
+    if (_wgpu_tex_mips(ro) != 1) {
+        return "render pass: a resolve target view must span one level (gpu_texture_view_attachment)";
+    }
+    if (_wgpu_tex_layers(ro) != 1) {
+        return "render pass: a resolve target view must span one layer (gpu_texture_view_attachment)";
+    }
+    return 0;
 }
 
 fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
@@ -181,9 +210,12 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
     if (n < 0) { return 0; }
     if (n > GPU_PASS_MAX_COLORS) { return 0; }
     var atts = rs + _WGPU_RS_COLOR_ATTS;
+    # The first attachment's size and sample count: every other attachment shares
+    # them (WebGPU). 4.5.3: the sample count is compared too; a 1-sample colour
+    # target beside a 4-sample depth target failed only when the pass ended.
     var w = 0 - 1;
     var h = 0 - 1;
-    var back = 0;
+    var s = 0;
     for (var i = 0; i < n; i = i + 1) {
         var c = pd + GPU_PASS_OFF_COLORS + i * GPU_PASS_COLOR_SIZE;
         var t = load64(c);
@@ -193,7 +225,7 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
         if (w < 0) {
             w = _wgpu_tex_width(t);
             h = _wgpu_tex_height(t);
-            back = t;
+            s = _wgpu_tex_samples(t);
         }
         if (_wgpu_tex_width(t) != w) {
             _wgpu_target_fail(GPU_ERR_TEXTURE, "render pass: attachments differ in size");
@@ -201,6 +233,10 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
         }
         if (_wgpu_tex_height(t) != h) {
             _wgpu_target_fail(GPU_ERR_TEXTURE, "render pass: attachments differ in size");
+            return 0;
+        }
+        if (_wgpu_tex_samples(t) != s) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "render pass: attachments differ in sample count");
             return 0;
         }
         var view = load64(t + 8);
@@ -227,6 +263,8 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
                     return 0;
                 }
             }
+            var rwhy = _wgpu_resolve_unfit(ro, t);
+            if (rwhy != 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, rwhy); return 0; }
             resolve = load64(ro + 8);
         }
         var a = atts + i * 72;
@@ -255,8 +293,11 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
                 _wgpu_target_fail(GPU_ERR_TEXTURE, "render pass: attachments differ in size");
                 return 0;
             }
+            if (_wgpu_tex_samples(dt) != s) {
+                _wgpu_target_fail(GPU_ERR_TEXTURE, "render pass: attachments differ in sample count");
+                return 0;
+            }
         }
-        if (back == 0) { back = dt; }
         datt = rs + _WGPU_RS_DEPTH_ATT;
         memset(datt, 0, 48);
         store64(datt + 8, load64(dt + 8));
@@ -268,7 +309,7 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
             store32(datt + 24, f64_to_f32(load64(pd + 32)));
         }
     }
-    return _wgpu_pass_open(ctx, atts, n, datt, load64(pd + 48), back);
+    return _wgpu_pass_open(ctx, atts, n, datt, load64(pd + 48));
 }
 
 # The 3.0 slot (gpu_render_pass_begin): one colour target, cleared to
@@ -302,12 +343,21 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     var lc = load64(vr + 32);
     var tm = _wgpu_tex_mips(tex);
     var tl = _wgpu_tex_layers(tex);
+    # 4.5.3: a request is raw memory (a direct slot call skips the public checks),
+    # so a negative field is refused here too; and a count is compared with what
+    # is left past its base, so a count near INT64_MAX cannot wrap `base + count`
+    # negative and pass. It reached wgpu truncated to 0xFFFFFFFF (the "rest of the
+    # chain" sentinel) and the view's record kept 4294967295 levels or layers.
+    if (bm < 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative base level"); return 0; }
+    if (mc < 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative level count"); return 0; }
+    if (bl < 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative base layer"); return 0; }
+    if (lc < 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative layer count"); return 0; }
     if (bm >= tm) {
         _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: base level past the texture's levels");
         return 0;
     }
     if (mc == 0) { mc = tm - bm; }
-    if (bm + mc > tm) {
+    if (mc > tm - bm) {
         _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: level range past the texture's levels");
         return 0;
     }
@@ -316,7 +366,7 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
         return 0;
     }
     if (lc == 0) { lc = tl - bl; }
-    if (bl + lc > tl) {
+    if (lc > tl - bl) {
         _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: layer range past the texture's layers");
         return 0;
     }
@@ -468,16 +518,7 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
         wgpu_command_encoder_release(encoder);
         return rc;
     }
-    var cmd = wgpu_command_encoder_finish(encoder, 0);
-    wgpu_command_encoder_release(encoder);
-    if (cmd == 0) {
-        rc = _backend_wgpu_error_take(ctx);
-        if (rc == 0) { rc = GPU_ERR_VALIDATION; }
-        _gpu_scope_note_pending(ctx, rc);
-        return rc;
-    }
-    wgpu_queue_submit_one(gpu_ctx_queue(ctx), cmd);
-    return 0;
+    return _wgpu_finish_submit(ctx, encoder);   # 4.5.3: the shared tail (src/backend_wgpu.cyr)
 }
 
 # ================================================================
@@ -485,11 +526,13 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
 # ================================================================
 # Level i of every layer is drawn from level i - 1 with a full-screen triangle
 # that samples it bilinearly at the centre of each 2 x 2 source block: a box
-# filter for even sizes. Rendering, not compute, so it covers every colour render
-# format (sRGB ones filter in linear space and re-encode; BGRA8 and sRGB cannot
-# be storage textures). One blit pipeline per format, created on first use and
-# kept in the render state with its shader module; one encoder and one submit
-# per call.
+# filter for even sizes. Rendering, not compute, so it covers the colour render
+# formats of 4.3.1: RGBA8, BGRA8, their sRGB twins and RGBA16F (sRGB ones filter
+# in linear space and re-encode; BGRA8 and sRGB cannot be storage textures).
+# RGB10A2 (4.5.1), R8 and R16F (4.5.2) render but are not blitted: their chains
+# are refused with GPU_ERR_FORMAT_UNSUPPORTED and uploaded level by level. One
+# blit pipeline per format, created on first use and kept in the render state
+# with its shader module; one encoder and one submit per call.
 var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> O {
     var o: O;
@@ -507,7 +550,7 @@ var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) 
 ";
 
 # The blit pipeline cache index of `fmt`, or -1 for a format the blit does not
-# take (compressed, depth).
+# take (compressed, depth, and the RGB10A2 / R8 / R16F render formats).
 fn _wgpu_blit_index(fmt): i64 {
     if (fmt == MABDA_TEXFMT_RGBA8) { return 0; }
     if (fmt == MABDA_TEXFMT_RGBA8_SRGB) { return 1; }
@@ -552,7 +595,9 @@ fn _wgpu_blit_pipeline(ctx, fmt): i64 {
     return pipe;
 }
 
-# Release the blit cache (from _wgpu_render_state_release).
+# Release the blit cache (from _wgpu_render_state_release). 4.5.3: each cached
+# pipeline's record goes back to the pipeline pool, as a released pipeline's does
+# (4.5.2 pooled the records but left these live).
 fn _wgpu_blit_release(rs): i64 {
     var cache = rs + _WGPU_RS_BLIT;
     for (var i = 0; i < 5; i = i + 1) {
@@ -560,6 +605,7 @@ fn _wgpu_blit_release(rs): i64 {
         if (p != 0) {
             if (load64(p) != 0) { wgpu_render_pipeline_release(load64(p)); }
             store64(p, 0);
+            _wgpu_pipe_rec_free(p);
         }
         store64(cache + 8 + i * 8, 0);
     }
@@ -589,8 +635,10 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
     }
     var fmt = _wgpu_tex_fmt(tex);
     if (_wgpu_blit_index(fmt) < 0) {
+        # 4.5.3: the reason names the formats the blit takes. It said "an
+        # uncompressed colour format is needed", which R8, R16F and RGB10A2 are.
         return _wgpu_target_fail(GPU_ERR_FORMAT_UNSUPPORTED,
-          "generate mipmaps: an uncompressed colour format is needed (compressed and depth chains are uploaded)");
+          "generate mipmaps: the blit takes RGBA8, BGRA8, their sRGB twins and RGBA16F (upload other chains)");
     }
     var usage = _wgpu_tex_usage_of(tex);
     if ((usage & WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT) == 0) {
@@ -606,7 +654,10 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
     var rs = _wgpu_render_state(ctx);
     var bgl = wgpu_render_pipeline_get_bind_group_layout(ph, 0);
     if (bgl == 0) { return GPU_ERR_PIPELINE; }
-    var sampler = _wgpu_cached_sampler(ctx, NATIVE_SAMP_FILTER_BILINEAR);   # bilinear, clamp
+    # The cached bilinear clamp sampler, named by its intent (4.5.3: it was the bare
+    # filter constant, right only because clamp packs as 0).
+    var bilinear_clamp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_CLAMP);
+    var sampler = _wgpu_cached_sampler(ctx, bilinear_clamp);
     if (sampler == 0) { wgpu_bind_group_layout_release(bgl); return GPU_ERR_OTHER; }
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     var encoder = wgpu_device_create_command_encoder(device, 0);
@@ -620,17 +671,9 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
             if (dv == 0) { rc = GPU_ERR_TEXTURE; }
             var bg = 0;
             if (rc == 0) {
-                var ents = rs + _WGPU_RS_BG_ENTRIES;
-                memset(ents, 0, 112);
-                store32(ents + 8, 0);
-                store64(ents + 48, sv);
-                store32(ents + 56 + 8, 1);
-                store64(ents + 56 + 40, sampler);
-                var bgd = rs + _WGPU_RS_DESC;
-                memset(bgd, 0, 48);
-                store64(bgd + 24, bgl);
-                store64(bgd + 32, 2);
-                store64(bgd + 40, ents);
+                # The source level @0, the sampler @1 (bind_group.cyr's shared fill, 4.5.3).
+                var bgd = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, sv,
+                  sampler, 2, 0, 0);
                 bg = wgpu_device_create_bind_group(device, bgd);
                 if (bg == 0) { rc = GPU_ERR_OTHER; }
             }
@@ -665,20 +708,14 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
         if (rc != 0) { break; }
     }
     wgpu_bind_group_layout_release(bgl);
-    var cmd = wgpu_command_encoder_finish(encoder, 0);
-    wgpu_command_encoder_release(encoder);
     if (rc != 0) {
+        # A level failed: the chain recorded so far is released unsubmitted.
+        var cmd = wgpu_command_encoder_finish(encoder, 0);
+        wgpu_command_encoder_release(encoder);
         if (cmd != 0) { wgpu_command_buffer_release(cmd); }
         return rc;
     }
-    if (cmd == 0) {
-        rc = _backend_wgpu_error_take(ctx);
-        if (rc == 0) { rc = GPU_ERR_VALIDATION; }
-        _gpu_scope_note_pending(ctx, rc);
-        return rc;
-    }
-    wgpu_queue_submit_one(gpu_ctx_queue(ctx), cmd);
-    return 0;
+    return _wgpu_finish_submit(ctx, encoder);   # 4.5.3: the shared tail (src/backend_wgpu.cyr)
 }
 
 # ================================================================
@@ -686,11 +723,16 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
 # ================================================================
 # BACKEND_SLOT_TEXTURE_INFO (4.5.2, soorat's L31): any wgpu texture record — a
 # texture, a target, a view (its base level's size) or a surface frame. A released
-# record has size 0 (_wgpu_tex_release) and is refused.
+# record has size 0 (_wgpu_tex_release) and is refused. 4.5.3: so is a record with
+# no texture (+0 = 0), native's rule: a surface frame answers between
+# gpu_surface_acquire_target and gpu_surface_present only. Present, resize and
+# configure_of drop the frame's texture but leave its last size (and configure_of
+# its new format), which this reported as the size of a frame no one held.
 fn _backend_wgpu_texture_info(ctx, t, out): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (out == 0) { return GPU_ERR_OTHER; }
     if (t == 0) { return GPU_ERR_TEXTURE; }
+    if (load64(t) == 0) { return GPU_ERR_TEXTURE; }
     var w = _wgpu_tex_width(t);
     if (w == 0) { return GPU_ERR_TEXTURE; }
     store64(out, w);

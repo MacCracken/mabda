@@ -1,4 +1,4 @@
-# @internal — FFI / toolchain scaffolding, replaced in v3.0
+# @internal — FFI / toolchain scaffolding: the live wgpu path until the wgpu+C path leaves at v5.1 (ADR-004)
 # wgpu_descriptors.cyr — C struct builders for wgpu-native v29
 # All offsets verified against webgpu.h via offsetof() test program
 #
@@ -8,6 +8,11 @@
 # its stack, since wgpu copies or only reads them during the call; the allocating
 # form leaked one per call, soorat's L41). The allocating forms remain for the v2
 # path, which retires at v5.1.
+#
+# 4.5.3 (audit finding 36): the builders marked "Deprecated 4.5.3" have no caller in mabda,
+# soorat, ranga, bijli or aethersafta, and several cannot be used through the launcher at all
+# (a callback info goes to wgpu BY VALUE, which fncallN cannot pass; slots 26 and 29 take a
+# label C string, not a descriptor). They stay in this patch release; do not build on them.
 
 # ================================================================
 # WGPUStringView (16 bytes)
@@ -41,12 +46,93 @@ fn _wgpu_strnlen(cstr, max): i64 {
     return max;
 }
 
+# ================================================================
+# UTF-8 (4.5.3 audit, finding 1002)
+# ================================================================
+# wgpu-native v29.0.1.1 takes every string it is given (a WGSL source, a label, an
+# entry point name) as a Rust &str without checking it: invalid UTF-8 there is
+# undefined behaviour. naga's WGSL lexer reads up to 3 bytes past the end for a
+# sequence cut off at the end, and panics (an abort: wgpuDeviceCreateShaderModule
+# cannot unwind) when it slices inside a character. So mabda refuses a WGSL source
+# that is not valid UTF-8 (_wgsl_screen, below), and cuts a capped name only at a
+# character boundary (wgpu_string_view).
+
+# The byte length of the UTF-8 sequence lead byte `c` starts (1..4), or 0 when `c`
+# cannot start one: a continuation byte (80-BF), an overlong lead (C0, C1), or F5-FF
+# (past U+10FFFF).
+fn _utf8_seq_len(c): i64 {
+    if (c < 0x80) { return 1; }
+    if (c < 0xC2) { return 0; }
+    if (c < 0xE0) { return 2; }
+    if (c < 0xF0) { return 3; }
+    if (c < 0xF5) { return 4; }
+    return 0;
+}
+
+# 0 when the n bytes at p are valid UTF-8 (RFC 3629), else 1 + the offset of the first
+# bad sequence: a byte that cannot lead one, a sequence cut off at n, a continuation byte
+# outside 80-BF, an overlong form (E0 80-9F, F0 80-8F), a surrogate (ED A0-BF) or a
+# code point past U+10FFFF (F4 90-BF).
+fn _utf8_bad_at(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c < 0x80) {
+            i = i + 1;
+            continue;
+        }
+        var need = _utf8_seq_len(c);
+        if (need == 0) { return i + 1; }
+        if (i + need > n) { return i + 1; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var c1 = load8(p + i + 1);
+        if (c1 < lo) { return i + 1; }
+        if (c1 > hi) { return i + 1; }
+        var k = 2;
+        while (k < need) {
+            var ck = load8(p + i + k);
+            if (ck < 0x80) { return i + 1; }
+            if (ck > 0xBF) { return i + 1; }
+            k = k + 1;
+        }
+        i = i + need;
+    }
+    return 0;
+}
+
+# The longest prefix of the n bytes at p that does not end inside a UTF-8 sequence: n,
+# or the offset of a last sequence that runs past n. Reads only the last four bytes
+# before n. A prefix that is not valid UTF-8 for another reason is left as it is.
+fn _utf8_cut_back(p, n): i64 {
+    var j = n - 1;
+    while (j > 0) {
+        if (j <= n - 4) { break; }
+        if ((load8(p + j) & 0xC0) != 0x80) { break; }
+        j = j - 1;
+    }
+    if (j < 0) { return n; }
+    var need = _utf8_seq_len(load8(p + j));
+    if (need == 0) { return n; }
+    if (j + need > n) { return j; }
+    return n;
+}
+
 # Write a WGPUStringView at dst from a null-terminated string.
 # Length is bounded by WGPU_LABEL_MAX_BYTES so corrupt / non-terminated
-# input cannot cause strlen() to walk off mapped memory.
+# input cannot cause strlen() to walk off mapped memory. 4.5.3 (finding 1002): a
+# string cut at that cap is cut at the character boundary before it, so the cap
+# never hands wgpu-native a broken UTF-8 sequence (a 4097-byte name whose bytes
+# 4095-4096 are one character gets a length of 4095, not 4096).
 fn wgpu_string_view(dst, cstr): i64 {
     store64(dst, cstr);                                     # data pointer
-    store64(dst + 8, _wgpu_strnlen(cstr, WGPU_LABEL_MAX_BYTES));
+    var n = _wgpu_strnlen(cstr, WGPU_LABEL_MAX_BYTES);
+    if (n == WGPU_LABEL_MAX_BYTES) { n = _utf8_cut_back(cstr, n); }
+    store64(dst + 8, n);
     return 0;
 }
 
@@ -81,6 +167,7 @@ fn wgpu_chained_struct(dst, stype): i64 {
 #   +0:  nextInChain (8)
 # ================================================================
 
+# Deprecated 4.5.3: no caller; the launcher creates the instance in C (preinit_gpu).
 fn wgpu_instance_descriptor(): i64 {
     var desc = alloc(32);
     memset(desc, 0, 32);
@@ -96,6 +183,7 @@ fn wgpu_instance_descriptor(): i64 {
 #   +24: compatibleSurface (8)
 # ================================================================
 
+# Deprecated 4.5.3: no caller; slot 1's shim builds its own options from a power preference.
 fn wgpu_request_adapter_options(power_pref): i64 {
     var opts = alloc(32);
     memset(opts, 0, 32);
@@ -112,6 +200,8 @@ fn wgpu_request_adapter_options(power_pref): i64 {
 #   +32: userdata2 (8)
 # ================================================================
 
+# Deprecated 4.5.3: no caller. wgpu takes a callback info BY VALUE, which fncallN cannot
+# pass; the launcher's shims (slots 1, 2, 10, 74) build their own.
 fn wgpu_callback_info(dst, mode, callback, userdata1, userdata2): i64 {
     memset(dst, 0, 40);
     store32(dst + 8, mode);
@@ -127,6 +217,7 @@ fn wgpu_callback_info(dst, mode, callback, userdata1, userdata2): i64 {
 #   +8:  label (WGPUStringView = 16)
 # ================================================================
 
+# Deprecated 4.5.3: no caller.
 fn wgpu_queue_descriptor(dst): i64 {
     memset(dst, 0, 24);
     return 0;
@@ -144,6 +235,8 @@ fn wgpu_queue_descriptor(dst): i64 {
 #   +112: uncapturedErrorCallbackInfo (32)
 # ================================================================
 
+# Deprecated 4.5.3: wgpu_device_descriptor and wgpu_device_descriptor_set_lost_callback have
+# no caller; slot 2's shim builds the device descriptor in C.
 fn wgpu_device_descriptor(label): i64 {
     var desc = alloc(144);
     memset(desc, 0, 144);
@@ -250,13 +343,18 @@ fn wgpu_shader_source_spirv_fill(src, words_ptr, word_count): i64 {
 # Cheap structural validation of a SPIR-V binary BEFORE it crosses into
 # wgpu-native's parser (P(-1) input-validation / buffer-safety). Returns 0 on
 # ok, else a distinct nonzero code (callers treat any nonzero as reject):
-#   1 too short (< 5-word/20-byte header)   2 byte length not u32-aligned
+#   1 too short (< 5-word/20-byte header), or a null pointer (no bytes at all)
+#   2 byte length not u32-aligned
 #   3 bad magic (not SPIR-V)                4 byte-swapped (big-endian binary)
 #   5 id-bound (word[3]) malformed (0 or wildly large)
 #   6 word count exceeds the runaway cap
 # Full validation is SPIRV-Tools' job (not vendored); this catches the common
 # feeds-garbage feeds before the driver. @internal
+# 4.5.3 (audit finding 9): a null pointer is refused before any read. With a header-sized
+# length it used to reach load32(0), from shader_cache_get_or_compile_spirv (@public),
+# spirv_validate_stream and spirv_count_instructions, none of which check the pointer.
 fn _spirv_validate(ptr, byte_len): i64 {
+    if (ptr == 0)             { return 1; }   # nothing to read
     if (byte_len < 20)        { return 1; }   # header = 5 words
     if ((byte_len & 3) != 0)  { return 2; }   # u32 word stream
     var magic = load32(ptr);                  # word[0], host-LE read
@@ -266,6 +364,372 @@ fn _spirv_validate(ptr, byte_len): i64 {
     if (bound == 0)           { return 5; }
     if (bound >= 0x40000000)  { return 5; }   # loose upper guard
     if ((byte_len / 4) > MABDA_MAX_SPIRV_WORDS) { return 6; }
+    return 0;
+}
+
+# ================================================================
+# Shader source screens (4.5.3 audit, findings 1001 / 1002)
+# ================================================================
+# wgpu-native hands a module to naga, and naga 29.0.3's SPIR-V writer (wgpu-hal runs it
+# when a pipeline is created) packs each instruction's first word as (word count << 16)
+# | opcode without checking the count. An instruction of more than 65,535 words wraps
+# its count, and RADV / NVK then parse the words after it as unvalidated SPIR-V. So the
+# wgpu creates (gpu_shader_module_create / _spirv, the shader cache, compute_pipeline_new)
+# refuse, before wgpu sees them, the sources whose output could hold such an instruction
+# (0, with the reason recorded: _shader_screen_refuse):
+#   - a name past WGPU_LABEL_MAX_BYTES (4096) bytes: a WGSL identifier, or a SPIR-V
+#     OpEntryPoint / OpName / OpMemberName literal. Names reach OpEntryPoint, and with
+#     WGPU_DEBUG an OpName each. A consumer's entry point name is cut at 4096 bytes
+#     (wgpu_string_view) anyway; gpu_compute_dispatch names none, so wgpu took the
+#     module's own name at any length.
+#   - a WGSL ( [ { group of more than MABDA_SHADER_MAX_LIST elements: a call's arguments
+#     (OpFunctionCall, 4 + N words, the tightest), a constructor's (OpConstantComposite,
+#     OpCompositeConstruct: 3 + N), a function's parameters (OpTypeFunction, 3 + N), a
+#     struct's members (OpTypeStruct, 2 + N). The commas of a template list in the group
+#     (array<u32, 4>) count too, which errs towards refusing.
+#   - a WGSL switch of more than MABDA_SHADER_MAX_SWITCH_CASES case selectors (OpSwitch,
+#     3 + 2 x N words).
+#   - more than MABDA_SHADER_MAX_GLOBALS module-scope variables (a WGSL `var` at the top
+#     level, a SPIR-V OpVariable outside a function): naga writes SPIR-V 1.4 or later for
+#     RADV and NVK, where OpEntryPoint lists every global the entry point uses.
+#   - more than MABDA_SHADER_MAX_TYPES composite types (a WGSL `array`, `binding_array` or
+#     `struct`; a SPIR-V OpTypeVector, OpTypeMatrix, OpTypeArray, OpTypeRuntimeArray or
+#     OpTypeStruct). naga writes ONE OpAccessChain (4 + N words) for a whole chain of
+#     accesses to a variable (naga 29 back/spv/block.rs, write_access_chain), however many
+#     WGSL pointer `let`s or SPIR-V OpAccessChains the chain was split across, so only the
+#     depth of the variable's type bounds N. Each level of a type is a composite type of its
+#     own (no type holds itself), and WGSL type aliases nest a type that deep in a few MiB
+#     of source. The SPIR-V count sees every level. The WGSL count misses at most 3: a
+#     vector, a matrix and one of naga's predeclared structs (a ray query's intersection
+#     holds a matrix), hence 65,531 - 3.
+#   - WGSL that is not valid UTF-8 (finding 1002, above), and WGSL brackets nested deeper
+#     than MABDA_WGSL_MAX_NEST (the screen's own limit; naga allows 127 nested braces).
+# Each refuses only what naga would mis-encode or what no real shader holds. The WGSL
+# screen is lexical: it skips // and nested /* */ comments as naga's lexer does (a //
+# comment ends at any WGSL line break), so no list or name can hide in a comment from the
+# screen while naga reads it as code.
+const MABDA_SHADER_MAX_LIST         = 65531;
+const MABDA_SHADER_MAX_SWITCH_CASES = 32766;
+const MABDA_SHADER_MAX_GLOBALS      = 60000;   # 65,535 - 3 - a 1,025-word name; 4,507 left for the entry's I/O
+const MABDA_SHADER_MAX_TYPES        = 65528;   # 65,531 access chain indices, less 3 levels WGSL does not count
+const MABDA_WGSL_MAX_NEST           = 256;
+
+# The screens' reasons (disjoint from spirv_validate_stream's 1-11).
+const SHADER_SCREEN_UTF8    = 40;   # WGSL: not valid UTF-8
+const SHADER_SCREEN_IDENT   = 41;   # a name past WGPU_LABEL_MAX_BYTES
+const SHADER_SCREEN_LIST    = 42;   # a WGSL group of more than MABDA_SHADER_MAX_LIST elements
+const SHADER_SCREEN_SWITCH  = 43;   # a WGSL switch of more than MABDA_SHADER_MAX_SWITCH_CASES selectors
+const SHADER_SCREEN_GLOBALS = 44;   # more than MABDA_SHADER_MAX_GLOBALS module-scope variables
+const SHADER_SCREEN_NEST    = 45;   # WGSL brackets nested deeper than MABDA_WGSL_MAX_NEST
+const SHADER_SCREEN_NAME    = 46;   # SPIR-V: a name literal with no NUL inside its instruction
+const SHADER_SCREEN_TYPES   = 47;   # more than MABDA_SHADER_MAX_TYPES composite types
+
+# What _wgsl_screen keeps for each open ( [ { group, besides its comma count.
+const _WGSL_LV_TOKEN  = 1;     # a token since the group opened or since its last comma
+const _WGSL_LV_SWITCH = 2;     # the group is a switch body
+const _WGSL_LV_CASE   = 256;   # one `case` in the switch body (the count is bits 8 and up)
+
+# WGSL blankspace at p + i: its byte length (1..3), or 0. The spec's set: space, tab,
+# LF, VT, FF, CR, U+0085, U+200E, U+200F, U+2028, U+2029.
+fn _wgsl_blank_len(p, i, n): i64 {
+    var c = load8(p + i);
+    if (c == 0x20) { return 1; }
+    if (c >= 0x09) {
+        if (c <= 0x0D) { return 1; }
+    }
+    if (c == 0xC2) {
+        if (i + 1 < n) {
+            if (load8(p + i + 1) == 0x85) { return 2; }
+        }
+        return 0;
+    }
+    if (c != 0xE2) { return 0; }
+    if (i + 2 >= n) { return 0; }
+    if (load8(p + i + 1) != 0x80) { return 0; }
+    var c2 = load8(p + i + 2);
+    if (c2 == 0x8E) { return 3; }
+    if (c2 == 0x8F) { return 3; }
+    if (c2 == 0xA8) { return 3; }
+    if (c2 == 0xA9) { return 3; }
+    return 0;
+}
+
+# The offset where the // comment whose text starts at p + i ends: its first WGSL line
+# break (LF, VT, FF, CR, U+0085, U+2028, U+2029: where naga's lexer ends it), or n.
+fn _wgsl_line_comment_end(p, i, n): i64 {
+    while (i < n) {
+        var c = load8(p + i);
+        if (c >= 0x0A) {
+            if (c <= 0x0D) { return i; }
+        }
+        if (c >= 0xC2) {
+            var b = _wgsl_blank_len(p, i, n);
+            if (b == 2) { return i; }
+            if (b == 3) {
+                if (load8(p + i + 2) >= 0xA8) { return i; }   # U+2028 / U+2029; U+200E / F do not break
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# The offset just past the /* */ comment whose text starts at p + i (after its /*). The
+# comments nest as naga's lexer counts them: a */ closes one level, a /* opens one, and
+# neither pair's second byte starts another pair. n when it never closes.
+fn _wgsl_block_comment_end(p, i, n): i64 {
+    var depth = 1;
+    var prev = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        i = i + 1;
+        if (prev == 0x2A) {
+            if (c == 0x2F) {
+                depth = depth - 1;
+                if (depth == 0) { return i; }
+                prev = 0;
+                continue;
+            }
+        }
+        if (prev == 0x2F) {
+            if (c == 0x2A) {
+                depth = depth + 1;
+                prev = 0;
+                continue;
+            }
+        }
+        prev = c;
+    }
+    return n;
+}
+
+# 1 when `c` can be part of a WGSL identifier or number: [A-Za-z0-9_], or a non-ASCII
+# byte (a Unicode blank is ruled out by the caller).
+fn _wgsl_word_byte(c): i64 {
+    if (c >= 0x80) { return 1; }
+    if (c == 0x5F) { return 1; }
+    if (c >= 0x30) {
+        if (c <= 0x39) { return 1; }
+    }
+    if (c >= 0x41) {
+        if (c <= 0x5A) { return 1; }
+    }
+    if (c >= 0x61) {
+        if (c <= 0x7A) { return 1; }
+    }
+    return 0;
+}
+
+# The offset just past the identifier or number that starts at p + i.
+fn _wgsl_word_end(p, i, n): i64 {
+    while (i < n) {
+        var c = load8(p + i);
+        if (_wgsl_word_byte(c) == 0) { return i; }
+        if (c >= 0x80) {
+            if (_wgsl_blank_len(p, i, n) != 0) { return i; }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# 1 when the word p[s, e) is the keyword `kw`, else 0.
+fn _wgsl_word_eq(p, s, e, kw): i64 {
+    var kl = strlen(kw);
+    if (e - s != kl) { return 0; }
+    return memeq(p + s, kw, kl);
+}
+
+# 1 when the word p[s, e) makes a composite type the screen counts (MABDA_SHADER_MAX_TYPES):
+# `array` (a template or a constructor), `binding_array` or `struct`, else 0.
+fn _wgsl_type_word(p, s, e): i64 {
+    if (_wgsl_word_eq(p, s, e, "array") == 1) { return 1; }
+    if (_wgsl_word_eq(p, s, e, "struct") == 1) { return 1; }
+    return _wgsl_word_eq(p, s, e, "binding_array");
+}
+
+# 1 for an opening ( [ {, 2 for a closing ) ] }, else 0.
+fn _wgsl_bracket(c): i64 {
+    if (c == 0x28) { return 1; }
+    if (c == 0x5B) { return 1; }
+    if (c == 0x7B) { return 1; }
+    if (c == 0x29) { return 2; }
+    if (c == 0x5D) { return 2; }
+    if (c == 0x7D) { return 2; }
+    return 0;
+}
+
+# A WGSL group's verdict from its comma count and _WGSL_LV_* bits: 0, SHADER_SCREEN_LIST
+# or SHADER_SCREEN_SWITCH. A switch body's selectors are at most its commas plus one per
+# `case` (a `default` among them counts too, so the count errs high).
+fn _wgsl_group_check(commas, st): i64 {
+    if (commas + (st & _WGSL_LV_TOKEN) > MABDA_SHADER_MAX_LIST) { return SHADER_SCREEN_LIST; }
+    if ((st & _WGSL_LV_SWITCH) != 0) {
+        if (commas + (st >> 8) > MABDA_SHADER_MAX_SWITCH_CASES) { return SHADER_SCREEN_SWITCH; }
+    }
+    return 0;
+}
+
+# 0 when the WGSL source (the n bytes at p) passes the screen above, else the
+# SHADER_SCREEN_* reason. A UTF-8 pass, then one lexical pass; nothing is allocated (the
+# per-group state is on the stack). A group's elements are its commas, plus one when a
+# token follows the last comma (a trailing comma adds none).
+fn _wgsl_screen(p, n): i64 {
+    if (p == 0) { return 0; }
+    if (n <= 0) { return 0; }
+    if (_utf8_bad_at(p, n) != 0) { return SHADER_SCREEN_UTF8; }
+    var commas[2056];   # (MABDA_WGSL_MAX_NEST + 1) x 8: each open group's commas (depth 0's too)
+    var lv[2056];       # each open group's _WGSL_LV_* bits
+    store64(&commas, 0);
+    store64(&lv, 0);
+    var depth = 0;
+    var globals = 0;
+    var types = 0;       # `array`, `binding_array` and `struct` words (_wgsl_type_word)
+    var sw_at = 0 - 1;   # the depth of a `switch` whose body has not opened yet; -1: none
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c == 0x2F) {   # '/': a comment?
+            if (i + 1 < n) {
+                var c1 = load8(p + i + 1);
+                if (c1 == 0x2F) {
+                    i = _wgsl_line_comment_end(p, i + 2, n);
+                    continue;
+                }
+                if (c1 == 0x2A) {
+                    i = _wgsl_block_comment_end(p, i + 2, n);
+                    continue;
+                }
+            }
+        }
+        var bl = _wgsl_blank_len(p, i, n);
+        if (bl != 0) {
+            i = i + bl;
+            continue;
+        }
+        var at = &lv + depth * 8;
+        if (_wgsl_word_byte(c) == 1) {
+            var s = i;
+            i = _wgsl_word_end(p, i, n);
+            store64(at, load64(at) | _WGSL_LV_TOKEN);
+            if (c >= 0x30) {
+                if (c <= 0x39) { continue; }   # a number, not a name
+            }
+            if (i - s > WGPU_LABEL_MAX_BYTES) { return SHADER_SCREEN_IDENT; }
+            if (_wgsl_word_eq(p, s, i, "var") == 1) {
+                if (depth == 0) {
+                    globals = globals + 1;
+                    if (globals > MABDA_SHADER_MAX_GLOBALS) { return SHADER_SCREEN_GLOBALS; }
+                }
+            }
+            if (_wgsl_word_eq(p, s, i, "switch") == 1) { sw_at = depth; }
+            if (_wgsl_word_eq(p, s, i, "case") == 1) {
+                if ((load64(at) & _WGSL_LV_SWITCH) != 0) { store64(at, load64(at) + _WGSL_LV_CASE); }
+            }
+            types = types + _wgsl_type_word(p, s, i);
+            if (types > MABDA_SHADER_MAX_TYPES) { return SHADER_SCREEN_TYPES; }
+            continue;
+        }
+        var br = _wgsl_bracket(c);
+        if (br == 1) {
+            store64(at, load64(at) | _WGSL_LV_TOKEN);   # the group is (part of) an element here
+            if (depth >= MABDA_WGSL_MAX_NEST) { return SHADER_SCREEN_NEST; }
+            depth = depth + 1;
+            store64(&commas + depth * 8, 0);
+            var st = 0;
+            if (c == 0x7B) {
+                if (sw_at == depth - 1) {
+                    st = _WGSL_LV_SWITCH;
+                    sw_at = 0 - 1;
+                }
+            }
+            store64(&lv + depth * 8, st);
+            i = i + 1;
+            continue;
+        }
+        if (br == 2) {
+            if (depth > 0) {
+                var rc = _wgsl_group_check(load64(&commas + depth * 8), load64(at));
+                if (rc != 0) { return rc; }
+                if (sw_at >= depth) { sw_at = 0 - 1; }   # a switch inside never got its body
+                depth = depth - 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (c == 0x2C) {   # ','
+            store64(&commas + depth * 8, load64(&commas + depth * 8) + 1);
+            var t = load64(at);
+            if ((t & _WGSL_LV_TOKEN) != 0) { store64(at, t - _WGSL_LV_TOKEN); }
+            i = i + 1;
+            continue;
+        }
+        if (c == 0x3B) {   # ';' ends a statement: a `switch` before it at this depth got no body
+            if (sw_at == depth) { sw_at = 0 - 1; }
+        }
+        store64(at, load64(at) | _WGSL_LV_TOKEN);
+        i = i + 1;
+    }
+    while (depth > 0) {   # a group left open (naga refuses the source): checked all the same
+        var rc2 = _wgsl_group_check(load64(&commas + depth * 8), load64(&lv + depth * 8));
+        if (rc2 != 0) { return rc2; }
+        depth = depth - 1;
+    }
+    return 0;
+}
+
+# The reason a screen's `code` records.
+fn _shader_screen_reason(code): i64 {
+    if (code == SHADER_SCREEN_UTF8)    { return "shader module: the WGSL source is not valid UTF-8"; }
+    if (code == SHADER_SCREEN_IDENT)   { return "shader module: a name is longer than 4096 bytes"; }
+    if (code == SHADER_SCREEN_LIST)    { return "shader module: a list has more than 65531 elements"; }
+    if (code == SHADER_SCREEN_SWITCH)  { return "shader module: a switch has more than 32766 case selectors"; }
+    if (code == SHADER_SCREEN_GLOBALS) { return "shader module: more than 60000 module-scope variables"; }
+    if (code == SHADER_SCREEN_NEST)    { return "shader module: brackets nested deeper than 256"; }
+    if (code == SHADER_SCREEN_NAME)    { return "shader module: a SPIR-V name with no NUL inside its instruction"; }
+    if (code == SHADER_SCREEN_TYPES)   { return "shader module: more than 65528 composite types"; }
+    return "shader module: refused by mabda's source screen";
+}
+
+# Refuse a module a screen failed with `code`: the reason recorded as GPU_ERR_VALIDATION
+# and gpu_last_shader_error() set to -SHMOD_ERR_VALIDATION, as for a module wgpu refuses.
+# Returns 0, the create's result.
+fn _shader_screen_refuse(code): i64 {
+    _gpu_err_record(GPU_ERR_VALIDATION, _shader_screen_reason(code), 1);
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+    return 0;
+}
+
+# The reason a malformed SPIR-V binary records: `code` is _spirv_validate's (1-6, the
+# header) or spirv_validate_stream's (10, 11, an instruction), as _spirv_screen passes it.
+fn _spirv_malformed_reason(code): i64 {
+    if (code == 1) { return "shader module: the SPIR-V binary is shorter than its 20-byte header"; }
+    if (code == 2) { return "shader module: the SPIR-V byte length is not a multiple of 4"; }
+    if (code == 3) { return "shader module: not a SPIR-V binary (wrong magic number)"; }
+    if (code == 4) { return "shader module: a big-endian SPIR-V binary"; }
+    if (code == 5) { return "shader module: the SPIR-V id bound is 0 or past 2^30"; }
+    if (code == 6) { return "shader module: the SPIR-V binary is longer than 16 Mi words"; }
+    if (code == SPIRV_PARSE_ERR_ZERO_WC) { return "shader module: a SPIR-V instruction has a word count of 0"; }
+    if (code == SPIRV_PARSE_ERR_TRUNC) {
+        return "shader module: a SPIR-V instruction runs past the end of the binary";
+    }
+    return "shader module: a malformed SPIR-V binary";
+}
+
+# Refuse a SPIR-V binary _spirv_screen found malformed (`code` 1-6 or 10-11): the reason
+# recorded as GPU_ERR_VALIDATION, and gpu_last_shader_error() set to native's code for the
+# same input (SHMOD_ERR_TOO_SHORT under the 20-byte header, else CMP_ERR_VALIDATE). Returns
+# 0, the create's result. 4.5.3 (finding 1001, round-2 review): the shader cache returned a
+# bare 0 for these, and the v3 create recorded no reason. A stream fault (10, 11) reached
+# wgpu until the screen walked the whole stream, and came back with naga's reason; a bare
+# 0 left gpu_last_shader_error() at an earlier create's 0, "no error".
+fn _spirv_malformed_refuse(code): i64 {
+    _gpu_err_record(GPU_ERR_VALIDATION, _spirv_malformed_reason(code), 1);
+    if (code == 1) {
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_TOO_SHORT);
+        return 0;
+    }
+    _gpu_set_last_shader_err(0 - CMP_ERR_VALIDATE);
     return 0;
 }
 
@@ -454,6 +918,7 @@ fn wgpu_bind_group_descriptor(label, layout, entries_ptr, entry_count): i64 {
 #   +8:  label (StringView = 16)
 # ================================================================
 
+# Deprecated 4.5.3: no caller; slot 26's shim takes a label C string, not this descriptor.
 fn wgpu_command_encoder_descriptor(label): i64 {
     var desc = alloc(24);
     memset(desc, 0, 24);
@@ -508,6 +973,7 @@ fn wgpu_texture_descriptor(label, usage, dimension, width, height, format): i64 
 
 # v3.1 [M.6]: texture descriptor with an explicit mip-level count (the
 # mipmap-generation create path). Identical to the base builder otherwise.
+# Deprecated 4.5.3: no caller since 4.3.1.
 fn wgpu_texture_descriptor_mipped(label, usage, dimension, width, height, format, mip_count): i64 {
     var desc = wgpu_texture_descriptor(label, usage, dimension, width, height, format);
     store32(desc + 52, mip_count);   # mipLevelCount
@@ -533,7 +999,7 @@ fn wgpu_texture_descriptor_layered(label, usage, dimension, width, height, forma
 #   +36: mipLevelCount (u32)
 #   +40: baseArrayLayer (u32)
 #   +44: arrayLayerCount (u32)
-#   +48: aspect (u32, WGPUTextureAspect — 0 = All)
+#   +48: aspect (u32, WGPUTextureAspect — All = 1; 0 is Undefined, which wgpu reads as All)
 #   +52: padding
 #   +56: usage (u64) — zero means "inherit from parent texture"
 # ================================================================
@@ -602,12 +1068,13 @@ fn wgpu_texel_copy_texture_info(texture, mip_level): i64 {
     memset(info, 0, 32);
     store64(info + 0,  texture);
     store32(info + 8,  mip_level);
-    # origin x/y/z = 0, aspect = All (0) — already zeroed
+    # origin x/y/z = 0, aspect = Undefined (0), which wgpu reads as All — already zeroed
     return info;
 }
 
 # v3.4 AA.3b — copy info targeting array `layer` via origin.z (writeTexture /
 # copyTextureToBuffer of one array slice / cube face).
+# Deprecated 4.5.3: no caller since 4.3.1.
 fn wgpu_texel_copy_texture_info_layer(texture, mip_level, layer): i64 {
     var info = wgpu_texel_copy_texture_info(texture, mip_level);
     store32(info + 20, layer);   # origin.z = array layer / cube face
@@ -678,13 +1145,19 @@ fn wgpu_surface_configuration(device, format, width, height, usage, present_mode
 #   +28: count (u32)
 # ================================================================
 
-fn wgpu_query_set_descriptor(label, query_type, count): i64 {
-    var desc = alloc(32);
+# 4.5.3 (audit #231): fill a caller's 32 bytes, as wgpu_buffer_descriptor_fill does for a
+# buffer: wgpu reads the descriptor only during the create, so gpu_timestamps_new keeps it
+# on its stack. wgpu_query_set_descriptor (which allocates) fills through it.
+fn _wgpu_query_set_descriptor_fill(desc, label, query_type, count): i64 {
     memset(desc, 0, 32);
     if (label != 0) { wgpu_string_view(desc + 8, label); }
     store32(desc + 24, query_type);
     store32(desc + 28, count);
     return desc;
+}
+
+fn wgpu_query_set_descriptor(label, query_type, count): i64 {
+    return _wgpu_query_set_descriptor_fill(alloc(32), label, query_type, count);
 }
 
 # ================================================================
@@ -695,7 +1168,12 @@ fn wgpu_query_set_descriptor(label, query_type, count): i64 {
 # ================================================================
 
 fn wgpu_compute_pass_descriptor(label): i64 {
-    var desc = alloc(32);
+    return wgpu_compute_pass_descriptor_fill(alloc(32), label);
+}
+
+# 4.5.3: into a caller's 32 bytes (the render graph's wgpu executor keeps it on its stack;
+# wgpu reads it only during the begin call). The allocating form fills through it.
+fn wgpu_compute_pass_descriptor_fill(desc, label): i64 {
     memset(desc, 0, 32);
     if (label != 0) { wgpu_string_view(desc + 8, label); }
     return desc;
@@ -707,6 +1185,7 @@ fn wgpu_compute_pass_descriptor(label): i64 {
 #   +8:  label (StringView = 16)
 # ================================================================
 
+# Deprecated 4.5.3: no caller; slot 29's shim takes a label C string, not this descriptor.
 fn wgpu_command_buffer_descriptor(label): i64 {
     var desc = alloc(24);
     memset(desc, 0, 24);
@@ -723,6 +1202,8 @@ fn wgpu_command_buffer_descriptor(label): i64 {
 #   +32: userdata2 (8)
 # ================================================================
 
+# Deprecated 4.5.3: no caller, and unusable. wgpu takes it BY VALUE (slot 10's shim builds
+# its own), and WaitAnyOnly fires only inside wgpuInstanceWaitAny, which no slot carries.
 fn wgpu_buffer_map_callback_info(callback, userdata): i64 {
     var info = alloc(40);
     memset(info, 0, 40);
@@ -736,6 +1217,7 @@ fn wgpu_buffer_map_callback_info(callback, userdata): i64 {
 # WGPURequestAdapterCallbackInfo (40 bytes)
 # ================================================================
 
+# Deprecated 4.5.3: no caller; wgpu takes it BY VALUE (slot 1's shim builds its own).
 fn wgpu_request_adapter_callback_info(callback, userdata): i64 {
     var info = alloc(40);
     memset(info, 0, 40);
@@ -749,6 +1231,8 @@ fn wgpu_request_adapter_callback_info(callback, userdata): i64 {
 # WGPURequestDeviceCallbackInfo (40 bytes)
 # ================================================================
 
+# Deprecated 4.5.3: no caller, and unusable: BY VALUE (slot 2's shim builds its own), and
+# its WaitAnyOnly mode never fires without wgpuInstanceWaitAny (see the map builder above).
 fn wgpu_request_device_callback_info(callback, userdata): i64 {
     var info = alloc(40);
     memset(info, 0, 40);

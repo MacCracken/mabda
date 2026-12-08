@@ -41,16 +41,21 @@ Writes that reach `&NAME`:
 
 Pointer forms: `&NAME`, `(&NAME)`, `&NAME + off`, `&NAME - off`, and
 single-assignment locals initialised to one of those. Values resolve through
-integer literals, `var C = <expr>;` globals never reassigned in any function
-(the file itself, src/, lib/), enum members, single-assignment locals, and loop
-counters (`var i = C; while (i < E) { ... i = i + K; }`, and the `for` form).
+integer literals, top-level `const C = <expr>;` and `var C = <expr>;` (a `var`
+only while no function reassigns it) in the file itself, src/ and lib/, enum
+members, single-assignment locals (a local `const` too), and loop counters
+(`var i = C; while (i < E) { ... i = i + K; }`, and the `for` form). Until 4.5.3
+the gate read only the `var` forms, so after 4.5.0 turned mabda's constants into
+`const` (BACKEND_SIZE, GPU_CONTEXT_SIZE, every DRM ioctl request) it skipped every
+write sized by one.
 
 Reachability (sound, not heuristic): a callee write is skipped for a call whose
 constant arguments make it unreachable — an earlier top-level
-`if (COND) { ... return ...; }` whose COND is definitely true, or an enclosing
-`if (COND) {` / `else {` whose COND is definitely false / true. That is what
-lets a negative test pass `ctx = 0` or `n = 0` into a validator without being
-flagged. Anything the gate cannot decide counts as reachable.
+`if (COND) { ... return ...; }` whose COND is definitely true (a write inside that
+block is reachable exactly when COND holds), or an enclosing `if (COND) {` /
+`else {` whose COND is definitely false / true. That is what lets a negative test
+pass `ctx = 0` or `n = 0` into a validator without being flagged. Anything the
+gate cannot decide counts as reachable.
 
 WHAT IT DOES NOT CLAIM
 ----------------------
@@ -232,15 +237,15 @@ class Fn:
         self.plain_assigned = set()
         self.loops = []            # (body_open, body_close, cond_toks)
         self.ifs = []              # (then_open, then_close, else_open, else_close, cond_toks)
-        self.guards = []           # (tok_index, cond_toks): top-level `if (C) { ... return }`
+        self.guards = []           # (then_close, cond_toks): top-level `if (C) { ... return }`
         self.calls = []            # (tok_index, callee, [arg toks], line)
         self.summary = {}          # param index -> [(off_toks, width_toks, how, conds)]
 
     def path_conds(self, site):
         """[(cond_toks, required_truth)] that must hold for control to reach `site`."""
         out = []
-        for (k, cond) in self.guards:
-            if k < site:
+        for (t_close, cond) in self.guards:   # only sites past the returning block
+            if t_close < site:
                 out.append((cond, False))
         for (t_open, t_close, e_open, e_close, cond) in self.ifs:
             if t_open < site < t_close:
@@ -316,7 +321,10 @@ def parse_module(path, rel, is_lib):
                     off += 1
             i = eclose + 1
             continue
-        if depth == 0 and t.v == "var" and i + 1 < n and toks[i + 1].k == "id":
+        # `const NAME = expr;` (4.5.0 S2: every mabda constant) records like an unassigned `var`;
+        # a `const fn` is left to the `fn` branch above on the next token.
+        if depth == 0 and t.v in ("var", "const") and i + 1 < n and toks[i + 1].k == "id" \
+                and toks[i + 1].v not in KEYWORDS:
             name = toks[i + 1].v
             end = i + 2
             while end < n and toks[end].v != ";":
@@ -371,6 +379,17 @@ def analyse_fn(fn):
             depth += 1
         elif t.v == "}":
             depth -= 1
+        if t.v == "const" and k + 3 < n and b[k + 1].k == "id" and b[k + 1].v not in KEYWORDS \
+                and b[k + 2].v == "=":
+            # A local `const NAME = expr;` is one assignment, as `var NAME = expr;` is, but no
+            # object: a const has no storage, so nothing is written through `&NAME`.
+            end = k + 3
+            while end < n and b[end].v != ";":
+                end += 1
+            fn.inits[b[k + 1].v] = b[k + 3:end]
+            fn.assign_count[b[k + 1].v] = fn.assign_count.get(b[k + 1].v, 0) + 1
+            k += 2   # keep scanning the initialiser: its calls are writes too
+            continue
         if t.v == "var" and k + 1 < n and b[k + 1].k == "id":
             names = []
             j = k + 1
@@ -439,7 +458,11 @@ def register_if(fn, b, k, ext, depth):
             elif b[x].v == "}":
                 bd -= 1
             elif bd == 0 and b[x].v == "return":
-                fn.guards.append((k, cond))
+                # Keyed at the block's close: a site INSIDE it runs when cond holds (the
+                # `ifs` entry), only one past it needs cond false. Keyed at the `if` (until
+                # 4.5.3) a write inside `if (C) { memset(..); return ..; }` needed C both
+                # true and false, so any decidable C hid it.
+                fn.guards.append((t_close, cond))
                 break
     if e_open is not None and b[e_open].v == "if":
         inner = if_extent(b, e_open)
@@ -1049,6 +1072,17 @@ fn detile(host, n, dir) {
 }
 fn fwd(ctx, dst, n) { return guarded_read(ctx, dst, n); }
 fn ioctl_wrap(fd, req, arg) { return syscall(SYS_IOCTL, fd, req, arg); }
+const CONST_BACKEND_SIZE = 328;
+const CONST_CTX_SIZE = 216;
+const CONST_EIGHT = 8;
+const CONST_IOC_BIG = 0xC0206440;
+fn fill_backend_c(bebuf) { memset(bebuf, 0, CONST_BACKEND_SIZE); return 0; }
+fn disp(op, p) {
+    if (op == 1) { memset(p, 0, 64); return 0; }
+    return 1;
+}
+const fn cf_twice(x) { return x * 2; }
+fn after_const_fn(p) { memset(p, 0, 64); return 0; }
 """
 SELF_TEST_CASES = [
     # (name, body of `fn t()`, expected finding count)
@@ -1091,6 +1125,21 @@ SELF_TEST_CASES = [
     ("enclosing-if-false-unreachable", "var h[8]; detile(&h, 64, 0);", 0),
     ("enclosing-if-true-reachable", "var h[8]; detile(&h, 64, 1);", 1),
     ("own-else-branch", "var h[8]; if (1 == 1) { store8(&h, 0); } else { store64(&h + 8, 0); }", 0),
+    # 4.5.3: top-level `const` (the form every mabda constant takes since 4.5.0)
+    ("const-size-over", "var be[248]; memset(&be, 0, CONST_BACKEND_SIZE);", 1),
+    ("const-size-ok", "var be[328]; memset(&be, 0, CONST_BACKEND_SIZE);", 0),
+    ("const-helper-over", "var be[248]; fill_backend_c(&be);", 1),
+    ("const-ctx-size-over", "var ctx[112]; memset(&ctx, 0, CONST_CTX_SIZE);", 1),
+    ("const-array-size-over", "var b[CONST_EIGHT]; store64(&b + 8, 0);", 1),
+    ("const-array-size-ok", "var b[CONST_EIGHT]; store64(&b, 0);", 0),
+    ("const-ioctl-request-over", "var req[16]; ioctl_wrap(3, CONST_IOC_BIG, &req);", 1),
+    ("const-fn-does-not-derail-parse", "var b[8]; after_const_fn(&b);", 1),
+    ("local-const-size-over", "const N = 64; var b[8]; memset(&b, 0, N);", 1),
+    ("local-const-array-size-over", "const M = 8; var b[M]; store64(&b + 8, 0);", 1),
+    ("local-const-array-size-ok", "const M = 16; var b[M]; store64(&b + 8, 0);", 0),
+    # 4.5.3: a write inside a returning top-level `if` is reachable when its condition holds
+    ("write-inside-returning-if", "var b[8]; disp(1, &b);", 1),
+    ("returning-if-not-taken", "var b[8]; disp(2, &b);", 0),
 ]
 
 

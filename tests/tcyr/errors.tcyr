@@ -182,7 +182,7 @@ fn test_error_record_truncates() {
 # ---------------------------------------------------------------------------
 
 fn test_scope_balance_without_slots() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     memset(&be, 0, BACKEND_SIZE);
     backend_set_kind(&be, BACKEND_KIND_AMD);
@@ -208,7 +208,7 @@ fn test_scope_balance_without_slots() {
 
 # An error mabda caught itself goes to the innermost open scope only, once.
 fn test_scope_pending_goes_to_innermost() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     memset(&be, 0, BACKEND_SIZE);
     _me_ctx(&ctx, &be);
@@ -228,7 +228,7 @@ fn test_scope_pending_goes_to_innermost() {
 
 # Past GPU_ERROR_SCOPE_MAX_DEPTH scopes still balance.
 fn test_scope_past_max_depth_balances() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     memset(&be, 0, BACKEND_SIZE);
     _me_ctx(&ctx, &be);
@@ -251,7 +251,7 @@ fn test_scope_past_max_depth_balances() {
 
 fn test_wgpu_scope_slots() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _me_install(&table);
     _me_wgpu_error_backend(&be);
@@ -291,7 +291,7 @@ fn test_wgpu_scope_slots() {
 
 fn test_wgpu_shader_create_refused() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _me_install(&table);
     _me_wgpu_error_backend(&be);
@@ -328,9 +328,97 @@ fn test_wgpu_shader_create_refused() {
     return 0;
 }
 
+# 4.5.3 audit (findings 80 / 96): every 0 from the wgpu shader-module create sets
+# gpu_last_shader_error, with native's code for the same input. The refusals ahead of
+# wgpu left the slot as it was, so after a successful create (slot 0) a malformed
+# SPIR-V binary read as "no error". Each case below first clears the slot with a good
+# create, so the old code fails it; none of the refusals reaches wgpu.
+fn _me_good_module(ctx): i64 {
+    var src = "@compute @workgroup_size(1) fn main() {}";
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    var m = _backend_wgpu_shader_module_create(ctx, src, strlen(src), SHADER_SRC_WGSL);
+    assert_eq(m, 0x5EAD, "a good module");
+    assert_eq(gpu_last_shader_error(), 0, "a good create clears the slot");
+    return _me_create_calls;
+}
+
+fn test_wgpu_shader_create_reasons() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var bad[64];
+    var src = "@compute @workgroup_size(1) fn main() {}";
+    _me_install(&table);
+    _me_wgpu_error_backend(&be);
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_CREATE, &_backend_wgpu_shader_module_create);
+    _me_ctx(&ctx, &be);
+    memset(&bad, 0, 64);
+    var c = _me_good_module(&ctx);
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_GFX9), 0,
+      "GFX9 ISA (not a wgpu input) -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_SRC_KIND, "-> SHMOD_ERR_SRC_KIND");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &bad, 8), 0, "an 8-byte SPIR-V binary -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_TOO_SHORT, "under the header -> SHMOD_ERR_TOO_SHORT, as native");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &bad, 32), 0, "a zero magic -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "not SPIR-V -> CMP_ERR_VALIDATE, as native's compiler");
+    store32(&bad, MABDA_SPIRV_MAGIC);
+    store32(&bad + 12, 8);   # the id bound
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &bad, 21), 0, "21 bytes (a word count passed as bytes) -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "misaligned -> CMP_ERR_VALIDATE");
+    store32(&bad, MABDA_SPIRV_MAGIC_SWAPPED);
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &bad, 32), 0, "a big-endian binary -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "big-endian -> CMP_ERR_VALIDATE");
+    store32(&bad, MABDA_SPIRV_MAGIC);
+    store32(&bad + 12, 0);
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &bad, 32), 0, "a zero id bound -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "bad bound -> CMP_ERR_VALIDATE");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create(&ctx, 0, 64), 0, "a null source -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_NULL_WORDS, "-> SHMOD_ERR_NULL_WORDS");
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create(&ctx, src, 0), 0, "a 0-byte source -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_TOO_SHORT, "-> SHMOD_ERR_TOO_SHORT");
+    c = _me_good_module(&ctx);
+    assert_eq(_backend_wgpu_shader_module_create(0, src, strlen(src), SHADER_SRC_WGSL), 0,
+      "a null context (the slot itself) -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_NULL_CTX, "-> SHMOD_ERR_NULL_CTX");
+    assert_eq(_me_create_calls, c, "none of them reached wgpu");
+    assert_eq(_me_push_calls, c, "nor opened a scope (one per good create)");
+    # wgpu returns no module and its scope saw no error: SHMOD_ERR_VALIDATION, and the GPU
+    # error record says so rather than holding an older module's message.
+    c = _me_good_module(&ctx);
+    _me_create_ret = 0;
+    gpu_error_clear();
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL), 0,
+      "no module from wgpu -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_eq(gpu_last_error(), GPU_ERR_SHADER, "the GPU error record says why");
+    assert_streq(gpu_last_error_message(), "shader module: wgpu returned no module, with no error reported",
+      "and how");
+    # A pre-4.3.0 launcher (no scope slots): unscoped, the same.
+    mabda_wgpu_launcher_slots(WGPU_FN_LEGACY_COUNT);
+    c = _me_good_module(&ctx);
+    _me_create_ret = 0;
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL), 0,
+      "unscoped: no module -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "unscoped: SHMOD_ERR_VALIDATION too");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
 fn test_wgpu_pipeline_create_refused() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _me_install(&table);
     _me_wgpu_error_backend(&be);
@@ -361,13 +449,13 @@ fn test_wgpu_pipeline_create_refused() {
 # The launcher refused the frame's command buffer: render_pass_end reports it.
 fn test_wgpu_pass_end_refused_frame() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
-    var pass[48];
+    var pass[64];   # the 48-byte pass record + the 16-byte trailer a pool record has
     _me_install(&table);
     _me_wgpu_error_backend(&be);
     _me_ctx(&ctx, &be);
-    memset(&pass, 0, 48);
+    memset(&pass, 0, 64);
     store64(&pass + 0, 0xE1);   # encoder
     store64(&pass + 8, 0xE2);   # pass encoder
     _me_finish_ret = 0;          # refused
@@ -382,7 +470,7 @@ fn test_wgpu_pass_end_refused_frame() {
     assert_streq(gpu_last_error_message(), "expects a BindGroup to be set at index 0", "the refusal's reason recorded");
     assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "an open consumer scope reports the refused frame");
     # A good frame submits and returns 0.
-    memset(&pass, 0, 48);
+    memset(&pass, 0, 64);
     store64(&pass + 0, 0xE1);
     store64(&pass + 8, 0xE2);
     _me_finish_ret = 0xC0;
@@ -400,7 +488,7 @@ fn _mw_write(queue, buf, off, data, n): i64 { _mw_writes = _mw_writes + 1; retur
 
 fn test_wgpu_buffer_write_guards() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _me_install(&table);
     store64(&table + 13 * 8, &_mw_size);
@@ -425,6 +513,1300 @@ fn test_wgpu_buffer_write_guards() {
     return 0;
 }
 
+# 4.5.3 audit: the wgpu buffer create refuses what native refuses before the FFI and is
+# error-scoped like every other wgpu create; its usage drops MAP_* and adds both copies.
+var _mbc_size = 0;
+var _mbc_usage = 0;
+fn _mbc_create_buffer(device, desc): i64 {
+    _me_create_calls = _me_create_calls + 1;
+    _mbc_size = load64(desc + 32);
+    _mbc_usage = load64(desc + 24);
+    return _me_create_ret;
+}
+
+fn _mbc_install(table): i64 {
+    _me_install(table);
+    store64(table + 8 * 8, &_mbc_create_buffer);
+    store64(table + 15 * 8, &_me_release);   # buffer release (21 is the shader module's)
+    _mbc_size = 0;
+    _mbc_usage = 0;
+    return 0;
+}
+
+fn test_wgpu_buffer_create_slot_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mbc_install(&table);
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    _me_create_ret = 0xB0F;
+    assert_eq(_backend_wgpu_buffer_create(0, 64, GPU_BUFFER_USAGE_STORAGE), 0, "null ctx -> 0");
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 0, GPU_BUFFER_USAGE_STORAGE), 0, "size 0 -> 0, as native");
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 0 - 8, GPU_BUFFER_USAGE_STORAGE), 0, "a negative size -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "a refused size is recorded");
+    gpu_error_clear();
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 64, 0x400), 0, "a BLAS-input usage (0x400) -> 0");
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 64, 0x1000), 0, "usage 0x1000 (a wgpu-native panic) -> 0");
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 64, 0 - 1), 0, "a negative usage -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "a refused usage is recorded");
+    assert_eq(_me_create_calls, 0, "no refused create reached wgpuDeviceCreateBuffer");
+    assert_eq(_me_push_calls, 0, "nor opened a scope");
+    # QUERY_RESOLVE (0x200) is a WebGPU usage: it reaches wgpu, scoped.
+    var b = _backend_wgpu_buffer_create(&ctx, 64, WGPU_BUFFER_USAGE_QUERY_RESOLVE);
+    assert_eq(b, 0xB0F, "QUERY_RESOLVE accepted: wgpu's handle");
+    assert_eq(_me_create_calls, 1, "it reached wgpu");
+    assert_eq(_mbc_size, 64, "size @+32");
+    assert_eq(_me_push_calls, 1, "the create was scoped (push)");
+    assert_eq(_me_pop_calls, 1, "the create was scoped (pop)");
+    assert_eq(_me_release_calls, 0, "a valid buffer is not released");
+    # A buffer wgpu refuses (over maxBufferSize): released, 0, wgpu's reason recorded.
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = "Buffer size 536870912 is greater than the maximum buffer size";
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 536870912, GPU_BUFFER_USAGE_STORAGE), 0, "a refused buffer -> 0");
+    assert_eq(_me_release_calls, 1, "the invalid buffer was released");
+    assert_eq(_me_release_arg, 0xB0F, "released the handle wgpu returned");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "GPU error record = VALIDATION");
+    assert_streq(gpu_last_error_message(), "Buffer size 536870912 is greater than the maximum buffer size",
+      "wgpu's reason recorded");
+    # Inside a consumer scope, the refusal is handed to that scope too.
+    gpu_error_scope_push(&ctx);
+    _backend_wgpu_buffer_create(&ctx, 536870912, GPU_BUFFER_USAGE_STORAGE);
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;   # the consumer's own wgpu scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the consumer scope reports the refused buffer");
+    # A pre-4.3.0 launcher (no slots 73/74): unscoped, wgpu's handle as before.
+    mabda_wgpu_launcher_slots(WGPU_FN_LEGACY_COUNT);
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0xB0F, "legacy launcher: the handle");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# The buffer slots of the wgpu backend on a mock: create (8) -> _me_create, release (15)
+# -> _me_release (slot 21, the shader module release, already is).
+fn _me_buffer_setup(table, ctx, be): i64 {
+    _me_install(table);
+    store64(table + 8 * 8, &_me_create);
+    store64(table + 15 * 8, &_me_release);
+    _me_wgpu_error_backend(be);
+    backend_set_slot(be, BACKEND_SLOT_BUFFER_CREATE, &_backend_wgpu_buffer_create);
+    backend_set_slot(be, BACKEND_SLOT_BUFFER_RELEASE, &_backend_wgpu_buffer_release);
+    backend_set_slot(be, BACKEND_SLOT_SHADER_MODULE_RELEASE, &_backend_wgpu_shader_module_release);
+    _me_ctx(ctx, be);
+    return 0;
+}
+
+# 4.5.3: on wgpu a 0 buffer or shader module (cleanup after a failed create) reached
+# wgpuBufferRelease(NULL) / wgpuShaderModuleRelease(NULL), which panic: a process abort, where
+# the native backends return 0. A usage bit from 0x1000 up reached wgpuDeviceCreateBuffer's
+# "invalid buffer usage" panic. Neither reaches wgpu-native now.
+fn test_wgpu_null_release_and_usage_guards() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_buffer_setup(&table, &ctx, &be);
+    assert_eq(gpu_buffer_release(&ctx, 0), 0, "gpu_buffer_release(ctx, 0) -> 0");
+    assert_eq(gpu_shader_module_release(&ctx, 0), 0, "gpu_shader_module_release(ctx, 0) -> 0");
+    assert_eq(_backend_wgpu_buffer_release(&ctx, 0), 0, "the wgpu buffer release slot ignores 0");
+    assert_eq(_backend_wgpu_shader_module_release(&ctx, 0), 0, "the wgpu module release slot ignores 0");
+    var fr = frame_resources_new_for(&ctx);
+    frame_resources_track_buffer(fr, 0);
+    frame_resources_release_buffers(fr);
+    assert_eq(_me_release_calls, 0, "no NULL handle reached a wgpu release (it panics)");
+    assert_eq(gpu_buffer_release(&ctx, 0xB0), 0, "a real buffer is released");
+    assert_eq(gpu_shader_module_release(&ctx, 0x5EAD), 0, "a real module is released");
+    assert_eq(_me_release_calls, 2, "real handles reach wgpu");
+    # Usage bits past the ten WebGPU buffer usages never reach wgpuDeviceCreateBuffer.
+    _me_create_ret = 0xB0;
+    gpu_error_clear();
+    assert_eq(gpu_buffer_create(&ctx, 64, 0x1000), 0, "usage bit 0x1000 refused");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "the refusal is recorded");
+    assert_eq(gpu_buffer_create(&ctx, 64, 0x400), 0, "the first bit past QUERY_RESOLVE refused");
+    assert_eq(gpu_buffer_create(&ctx, 64, 0 - 1), 0, "a negative usage refused");
+    assert_eq(_backend_wgpu_buffer_create(&ctx, 64, 0x1000), 0, "the wgpu create slot refuses it too");
+    # A size wgpu would take as a zero-length buffer (or 2^64 - 64) is refused, as on native.
+    assert_eq(gpu_buffer_create(&ctx, 0, GPU_BUFFER_USAGE_STORAGE), 0, "size 0 refused");
+    assert_eq(gpu_buffer_create(&ctx, 0 - 64, GPU_BUFFER_USAGE_STORAGE), 0, "a negative size refused");
+    assert_eq(_me_create_calls, 0, "no refused create reached wgpu");
+    assert_eq(gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0xB0, "a valid create reaches wgpu");
+    assert_eq(_me_create_calls, 1, "once");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3: the wgpu buffer create is scoped like every other create. A buffer wgpu's validation
+# refuses (past maxBufferSize, MAP_READ with STORAGE) came back as a non-zero invalid handle,
+# so the failure surfaced later; now the handle is released and 0 returned, wgpu's reason
+# recorded.
+fn test_wgpu_buffer_create_refused() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_buffer_setup(&table, &ctx, &be);
+    _me_create_ret = 0xB0;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = "Buffer size 335544320 is greater than the maximum buffer size";
+    assert_eq(gpu_buffer_create(&ctx, 335544320, GPU_BUFFER_USAGE_STORAGE), 0, "a refused buffer -> 0");
+    assert_eq(_me_push_calls, 1, "the create was scoped (push)");
+    assert_eq(_me_pop_calls, 1, "the create was scoped (pop)");
+    assert_eq(_me_release_calls, 1, "the invalid buffer was released");
+    assert_eq(_me_release_arg, 0xB0, "released the handle wgpu returned");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "GPU error record = VALIDATION");
+    assert_streq(gpu_last_error_message(), "Buffer size 335544320 is greater than the maximum buffer size",
+      "wgpu's reason recorded");
+    # Inside a consumer scope, the refusal is handed to that scope too.
+    gpu_error_scope_push(&ctx);
+    gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_STORAGE);
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;   # the consumer's own wgpu scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the consumer scope reports the refusal");
+    # A valid buffer comes back, not released.
+    _me_release_calls = 0;
+    assert_eq(gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0xB0, "a valid buffer is returned");
+    assert_eq(_me_release_calls, 0, "and not released");
+    assert_eq(_me_push_calls, _me_pop_calls, "every scope pushed was popped");
+    # A pre-4.3.0 launcher (no slots 73/74): nothing is scoped, the handle comes back as before.
+    mabda_wgpu_launcher_slots(0);
+    var pushes = _me_push_calls;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    assert_eq(gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0xB0, "legacy launcher: the handle");
+    assert_eq(_me_push_calls, pushes, "legacy launcher: no scope pushed");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+fn test_wgpu_buffer_create_usage() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mbc_install(&table);
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    _me_create_ret = 0xB0F;
+    var cs = GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+    _backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE);
+    assert_eq(_mbc_usage, GPU_BUFFER_USAGE_STORAGE | cs, "STORAGE: both copy flags added (X.6)");
+    _backend_wgpu_buffer_create(&ctx, 64, 0);
+    assert_eq(_mbc_usage, cs, "usage 0: the copy flags");
+    # MAP_* is dropped: a MAP_WRITE buffer takes gpu_buffer_write (COPY_DST), a MAP_READ
+    # one is a copy source (COPY_SRC), and MAP_* mixed with another usage is no longer
+    # a usage wgpu refuses.
+    _backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_MAP_WRITE);
+    assert_eq(_mbc_usage, cs, "MAP_WRITE -> COPY_SRC | COPY_DST, MAP_WRITE dropped");
+    _backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_MAP_READ);
+    assert_eq(_mbc_usage, cs, "MAP_READ -> COPY_SRC | COPY_DST, MAP_READ dropped");
+    _backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_MAP_WRITE);
+    assert_eq(_mbc_usage, cs, "MAP_READ | MAP_WRITE -> the copy flags only");
+    _backend_wgpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_STORAGE);
+    assert_eq(_mbc_usage, GPU_BUFFER_USAGE_STORAGE | cs, "MAP_READ | STORAGE -> STORAGE + the copy flags");
+    assert_eq(_me_release_calls, 0, "nothing refused");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3 audit: the wgpu buffer copy releases its encoder, and a copy the launcher refused
+# at finish is an error, not a 0 with nothing copied.
+var _mbc_enc_ret = 0xE1;
+var _mbc_copies = 0;
+var _mbc_polls = 0;
+fn _mbc_encoder(device, label): i64 { return _mbc_enc_ret; }
+fn _mbc_b2b(enc, src, soff, dst, doff, sz): i64 { _mbc_copies = _mbc_copies + 1; return 0; }
+fn _mbc_poll(device, wait): i64 { _mbc_polls = _mbc_polls + 1; return 0; }
+
+fn test_wgpu_buffer_copy_refused() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_install(&table);
+    store64(&table + 13 * 8, &_mw_size);   # every buffer is 64 bytes
+    store64(&table + 26 * 8, &_mbc_encoder);
+    store64(&table + 28 * 8, &_mbc_b2b);
+    store64(&table + 39 * 8, &_mbc_poll);
+    _mbc_enc_ret = 0xE1;
+    _mbc_copies = 0;
+    _mbc_polls = 0;
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    _me_finish_ret = 0xC0;
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB2, 16), 0, "a good copy -> 0");
+    assert_eq(_mbc_copies, 1, "the copy was encoded");
+    assert_eq(_me_submit_calls, 1, "submitted");
+    assert_eq(_mbc_polls, 1, "and waited for");
+    assert_eq(_me_enc_release, 1, "the encoder released (each copy leaked one before)");
+    # The launcher refused the command buffer (finish -> NULL): its error, not 0.
+    _me_finish_ret = 0;
+    _me_take_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_take_count = 1;
+    _me_take_msg = "Source buffer usage does not contain COPY_SRC";
+    gpu_error_scope_push(&ctx);
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB2, 16), GPU_ERR_VALIDATION, "a refused copy -> VALIDATION");
+    assert_eq(_me_submit_calls, 1, "nothing submitted");
+    assert_eq(_mbc_polls, 1, "nor waited for");
+    assert_eq(_me_enc_release, 2, "the encoder still released");
+    assert_streq(gpu_last_error_message(), "Source buffer usage does not contain COPY_SRC", "the reason recorded");
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "an open consumer scope reports the refused copy");
+    _me_take_ret = 0;
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB2, 16), GPU_ERR_VALIDATION,
+      "refused with no recorded reason -> VALIDATION all the same");
+    assert_eq(_me_enc_release, 3, "released again");
+    # No encoder: GPU_ERR_OTHER, nothing encoded on a null handle.
+    _mbc_enc_ret = 0;
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB2, 16), GPU_ERR_OTHER, "no encoder -> GPU_ERR_OTHER");
+    assert_eq(_mbc_copies, 3, "nothing encoded");
+    assert_eq(_me_enc_release, 3, "nothing to release");
+    # A buffer copied onto itself is left as it is (native returns 0 for it): 0, and
+    # wgpu, which forbids a same-buffer copy, is not asked.
+    _mbc_enc_ret = 0xE1;
+    _me_finish_ret = 0xC0;
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB1, 16), 0, "src == dst -> 0, as on native");
+    assert_eq(_mbc_copies, 3, "not encoded");
+    assert_eq(_me_submit_calls, 1, "not submitted");
+    assert_eq(_backend_wgpu_buffer_copy(&ctx, 0x7, 0xB1, 0xB1, 68), GPU_ERR_BUFFER, "past the end: still refused");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# the v2 builders' scoped creates (4.5.3)
+# ---------------------------------------------------------------------------
+# compute_pipeline_new on the mock: the BGL (18), pipeline layout (19), shader module (16)
+# and compute pipeline (17) creates hand out distinct handles, each release slot (24, 25,
+# 21, 22) counts its own calls, and the scope pop numbered _mc_fail_pop (1-based) reports
+# a Validation error.
+var _mc_fail_pop = 0;
+var _mc_creates = 0;
+var _mc_rel_bgl = 0;
+var _mc_rel_pl = 0;
+var _mc_rel_shader = 0;
+var _mc_rel_pipe = 0;
+var _mc_rel_null = 0;
+fn _mc_pop(device, buf, cap): i64 {
+    _me_pop_calls = _me_pop_calls + 1;
+    if (_me_pop_calls == _mc_fail_pop) {
+        if (buf != 0) { _me_copy(buf, "Shader 'cs' parsing error: expected ';'", cap); }
+        return WGPU_ERROR_TYPE_VALIDATION;
+    }
+    if (buf != 0) { store8(buf, 0); }
+    return WGPU_ERROR_TYPE_NO_ERROR;
+}
+fn _mc_bgl(device, desc): i64 { _mc_creates = _mc_creates + 1; return 0xB61; }
+fn _mc_pl(device, desc): i64 { _mc_creates = _mc_creates + 1; return 0x9E1; }
+fn _mc_shader(device, desc): i64 { _mc_creates = _mc_creates + 1; return 0x5AD; }
+fn _mc_pipe(device, desc): i64 { _mc_creates = _mc_creates + 1; return 0xC9E; }
+fn _mc_null(h): i64 {
+    if (h == 0) { _mc_rel_null = _mc_rel_null + 1; }
+    return 0;
+}
+fn _mc_release_bgl(h): i64 { _mc_rel_bgl = _mc_rel_bgl + 1; return _mc_null(h); }
+fn _mc_release_pl(h): i64 { _mc_rel_pl = _mc_rel_pl + 1; return _mc_null(h); }
+fn _mc_release_shader(h): i64 { _mc_rel_shader = _mc_rel_shader + 1; return _mc_null(h); }
+fn _mc_release_pipe(h): i64 { _mc_rel_pipe = _mc_rel_pipe + 1; return _mc_null(h); }
+
+fn _mc_install(table): i64 {
+    _me_install(table);
+    store64(table + 16 * 8, &_mc_shader);
+    store64(table + 17 * 8, &_mc_pipe);
+    store64(table + 18 * 8, &_mc_bgl);
+    store64(table + 19 * 8, &_mc_pl);
+    store64(table + 21 * 8, &_mc_release_shader);
+    store64(table + 22 * 8, &_mc_release_pipe);
+    store64(table + 24 * 8, &_mc_release_bgl);
+    store64(table + 25 * 8, &_mc_release_pl);
+    store64(table + 74 * 8, &_mc_pop);
+    _mc_fail_pop = 0;
+    _mc_creates = 0;
+    _mc_rel_bgl = 0;
+    _mc_rel_pl = 0;
+    _mc_rel_shader = 0;
+    _mc_rel_pipe = 0;
+    _mc_rel_null = 0;
+    return 0;
+}
+
+# Build with scope pop `fail_pop` refusing; returns the pipeline (0 when refused). The
+# shader-error slot is seeded AFTER the install (_me_install clears it) with a code
+# compute_pipeline_new never sets, so a 0 read back is its own clear.
+fn _mc_build(table, fail_pop): i64 {
+    _mc_install(table);
+    _mc_fail_pop = fail_pop;
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_SRC_KIND);
+    return compute_pipeline_new(0xD0, "@compute @workgroup_size(1) fn cs() {}", "cs", 2);
+}
+
+# wgpu hands back a handle even for a create it refuses, so compute_pipeline_new's `== 0`
+# checks never fired: a WGSL error, a missing entry point or a binding the fixed layout
+# contradicts came back as a ComputePipeline that did nothing on every dispatch. Each of
+# its four creates is scoped now (render_pipeline_create_simple's was, since 4.3.0).
+fn test_compute_pipeline_new_scoped() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    # A valid pipeline: four scopes, all popped; only the module is released (the pipeline
+    # holds its own reference).
+    var cp = _mc_build(&table, 0);
+    assert_neq(cp, 0, "a valid compute pipeline is returned");
+    assert_eq(compute_pipeline_handle(cp), 0xC9E, "its pipeline handle");
+    assert_eq(compute_pipeline_bgl(cp), 0xB61, "its bind group layout");
+    assert_eq(compute_pipeline_layout(cp), 0x9E1, "its pipeline layout");
+    assert_eq(_me_push_calls, 4, "each of the four creates is scoped (push)");
+    assert_eq(_me_pop_calls, 4, "each of the four creates is scoped (pop)");
+    assert_eq(_mc_rel_shader, 1, "the module is released once the pipeline holds it");
+    assert_eq(_mc_rel_bgl + _mc_rel_pl + _mc_rel_pipe, 0, "nothing else is released");
+    assert_eq(gpu_last_shader_error(), 0, "a created module clears the shader-error slot");
+    # The bind group layout refused: released, nothing after it created.
+    assert_eq(_mc_build(&table, 1), 0, "refused bind group layout -> 0");
+    assert_eq(_mc_creates, 1, "no create after the refused one");
+    assert_eq(_mc_rel_bgl, 1, "the refused layout is released");
+    assert_eq(_me_push_calls, _me_pop_calls, "BGL refused: every scope pushed was popped");
+    # The pipeline layout refused.
+    assert_eq(_mc_build(&table, 2), 0, "refused pipeline layout -> 0");
+    assert_eq(_mc_creates, 2, "PL refused: stops there");
+    assert_eq(_mc_rel_pl + _mc_rel_bgl, 2, "PL refused: the PL and the BGL are each released");
+    assert_eq(_me_push_calls, _me_pop_calls, "PL refused: every scope pushed was popped");
+    # The shader module refused (a WGSL error): its reason is recorded both ways.
+    gpu_error_clear();
+    assert_eq(_mc_build(&table, 3), 0, "refused shader module -> 0");
+    assert_eq(_mc_creates, 3, "module refused: no pipeline create");
+    assert_eq(_mc_rel_shader, 1, "the refused module is released");
+    assert_eq(_mc_rel_pl + _mc_rel_bgl, 2, "module refused: the PL and the BGL are released");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "gpu_last_shader_error = -SHMOD_ERR_VALIDATION");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "GPU error record = VALIDATION");
+    assert_streq(gpu_last_error_message(), "Shader 'cs' parsing error: expected ';'", "naga's reason recorded");
+    # The compute pipeline refused (a missing entry point): the module is released once.
+    assert_eq(_mc_build(&table, 4), 0, "refused compute pipeline -> 0");
+    assert_eq(gpu_last_shader_error(), 0, "pipeline refused: its module was created, so the slot is cleared");
+    assert_eq(_mc_rel_pipe, 1, "the refused pipeline is released");
+    assert_eq(_mc_rel_shader, 1, "the module is released once, not again on the failure path");
+    assert_eq(_mc_rel_pl + _mc_rel_bgl, 2, "pipeline refused: the PL and the BGL are released");
+    assert_eq(_me_push_calls, _me_pop_calls, "pipeline refused: every scope pushed was popped");
+    assert_eq(_mc_rel_null, 0, "no NULL handle reached a release");
+    # Past WebGPU's default maxStorageBuffersPerShaderStage: refused before any create.
+    _mc_install(&table);
+    gpu_error_clear();
+    assert_eq(compute_pipeline_new(0xD0, "fn cs() {}", "cs", 9), 0, "storage_count 9 -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "the refusal is recorded");
+    assert_eq(_mc_creates + _me_push_calls, 0, "refused before any wgpu call");
+    assert_neq(compute_pipeline_new(0xD0, "fn cs() {}", "cs", 8), 0, "storage_count 8 builds");
+    # A pre-4.3.0 launcher (no slots 73/74): nothing is scoped, as before.
+    _mc_install(&table);
+    mabda_wgpu_launcher_slots(0);
+    _mc_fail_pop = 1;
+    assert_neq(compute_pipeline_new(0xD0, "fn cs() {}", "cs", 1), 0, "legacy launcher: built unscoped");
+    assert_eq(_me_push_calls + _me_pop_calls, 0, "legacy launcher: no scope pushed or popped");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3 audit: releasing a 0 buffer or shader module is a no-op on wgpu, as on native.
+# wgpu-native's release of NULL panics, which aborts the process.
+fn test_wgpu_null_releases() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mbc_install(&table);
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    assert_eq(_backend_wgpu_buffer_release(&ctx, 0), 0, "a 0 buffer -> 0");
+    assert_eq(_backend_wgpu_shader_module_release(&ctx, 0), 0, "a 0 shader module -> 0");
+    assert_eq(_me_release_calls, 0, "neither reached wgpu-native");
+    assert_eq(_backend_wgpu_buffer_release(&ctx, 0xB0), 0, "a buffer released");
+    assert_eq(_me_release_arg, 0xB0, "through slot 15");
+    assert_eq(_backend_wgpu_shader_module_release(&ctx, 0x5EAD), 0, "a shader module released");
+    assert_eq(_me_release_arg, 0x5EAD, "through slot 21");
+    assert_eq(_me_release_calls, 2, "each once");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# The shader cache cached whatever wgpu handed back, so an invalid module was cached and
+# returned on every later get. A refusal returns 0 and is not cached (4.5.3).
+fn test_shader_cache_compile_scoped() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _me_install(&table);
+    var cache = shader_cache_new();
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = "Shader parsing error";
+    var bad = "@compute fn cs() { let x = ; }";
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, bad, "lbl"), 0, "a refused WGSL module -> 0");
+    assert_eq(_me_release_calls, 1, "the refused module is released");
+    assert_eq(_me_release_arg, 0x5EAD, "the handle wgpu returned");
+    assert_eq(shader_cache_get(cache, bad), 0, "and not cached");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "gpu_last_shader_error = -SHMOD_ERR_VALIDATION");
+    assert_eq(_me_push_calls, _me_pop_calls, "every scope pushed was popped");
+    var spv[20];   # a 5-word SPIR-V header (_spirv_validate's minimum)
+    store32(&spv, 0x07230203);
+    store32(&spv + 4, 0x00010000);
+    store32(&spv + 8, 0);
+    store32(&spv + 12, 1);
+    store32(&spv + 16, 0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &spv, 20, "lbl"), 0, "a refused SPIR-V module -> 0");
+    assert_eq(_me_release_calls, 2, "the refused SPIR-V module is released");
+    assert_eq(shader_cache_get_spirv(cache, &spv, 20), 0, "and not cached");
+    # A module wgpu accepts is cached and comes back without another create.
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    var good = "@compute @workgroup_size(1) fn cs() {}";
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, good, "lbl"), 0x5EAD, "a valid module is returned");
+    var creates = _me_create_calls;
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, good, "lbl"), 0x5EAD, "and cached");
+    assert_eq(_me_create_calls, creates, "the cached module is not created again");
+    assert_eq(gpu_last_shader_error(), 0, "a created module clears the shader-error slot");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# the shader source screens (4.5.3 audit, findings 1001 / 1002)
+# ---------------------------------------------------------------------------
+# One scratch buffer, reused: _sb_reset empties it, _sb_put appends a C string,
+# _sb_rep appends one `times` times, _sb_w appends a u32 word. _sb_over counts an
+# append that would not fit (asserted 0 by each test).
+const _SB_CAP = 2097152;
+var _sb = 0;
+var _sb_n = 0;
+var _sb_over = 0;
+fn _sb_reset(): i64 {
+    if (_sb == 0) { _sb = alloc(_SB_CAP); }
+    _sb_n = 0;
+    return _sb;
+}
+fn _sb_put(s): i64 {
+    var k = strlen(s);
+    if (_sb_n + k > _SB_CAP) {
+        _sb_over = _sb_over + 1;
+        return 0;
+    }
+    memcpy(_sb + _sb_n, s, k);
+    _sb_n = _sb_n + k;
+    return 0;
+}
+fn _sb_rep(s, times): i64 {
+    for (var i = 0; i < times; i = i + 1) { _sb_put(s); }
+    return 0;
+}
+fn _sb_w(w): i64 {
+    if (_sb_n + 4 > _SB_CAP) {
+        _sb_over = _sb_over + 1;
+        return 0;
+    }
+    store32(_sb + _sb_n, w);
+    _sb_n = _sb_n + 4;
+    return 0;
+}
+
+# A SPIR-V module at _sb: the header (id bound 16), OpCapability Shader, OpMemoryModel
+# Logical GLSL450. Returns its byte length so far.
+fn _spv_begin(): i64 {
+    _sb_reset();
+    _sb_w(0x07230203);
+    _sb_w(0x00010000);
+    _sb_w(0);
+    _sb_w(16);
+    _sb_w(0);
+    _sb_w(0x00020011);
+    _sb_w(1);
+    _sb_w(0x0003000E);
+    _sb_w(0);
+    _sb_w(1);
+    return _sb_n;
+}
+
+# Append an instruction `op` whose name literal (name_len bytes of 'm', its NUL, padded
+# to a word) follows `pre` operand words (pre_a, then pre_b when pre is 2).
+fn _spv_named(op, pre, pre_a, pre_b, name_len): i64 {
+    var words = (name_len + 4) / 4;
+    _sb_w(((1 + pre + words) << 16) | op);
+    _sb_w(pre_a);
+    if (pre == 2) { _sb_w(pre_b); }
+    var at = _sb_n;
+    for (var i = 0; i < words; i = i + 1) { _sb_w(0); }
+    memset(_sb + at, 0x6D, name_len);
+    return _sb_n;
+}
+
+# A module whose GLCompute OpEntryPoint (execution model 5, id 1) is named by
+# `name_len` bytes. Returns its byte length.
+fn _spv_entry_module(name_len): i64 {
+    _spv_begin();
+    return _spv_named(SPIRV_OP_ENTRY_POINT, 2, SPIRV_EXEC_MODEL_GLCOMPUTE, 1, name_len);
+}
+
+# A module of `count` OpVariables (result type 2, ids 3..) in storage class `sc`.
+fn _spv_vars_module(count, sc): i64 {
+    _spv_begin();
+    for (var i = 0; i < count; i = i + 1) {
+        _sb_w((4 << 16) | SPIRV_OP_VARIABLE);
+        _sb_w(2);
+        _sb_w(3 + i);
+        _sb_w(sc);
+    }
+    return _sb_n;
+}
+
+# 1002: the UTF-8 check refuses each kind of bad sequence (RFC 3629) and nothing valid.
+fn test_utf8_bad_at() {
+    assert_eq(_utf8_bad_at("plain ascii", 11), 0, "ASCII is valid");
+    var ok = "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 \xF4\x8F\xBF\xBF \xED\x9F\xBF";
+    assert_eq(_utf8_bad_at(ok, strlen(ok)), 0, "2-, 3- and 4-byte sequences, U+10FFFF and U+D7FF are valid");
+    var stray = "x\xC3\xA9\x80;";
+    assert_eq(_utf8_bad_at(stray, strlen(stray)), 4, "a stray continuation byte: 1 + its offset");
+    var cut = "ab\xE2\x82";
+    assert_eq(_utf8_bad_at(cut, strlen(cut)), 3, "a sequence cut off at the end");
+    assert_eq(_utf8_bad_at("\xC0\x80", 2), 1, "an overlong C0 80");
+    assert_eq(_utf8_bad_at("\xC1\xBF", 2), 1, "an overlong C1 BF");
+    assert_eq(_utf8_bad_at("\xE0\x9F\xBF", 3), 1, "an overlong E0 9F BF");
+    assert_eq(_utf8_bad_at("\xF0\x8F\xBF\xBF", 4), 1, "an overlong F0 8F");
+    assert_eq(_utf8_bad_at("\xED\xA0\x80", 3), 1, "a surrogate ED A0 80");
+    assert_eq(_utf8_bad_at("\xF4\x90\x80\x80", 4), 1, "past U+10FFFF (F4 90)");
+    assert_eq(_utf8_bad_at("\xF5\x80\x80\x80", 4), 1, "an F5 lead");
+    assert_eq(_utf8_bad_at("\xFF", 1), 1, "an FF byte");
+    assert_eq(_utf8_bad_at("\xE2\x28\xA1", 3), 1, "a second byte outside 80-BF");
+    assert_eq(_utf8_bad_at("\xF0\x9F\x98\x28", 4), 1, "a fourth byte outside 80-BF");
+    return 0;
+}
+
+# 1002: wgpu_string_view cuts a name at the 4096-byte cap only at a character boundary;
+# the cut used to split a character, handing wgpu-native invalid UTF-8.
+fn test_string_view_cut_at_char_boundary() {
+    var name = alloc(4104);
+    memset(name, 0x61, 4100);
+    store8(name + 4100, 0);
+    var sv[16];
+    wgpu_string_view(&sv, name);
+    assert_eq(load64(&sv), name, "the data pointer");
+    assert_eq(load64(&sv + 8), 4096, "an ASCII name past the cap: cut at it");
+    store8(name + 4095, 0xC3);
+    store8(name + 4096, 0xA9);
+    wgpu_string_view(&sv, name);
+    assert_eq(load64(&sv + 8), 4095, "a 4097-byte name with C3 A9 at 4095-4096: cut before the character");
+    store8(name + 4094, 0xE2);
+    store8(name + 4095, 0x82);
+    store8(name + 4096, 0xAC);
+    wgpu_string_view(&sv, name);
+    assert_eq(load64(&sv + 8), 4094, "a 3-byte character across the cap: cut before it");
+    memset(name, 0x61, 4100);
+    store8(name + 4092, 0xF0);
+    store8(name + 4093, 0x9F);
+    store8(name + 4094, 0x98);
+    store8(name + 4095, 0x80);
+    wgpu_string_view(&sv, name);
+    assert_eq(load64(&sv + 8), 4096, "a 4-byte character that ends at the cap stays whole");
+    store8(name + 4095, 0);
+    wgpu_string_view(&sv, name);
+    assert_eq(load64(&sv + 8), 4095, "a name under the cap keeps its length");
+    wgpu_string_view(&sv, "vs_main");
+    assert_eq(load64(&sv + 8), 7, "a short name");
+    return 0;
+}
+
+# 1002: _wgsl_screen refuses WGSL that is not valid UTF-8, in code or in a comment.
+fn test_wgsl_screen_utf8() {
+    var bad = "fn main() { let \xC3\xA9\x80; }";
+    assert_eq(_wgsl_screen(bad, strlen(bad)), SHADER_SCREEN_UTF8, "a stray continuation byte in code");
+    var tail = "@compute @workgroup_size(1) fn main() {} // \xE2\x82";
+    assert_eq(_wgsl_screen(tail, strlen(tail)), SHADER_SCREEN_UTF8, "a character cut off at the end of a comment");
+    var latin1 = "// caf\xE9\n@compute @workgroup_size(1) fn main() {}";
+    assert_eq(_wgsl_screen(latin1, strlen(latin1)), SHADER_SCREEN_UTF8, "a Latin-1 comment");
+    var good = "// caf\xC3\xA9\n@compute @workgroup_size(1) fn main() {}";
+    assert_eq(_wgsl_screen(good, strlen(good)), 0, "UTF-8 in a comment passes");
+    var uid = "fn f\xC3\xA9() {}";
+    assert_eq(_wgsl_screen(uid, strlen(uid)), 0, "a non-ASCII identifier passes");
+    assert_eq(_wgsl_screen(0, 16), 0, "a null source is left to the caller");
+    return 0;
+}
+
+# 1001: a name past 4096 bytes is refused (OpEntryPoint / OpName / OpMemberName); a
+# number is not a name, and nothing in a comment counts.
+fn test_wgsl_screen_names() {
+    _sb_reset();
+    _sb_put("@compute @workgroup_size(1) fn ");
+    _sb_rep("a", 4096);
+    _sb_put("() {}");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "a 4096-byte entry point name passes");
+    _sb_reset();
+    _sb_put("@compute @workgroup_size(1) fn ");
+    _sb_rep("a", 4097);
+    _sb_put("() {}");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_IDENT, "a 4097-byte one is refused");
+    _sb_reset();
+    _sb_put("struct S { ");
+    _sb_rep("m", 5000);
+    _sb_put(": u32 }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_IDENT, "a member name too");
+    _sb_reset();
+    _sb_put("fn f() { let x = \xC3\xA9");
+    _sb_rep("\xC3\xA9", 2048);
+    _sb_put("; }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_IDENT, "4098 bytes of non-ASCII identifier");
+    _sb_reset();
+    _sb_put("const x = 0.");
+    _sb_rep("5", 5000);
+    _sb_put(";");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "a 5000-digit number is not a name");
+    _sb_reset();
+    _sb_put("// ");
+    _sb_rep("a", 5000);
+    _sb_put("\n/* ");
+    _sb_rep("b", 5000);
+    _sb_put(" */ fn main() {}");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "long words in comments do not count");
+    assert_eq(_sb_over, 0, "the scratch buffer held every source");
+    return 0;
+}
+
+# 1001: a ( [ { group of more than MABDA_SHADER_MAX_LIST (65531) elements is refused
+# (OpFunctionCall is 4 + N words); a trailing comma adds no element, and a comment hides
+# nothing naga reads as code.
+fn test_wgsl_screen_lists() {
+    assert_eq(MABDA_SHADER_MAX_LIST, 65531, "the list cap: OpFunctionCall's 4 + N words");
+    _sb_reset();
+    _sb_put("const a = array<u32, 65531>(");
+    _sb_rep("0,", 65530);
+    _sb_put("0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "65531 elements pass");
+    _sb_reset();
+    _sb_put("const a = array<u32, 65532>(");
+    _sb_rep("0,", 65531);
+    _sb_put("0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_LIST, "65532 elements are refused");
+    _sb_reset();
+    _sb_put("const a = array<u32, 65531>(");
+    _sb_rep("0, ", 65531);
+    _sb_put(");");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "65531 elements and a trailing comma pass");
+    _sb_reset();
+    _sb_put("struct S {");
+    _sb_rep(" m: u32,", 65532);
+    _sb_put(" }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_LIST, "65532 struct members are refused");
+    _sb_reset();
+    _sb_put("fn f() { g(");
+    _sb_rep("0, ", 65532);
+    _sb_put("); }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_LIST, "65532 call arguments (with a trailing comma)");
+    _sb_reset();
+    _sb_put("const a = array<u32, 2>(0, /* ");
+    _sb_rep(",", 70000);
+    _sb_put(" */ 0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "commas in a block comment do not count");
+    _sb_reset();
+    _sb_put("/* /* */ f(");
+    _sb_rep("0,", 70000);
+    _sb_put("0) */ fn main() {}");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "block comments nest, as naga's do");
+    _sb_reset();
+    _sb_put("/*/ f(");
+    _sb_rep("0,", 70000);
+    _sb_put("0) */ fn main() {}");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "/*/ opens a comment that */ closes");
+    _sb_reset();
+    _sb_put("// a comment ended by CR\rconst a = array<u32, 65532>(");
+    _sb_rep("0,", 65531);
+    _sb_put("0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_LIST, "a // comment ends at CR, as naga's does");
+    _sb_reset();
+    _sb_put("// a comment ended by U+2028\xE2\x80\xA8const a = array<u32, 65532>(");
+    _sb_rep("0,", 65531);
+    _sb_put("0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_LIST, "and at U+2028");
+    _sb_reset();
+    _sb_put("// U+200E is blank, not a break\xE2\x80\x8Econst a = array<u32, 65532>(");
+    _sb_rep("0,", 65531);
+    _sb_put("0);");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "but not at U+200E (naga's comment runs on)");
+    _sb_reset();
+    _sb_rep("(", 256);
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "256 nested groups pass");
+    _sb_put("(");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_NEST, "257 are refused");
+    assert_eq(_sb_over, 0, "the scratch buffer held every source");
+    return 0;
+}
+
+# 1001: a switch of more than MABDA_SHADER_MAX_SWITCH_CASES (32766) selectors is refused
+# (OpSwitch is 3 + 2 x N words), counted by commas and by `case`.
+fn test_wgsl_screen_switch() {
+    _sb_reset();
+    _sb_put("fn f(x: i32) { switch x { case ");
+    _sb_rep("0, ", 32765);
+    _sb_put("0: {} default: {} } }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "32766 selectors in one case pass");
+    _sb_reset();
+    _sb_put("fn f(x: i32) { switch x { case ");
+    _sb_rep("0, ", 32766);
+    _sb_put("0: {} default: {} } }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_SWITCH, "32767 are refused");
+    _sb_reset();
+    _sb_put("fn f(x: i32) { switch (x) {");
+    _sb_rep(" case 0: {}", 32767);
+    _sb_put(" default: {} } }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_SWITCH, "32767 cases of one selector, a selector in ()");
+    _sb_reset();
+    _sb_put("fn f(x: i32) { switch x {");
+    _sb_rep(" case 0: {}", 32766);
+    _sb_put(" default: {} } }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "32766 pass");
+    _sb_reset();
+    _sb_put("fn f() { let a = g(");
+    _sb_rep("0, ", 40000);
+    _sb_put("0); }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "40001 call arguments are a list, not a switch");
+    assert_eq(_sb_over, 0, "the scratch buffer held every source");
+    return 0;
+}
+
+# 1001: more than MABDA_SHADER_MAX_GLOBALS (60000) module-scope variables are refused
+# (OpEntryPoint lists every global the entry point uses); a function's do not count.
+fn test_wgsl_screen_globals() {
+    _sb_reset();
+    _sb_rep("var a:u32;\n", 60000);
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "60000 module-scope variables pass");
+    _sb_put("var<private> b: u32;");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_GLOBALS, "60001 are refused");
+    _sb_reset();
+    _sb_put("fn f() {");
+    _sb_rep(" var a = 1;", 60001);
+    _sb_put(" }");
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "60001 function variables pass");
+    assert_eq(_sb_over, 0, "the scratch buffer held every source");
+    return 0;
+}
+
+# 1001: the SPIR-V screen walks the stream, refuses a name literal with no NUL in its
+# instruction or past 4096 bytes, and more than 60000 OpVariables outside a function.
+fn test_spirv_screen() {
+    var probe[224];
+    var pn = _wgpu_f64_probe_spirv(&probe);
+    assert_eq(_spirv_screen(&probe, pn), 0, "the 220-byte f64 probe passes");
+    var n = _spv_entry_module(4096);
+    assert_eq(_spirv_screen(_sb, n), 0, "a 4096-byte entry point name passes");
+    n = _spv_entry_module(4100);
+    assert_eq(_spirv_screen(_sb, n), SHADER_SCREEN_IDENT, "a 4100-byte one is refused");
+    _spv_begin();
+    n = _spv_named(SPIRV_OP_NAME, 1, 1, 0, 5000);
+    assert_eq(_spirv_screen(_sb, n), SHADER_SCREEN_IDENT, "an OpName past 4096 bytes");
+    _spv_begin();
+    n = _spv_named(SPIRV_OP_MEMBER_NAME, 2, 2, 0, 4097);
+    assert_eq(_spirv_screen(_sb, n), SHADER_SCREEN_IDENT, "an OpMemberName past 4096 bytes");
+    _spv_begin();
+    _sb_w((3 << 16) | SPIRV_OP_NAME);
+    _sb_w(1);
+    _sb_w(0x6D6D6D6D);   # "mmmm", no NUL inside the instruction
+    assert_eq(_spirv_screen(_sb, _sb_n), SHADER_SCREEN_NAME, "a name with no NUL inside its instruction");
+    n = _spv_vars_module(60000, 6);   # Private
+    assert_eq(_spirv_screen(_sb, n), 0, "60000 Private variables pass");
+    n = _spv_vars_module(60001, 6);
+    assert_eq(_spirv_screen(_sb, n), SHADER_SCREEN_GLOBALS, "60001 are refused");
+    n = _spv_vars_module(60001, SPIRV_SC_FUNCTION);
+    assert_eq(_spirv_screen(_sb, n), 0, "60001 Function variables pass");
+    _spv_begin();
+    _sb_w((3 << 16) | 17);   # an OpCapability that claims 3 words, with 1 left
+    _sb_w(1);
+    assert_eq(_spirv_screen(_sb, _sb_n), SPIRV_PARSE_ERR_TRUNC, "an instruction past the end (the stream walk)");
+    assert_eq(_sb_over, 0, "the scratch buffer held every module");
+    return 0;
+}
+
+# 1001 / 1002 through the creates: a module the screen refuses never reaches wgpu (no
+# create, no scope), and reports as a module wgpu refuses would: 0, -SHMOD_ERR_VALIDATION,
+# the reason in the GPU error record, and on a consumer's open scope.
+fn test_wgpu_create_screened() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var trunc[32];
+    _me_install(&table);
+    _me_wgpu_error_backend(&be);
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_CREATE, &_backend_wgpu_shader_module_create);
+    _me_ctx(&ctx, &be);
+    var bad = "@compute @workgroup_size(1) fn main() {} // caf\xE9";
+    var c = _me_good_module(&ctx);
+    gpu_error_clear();
+    assert_eq(gpu_shader_module_create(&ctx, bad, strlen(bad)), 0, "WGSL that is not UTF-8 -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "recorded as a validation error");
+    assert_streq(gpu_last_error_message(), "shader module: the WGSL source is not valid UTF-8", "with the reason");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    assert_eq(_me_push_calls, c, "and before any scope (one per good create)");
+    _sb_reset();
+    _sb_put("const a = array<u32, 65532>(");
+    _sb_rep("0,", 65531);
+    _sb_put("0);");
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create(&ctx, _sb, _sb_n), 0, "a list naga would wrap -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_streq(gpu_last_error_message(), "shader module: a list has more than 65531 elements", "why");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    gpu_error_scope_push(&ctx);
+    assert_eq(gpu_shader_module_create(&ctx, bad, strlen(bad)), 0, "inside a consumer scope");
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;   # wgpu's own scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the consumer's scope reports the refusal");
+    # SPIR-V: the whole stream is walked (only the header was), then screened.
+    var n = _spv_entry_module(4100);
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, _sb, n), 0, "a 4100-byte entry point name -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_streq(gpu_last_error_message(), "shader module: a name is longer than 4096 bytes", "why");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    memset(&trunc, 0, 32);
+    store32(&trunc, MABDA_SPIRV_MAGIC);
+    store32(&trunc + 12, 8);
+    store32(&trunc + 20, (4 << 16) | 17);   # claims 4 words; 3 are left
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &trunc, 32), 0, "an instruction past the end -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "-> CMP_ERR_VALIDATE, as native's compiler");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    n = _spv_entry_module(4096);
+    c = _me_good_module(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, _sb, n), 0x5EAD, "a 4096-byte name reaches wgpu");
+    assert_eq(_me_create_calls, c + 1, "one create");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 1001 / 1002 through the v2 builders: the shader cache (both kinds) and compute_pipeline_new
+# screen the source the same way, before any wgpu call, and cache nothing refused.
+fn test_v2_builders_screened() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _me_install(&table);
+    var cache = shader_cache_new();
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    var bad = "@compute @workgroup_size(1) fn cs() {} // caf\xE9";
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, bad, "lbl"), 0, "cache: WGSL that is not UTF-8 -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_streq(gpu_last_error_message(), "shader module: the WGSL source is not valid UTF-8", "why");
+    assert_eq(shader_cache_get(cache, bad), 0, "nothing cached");
+    var n = _spv_entry_module(4100);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, _sb, n, "lbl"), 0, "cache: a 4100-byte SPIR-V name -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_eq(shader_cache_get_spirv(cache, _sb, n), 0, "nothing cached");
+    assert_eq(_me_create_calls + _me_push_calls, 0, "neither reached wgpu");
+    n = _spv_entry_module(4096);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, _sb, n, "lbl"), 0x5EAD, "a 4096-byte name compiles");
+    _mc_install(&table);
+    gpu_error_clear();
+    assert_eq(compute_pipeline_new(0xD0, bad, "cs", 1), 0, "compute_pipeline_new: WGSL that is not UTF-8 -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "the reason recorded");
+    assert_eq(_mc_creates + _me_push_calls, 0, "refused before any create");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit): the cache's compile peers built the shader source and the module
+# descriptor with the bump-allocating builders, 56 bytes a miss that were never freed.
+# They are built on the stack now. A mock create (slot 16) reads the descriptor wgpu is
+# handed while it is live: the label, and the chained source's sType, code and length.
+var _me_sd_label = 0;
+var _me_sd_label_len = 0;
+var _me_sd_stype = 0;
+var _me_sd_code = 0;
+var _me_sd_len = 0;
+fn _me_shmod_create(device, desc): i64 {
+    _me_create_calls = _me_create_calls + 1;
+    _me_sd_label = load64(desc + 8);
+    _me_sd_label_len = load64(desc + 16);
+    var chain = load64(desc);
+    _me_sd_stype = 0;
+    _me_sd_code = 0;
+    _me_sd_len = 0;
+    if (chain != 0) {
+        _me_sd_stype = load32(chain + 8);
+        if (_me_sd_stype == WGPU_STYPE_SHADER_SOURCE_SPIRV) {
+            _me_sd_len = load32(chain + 16);    # codeSize, in words
+            _me_sd_code = load64(chain + 24);
+        } else {
+            _me_sd_code = load64(chain + 16);   # the code's string view
+            _me_sd_len = load64(chain + 24);
+        }
+    }
+    return _me_create_ret;
+}
+
+fn test_shader_cache_compile_no_heap() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _me_install(&table);
+    store64(&table + 16 * 8, &_me_shmod_create);
+    _gpu_err_scratch_buf();   # the error record's two buffers are made on first use
+    _gpu_err_msg_buf();
+    var cache = shader_cache_new();
+    var label = "lbl";
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = "Shader parsing error";
+    var bad = "@compute fn cs() { let y = ; }";
+    var before = alloc_used();
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, bad, label), 0, "a refused WGSL miss -> 0");
+    assert_eq(alloc_used() - before, 0, "  takes no heap (the builders took 56 bytes)");
+    assert_eq(_me_create_calls, 1, "  one create");
+    assert_eq(_me_sd_label, label, "  the label kept");
+    assert_eq(_me_sd_label_len, 3, "  its length");
+    assert_eq(_me_sd_stype, WGPU_STYPE_SHADER_SOURCE_WGSL, "  a WGSL source chained");
+    assert_eq(_me_sd_code, bad, "  its code");
+    assert_eq(_me_sd_len, strlen(bad), "  its length");
+    var spv[20];   # a 5-word SPIR-V header (_spirv_validate's minimum)
+    store32(&spv, 0x07230203);
+    store32(&spv + 4, 0x00010000);
+    store32(&spv + 8, 0);
+    store32(&spv + 12, 3);
+    store32(&spv + 16, 0);
+    before = alloc_used();
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &spv, 20, label), 0, "a refused SPIR-V miss -> 0");
+    assert_eq(alloc_used() - before, 0, "  takes no heap");
+    assert_eq(_me_sd_label, label, "  the label kept");
+    assert_eq(_me_sd_stype, WGPU_STYPE_SHADER_SOURCE_SPIRV, "  a SPIR-V source chained");
+    assert_eq(_me_sd_code, &spv, "  its words");
+    assert_eq(_me_sd_len, 5, "  codeSize in words");
+    # An accepted miss allocates the cache's entry only (24 bytes + the source, 8-aligned).
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    var good = "@compute @workgroup_size(1) fn cs() { }";
+    before = alloc_used();
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, good, label), 0x5EAD, "an accepted miss -> the module");
+    assert_eq(alloc_used() - before, (_SHADER_CACHE_ENTRY_HDR + strlen(good) + 7) & (0 - 8),
+      "  allocates the cache entry only");
+    assert_eq(shader_cache_get(cache, good), 0x5EAD, "  and caches it");
+    assert_eq(_me_push_calls, _me_pop_calls, "every scope pushed was popped");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 1001 (round-2 review): a malformed SPIR-V binary is refused before wgpu with its reason.
+# The shader cache returned a bare 0, nothing recorded and gpu_last_shader_error() still an
+# earlier create's 0 ("no error"). The v3 create recorded nothing and told no consumer
+# scope, though a stream fault reached wgpu (which reported it to that scope) until the
+# screen walked the whole stream.
+fn test_spirv_malformed_reported() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var trunc[32];
+    var zwc[32];
+    var junk[32];
+    _me_install(&table);
+    _me_wgpu_error_backend(&be);
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_CREATE, &_backend_wgpu_shader_module_create);
+    _me_ctx(&ctx, &be);
+    memset(&trunc, 0, 32);
+    store32(&trunc, MABDA_SPIRV_MAGIC);
+    store32(&trunc + 12, 8);
+    store32(&trunc + 20, (4 << 16) | 17);   # an OpCapability that claims 4 words; 3 are left
+    memset(&zwc, 0, 32);
+    store32(&zwc, MABDA_SPIRV_MAGIC);
+    store32(&zwc + 12, 8);                  # word 5 is 0: an instruction of 0 words
+    memset(&junk, 0, 32);                   # no magic: not SPIR-V
+    var past = "shader module: a SPIR-V instruction runs past the end of the binary";
+    var cache = shader_cache_new();
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    var n = _spv_entry_module(8);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, _sb, n, "lbl"), 0x5EAD, "cache: a good module");
+    assert_eq(gpu_last_shader_error(), 0, "which clears the shader-error slot");
+    var c = _me_create_calls + _me_push_calls;
+    gpu_error_clear();
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &trunc, 32, "lbl"), 0,
+      "cache: an instruction past the end -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "-> CMP_ERR_VALIDATE, as the v3 create");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "recorded as a validation error");
+    assert_streq(gpu_last_error_message(), past, "with the reason");
+    _gpu_set_last_shader_err(0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &zwc, 32, "lbl"), 0, "cache: an instruction of 0 words");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "-> CMP_ERR_VALIDATE");
+    assert_streq(gpu_last_error_message(), "shader module: a SPIR-V instruction has a word count of 0", "why");
+    _gpu_set_last_shader_err(0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &junk, 32, "lbl"), 0, "cache: no magic -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "-> CMP_ERR_VALIDATE");
+    assert_streq(gpu_last_error_message(), "shader module: not a SPIR-V binary (wrong magic number)", "why");
+    _gpu_set_last_shader_err(0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &trunc, 8, "lbl"), 0, "cache: 8 bytes -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_TOO_SHORT, "-> SHMOD_ERR_TOO_SHORT, as the v3 create");
+    _gpu_set_last_shader_err(0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, 0, 64, "lbl"), 0, "cache: no words -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_NULL_WORDS, "-> SHMOD_ERR_NULL_WORDS, as the v3 create");
+    assert_eq(_me_create_calls + _me_push_calls, c, "none reached wgpu");
+    assert_eq(shader_cache_get_spirv(cache, &trunc, 32), 0, "nothing cached");
+    # The v3 create: the reason, and a consumer scope open on the context reports it.
+    c = _me_good_module(&ctx);
+    gpu_error_clear();
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a consumer scope");
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &trunc, 32), 0, "v3: an instruction past the end -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - CMP_ERR_VALIDATE, "-> CMP_ERR_VALIDATE");
+    assert_streq(gpu_last_error_message(), past, "with the reason");
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;   # wgpu's own scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the consumer's scope reports it, as wgpu's refusal was");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    c = _me_good_module(&ctx);
+    gpu_error_scope_push(&ctx);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &trunc, 8), 0, "v3: 8 bytes -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_TOO_SHORT, "-> SHMOD_ERR_TOO_SHORT");
+    assert_streq(gpu_last_error_message(), "shader module: the SPIR-V binary is shorter than its 20-byte header",
+      "why");
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the scope reports a header fault too");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# Audit 2026-06-14 MED-4: the wgpu shader-module slot hands wgpu the WGSL source as an
+# explicit-length string view of its n bytes. It was a NUL scan capped at the 4 KiB label
+# limit, which ignored n and cut a longer source short. The slot-16 mock above reads the
+# chained WGPUShaderSourceWGSL's code view (data +16, length +24) while it is live.
+fn test_wgpu_shader_create_explicit_length() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_install(&table);
+    store64(&table + 16 * 8, &_me_shmod_create);
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    _me_create_ret = 0x5EAD;
+    var src = "@compute fn a() {}pads";   # n stops before the 4 bytes of padding
+    var n = strlen(src) - 4;
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, n, SHADER_SRC_WGSL), 0x5EAD, "a module");
+    assert_eq(_me_sd_stype, WGPU_STYPE_SHADER_SOURCE_WGSL, "  from a WGSL source");
+    assert_eq(_me_sd_code, src, "  whose code is the caller's bytes");
+    assert_eq(_me_sd_len, n, "  n of them, not up to the NUL (n + 4)");
+    # Past the 4 KiB label cap: 5000 bytes, the first NUL at byte 5000.
+    var big[5008];
+    memset(&big, 0x20, 5000);
+    store8(&big + 5000, 0);
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, &big, 5000, SHADER_SRC_WGSL), 0x5EAD, "a 5000-byte source");
+    assert_eq(_me_sd_code, &big, "  its code");
+    assert_eq(_me_sd_len, 5000, "  all 5000 bytes (a scan capped at WGPU_LABEL_MAX_BYTES gave 4096)");
+    assert_eq(_me_create_calls, 2, "two creates");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 1001 (round-2 review): a deep access chain. naga writes one OpAccessChain (4 + N words) for
+# a whole chain of accesses, however many pointer lets or SPIR-V OpAccessChains it was split
+# across, so a type nested more than 65,531 deep can wrap its word count. Each level is a
+# composite type of its own, so the screens refuse more than MABDA_SHADER_MAX_TYPES (65528).
+fn test_screen_composite_types() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_install(&table);
+    _me_wgpu_error_backend(&be);
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_CREATE, &_backend_wgpu_shader_module_create);
+    _me_ctx(&ctx, &be);
+    assert_eq(MABDA_SHADER_MAX_TYPES, 65528, "65,531 indices less the 3 levels WGSL does not count");
+    _sb_reset();
+    _sb_rep("alias A = array<f32, 1>;\n", 65526);
+    _sb_put("struct S { a: f32 }\nalias B = binding_array<S, 1>;\n");
+    _sb_rep("alias my_array = arrays<texture_2d_array, 1>; // array struct\n", 4);
+    assert_eq(_wgsl_screen(_sb, _sb_n), 0, "WGSL: 65528 array / struct / binding_array words pass");
+    var wn = _sb_n;
+    _sb_put("alias C = array<f32, 1>;\n");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_TYPES, "65529 are refused");
+    _sb_n = wn;
+    _sb_put("struct T { a: f32 }\n");
+    assert_eq(_wgsl_screen(_sb, _sb_n), SHADER_SCREEN_TYPES, "a struct is one too");
+    assert_eq(_sb_over, 0, "the scratch buffer held the WGSL");
+    var c = _me_good_module(&ctx);
+    gpu_error_clear();
+    assert_eq(gpu_shader_module_create(&ctx, _sb, _sb_n), 0, "v3: WGSL with 65529 composite types -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_streq(gpu_last_error_message(), "shader module: more than 65528 composite types", "why");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    # SPIR-V: every OpTypeVector / Matrix / Array / RuntimeArray / Struct counts (the
+    # screen reads opcodes, not ids).
+    _spv_begin();
+    for (var i = 0; i < 65524; i = i + 1) {
+        _sb_w((4 << 16) | SPIRV_OP_TYPE_ARRAY);
+        _sb_w(3 + i);
+        _sb_w(2 + i);
+        _sb_w(1);
+    }
+    _sb_w((4 << 16) | SPIRV_OP_TYPE_VECTOR);
+    _sb_w(2);
+    _sb_w(1);
+    _sb_w(4);
+    _sb_w((4 << 16) | SPIRV_OP_TYPE_MATRIX);
+    _sb_w(3);
+    _sb_w(2);
+    _sb_w(4);
+    _sb_w((3 << 16) | SPIRV_OP_TYPE_RUNTIME_ARRAY);
+    _sb_w(4);
+    _sb_w(3);
+    _sb_w((3 << 16) | SPIRV_OP_TYPE_STRUCT);
+    _sb_w(5);
+    _sb_w(4);
+    assert_eq(_spirv_screen(_sb, _sb_n), 0, "SPIR-V: 65528 composite types pass");
+    _sb_w((4 << 16) | SPIRV_OP_TYPE_ARRAY);
+    _sb_w(6);
+    _sb_w(5);
+    _sb_w(1);
+    assert_eq(_spirv_screen(_sb, _sb_n), SHADER_SCREEN_TYPES, "65529 are refused");
+    assert_eq(_sb_over, 0, "the scratch buffer held the module");
+    c = _me_good_module(&ctx);
+    gpu_error_clear();
+    assert_eq(gpu_shader_module_create_spirv(&ctx, _sb, _sb_n), 0, "v3: SPIR-V with 65529 composite types -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_VALIDATION, "-> SHMOD_ERR_VALIDATION");
+    assert_streq(gpu_last_error_message(), "shader module: more than 65528 composite types", "why");
+    assert_eq(_me_create_calls, c, "refused before wgpu");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit): the v2 texture creates (texture_create_rgba8, _render_target_rgba8)
+# returned whatever handle wgpu handed back, a texture wgpu refused included. They are
+# error-scoped now, as the other v2 builders are: a refusal releases the handle and
+# returns 0 with wgpu's reason recorded.
+fn test_v2_texture_create_scoped() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _me_install(&table);
+    store64(&table + 45 * 8, &_me_create);    # create texture
+    store64(&table + 49 * 8, &_me_release);   # texture release
+    _me_create_ret = 0x7E7;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = "Texture descriptor is invalid";
+    assert_eq(texture_create_rgba8(0xD0, 4, 4, "t"), 0, "a refused v2 texture -> 0");
+    assert_eq(_me_create_calls, 1, "  created once");
+    assert_eq(_me_release_calls, 1, "  the handle wgpu returned is released");
+    assert_eq(_me_release_arg, 0x7E7, "  that handle");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "  the refusal recorded");
+    assert_streq(gpu_last_error_message(), "Texture descriptor is invalid", "  with wgpu's reason");
+    gpu_error_clear();
+    assert_eq(texture_create_render_target_rgba8(0xD0, 4, 4, "rt"), 0, "a refused v2 render target -> 0");
+    assert_eq(_me_release_calls, 2, "  released");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "  recorded");
+    var px[64];
+    memset(&px, 0, 64);
+    assert_eq(texture_from_rgba(0xD0, 0xD1, &px, 4, 4, "c"), 0, "texture_from_rgba of a refused texture -> 0");
+    assert_eq(_me_release_calls, 3, "  released, nothing else made");
+    assert_eq(_me_push_calls, 3, "each create scoped (push)");
+    assert_eq(_me_pop_calls, 3, "each create scoped (pop)");
+    # An accepted create returns its handle, nothing released.
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    assert_eq(texture_create_rgba8(0xD0, 4, 4, "t"), 0x7E7, "an accepted v2 texture -> its handle");
+    assert_eq(texture_create_render_target_rgba8(0xD0, 4, 4, "rt"), 0x7E7, "an accepted render target");
+    assert_eq(_me_release_calls, 3, "  nothing released");
+    # A pre-4.3.0 launcher (no slots 73/74): unscoped, as before.
+    mabda_wgpu_launcher_slots(0);
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    assert_eq(texture_create_rgba8(0xD0, 4, 4, "t"), 0x7E7, "legacy launcher: the handle, unscoped");
+    assert_eq(_me_push_calls + _me_pop_calls, 10, "  no scope pushed or popped");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# a lost wgpu device (4.5.3 audit, finding 1011)
+# ---------------------------------------------------------------------------
+# wgpu-native v29 reports a lost device, and a create's out-of-memory, as a Validation
+# error; only wgpu-core's message line tells them apart. A create's scope, a consumer's
+# pop, gpu_error_take and the v2 read path read it now: GPU_ERR_DEVICE_LOST and
+# GPU_ERR_OUT_OF_MEMORY instead of GPU_ERR_VALIDATION.
+fn test_wgpu_device_lost_refined() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_install(&table);
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    var lost = "Validation Error\n\nCaused by:\n  In wgpuDeviceCreateShaderModule\n    Parent device is lost\n";
+    var oom = "Validation Error\n\nCaused by:\n  In wgpuDeviceCreateComputePipeline\n    Not enough memory left.\n";
+    var quoted = "Shader parsing error: expected ';'\n1 | // Parent device is lost\n";
+    var src = "@compute @workgroup_size(1) fn main() {}";
+    _me_create_ret = 0x5EAD;
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_pop_msg = lost;
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL), 0,
+      "a create on a lost device -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_DEVICE_LOST, "GPU_ERR_DEVICE_LOST, not VALIDATION");
+    assert_streq(gpu_last_error_message(), lost, "wgpu's message kept");
+    _me_pop_msg = oom;
+    _backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL);
+    assert_eq(gpu_last_error(), GPU_ERR_OUT_OF_MEMORY, "a create's out-of-memory -> GPU_ERR_OUT_OF_MEMORY");
+    _me_pop_msg = quoted;
+    _backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL);
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "a diagnostic quoting the text stays a validation error");
+    _me_pop_msg = "Parent device is lost because of something else";
+    _backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL);
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "only a whole line matches");
+    # A consumer's scope: its own pop, and a create's refusal noted on it.
+    gpu_error_scope_push(&ctx);
+    _me_pop_msg = lost;
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_DEVICE_LOST, "a consumer's pop -> GPU_ERR_DEVICE_LOST");
+    gpu_error_scope_push(&ctx);
+    _backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL);
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;   # the consumer's own wgpu scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_DEVICE_LOST, "the create's loss reaches the consumer's scope");
+    # gpu_error_take: what the launcher recorded (a refused finish, an uncaptured error).
+    _me_take_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_take_count = 1;
+    _me_take_msg = "Validation Error\n\nCaused by:\n  In wgpuCommandEncoderFinish\n    Parent device is lost\n";
+    assert_eq(gpu_error_take(&ctx), GPU_ERR_DEVICE_LOST, "gpu_error_take -> GPU_ERR_DEVICE_LOST");
+    _me_take_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_take_msg = oom;
+    assert_eq(gpu_error_take(&ctx), GPU_ERR_OUT_OF_MEMORY, "gpu_error_take -> GPU_ERR_OUT_OF_MEMORY");
+    _me_take_ret = WGPU_ERROR_TYPE_VALIDATION;
+    _me_take_msg = lost;
+    assert_eq(_read_buffer_refused(), GPU_ERR_DEVICE_LOST, "the v2 read's refused copy -> GPU_ERR_DEVICE_LOST");
+    _me_take_ret = 0;
+    # The mapping itself: only a Validation error is refined.
+    assert_eq(_gpu_err_from_wgpu(WGPU_ERROR_TYPE_VALIDATION, 0), GPU_ERR_VALIDATION, "no message: VALIDATION");
+    assert_eq(_gpu_err_from_wgpu(3, lost), GPU_ERR_OUT_OF_MEMORY, "an OutOfMemory type stays OUT_OF_MEMORY");
+    assert_eq(_gpu_err_from_wgpu(WGPU_ERROR_TYPE_NO_ERROR, lost), 0, "NoError stays 0");
+    assert_eq(_gpu_err_from_wgpu(4, lost), GPU_ERR_OTHER, "Internal stays OTHER");
+    assert_eq(_gpu_err_from_wgpu(2, "Not enough memory left.\r\n"), GPU_ERR_OUT_OF_MEMORY, "a CRLF line");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
+# 4.5.3 (R1-43): src/error_scope.cyr says a context-less v2 builder's refusal reaches
+# gpu_last_error() only. Its scope is its own and it has no context to hand the error to,
+# so a consumer scope open around it pops 0, where a context-taking create hands its
+# refusal on (test_wgpu_shader_create_refused). Pinned here so a change to either side
+# shows up against that header.
+fn test_v2_builder_refusal_skips_consumer_scope() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _me_install(&table);
+    store64(&table + 45 * 8, &_me_create);    # create texture
+    store64(&table + 49 * 8, &_me_release);   # texture release
+    _me_wgpu_error_backend(&be);
+    _me_ctx(&ctx, &be);
+    _me_create_ret = 0x7E7;
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a consumer scope is open");
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;   # what the builder's own scope catches
+    _me_pop_msg = "Texture descriptor is invalid";
+    assert_eq(texture_create_rgba8(0xD0, 4, 4, "t"), 0, "a v2 texture refused inside it");
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;     # so the consumer's own wgpu scope saw nothing
+    assert_eq(gpu_error_scope_pop(&ctx), 0, "  the consumer scope pops 0");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "  the refusal is in gpu_last_error()");
+    assert_streq(gpu_last_error_message(), "Texture descriptor is invalid", "  with wgpu's reason");
+    # The same refusal through a call that takes the context reaches the scope.
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a second consumer scope");
+    _me_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
+    var src = "@compute fn cs() { let x = ; }";
+    assert_eq(_backend_wgpu_shader_module_create(&ctx, src, strlen(src), SHADER_SRC_WGSL), 0,
+      "a module refused inside it");
+    _me_pop_ret = WGPU_ERROR_TYPE_NO_ERROR;
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "  that scope reports it");
+    assert_eq(gpu_error_scope_depth(&ctx), 0, "every scope closed");
+    assert_eq(_me_push_calls, _me_pop_calls, "every wgpu scope pushed was popped");
+    assert_eq(_me_wrong, 0, "no wrong slot");
+    _me_uninstall();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_error_codes_and_names();
@@ -436,8 +1818,34 @@ fn main() {
     test_scope_past_max_depth_balances();
     test_wgpu_scope_slots();
     test_wgpu_shader_create_refused();
+    test_wgpu_shader_create_reasons();
     test_wgpu_pipeline_create_refused();
     test_wgpu_pass_end_refused_frame();
     test_wgpu_buffer_write_guards();
+    test_wgpu_buffer_create_slot_refusals();
+    test_wgpu_buffer_create_usage();
+    test_wgpu_buffer_copy_refused();
+    test_wgpu_null_releases();
+    test_wgpu_null_release_and_usage_guards();
+    test_wgpu_buffer_create_refused();
+    test_compute_pipeline_new_scoped();
+    test_shader_cache_compile_scoped();
+    test_utf8_bad_at();
+    test_string_view_cut_at_char_boundary();
+    test_wgsl_screen_utf8();
+    test_wgsl_screen_names();
+    test_wgsl_screen_lists();
+    test_wgsl_screen_switch();
+    test_wgsl_screen_globals();
+    test_spirv_screen();
+    test_wgpu_create_screened();
+    test_v2_builders_screened();
+    test_spirv_malformed_reported();
+    test_screen_composite_types();
+    test_wgpu_device_lost_refined();
+    test_shader_cache_compile_no_heap();
+    test_wgpu_shader_create_explicit_length();
+    test_v2_texture_create_scoped();
+    test_v2_builder_refusal_skips_consumer_scope();
     return assert_summary();
 }

@@ -19,8 +19,10 @@
 # recipe never reaches the stub. Passing requires, per flag:
 #   -n / -t : exit 0, the exact guard line printed, the stub never called
 #   -q      : exit 1, no output,                    the stub never called
-# The known recursive recipes (test-native-all, check-fuzz-logs) must be among those
-# found, so a broken scan cannot pass by checking nothing.
+# The known recursive recipes (the three GPU-gate roll-ups test-native-all, test-nvidia-all
+# and test-wgpu-all, and check-fuzz-logs) must be among those found, so a broken scan cannot
+# pass by checking nothing, and a roll-up that hides its $(MAKE) behind a variable (which also
+# turns off make's own handling of a recursive line) fails here.
 set -u
 
 MAKE_BIN=${MAKE:-make}
@@ -116,7 +118,7 @@ mf=${1:-Makefile}
 [ -f "$mf" ] || { echo "check-make-recursion-guards: no makefile '$mf'"; exit 2; }
 targets=$(recursive_targets "$mf" | tr '\n' ' ')
 missing=""
-for need in test-native-all check-fuzz-logs; do
+for need in test-native-all test-nvidia-all test-wgpu-all check-fuzz-logs; do
     case " $targets " in *" $need "*) ;; *) missing="$missing $need" ;; esac
 done
 bad=0

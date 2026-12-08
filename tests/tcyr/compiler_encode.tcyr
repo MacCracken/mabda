@@ -195,6 +195,20 @@ fn test_gfx9_enc_control_flow() {
     return 0;
 }
 
+# 4.5.3 (audit #336) — the SOPK encoder. llvm-mc gfx90c:
+#   s_movk_i32 s5, 0x1234                            [0x34,0x12,0x05,0xb0]
+#   s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 3   [0x01,0x09,0x00,0xba, 0x03,0,0,0]
+#   s_setreg_b32 hwreg(HW_REG_MODE, 4, 2), s0        [0x01,0x09,0x00,0xb9]  (op 0x12, SGPR form)
+fn test_gfx9_enc_sopk() {
+    assert_eq(gfx9_enc_sopk(0, 5, 0x1234), 0xB0051234, "s_movk_i32 s5, 0x1234 (op / sdst / simm16)");
+    assert_eq(gfx9_enc_sopk(GFX9_SOPK_S_SETREG_IMM32_B32, 0, GFX9_HWREG_MODE_FP32_DENORM), 0xBA000901,
+      "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2)");
+    assert_eq(gfx9_enc_sopk(0x12, 0, 0x0901), 0xBA000901 - 0x01000000, "s_setreg_b32: op 0x12, one below");
+    # hwreg(id, offset, size) = id | offset << 6 | (size - 1) << 11, MODE = id 1.
+    assert_eq(GFX9_HWREG_MODE_FP32_DENORM, 1 | (4 << 6) | (1 << 11), "MODE bits 4-5");
+    return 0;
+}
+
 # N.7c — VOPC v_cmp encoders → VCC (the divergent-branch predicate). src0 = v1
 # (9-bit code 256+1), vsrc1 = v2 (raw index 2); the inline-const form puts 8 in src0
 # (code 136). All bytes llvm-mc gfx900-verified.
@@ -210,8 +224,8 @@ fn test_gfx9_enc_vopc() {
     return 0;
 }
 
-# N.8b-3 — the f32 inline-operand codes (no literal dword): ±0.5/1/2/4 → 240..247.
-# Anything else (0.25, 3.7, ...) resolves to a literal.
+# N.8b-3 — the f32 inline-operand codes (no literal dword): ±0.5/1/2/4 → 240..247, and
+# (4.5.3) +0.0 → 128. Anything else (0.25, 3.7, -0.0, ...) resolves to a literal.
 fn test_gfx9_inline_float() {
     assert_eq(gfx9_inline_float(0x3F000000), 240, "0.5");
     assert_eq(gfx9_inline_float(0xBF000000), 241, "-0.5");
@@ -223,6 +237,12 @@ fn test_gfx9_inline_float() {
     assert_eq(gfx9_inline_float(0xC0800000), 247, "-4.0");
     assert_eq(gfx9_inline_float(0x3E800000), GFX9_SRC_LITERAL, "0.25 → literal (not inline)");
     assert_eq(gfx9_inline_float(0x40490FDB), GFX9_SRC_LITERAL, "pi → literal");
+    # 4.5.3 (audit #352): +0.0 is the integer-0 code 128 (the same bits; llvm-mc gfx90c
+    # `v_med3_f32 v5, v3, 0.0, 1.0` puts 0x80 in src1). It resolved to a literal before.
+    assert_eq(gfx9_inline_float(0), 128, "+0.0 → inline 128 (it was a literal)");
+    assert_eq(gfx9_inline_float(0), GFX9_INLINE_F32_0_0, "  = GFX9_INLINE_F32_0_0");
+    assert_eq(gfx9_inline_float(0x80000000), GFX9_SRC_LITERAL, "-0.0 has no inline code: a literal");
+    assert_eq(gfx9_inline_float(0x3E22F983), GFX9_SRC_LITERAL, "1/(2*pi) (248) is not emitted");
     return 0;
 }
 
@@ -334,6 +354,10 @@ fn test_spirv_header_accessors() {
     assert_eq(spirv_hdr_version(&buf), 0x00010300, "version 1.3");
     assert_eq(spirv_hdr_id_bound(&buf), 20, "id bound");
     assert_eq(spirv_hdr_schema(&buf), 0, "schema 0");
+    # 4.5.3 (#411): the fifth accessor had no reader at all. glslang's generator word, so word 2
+    # reads apart from the zero schema / generator words.
+    store32(&buf + 8, 0x0008000B);
+    assert_eq(spirv_hdr_generator(&buf), 0x0008000B, "generator (word 2)");
     return 0;
 }
 
@@ -396,6 +420,30 @@ fn test_spirv_find_entry_point() {
     _spv_build_min_compute(&buf);
     store32(&buf + 44, 0);   # Vertex
     assert_eq(spirv_find_entry_point(&buf, n), 0 - 1, "non-GLCompute -> -1");
+    return 0;
+}
+
+# 4.5.3 (audit #321) — spirv_count_entry_points counts the OpEntryPoints of one execution model.
+# The lowering refuses more than one GLCompute entry (spirv_find_entry_point returns the first).
+fn test_spirv_count_entry_points() {
+    var buf[128];
+    var n = _spv_build_min_compute(&buf);
+    assert_eq(spirv_count_entry_points(&buf, n, SPIRV_EXEC_MODEL_GLCOMPUTE), 1, "one GLCompute entry");
+    # Append OpEntryPoint GLCompute %5 "b" (4 words).
+    store32(&buf + 84, (4 << 16) | 15);
+    store32(&buf + 88, 5);
+    store32(&buf + 92, 5);
+    store32(&buf + 96, 0x62);
+    assert_eq(spirv_count_entry_points(&buf, 100, SPIRV_EXEC_MODEL_GLCOMPUTE), 2, "two GLCompute entries");
+    assert_eq(spirv_find_entry_point(&buf, 100), 4, "  find still answers the first");
+    store32(&buf + 88, 0);   # the second one Vertex
+    assert_eq(spirv_count_entry_points(&buf, 100, SPIRV_EXEC_MODEL_GLCOMPUTE), 1, "GLCompute + Vertex: one");
+    assert_eq(spirv_count_entry_points(&buf, 100, 0), 1, "  and one Vertex");
+    # A truncated instruction ends the walk (no read past the stream); a null pointer is 0.
+    store32(&buf + 88, 5);
+    store32(&buf + 84, (9 << 16) | 15);
+    assert_eq(spirv_count_entry_points(&buf, 100, SPIRV_EXEC_MODEL_GLCOMPUTE), 1, "truncated: counted up to it");
+    assert_eq(spirv_count_entry_points(0, 100, SPIRV_EXEC_MODEL_GLCOMPUTE), 0, "null -> 0");
     return 0;
 }
 
@@ -588,6 +636,7 @@ fn main(): i64 {
     test_gfx9_enc_sop2();
     test_gfx9_enc_sopp();
     test_gfx9_enc_control_flow();
+    test_gfx9_enc_sopk();
     test_gfx9_enc_vopc();
     test_gfx9_inline_float();
     test_gfx9_enc_signed_cmp();
@@ -606,6 +655,7 @@ fn main(): i64 {
     test_spirv_validate_stream_rejects();
     test_spirv_count_instructions();
     test_spirv_find_entry_point();
+    test_spirv_count_entry_points();
     test_spirv_find_local_size();
     test_spirv_type_table();
     test_spirv_const_table();

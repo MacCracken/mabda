@@ -7,11 +7,12 @@
 # backends realize the abstraction very differently:
 #
 #   native (AMD): each kind maps to a real hardware ring —
-#       GRAPHICS -> GFX ring, COMPUTE -> COMPUTE ring. TRANSFER shares
-#       the COMPUTE ring in 3.1.1; the SDMA COPY_LINEAR path is HW-proven
-#       (Q.5, programs/native_sdma_copy_e2e.cyr) but the TRANSFER->SDMA
-#       flip lands with the public buffer-copy op in 3.1.2. Each logical
-#       Queue carries a *persistent* timeline
+#       GRAPHICS -> GFX ring, COMPUTE -> COMPUTE ring, TRANSFER -> the
+#       SDMA ring (AMDGPU_HW_IP_DMA) since v3.2 X.3 (it shared the COMPUTE ring in
+#       3.1), which the buffer copies drive (gpu_queue_transfer_copy /
+#       gpu_buffer_copy). SDMA cannot run PM4, so a compute dispatch onto a
+#       TRANSFER queue is refused with GPU_ERR_TRANSFER, and a draw with
+#       GPU_ERR_OTHER. Each logical Queue carries a *persistent* timeline
 #       syncobj so cross-ring ordering (gpu_queue_barrier, Q.4) is a
 #       WAIT-in / SIGNAL-out on the queue's monotonic timeline point,
 #       and genuine GFX/COMPUTE overlap is possible.
@@ -20,15 +21,18 @@
 #       queues alias that one WGPUQueue (Q.2); there is NO real
 #       overlap. gpu_queue_barrier degrades to a submit-ordering pin
 #       and gpu_queue_wait_idle to a device poll. This is the
-#       documented wgpu limitation, mirroring how wgpu compute is a
-#       stub today — consumers that need true multi-queue use the
+#       documented wgpu limitation (wgpu compute itself runs, since
+#       4.3.1) — consumers that need true multi-queue use the
 #       native backend.
 #
-# Q.1 lands the layout only: the Queue struct, the kind constants, the
-# ctx-side queue table, and the public dispatchers (null-slot-guarded
-# so they are safe to call before the fillers exist). The wgpu fillers
-# + the backend_is_complete() walk over the queue range land in Q.2;
-# the native fillers + timeline accounting in Q.3.
+#   native NVIDIA fills no queue slot: the dispatchers below refuse there
+#       (gpu_queue_get answers 0).
+#
+# Q.1 landed the layout: the Queue struct, the kind constants, the
+# ctx-side queue table, and the public dispatchers (null-slot-guarded,
+# so a backend without the slots is refused, not called). Q.2 added the
+# wgpu fillers and the backend_is_complete() walk over the queue range,
+# Q.3 the native fillers and the timeline accounting, Q.4 the cross-ring barrier.
 #
 # Proposal: docs/archive/proposals/v3.1-multiqueue.md.
 
@@ -44,7 +48,7 @@ const QUEUE_KIND_TRANSFER = 2;
 const QUEUE_KIND_COUNT  = 3;
 
 # ================================================================
-# Queue struct layout (32 bytes)
+# Queue struct layout (96 bytes, QUEUE_STRUCT_SIZE: 32 at Q.1, 48 from Q.4, 96 from 4.5.0)
 # ================================================================
 #   +0:  kind             QUEUE_KIND_* (invariant per queue)
 #   +8:  ring_handle      native: AMDGPU_HW_IP_* ring id for the kind.
@@ -81,9 +85,13 @@ const QUEUE_STRUCT_SIZE    = 96;
 
 # Allocate a zero-initialized Queue of the given kind. ring_handle,
 # timeline_syncobj, and timeline_point stay zero until the backend
-# filler binds them (Q.2 / Q.3).
+# filler binds them (Q.2 / Q.3). Returns 0 when alloc does (the heap is
+# exhausted): 4.5.3 (audit #231), the memset stored through address 0.
+# Both queue_get fillers hand the 0 on; native's destroys the syncobj
+# it had just made for the queue.
 fn queue_new(kind): i64 {
     var q = alloc(QUEUE_STRUCT_SIZE);
+    if (q == 0) { return 0; }
     memset(q, 0, QUEUE_STRUCT_SIZE);
     store64(q + QUEUE_OFF_KIND, kind);
     return q;
@@ -192,6 +200,9 @@ fn queue_clear_pending_wait(q): i64 {
 
 # Move every pending wait into `out` as (syncobj u64, point u64) pairs
 # (QUEUE_PEND_SLOTS * 16 bytes) and clear them. Returns the pair count.
+# 4.5.3 (audit #282): the native submit drivers size `out`, and the CS wait chunk
+# built from it, as `var ..[QUEUE_PEND_SLOTS * 16]`. Their literal 64 held only
+# while QUEUE_PEND_SLOTS was 4: raising it would have overrun four stack buffers.
 fn queue_take_pending_waits(q, out): i64 {
     if (q == 0) { return 0; }
     var n = 0;
@@ -244,6 +255,31 @@ fn gpu_ctx_set_queue_slot(ctx, kind, q): i64 {
     store64(ctx + off, q);
     return 0;
 }
+
+# 4.5.3 (audit #224): is `q` one of the queues in `ctx`'s table, i.e. one gpu_queue_get
+# handed out for this context? Only the pointer is compared (q is never read), so a stale
+# or made-up handle is safe to ask about. The queue APIs below take only these. A native
+# queue's timeline syncobj is a handle of its context's DRM file, and every context opens
+# its own file, where handles start at 1 again: another context's queue, or one kept
+# across a release (a DEVICE_LOST re-create reuses the numbers), named another syncobj of
+# this file or none. Its waits failed the submit (and a refused submit puts them back, so
+# every later one failed too) or were met by unrelated work, and its dispatches signalled
+# a timeline the queue does not own while its point moved with no signal behind it.
+fn _ctx_owns_queue(ctx, q): bool {
+    if (ctx == 0) { return false; }
+    if (q == 0) { return false; }
+    for (var k = 0; k < QUEUE_KIND_COUNT; k = k + 1) {
+        if (gpu_ctx_queue_slot(ctx, k) == q) { return true; }
+    }
+    return false;
+}
+
+# The refusal of a queue the context does not own: GPU_ERR_OTHER, with `msg` recorded.
+fn _queue_refuse_foreign(msg): i64 {
+    _gpu_err_record(GPU_ERR_OTHER, msg, 1);
+    return GPU_ERR_OTHER;
+}
+
 # The "current queue" stash — which logical queue the next
 # queue-targeted dispatch submits onto. Zero means "backend default
 # ring" (the legacy single-ring path, preserving v3.0 behaviour).
@@ -251,8 +287,17 @@ fn gpu_ctx_current_queue(ctx): i64 {
     if (ctx == 0) { return 0; }
     return load64(ctx + CTX_OFF_QUEUE_CURRENT);
 }
+# Returns 0, or -1 for a null ctx and (4.5.3, audit #224) for a nonzero `q` that is not one
+# of this context's own queues (_ctx_owns_queue): the reason is recorded and the stash keeps
+# what it held. 0 is always accepted.
 fn gpu_ctx_set_current_queue(ctx, q): i64 {
     if (ctx == 0) { return -1; }
+    if (q != 0) {
+        if (!_ctx_owns_queue(ctx, q)) {
+            _queue_refuse_foreign("gpu_ctx_set_current_queue: not a queue of this context (gpu_queue_get it from it)");
+            return -1;
+        }
+    }
     store64(ctx + CTX_OFF_QUEUE_CURRENT, q);
     return 0;
 }
@@ -260,9 +305,10 @@ fn gpu_ctx_set_current_queue(ctx, q): i64 {
 # ================================================================
 # Public queue API — dispatch through ctx->backend queue slots
 # ================================================================
-# The slots are filled in Q.2 (wgpu) / Q.3 (native). Until then — and
-# as defense-in-depth afterward — every dispatcher null-guards the slot
-# and returns a fail-loud value rather than fncall'ing a zero pointer.
+# wgpu (Q.2) and native AMD (Q.3) fill these slots; NVIDIA fills none.
+# Every dispatcher null-guards its slot and returns a fail-loud value (0
+# from gpu_queue_get, an error code from the rest) rather than fncall'ing
+# a zero pointer.
 
 # Acquire the logical queue for `kind`. Returns a Queue* (opaque to
 # the caller), or 0 on invalid input / unfilled backend. Idempotent:
@@ -278,24 +324,37 @@ fn gpu_queue_get(ctx, kind): i64 {
 
 # Order work on dst_queue after work already submitted on src_queue.
 # native: cross-ring timeline WAIT-in / SIGNAL-out (Q.4). wgpu: submit
-# ordering pin (no real overlap). Returns 0|GPU_ERR_*.
+# ordering pin (no real overlap). Returns 0|GPU_ERR_*. 4.5.3 (audit #224):
+# both queues must be this context's own (_ctx_owns_queue); another is refused
+# with GPU_ERR_OTHER (reason recorded) after the slot check, so a backend with
+# no queue slots still answers GPU_ERR_NOT_IMPLEMENTED.  #skip-lint
 fn gpu_queue_barrier(ctx, src_queue, dst_queue): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (src_queue == 0) { return GPU_ERR_OTHER; }
     if (dst_queue == 0) { return GPU_ERR_OTHER; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_QUEUE_BARRIER);
     if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }  #skip-lint
+    if (!_ctx_owns_queue(ctx, src_queue)) {
+        return _queue_refuse_foreign("gpu_queue_barrier: src_queue is not a queue of this context");
+    }
+    if (!_ctx_owns_queue(ctx, dst_queue)) {
+        return _queue_refuse_foreign("gpu_queue_barrier: dst_queue is not a queue of this context");
+    }
     return fncall3(slot, ctx, src_queue, dst_queue);
 }
 
 # Block until all work submitted on `queue` has retired. native:
 # syncobj wait on the queue's current timeline point. wgpu: device
-# poll. Returns 0|GPU_ERR_*.
+# poll. Returns 0|GPU_ERR_*. 4.5.3 (audit #224): `queue` must be this
+# context's own, as for gpu_queue_barrier.
 fn gpu_queue_wait_idle(ctx, queue): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (queue == 0) { return GPU_ERR_OTHER; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_QUEUE_WAIT_IDLE);
     if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }  #skip-lint
+    if (!_ctx_owns_queue(ctx, queue)) {
+        return _queue_refuse_foreign("gpu_queue_wait_idle: not a queue of this context");
+    }
     return fncall2(slot, ctx, queue);
 }
 
@@ -305,6 +364,7 @@ fn gpu_queue_wait_idle(ctx, queue): i64 {
 # Routes through the buffer_copy backend slot. Returns 0|GPU_ERR_*
 # (GPU_ERR_NOT_IMPLEMENTED if the active backend has no filler wired).  #skip-lint
 # gpu_buffer_copy is the implicit-queue convenience wrapper over this.
+# 4.5.3 (audit #224): `queue` must be this context's own, as for gpu_queue_barrier.
 fn gpu_queue_transfer_copy(ctx, queue, src_buf, dst_buf, bytes): i64 {
     if (ctx == 0)   { return GPU_ERR_OTHER; }
     if (queue == 0) { return GPU_ERR_OTHER; }
@@ -313,5 +373,8 @@ fn gpu_queue_transfer_copy(ctx, queue, src_buf, dst_buf, bytes): i64 {
     if ((bytes & 3) != 0) { return GPU_ERR_BUFFER; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_BUFFER_COPY);
     if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }  #skip-lint
+    if (!_ctx_owns_queue(ctx, queue)) {
+        return _queue_refuse_foreign("gpu_queue_transfer_copy: not a queue of this context");
+    }
     return fncall5(slot, ctx, queue, src_buf, dst_buf, bytes);
 }

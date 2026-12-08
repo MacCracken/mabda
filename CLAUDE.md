@@ -58,7 +58,7 @@ soorat). Six-consumer regression sweep is Tier 2 ship work.
 - **Cyrius stdlib** — declared in `cyrius.cyml`, resolved into `lib/` by
   `cyrius deps`
 - **`chitra` (AGNOS dep)** — pure-Cyrius image decoder (mabda uses its
-  PNG and baseline-JPEG paths). Pinned via `[deps.chitra]` in
+  PNG and JPEG paths, baseline and progressive). Pinned via `[deps.chitra]` in
   `cyrius.cyml`; `asset_load.cyr` decodes through it to RGBA8. Its bundle excludes its own stdlib deps, so mabda provides
   `thread` + `sankoch`. **Consumers of mabda's dist must likewise add
   `[deps.chitra]` + `thread`/`sankoch`** (the samvada-style pattern).
@@ -119,7 +119,11 @@ rm -rf lib && mkdir lib && cyrius deps
 
 Never edit `lib/*.cyr` by hand. If the stdlib needs a fix, fix it in
 the `cyrius` repo, cut a release, bump `cyrius = "x.y.z"` in
-`cyrius.cyml`, re-run `cyrius deps`.
+`cyrius.cyml`, re-run `cyrius deps`. A symlinked single file
+(`lib/dynlib.cyr` → a cyrius checkout) is the same hazard: `make
+check-lib-wiring`, a prerequisite of `build` / `test` / `bench`, refuses
+`lib/` being a symlink or holding one (`make check-lib-wiring-guard`
+is its self-test).
 
 ## Quick Start
 
@@ -128,7 +132,7 @@ cyrius deps                                          # resolve stdlib + samvada 
 cyrius build programs/smoke.cyr build/mabda_smoke    # link-check
 make test                                            # globs all tests/tcyr/*.tcyr
 cyrius bench tests/bcyr/mabda.bcyr                   # CPU benchmarks
-cyrius distlib                                       # → dist/mabda.cyr
+make dist                                            # cyrius distlib --all → every dist/ bundle
 make test-gpu                                        # wgpu integration programs (needs wgpu-native)
 make test-native-compute-store                       # native compute (needs amdgpu)
 make test-native-render-e2e                          # native render (HW-gated; cache-flush in tree)
@@ -175,12 +179,25 @@ issue ioctls directly, and samvada fills its fn-table in Cyrius.
    **never** `fncall6` with a struct-by-value / float arg (the shim
    marshals those)
 
-**Errors never abort (4.3.0).** mabda scopes its own creation calls
-(shader modules, pipelines, layouts, groups, samplers) and returns 0 +
-the reason (`gpu_last_error_message`). wgpu-native treats submitting an
-invalid command buffer as FATAL regardless of callbacks, so the finish
-shim (slot 29) scopes `finish` and returns NULL for an invalid buffer;
-the submit shim (slot 35) skips NULL and releases what it submits.
+**Validation errors don't abort (4.3.0); a lost device still does on
+wgpu.** mabda scopes its creation calls (buffers, textures and views,
+shader modules, pipelines, layouts, groups, samplers: `_wgpu_scope_open` /
+`_wgpu_scope_end` in `src/backend_wgpu.cyr`) and returns 0 + the reason
+(`gpu_last_error_message`). The context-less v2 builders
+(`compute_pipeline_new`, `rtb_build`, `depth_texture_new`, the shader cache,
+`growable_buffer_update`) record theirs in `gpu_last_error` but cannot reach a
+consumer's `gpu_error_scope`. wgpu-native treats submitting an invalid command
+buffer as FATAL regardless of callbacks, so the finish shim (slot 29) scopes
+`finish` and returns NULL for an invalid buffer; the submit shim (slot 35)
+skips NULL and releases what it submits. What mabda cannot catch: the pinned
+wgpu-native hands errors in `wgpuQueueSubmit`, `wgpuDevicePoll`,
+`wgpuBufferGetConstMappedRange`, `wgpuSurfaceConfigure` /
+`wgpuSurfaceGetCurrentTexture` and the last `wgpuDeviceRelease` to
+`handle_error_fatal`, which panics across `extern "C"` and aborts. So a device
+loss (a GPU reset) aborts at the next submit or poll, and so does a validation
+error wgpu raises at submit rather than finish (a buffer still mapped, a
+destroyed resource). wgpu never returns `GPU_ERR_DEVICE_LOST`; the native
+backends do. Upstream fixes: wgpu-native PRs #641 and #650.
 **Adding a launcher slot forces every consumer to rebuild** to use it: the
 4.3.1 revision (83 slots) carries the whole render tier, MB1–MB5 — don't add
 slots piecemeal. (4.3.0's 81 missed the compute pass encoder's release and
@@ -230,9 +247,14 @@ struct-shape tests at the Cyrius layer. HW gates live in the
 ## Key Constraints
 
 - **Tests are the way.** Every new code path adds a CPU assertion.
-  Stack-local `var ctx[112]` for test-scoped buffers (heap-allocated
-  tests exhaust the bump allocator — see
-  `bump_allocator_exhaustion_in_tests` vidya entry).
+  Stack-local buffers for test-scoped structs (heap-allocated tests
+  exhaust the bump allocator — see `bump_allocator_exhaustion_in_tests`
+  vidya entry). A test `GpuContext` is `var ctx[N]` with N at least
+  `GPU_CONTEXT_SIZE` (`src/context.cyr`, whose header gives the layout),
+  zeroed with `memset(&ctx, 0, GPU_CONTEXT_SIZE)`: a smaller mock is written
+  past by any path that reaches the tail fields (queue table, error scopes,
+  render state, IB owners); `make check-stack-array-sizing` flags such a
+  write wherever its offset and size are constants.
 - **Own the stack** — every external dep is either an AGNOS package
   (samvada, sakshi, patra, sigil, chitra) or a consumer-provided C
   library (wgpu-native). The AMD wgpu *route* is deprecated at v4.0.1
@@ -272,9 +294,17 @@ struct-shape tests at the Cyrius layer. HW gates live in the
   compile is an error, so check a new name against cyrius's `lib/` and the consumers.
 - **`*_is_*` / `*_has_*` predicates return `: bool`** (4.5.0, S3): `true` / `false` or a
   comparison, never `return 1;`. `tests/tcyr/predicates.tcyr` pins them, so add a new one there.
-- **`gpu_shader_module_create` is byte-polymorphic.** wgpu reads as
-  WGSL, native reads as pre-compiled GFX9 ISA. v3.0 ships consumer
-  two-form bundles; in-mabda WGSL → GFX9 lowering is v3.x scope.
+- **Shader modules differ per backend** (the contract is the block above
+  `gpu_shader_module_create` in `src/compute.cyr`). wgpu: WGSL through
+  `gpu_shader_module_create`, SPIR-V through `gpu_shader_module_create_spirv`.
+  Native AMD: compute SPIR-V through `gpu_shader_module_create_spirv` only
+  (compiled in-tree to GFX9); `gpu_shader_module_create` tags the bytes GFX9
+  and returns 0 with `SHMOD_ERR_SRC_KIND`. Native NVIDIA: SM75 SASS through
+  `gpu_shader_module_create`, compute SPIR-V through `_spirv` (compiled
+  in-tree to SASS). mabda's own GFX9 render shaders reach the native path as
+  caller-built (BO handle, VA) pairs, through neither create call. A
+  render-capable native shader path (a WGSL front end, or SPIR-V render
+  lowering) is roadmap work (`docs/development/roadmap.md`).
 - **Phase D ioctl ordering matters.** Discovery → mode-pick → encoder
   → CRTC → AddFB2 → SETCRTC → PAGE_FLIP. Skipping discovery and
   hardcoding IDs breaks across reboots. See `phase_d_kms_sequencing`
@@ -292,7 +322,7 @@ struct-shape tests at the Cyrius layer. HW gates live in the
    form was removed in 5.7.x — see
    `feedback_cyrius_lint_fmt_per_file` memory),
    `cyrius vet programs/smoke.cyr` clean
-2. Test sweep: all `tests/tcyr/*.tcyr` pass, `cyrius distlib`
+2. Test sweep: all `tests/tcyr/*.tcyr` pass, `make dist` (every bundle)
    diff-clean
 3. Benchmark baseline: `cyrius bench tests/bcyr/mabda.bcyr`, save CSV
 4. Internal deep review — gaps, optimizations, correctness, docs
@@ -367,14 +397,20 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
 
 1. Full CPU suite — `make test` (globs `tests/tcyr/*.tcyr`)
 2. Bench baseline — `cyrius bench tests/bcyr/mabda.bcyr`
-3. GPU integration (wgpu) — `make test-phase0` passes on a box with
-   wgpu-native
-4. GPU integration (native) — `make test-native-compute-store` passes
-   on a box with amdgpu (HW-gated; requires AMD render node).
-   `make test-native-render-e2e` and Phase D programs run from a tty /
-   kiosk session OR with samvada+logind wired through a consumer.
-5. `cyrius distlib` regenerates `dist/mabda.cyr` diff-clean
-6. Version consistency — `./scripts/version-check.sh` passes
+3. GPU integration (wgpu) — `make test-gpu` (every headless wgpu gate,
+   tallied) passes on each GPU box with wgpu-native (the Cezanne, and
+   chew on NVK)
+4. GPU integration (native) — `make test-native-all` passes on the
+   amdgpu box and `make test-nvidia-all` on the nouveau one (every gate,
+   tallied). The gates that need DRM master or the card node print SKIP
+   there; `make seat-closeout-amd` / `seat-closeout-nvidia` run them from a
+   text console (or wire samvada+logind through a consumer). The AMD one
+   also needs a clean boot whose kernel log it can read.
+5. `make dist` (`cyrius distlib --all`) regenerates every `dist/` bundle
+   diff-clean; `make dist-check` names a stale one and changes nothing
+6. Version consistency — `make version-check` passes: VERSION against the
+   CHANGELOG header, README and the consumer-facing `[deps.mabda]` tags and
+   guide stamps (`./scripts/version-bump.sh` lists them)
 7. Consumer check — soorat, rasa, ranga, bijli, aethersafta still
    build against the new bundle (Tier 2 ship work)
 8. Audit index up to date — `docs/audit/` has the current
@@ -383,7 +419,9 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
 ## CI / Release
 
 - **Toolchain pin**: `cyrius = "x.y.z"` in `cyrius.cyml`. CI + release
-  both read from the manifest — no hardcoded versions in YAML.
+  both read from the manifest — no hardcoded versions in YAML — and fetch
+  the installer from that tag, never a branch; the workflows' token is
+  read-only except the release job's (`make check-workflows`).
 - **Tag filter**: release workflow triggers on `v[0-9]+.[0-9]+.[0-9]+`
   and `[0-9]+.[0-9]+.[0-9]+`. Version-verify step asserts
   `VERSION == git tag`.
@@ -396,9 +434,15 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
   include chain links.
 - **Test/bench**: `make test` (globs all `tests/tcyr/*.tcyr` domain
   suites) + `cyrius bench tests/bcyr/mabda.bcyr`.
+- **Static gates**: CI also runs the Makefile's CPU-only gates
+  (`make test-all` holds them; the Makefile's header names each):
+  stack-array sizing, the generated fixtures, a compile check of every
+  `programs/*.cyr`, the GPU-gate roll-up coverage, retired claims in the
+  docs, workflow hygiene, ...
 - **GPU integration is local only** — CI runners don't have
-  wgpu-native or amdgpu hardware; `make test-phase0` /
-  `make test-native-*` are developer gates.
+  wgpu-native or amdgpu hardware; `make test-gpu` /
+  `make test-native-all` / `make test-nvidia-all` are developer gates,
+  and `make check-gate-rollups` (CI) fails on a gate no roll-up runs.
 
 ## CHANGELOG Format
 
@@ -427,10 +471,12 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
   `src/lib.cyr` owns the whole include chain
 - Do not hardcode Cyrius toolchain versions in CI YAML — read
   `cyrius.cyml`
-- Do not shell out to `cc5` directly for library code — go through
-  `cyrius <subcommand>`. The one exception is `programs/phase0.cyr`,
-  which the Makefile compiles with `printf 'object;\n' | cc5` because
-  it needs to be linked against the C launcher.
+- Do not shell out to `cycc` (`cc5` before cyrius 6.1) directly for
+  library code — go through `cyrius <subcommand>`. The one exception is
+  the object-mode compile of what links against the C launcher: the
+  wgpu-path programs (the Makefile's `build/%.o` pattern rule) and the
+  example consumer (`make example-link`), which the Makefile compiles with
+  `printf 'object;\n' | $(CYCC)`, the pinned toolchain's `cycc`.
 - Do not mirror version history, file trees, or test counts in
   CLAUDE.md — point to `CHANGELOG.md`, `docs/architecture/overview.md`,
   and the filesystem

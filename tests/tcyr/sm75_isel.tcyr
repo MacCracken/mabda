@@ -4,6 +4,7 @@
 # the P0 condition). docs/proposals/n9-spirv-to-sass.md §3.
 include "tests/tcyr/compiler_common.cyr"
 include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/spirv_nv_probes.cyr"
 
 # Lower SPIR-V and select it. Fills hist[op] (48 slots) with how many records of each SM75I_*
 # op came out and returns the record count, or the negative stage code. The records land in
@@ -473,6 +474,376 @@ fn test_sm75_put_refuses_error_operands() {
     return 0;
 }
 
+# A module whose COND_BRANCH tests `cond`, with an integer compare c5 (x < y) at MIR index 0 and,
+# when `gap`, a label between them (a label empties the predicate table, so the compare is not
+# held at the branch).
+fn _t_cond_mir(m, vals, instrs, ptrs, blocks, cond, gap): i64 {
+    mir_mod_init(m, vals, 1280, instrs, 1024, ptrs, 64, blocks, 32, 16);
+    _mir_set_val(m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(m, MIR_OP_ICMP_ULT, 5, MIR_T_U32, 3, 9, 0, 0);
+    if (gap == 1) { mir_emit(m, MIR_OP_LABEL, 0, MIR_T_VOID, 12, 0, 0, MIR_FLAG_A_IMM); }
+    mir_emit(m, MIR_OP_COND_BRANCH, 0, MIR_T_VOID, cond, 10, 11, MIR_FLAG_B_IMM | MIR_FLAG_C_IMM);
+    mir_emit(m, MIR_OP_LABEL, 0, MIR_T_VOID, 10, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(m, MIR_OP_LABEL, 0, MIR_T_VOID, 11, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(m);
+    return 0;
+}
+
+# 4.5.3 audit (1020): a branch condition must be an SSA value its own instruction defines, as
+# GFX9's _gisel_cond_flag requires. An unset <id> (kind NONE: an unseeded OpConstantTrue) has
+# def 0 from mir_mod_init's memset; SM75 re-selected the compare at MIR index 0 for it and
+# branched on that compare's operands.
+fn test_sm75_isel_cond_must_be_defined() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    _t_cond_mir(&m, &vals, &instrs, &ptrs, &blocks, 5, 0);
+    assert_eq(sm75_isel(&m, &out, 2400) > 0, 1, "a branch on the compare c5 selects");
+    _t_cond_mir(&m, &vals, &instrs, &ptrs, &blocks, 7, 0);
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_BAD_OPERAND, "on an unset <id> (def 0 by memset): refused");
+    assert_eq(gfx9_isel(&m, &out, 2400), 0 - GISEL_ERR_COND_NOT_COMPARE, "as GFX9 refuses it");
+    # an SSA <id> whose def is another value's compare: instruction 0 defines c5, not v8
+    _t_cond_mir(&m, &vals, &instrs, &ptrs, &blocks, 8, 1);
+    _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_BAD_OPERAND, "a def that is not its own: refused");
+    # c5 itself, but no longer an SSA value (its compare is at index 0 and names it)
+    _t_cond_mir(&m, &vals, &instrs, &ptrs, &blocks, 5, 1);
+    assert_eq(sm75_isel(&m, &out, 2400) > 0, 1, "c5 after a label: re-selected");
+    _mir_set_val(&m, 5, MIR_VK_PTR, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_BAD_OPERAND, "a non-SSA kind: refused");
+    return 0;
+}
+
+# 4.5.3 audit (339): a branch on an f64 compare. OpFOrd* leaves a 0/-1 mask in a register (its
+# CNDMASK, a SEL here, typed MIR_T_BOOL); SM75 refused a branch on it where GFX9 tests it
+# (v_cmp_ne_u32), so the same kernel compiled on AMD alone. Now ISETP.NE Pk, mask, 0 feeds the
+# guarded BRA. Only that mask: a bool copy of an INTEGER compare has no register and stays refused.
+fn test_sm75_isel_branch_on_f64_mask() {
+    var spv[1680];
+    var out[12288];
+    var hist[384];
+    assert_eq(NVP_MAX_BYTES <= 1680, 1, "the probe fits spv[]");
+    var n = nvp_build(0, &spv);
+    assert_eq(streq(nvp_name(0), "if_f64_cmp"), 1, "probe 0 is if_f64_cmp");
+    var k = _s75_run(&spv, n, &out, &hist);
+    assert_eq(k > 0, 1, "if_f64_cmp selects for SM75");
+    assert_eq(_h(&hist, SM75I_DSETP), 1, "the compare: one DSETP");
+    var gi = 0 - 1;
+    var i = 0;
+    while (i < k) {
+        if (sm75i_op(&out, i) == SM75I_BRA) { if (((sm75i_flags(&out, i) >> 8) & 1) == 1) { if (gi < 0) { gi = i; } } }
+        i = i + 1;
+    }
+    assert_eq(gi > 0, 1, "a guarded BRA");
+    var pk = (sm75i_flags(&out, gi) >> 10) & 7;
+    var ii = 0 - 1;
+    i = 0;
+    while (i < gi) {
+        if (sm75i_op(&out, i) == SM75I_ISETP) { if (((sm75i_flags(&out, i) >> 12) & 7) == pk) { ii = i; } }
+        i = i + 1;
+    }
+    assert_eq(ii > 0, 1, "an ISETP sets the branch's predicate");
+    assert_eq((sm75i_flags(&out, ii) >> 8) & 7, SM75_CMP_NE, "ISETP.NE");
+    assert_eq(sm75i_flags(&out, ii) & MIR_FLAG_B_IMM, MIR_FLAG_B_IMM, "against an immediate");
+    assert_eq(sm75i_b(&out, ii), 0, "0: mask != 0");
+    var si = 0 - 1;
+    i = 0;
+    while (i < ii) {
+        if (sm75i_op(&out, i) == SM75I_SEL) { if (sm75i_dst(&out, i) == sm75i_a(&out, ii)) { si = i; } }
+        i = i + 1;
+    }
+    assert_eq(si >= 0, 1, "on the register the CNDMASK's SEL wrote");
+    # the narrowing: a bool copy of an integer compare (a bool phi's edge VMOV), and a u32 CNDMASK
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out2[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(&m, MIR_OP_ICMP_ULT, 4, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_VMOV, 5, MIR_T_BOOL, 4, 0, 0, 0);
+    mir_emit(&m, MIR_OP_CNDMASK, 6, MIR_T_U32, 3, 9, 0, 0);
+    var cb = mir_emit(&m, MIR_OP_COND_BRANCH, 0, MIR_T_VOID, 5, 10, 11, MIR_FLAG_B_IMM | MIR_FLAG_C_IMM);
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 10, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 11, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(sm75_isel(&m, &out2, 2400), 0 - SM75_ERR_BAD_OPERAND, "a branch on a bool copy of an integer compare");
+    store64(load64(&m + 8) + cb * 32 + 16, 6 | (10 << 32));    # the branch's a = c6 (b = L10 kept)
+    assert_eq(mir_instr_a(&m, cb), 6, "now on the u32 CNDMASK");
+    assert_eq(sm75_isel(&m, &out2, 2400), 0 - SM75_ERR_BAD_OPERAND, "a u32 CNDMASK (the udiv macro's) is no mask");
+    return 0;
+}
+
+# 4.5.3 audit (340): back-edge phi copies may include the F64_CONST that materializes an f64
+# constant source for one (gfx9_isel's _gisel_edge_moves accepts it). SM75 accepted VMOV alone, so
+# an f64 phi fed a constant on a conditional latch compiled on AMD and was refused on NVIDIA.
+fn test_sm75_isel_backedge_f64_const() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    var fi = MIR_FLAG_A_IMM | MIR_FLAG_B_IMM;
+    mir_emit(&m, MIR_OP_F64_CONST, 4, MIR_T_F64, 0, 0x3FF80000, 0, fi);          # 1.5
+    mir_emit(&m, MIR_OP_VMOV, 5, MIR_T_F64, 4, 0, 0, 0);                          # x = 1.5 (entry copy)
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 10, 0, 0, MIR_FLAG_A_IMM);         # L10: header
+    mir_emit(&m, MIR_OP_ICMP_ULT, 6, MIR_T_U32, 3, 9, 0, 0);
+    var cb = mir_emit(&m, MIR_OP_COND_BRANCH, 0, MIR_T_VOID, 6, 10, 11, MIR_FLAG_B_IMM | MIR_FLAG_C_IMM);
+    mir_emit(&m, MIR_OP_F64_CONST, 7, MIR_T_F64, 0, 0x40000000, 0, fi);          # 2.0
+    mir_emit(&m, MIR_OP_VMOV, 5, MIR_T_F64, 7, 0, 0, 0);                          # x = 2.0 (back-edge copy)
+    mir_set_instr_flags(&m, cb, MIR_FLAG_B_IMM | MIR_FLAG_C_IMM | MIR_CB_MOVES_ON_TRUE | (2 << MIR_CB_MOVES_SHIFT));
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 11, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var k = sm75_isel(&m, &out, 2400);
+    assert_eq(k, 14, "selected: 4 entry MOVs, L10, ISETP, @!P BRA, the 4 copy MOVs, BRA, L11, EXIT");
+    var gi = 6;
+    assert_eq(sm75i_op(&out, gi), SM75I_BRA, "the latch's guarded BRA");
+    assert_eq((sm75i_flags(&out, gi) >> 8) & 3, 3, "@!Pk BRA <exit>");
+    assert_eq(sm75i_a(&out, gi), 11, "to L11");
+    assert_eq(sm75i_op(&out, gi + 1), SM75I_MOV, "then the F64_CONST: MOV lo");
+    assert_eq(sm75i_b(&out, gi + 1), 0, "lo of 2.0");
+    assert_eq(sm75i_flags(&out, gi + 1) & MIR_FLAG_B_IMM, MIR_FLAG_B_IMM, "an immediate");
+    assert_eq(sm75i_b(&out, gi + 2), 0x40000000, "MOV hi of 2.0");
+    assert_eq(sm75i_flags(&out, gi + 2) & SM75I_HI_D, SM75I_HI_D, "into the pair's high register");
+    assert_eq(sm75i_b(&out, gi + 3), 7, "the copy x = 2.0, low half");
+    assert_eq(sm75i_dst(&out, gi + 4), 5, "and high half");
+    assert_eq(sm75i_op(&out, gi + 5), SM75I_BRA, "then the back-edge");
+    assert_eq((sm75i_flags(&out, gi + 5) >> 8) & 1, 0, "unguarded");
+    assert_eq(sm75i_a(&out, gi + 5), 10, "to the header");
+    # the probe kernel (an f64 phi fed 2.0 on a conditional latch, from SPIR-V)
+    var spv[1680];
+    var out3[12288];
+    var hist[384];
+    assert_eq(streq(nvp_name(1), "loop_phi_f64_const_latch"), 1, "probe 1");
+    assert_eq(_s75_run(&spv, nvp_build(1, &spv), &out3, &hist) > 0, 1, "loop_phi_f64_const_latch selects for SM75");
+    return 0;
+}
+
+# Refusal branches with no other assertion (4.5.3 audit, item 368): a CNDMASK / F64_CNDMASK with no
+# compare since the last label (a label forgets it, as predicates depend on the path in), back-edge
+# copies claimed on both edges, and copies counted past the last instruction. Copies that end
+# exactly at the last instruction are accepted.
+fn test_sm75_isel_refusal_branches() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(&m, MIR_OP_ICMP_EQ, 5, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 12, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_CNDMASK, 4, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_BAD_OPERAND, "CNDMASK after a label: no last compare");
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 7, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(&m, MIR_OP_F64_CNDMASK, 8, MIR_T_F64, 6, 7, 0, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_BAD_OPERAND, "F64_CNDMASK with no compare");
+    # a conditional branch and one copy after it (then RET): [ICMP, COND_BRANCH, VMOV, RET]
+    var bf = MIR_FLAG_B_IMM | MIR_FLAG_C_IMM;
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(&m, MIR_OP_ICMP_ULT, 5, MIR_T_U32, 3, 9, 0, 0);
+    var cb = mir_emit(&m, MIR_OP_COND_BRANCH, 0, MIR_T_VOID, 5, 10, 11, bf);
+    mir_emit(&m, MIR_OP_VMOV, 6, MIR_T_U32, 3, 0, 0, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var both = MIR_CB_MOVES_ON_TRUE | MIR_CB_MOVES_ON_FALSE;
+    mir_set_instr_flags(&m, cb, bf | both | (1 << MIR_CB_MOVES_SHIFT));
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_CONTROL_FLOW, "copies on both edges");
+    mir_set_instr_flags(&m, cb, bf | MIR_CB_MOVES_ON_TRUE | (5 << MIR_CB_MOVES_SHIFT));
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_CONTROL_FLOW, "5 copies, 2 instructions left");
+    # the boundary, with the RET dropped ([ICMP, COND_BRANCH, VMOV], n = 3): one copy ends at the
+    # last instruction; a second would be at index 3 = n
+    store64(&m + 32, 3);
+    assert_eq(mir_n_instrs(&m), 3, "three instructions");
+    mir_set_instr_flags(&m, cb, bf | MIR_CB_MOVES_ON_TRUE | (2 << MIR_CB_MOVES_SHIFT));
+    assert_eq(sm75_isel(&m, &out, 2400), 0 - SM75_ERR_CONTROL_FLOW, "2 copies at 1: the second past the end");
+    mir_set_instr_flags(&m, cb, bf | MIR_CB_MOVES_ON_TRUE | (1 << MIR_CB_MOVES_SHIFT));
+    assert_eq(sm75_isel(&m, &out, 2400) > 0, 1, "1 copy ending at the last instruction: selected");
+    return 0;
+}
+
+# The signed integer paths (4.5.3 audit, item 1021): SM75 signedness is one flag per op. ICMP_S*
+# select an ISETP with the signed bit (flags bit 11, the encoder's .I32 bit 73); a constant src0
+# swaps out and flips the compare, keeping the bit; ASHR is SHF.R.S32.HI d, RZ, s, x (type 2).
+fn test_sm75_isel_signed_ops() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    mir_set_const(&m, 1, MIR_T_U32, 5);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);   # x
+    _mir_set_val(&m, 9, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);   # y
+    mir_emit(&m, MIR_OP_ICMP_SLT, 4, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_ICMP_SGT, 5, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_ICMP_SLE, 6, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_ICMP_SGE, 7, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_ICMP_ULT, 8, MIR_T_U32, 3, 9, 0, 0);
+    mir_emit(&m, MIR_OP_ICMP_SLT, 10, MIR_T_U32, 1, 3, 0, 0);    # 5 <s x  ->  x >s 5
+    mir_emit(&m, MIR_OP_ASHR, 11, MIR_T_U32, 3, 9, 0, 0);        # x >>s y
+    mir_emit(&m, MIR_OP_ASHR, 12, MIR_T_U32, 3, 1, 0, 0);        # x >>s 5
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var k = sm75_isel(&m, &out, 2400);
+    assert_eq(k, 9, "six ISETPs, two SHFs, EXIT");
+    var want[32];
+    store64(&want, SM75_CMP_LT);
+    store64(&want + 8, SM75_CMP_GT);
+    store64(&want + 16, SM75_CMP_LE);
+    store64(&want + 24, SM75_CMP_GE);
+    var i = 0;
+    while (i < 4) {
+        assert_eq(sm75i_op(&out, i), SM75I_ISETP, "ISETP");
+        assert_eq((sm75i_flags(&out, i) >> 8) & 7, load64(&want + i * 8), "SLT / SGT / SLE / SGE: its compare");
+        assert_eq((sm75i_flags(&out, i) >> 11) & 1, 1, "signed");
+        i = i + 1;
+    }
+    assert_eq((sm75i_flags(&out, 4) >> 8) & 7, SM75_CMP_LT, "ULT: LT");
+    assert_eq((sm75i_flags(&out, 4) >> 11) & 1, 0, "unsigned");
+    assert_eq(sm75i_a(&out, 5), 3, "5 <s x: x in src0");
+    assert_eq(sm75i_b(&out, 5), 5, "5 an immediate in src1");
+    assert_eq((sm75i_flags(&out, 5) >> 8) & 7, SM75_CMP_GT, "flipped to GT");
+    assert_eq((sm75i_flags(&out, 5) >> 11) & 1, 1, "still signed");
+    assert_eq(sm75i_op(&out, 6), SM75I_SHF, "ASHR -> SHF");
+    assert_eq((sm75i_flags(&out, 6) >> 8) & 3, 2, ".S32 (type 2)");
+    assert_eq((sm75i_flags(&out, 6) >> 10) & 3, 3, ".R.HI");
+    assert_eq(sm75i_a(&out, 6), 0, "RZ low");
+    assert_eq(sm75i_b(&out, 6), 9, "the shift amount y");
+    assert_eq(sm75i_c(&out, 6), 3, "x the high source");
+    assert_eq(sm75i_b(&out, 7), 5, "x >>s 5: an immediate shift");
+    assert_eq(sm75i_flags(&out, 7) & MIR_FLAG_B_IMM, MIR_FLAG_B_IMM, "flagged");
+    assert_eq((sm75i_flags(&out, 7) >> 8) & 3, 2, ".S32");
+    return 0;
+}
+
+# 4.5.3 audit (343 / 365): a CONSTANT shift amount is reduced mod 32 in the selector. sm75_enc_shf
+# wraps (.W) only a register amount, so an immediate 33 ran in clamp mode and `x << 33` gave 0 where
+# a register 33, GFX9 (src0[4:0]) and _spirv_const_fold (`vb & 31`) give x << 1. All three shapes,
+# an in-range amount, -1 (31), a flagged immediate, and a register amount (left alone).
+fn test_sm75_isel_const_shift_mod32() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    mir_set_const(&m, 1, MIR_T_U32, 33);
+    mir_set_const(&m, 2, MIR_T_U32, 8);
+    mir_set_const(&m, 12, MIR_T_U32, 0xFFFFFFFF);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);    # x
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);   # y
+    mir_emit(&m, MIR_OP_SHL, 4, MIR_T_U32, 3, 1, 0, 0);                      # x << 33
+    mir_emit(&m, MIR_OP_SHR, 5, MIR_T_U32, 3, 1, 0, 0);                      # x >> 33
+    mir_emit(&m, MIR_OP_ASHR, 6, MIR_T_U32, 3, 1, 0, 0);                     # x >>s 33
+    mir_emit(&m, MIR_OP_SHL, 7, MIR_T_U32, 3, 2, 0, 0);                      # x << 8
+    mir_emit(&m, MIR_OP_SHR, 8, MIR_T_U32, 3, 12, 0, 0);                     # x >> 0xFFFFFFFF
+    mir_emit(&m, MIR_OP_SHL, 9, MIR_T_U32, 3, 40, 0, MIR_FLAG_B_IMM);        # x << 40 (flagged)
+    mir_emit(&m, MIR_OP_SHL, 10, MIR_T_U32, 3, 11, 0, 0);                    # x << y
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(sm75_isel(&m, &out, 2400), 8, "seven SHFs and EXIT");
+    var i = 0;
+    while (i < 7) {
+        assert_eq(sm75i_op(&out, i), SM75I_SHF, "SHF");
+        i = i + 1;
+    }
+    assert_eq(sm75i_b(&out, 0), 1, "x << 33: the amount 33 mod 32 = 1");
+    assert_eq(sm75i_flags(&out, 0) & MIR_FLAG_B_IMM, MIR_FLAG_B_IMM, "an immediate");
+    assert_eq(sm75i_a(&out, 0), 3, "SHF.L x in src0");
+    assert_eq(sm75i_b(&out, 1), 1, "x >> 33: 1");
+    assert_eq(sm75i_c(&out, 1), 3, "SHF.R.HI x in src2");
+    assert_eq(sm75i_b(&out, 2), 1, "x >>s 33: 1");
+    assert_eq((sm75i_flags(&out, 2) >> 8) & 3, 2, ".S32");
+    assert_eq(sm75i_b(&out, 3), 8, "an in-range amount is unchanged");
+    assert_eq(sm75i_b(&out, 4), 31, "0xFFFFFFFF: 31");
+    assert_eq(sm75i_b(&out, 5), 8, "a flagged immediate 40: 8");
+    assert_eq(sm75i_b(&out, 6), 11, "a register amount stays the register (.W wraps it)");
+    assert_eq(sm75i_flags(&out, 6) & MIR_FLAG_B_IMM, 0, "not an immediate");
+    # from SPIR-V: the probe shift_const_oob shifts by the constants 1000 and 333
+    var spv[1680];
+    var out3[12288];
+    var hist[384];
+    assert_eq(streq(nvp_name(6), "shift_const_oob"), 1, "probe 6");
+    var k = _s75_run(&spv, nvp_build(6, &spv), &out3, &hist);
+    assert_eq(_h(&hist, SM75I_SHF), 3, "three SHFs");
+    var amt = 0;
+    i = 0;
+    while (i < k) {
+        if (sm75i_op(&out3, i) == SM75I_SHF) {
+            if ((sm75i_flags(&out3, i) & MIR_FLAG_B_IMM) != 0) { amt = amt * 100 + sm75i_b(&out3, i); }
+        }
+        i = i + 1;
+    }
+    assert_eq(amt, 81613, "their immediates: 1000 mod 32 = 8, 16, 333 mod 32 = 13");
+    return 0;
+}
+
+# 4.5.3 audit (367): f32 GLSL Sqrt selects MUFU.SQRT, function 8 (NAK MuFuOp::Sqrt), named now. No
+# kernel reached this path before; the probe sqrt_f32 does, and the NVIDIA gate runs it.
+fn test_sm75_isel_fsqrt() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    var out[2400];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0 - 1, 0);
+    mir_emit(&m, MIR_OP_FSQRT, 4, MIR_T_F32, 3, 0, 0, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(sm75_isel(&m, &out, 2400), 2, "MUFU, EXIT");
+    assert_eq(sm75i_op(&out, 0), SM75I_MUFU, "one MUFU");
+    assert_eq(SM75_MUFU_SQRT, 8, "NAK MuFuOp::Sqrt is 8");
+    assert_eq((sm75i_flags(&out, 0) >> 8) & 0x3F, SM75_MUFU_SQRT, "function SQRT");
+    assert_eq(sm75i_dst(&out, 0), 4, "into v4");
+    assert_eq(sm75i_b(&out, 0), 3, "its source in src1");
+    assert_eq(sm75i_a(&out, 0), 0, "src0 unused");
+    assert_eq(sm75i_op(&out, 1), SM75I_EXIT, "then EXIT");
+    var spv[1680];
+    var out3[12288];
+    var hist[384];
+    assert_eq(streq(nvp_name(7), "sqrt_f32"), 1, "probe 7");
+    var k = _s75_run(&spv, nvp_build(7, &spv), &out3, &hist);
+    assert_eq(k > 0, 1, "sqrt_f32 selects for SM75");
+    assert_eq(_h(&hist, SM75I_MUFU), 1, "one MUFU");
+    var fnc = 0 - 1;
+    var i = 0;
+    while (i < k) {
+        if (sm75i_op(&out3, i) == SM75I_MUFU) { fnc = (sm75i_flags(&out3, i) >> 8) & 0x3F; }
+        i = i + 1;
+    }
+    assert_eq(fnc, SM75_MUFU_SQRT, "MUFU.SQRT");
+    return 0;
+}
+
 fn main(): i64 {
     test_sm75_put_refuses_error_operands();
     test_sm75_isel_saxpy();
@@ -486,6 +857,13 @@ fn main(): i64 {
     test_sm75_isel_udiv_macro();
     test_sm75_isel_limits();
     test_sm75_isel_fdiv();
+    test_sm75_isel_cond_must_be_defined();
+    test_sm75_isel_branch_on_f64_mask();
+    test_sm75_isel_backedge_f64_const();
+    test_sm75_isel_refusal_branches();
+    test_sm75_isel_signed_ops();
+    test_sm75_isel_const_shift_mod32();
+    test_sm75_isel_fsqrt();
     return assert_summary();
 }
 

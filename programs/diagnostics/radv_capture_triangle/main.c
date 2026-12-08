@@ -1,6 +1,8 @@
 /* radv_capture_triangle — Vulkan headless graphics reference for
- * mabda's `native_pm4_build_render_clear_triangle`. Draws a solid-red
- * fullscreen triangle into a 256x256 RGBA8_UNORM RT, waits for
+ * mabda's render draw stream (`native_render_pass_pm4_compose`, the
+ * stream gpu_render_pass_draw submits; 4.5.3: this named the standalone
+ * `native_pm4_build_render_clear_triangle`, which nothing submits). Draws
+ * a solid-red fullscreen triangle into a 256x256 RGBA8_UNORM RT, waits for
  * completion, reads back EVERY pixel and asserts all 65536 are red
  * (4.1.3 round 2: was pixel(0,0) only, which a viewport-transform-off
  * draw also passes — see mabda's PA_CL_VTE_CNTL root cause).
@@ -10,10 +12,10 @@
  * radv_capture (compute) gives the compute reference; this gives the
  * graphics reference. vkcube was previously used and is the wrong
  * scope — textured cube + depth + uniform buffers diverge in too many
- * places from mabda's clear-triangle PM4.
+ * places from mabda's fullscreen-triangle draw.
  *
- *   RADV_DEBUG=ibs ./radv_capture_triangle 2>radv.ib.txt
- *   ../../build/dump_render_pm4 >mabda.ib.txt
+ *   make dump                                   # radv's IB -> radv-triangle.ib.txt
+ *   ../../../build/dump_render_pm4 >mabda.ib.txt   # mabda's draw stream
  *   # diff the two — see Makefile `compare` target
  *
  * Built against Vulkan-Loader. radv (Mesa) ICD must be active for the

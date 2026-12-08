@@ -1,46 +1,79 @@
 # @public - asset container loading (v3.3 Phase AL)
-# asset_load.cyr - parse GPU-texture containers (DDS now; KTX2 in AL.4) and
-# upload their levels through mabda's texture API. No external decoder: the
-# blocks are already GPU-ready (BC/compressed or RGBA8). PNG (which DOES need a
-# CPU decoder) routes through the chitra package in AL.5.
+# asset_load.cyr - load textures from files in memory: the GPU-texture containers
+# DDS (AL.3) and KTX2 (AL.4), whose levels are uploaded as stored (the blocks are
+# already GPU-ready, compressed or not; a KTX2 with levelCount 0 has the others
+# generated on wgpu, 4.5.3), and the images PNG (AL.5) and JPEG
+# (v4.0.4), decoded to RGBA8 on the CPU by the chitra package. A KTX2 whose levels
+# are Zstandard / ZLIB supercompressed (4.5.0) is decoded through the decoder the
+# consumer registers (gpu_ktx2_set_zstd_decoder / _zlib_decoder). gpu_texture_load
+# picks the loader by the file's magic bytes (AL.6).
 #
 # Multi-byte fields are little-endian (DDS + KTX2 are LE formats); load32 reads
-# host byte order, which is LE on every AGNOS target. Every read is bounds-
-# checked against `len` before use (untrusted input).
+# host byte order, which is LE on every AGNOS target. The PNG / JPEG header sides
+# read before a decode (4.5.3) are big-endian (_asset_be16 / _asset_be32). Every
+# read is bounds-checked against `len` before use (untrusted input).
+#
+# 4.5.3 (audit): a refusal a loader finds itself is recorded on the error channel
+# (gpu_last_error / gpu_last_error_message) as well as returned, so the handle|0
+# forms, which drop the Result, still say why. A failure passed through from a
+# texture create / write / generate is not recorded again, so the channel holds
+# that call's own reason: the create dispatchers record their refusals, wgpu's
+# error scope records the API's (texture.cyr), and on native AMD the write slots
+# (whole, per level, per layer, and the tiled copy under them) and the mip
+# generation's checks and wait record theirs (4.5.3). Two kinds still record none:
+# a wgpu write slot's own level, layer or size check, and a GPU step that fails
+# inside a mip generation (the native downsample kernel's BO or dispatch). Then the
+# Err's code is the only reason, and the channel keeps whatever an earlier call
+# left there: clear it (gpu_error_clear) before a load to tell the two apart.
 
 # ----------------------------------------------------------------
 # Caps-on-ctx gate (AL.0e, landed with its first consumer per AL.3).
 # ----------------------------------------------------------------
 # 1 if the active backend on `ctx` can create+sample a texture of `fmt`, else 0.
-# RGBA8 is always supported. A compressed format needs its family bit in the
-# active adapter/backend's compression mask: native -> the BC-only native cap
-# (ETC2/ASTC are HW-blocked on Cezanne), wgpu -> the adapter-detected mask.
 # The loaders call this BEFORE create so an unsupported container fails loud
 # (GPU_ERR_FORMAT_UNSUPPORTED) instead of creating a texture it cannot sample.
-# 4.3.1: the uncompressed render ids a container can now map to (RGBA8 sRGB,
-# BGRA8 (+ sRGB), RGBA16F) are supported on wgpu; on native AMD, RGBA8 sRGB is
-# and the others are not (the native sampler has no BGRA / half-float T# yet).
+# It answers for the format, not for the texture a load makes: on native AMD a
+# 2D container with a mip chain (2+ levels) passes it, then loads as LINEAR
+# storage with no T#, which gpu_render_pass_bind_texture refuses, until native
+# has a sampleable mip chain (open work, docs/development/roadmap.md, "native
+# sampleable mip chains"). A single-level 2D, array or cube container loads
+# sampleable there (_asset_create_2d, _asset_create_layered).
+# RGBA8 answers 1 on every context. Every other id is answered by the backend's
+# kind (4.5.3 audit; each kind was assumed wgpu unless it was AMD):
+#   wgpu: every uncompressed render id a container maps to (RGBA8 sRGB, BGRA8
+#     (+ sRGB), RGBA16F, ...), and a compressed id whose family is in the
+#     adapter's detected mask (gpu_caps_detect_texture_compression).
+#   native AMD: an uncompressed id it has a T# for (RGBA8 sRGB; not BGRA8 or
+#     RGBA16F, the native sampler has no BGRA / half-float T# yet), and a
+#     compressed id native_texfmt_sampleable takes: the BC family except BC6H
+#     (ETC2/ASTC are HW-blocked on Cezanne; BC6H is HDR float, which the native
+#     sample path cannot hold). Its sampleable create takes exactly those.
+#   anything else (NVIDIA, Intel, no backend): 0. NVIDIA fills no sampleable or
+#     fmt create slot yet, so even an RGBA8 container is refused there: the loaders
+#     check the backend's create slots too (_asset_backend_can_load, 4.5.3), before
+#     the levels. And it keeps its nouveau channel id where a wgpu context keeps its
+#     adapter: the channel id went to the wgpu adapter query (a fault without a
+#     wgpu table).
 # Depth is never a container format here. 4.5.0: a compressed sRGB id rides its
 # family, like its UNORM twin, and native AMD decodes every sRGB id it samples.
 fn gpu_ctx_supports_format(ctx, fmt): i64 {
     if (ctx == 0) { return 0; }
     if (fmt == MABDA_TEXFMT_RGBA8) { return 1; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return 0; }   # no backend wired (backend_kind would read address 80)
+    var kind = backend_kind(b);
     if (mabda_texfmt_is_render_format(fmt) == 1) {
         if (mabda_texfmt_is_depth(fmt) == 1) { return 0; }
-        if (backend_kind(gpu_ctx_backend(ctx)) == BACKEND_KIND_AMD) {
-            if (native_gfx9_texfmt_to_img_format(fmt) < 0) { return 0; }
-        }
+        if (kind == BACKEND_KIND_WGPU) { return 1; }
+        if (kind != BACKEND_KIND_AMD) { return 0; }
+        if (native_gfx9_texfmt_to_img_format(fmt) < 0) { return 0; }
         return 1;
     }
     if (mabda_texfmt_is_compressed(fmt) == 0) { return 0; }   # invalid id
+    if (kind == BACKEND_KIND_AMD) { return native_texfmt_sampleable(fmt); }
+    if (kind != BACKEND_KIND_WGPU) { return 0; }   # ctx+8 is a wgpu adapter only on wgpu
     var fam = mabda_texfmt_compression_family(fmt);
-    var mask = 0;
-    if (backend_kind(gpu_ctx_backend(ctx)) == BACKEND_KIND_AMD) {
-        mask = gpu_caps_native_texture_compression();
-    } else {
-        mask = gpu_caps_detect_texture_compression(gpu_ctx_adapter(ctx));
-    }
-    if ((mask & fam) != 0) { return 1; }
+    if ((gpu_caps_detect_texture_compression(gpu_ctx_adapter(ctx)) & fam) != 0) { return 1; }
     return 0;
 }
 
@@ -49,15 +82,29 @@ fn gpu_ctx_supports_format(ctx, fmt): i64 {
 # ----------------------------------------------------------------
 # DDS layout: u32 magic 'DDS ' + 124-byte DDS_HEADER + optional 20-byte
 # DDS_HEADER_DXT10 (when ddpf.dwFourCC == 'DX10'), then the mip data. File
-# offsets (header starts at +4): dwHeight@12, dwWidth@16, dwMipMapCount@28,
-# ddpf.dwFlags@80, ddpf.dwFourCC@84, ddpf.dwRGBBitCount@88, dwCaps2@112;
-# DXT10: dxgiFormat@128, miscFlag@136, arraySize@140; data @128 (legacy) or @148.
+# offsets (header starts at +4): dwFlags@8, dwHeight@12, dwWidth@16, dwDepth@24,
+# dwMipMapCount@28, ddpf.dwFlags@80, ddpf.dwFourCC@84, ddpf.dwRGBBitCount@88,
+# dwCaps2@112; DXT10: dxgiFormat@128, resourceDimension@132, miscFlag@136,
+# arraySize@140; data @128 (legacy) or @148.
 const _DDS_MAGIC        = 0x20534444;   # 'DDS '
 const _DDS_FOURCC_DXT1  = 0x31545844;   # 'DXT1' -> BC1
 const _DDS_FOURCC_DXT3  = 0x33545844;   # 'DXT3' -> BC2 (no mabda id)
 const _DDS_FOURCC_DXT5  = 0x35545844;   # 'DXT5' -> BC3
 const _DDS_FOURCC_DX10  = 0x30315844;   # 'DX10' -> DXGI path
+# 4.5.3 (audit): the legacy BC4 / BC5 FourCCs most tools write (DirectXTex's DDS.h names
+# them; its DDSTextureLoader reads ATI1 / BC4U as BC4_UNORM and ATI2 / BC5U as BC5_UNORM,
+# with no swizzle). The signed 'BC4S' / 'BC5S' stay unmapped: mabda's BC4 / BC5 are UNORM.
+const _DDS_FOURCC_ATI1  = 0x31495441;   # 'ATI1' -> BC4
+const _DDS_FOURCC_BC4U  = 0x55344342;   # 'BC4U' -> BC4
+const _DDS_FOURCC_ATI2  = 0x32495441;   # 'ATI2' -> BC5
+const _DDS_FOURCC_BC5U  = 0x55354342;   # 'BC5U' -> BC5
 const _DDPF_FOURCC      = 0x4;
+const _DDSD_DEPTH       = 0x800000;     # dwFlags: dwDepth is valid (a volume)
+const _DDSCAPS2_VOLUME  = 0x200000;     # dwCaps2: a volume (3D) texture
+# DXT10 resourceDimension (D3D10_RESOURCE_DIMENSION): 0 unknown (writers leave it),
+# 1 buffer, 2 texture1D, 3 texture2D, 4 texture3D; nothing past 4 is defined.
+const _DDS_DIM_BUFFER    = 1;
+const _DDS_DIM_TEXTURE3D = 4;
 const _DDSCAPS2_CUBEMAP = 0x200;
 # v3.4 AA.6c — the 6 legacy cube-face-present bits (POSITIVEX..NEGATIVEZ,
 # 0x400..0x8000); a full cube has all six. Order +X,-X,+Y,-Y,+Z,-Z = the slice
@@ -77,21 +124,39 @@ const _DDS_OUT_SRGB     = 40;
 const _DDS_OUT_FACES    = 48;   # v3.4 AA.6c — cube faces (1 or 6)
 const _DDS_OUT_LAYERS   = 56;   # v3.4 AA.6c — array layers (out widened to 64 B)
 
-# Parse a DDS header into `out` (64 B). Returns 0 on success, or a GPU_ERR_*:
-# GPU_ERR_CONTAINER_PARSE (bad magic / truncated / unsupported FourCC or layout)
-# or GPU_ERR_FORMAT_UNSUPPORTED (no mabda id, or array/cubemap which are v3.4).
-fn _dds_parse(bytes, len, out): i64 {
-    if (bytes == 0) { return GPU_ERR_CONTAINER_PARSE; }
-    if (len < 128)  { return GPU_ERR_CONTAINER_PARSE; }   # magic + 124-byte header
-    if (load32(bytes + 0) != _DDS_MAGIC) { return GPU_ERR_CONTAINER_PARSE; }
-    if (load32(bytes + 4) != 124) { return GPU_ERR_CONTAINER_PARSE; }   # dwSize sanity
+# The checks every DDS header passes before anything else is read: the bytes, the
+# 128-byte minimum, the magic, dwSize and both sides (load32 zero-extends: <= 0 is 0).
+# _dds_parse refuses a header that fails them first, and _dds_parse_why relies on it.
+fn _dds_header_ok(bytes, len): bool {
+    if (bytes == 0) { return false; }
+    if (len < 128)  { return false; }   # magic + 124-byte header
+    if (load32(bytes + 0) != _DDS_MAGIC) { return false; }
+    if (load32(bytes + 4) != 124) { return false; }   # dwSize sanity
+    if (load32(bytes + 16) <= 0) { return false; }    # width
+    if (load32(bytes + 12) <= 0) { return false; }    # height
+    return true;
+}
 
+# Parse a DDS header into `out` (64 B). Returns 0 on success, or a GPU_ERR_*:
+# GPU_ERR_CONTAINER_PARSE (bad magic or dwSize / truncated / a zero side / a legacy
+# bitmask (non-FourCC) layout / an undefined resourceDimension / a cube whose faces
+# are not square) or GPU_ERR_FORMAT_UNSUPPORTED (an unknown FourCC or an unmapped
+# DXGI format: no mabda id; a partial cube, a cube array or a mipped array / cube;
+# a volume (3D) texture or a buffer).
+fn _dds_parse(bytes, len, out): i64 {
+    if (_dds_header_ok(bytes, len) == 0) { return GPU_ERR_CONTAINER_PARSE; }
     var height = load32(bytes + 12);
     var width  = load32(bytes + 16);
-    if (width <= 0)  { return GPU_ERR_CONTAINER_PARSE; }
-    if (height <= 0) { return GPU_ERR_CONTAINER_PARSE; }
     var mipc = load32(bytes + 28);
     if (mipc < 1) { mipc = 1; }                            # 0 means single level
+    # 4.5.3 (audit): a volume (3D) texture is refused, not read as a 2D one: its depth
+    # slices would upload as level 0's rest and as the mips. Both header kinds carry
+    # the legacy marks, caps2 VOLUME and DDSD_DEPTH with a dwDepth past 1 (a 1-slice
+    # volume has the 2D layout); a DX10 header also has resourceDimension, below.
+    if ((load32(bytes + 112) & _DDSCAPS2_VOLUME) != 0) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+    if ((load32(bytes + 8) & _DDSD_DEPTH) != 0) {
+        if ((load32(bytes + 24) & 0xFFFFFFFF) > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+    }
 
     var ddpf_flags = load32(bytes + 80);
     var fmt = 0 - 1;   # unmapped until a FourCC/DXGI branch sets it (0 = RGBA8 is valid)
@@ -100,17 +165,26 @@ fn _dds_parse(bytes, len, out): i64 {
     var faces = 1;     # v3.4 AA.6c
     var layers = 1;
     if ((ddpf_flags & _DDPF_FOURCC) == 0) {
-        # Legacy uncompressed (bitmask) DDS is out of v3.3 scope - the
-        # byte-order/mask interpretation is tracked in the 3-3 punchlist (AL.3).
-        # Modern RGBA8 DDS uses the DX10/DXGI path below. Fail loud, never mis-read.
+        # A legacy uncompressed (bitmask) DDS is refused: reading its byte order and
+        # channel masks is open work (docs/development/roadmap.md, "legacy bitmask DDS").
+        # A modern RGBA8 DDS takes the DX10/DXGI path below. Fail loud, never mis-read.
         return GPU_ERR_CONTAINER_PARSE;
     }
     var fourcc = load32(bytes + 84);
     if (fourcc == _DDS_FOURCC_DXT1) { fmt = MABDA_TEXFMT_BC1; }
     if (fourcc == _DDS_FOURCC_DXT5) { fmt = MABDA_TEXFMT_BC3; }
+    if (fourcc == _DDS_FOURCC_ATI1) { fmt = MABDA_TEXFMT_BC4; }   # 4.5.3
+    if (fourcc == _DDS_FOURCC_BC4U) { fmt = MABDA_TEXFMT_BC4; }
+    if (fourcc == _DDS_FOURCC_ATI2) { fmt = MABDA_TEXFMT_BC5; }
+    if (fourcc == _DDS_FOURCC_BC5U) { fmt = MABDA_TEXFMT_BC5; }
     if (fourcc == _DDS_FOURCC_DXT3) { return GPU_ERR_FORMAT_UNSUPPORTED; }  # BC2: no id
     if (fourcc == _DDS_FOURCC_DX10) {
         if (len < 148) { return GPU_ERR_CONTAINER_PARSE; }  # + 20-byte DXT10 header
+        # 4.5.3 (audit): a texture3D or a buffer is refused; 0, 1D and 2D read as 2D.
+        var rdim = load32(bytes + 132) & 0xFFFFFFFF;
+        if (rdim == _DDS_DIM_BUFFER) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+        if (rdim == _DDS_DIM_TEXTURE3D) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+        if (rdim > _DDS_DIM_TEXTURE3D) { return GPU_ERR_CONTAINER_PARSE; }   # not a dimension
         var dxgi = load32(bytes + 128);
         # v3.4 AA.6c — DX10 array/cube from miscFlag + arraySize.
         var arraysize = load32(bytes + 140);
@@ -137,7 +211,12 @@ fn _dds_parse(bytes, len, out): i64 {
     }
     # fmt < 0 = unknown FourCC or unmapped DXGI (0 = RGBA8 via DX10 is valid).
     if (fmt < 0) { return GPU_ERR_FORMAT_UNSUPPORTED; }
-    # Multi-image (array/cube) is single-level in v3.4 (a mipped array/cube is later).
+    # 4.5.3 (audit): a cube's faces are square. The cube is created width x width and
+    # each face read as width x height, so a non-square one made a cube far larger
+    # than its file before the first face write failed.
+    if (faces == 6) { if (width != height) { return GPU_ERR_CONTAINER_PARSE; } }
+    # A multi-image (array/cube) container loads single-level: a mipped array / cube is
+    # refused. Loading one is open work (docs/development/roadmap.md, "mipped array / cube loads").
     if (layers * faces > 1) { if (mipc > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; } }
     store64(out + _DDS_OUT_FMT,      fmt);
     store64(out + _DDS_OUT_WIDTH,    width);
@@ -150,28 +229,110 @@ fn _dds_parse(bytes, len, out): i64 {
     return 0;
 }
 
+# The reason the loader records for a _dds_parse refusal `code` (the parse returns only the
+# code). One CONTAINER_PARSE refusal is not damage: a header that passes _dds_header_ok but
+# lacks the FourCC flag is a well-formed legacy uncompressed (bitmask) DDS, such as the
+# common A8R8G8B8 one, which mabda does not read. Every refusal the parse makes between
+# those two checks is FORMAT_UNSUPPORTED (a volume), so that CONTAINER_PARSE is the bitmask one.
+fn _dds_parse_why(bytes, len, code): i64 {
+    if (code == GPU_ERR_FORMAT_UNSUPPORTED) {
+        return "DDS: a format or layout mabda does not load (a volume, a cube array, a mipped array)";
+    }
+    var bitmask = "DDS: a legacy uncompressed (bitmask) layout, which mabda does not read (write it as DX10)";
+    if (_dds_header_ok(bytes, len) == 1) {
+        if ((load32(bytes + 80) & _DDPF_FOURCC) == 0) { return bitmask; }
+    }
+    return "DDS: a malformed or truncated header";
+}
+
 # 4.1.4 (audit 2026-09-16 LOW-2): a load that fails after its texture was created releases
-# that texture before returning the error, instead of leaking the handle.
+# that texture before returning the error, instead of leaking the handle. This form passes a
+# failure through from the call that failed (a write, a generate) and records nothing: the
+# reason on the channel is that call's own (the native AMD write slots record theirs since
+# 4.5.3; the module header lists the failures that still record none).
 fn _asset_release_fail(ctx, tex, code): i64 {
     if (tex != 0) { gpu_texture_release(ctx, tex); }
     return gpu_err_result(code);
 }
 
+# 4.5.3 (audit): a refusal the loader finds itself: recorded on the error channel (the
+# handle|0 wrappers drop the Result, and with it the code) and returned with `why` as the
+# Err's detail. `why` is a static string.
+fn _asset_fail(code, why): i64 {
+    _gpu_err_record(code, why, 1);
+    return gpu_err_result_msg(code, why);
+}
+
+# _asset_release_fail for a failure the loader found itself: the texture is released, then
+# the reason recorded (so the load's reason is the last one on the channel).
+fn _asset_release_why(ctx, tex, code, why): i64 {
+    if (tex != 0) { gpu_texture_release(ctx, tex); }
+    return _asset_fail(code, why);
+}
+
+# 4.5.3 (audit): the single-level array (`faces` 1, `layers` slices) or cube (`faces` 6) a
+# multi-image container is uploaded into; both loaders' layered paths create it here. A cube
+# is width x width: both parsers refuse a cube whose faces are not square. 0 on a refusal.
+fn _asset_create_layered(ctx, width, height, fmt, layers, faces): i64 {
+    if (faces == 6) { return gpu_texture_create_cube(ctx, width, fmt, 1); }
+    return gpu_texture_create_2d_array(ctx, width, height, fmt, layers);
+}
+
+# 4.5.3 (audit): the texture a 2D (not array / cube) container is uploaded into. A single
+# level is created SAMPLEABLE, like the PNG / JPEG loaders' textures: on wgpu that is the
+# same texture a 1-level fmt_mipped create makes, and on native AMD it is the one with a
+# T# (a tiled surface for a compressed format), which a render pass can bind for sampling;
+# the fmt_mipped one it got through 4.5.2 is LINEAR storage, refused at bind. A mip chain
+# is still created fmt_mipped: native AMD stores it LINEAR with no T#, so there a mipped
+# container is storage-only (written and read back, not sampled) until native has a
+# sampleable mip chain: open work (docs/development/roadmap.md, "native sampleable mip chains").
+fn _asset_create_2d(ctx, width, height, fmt, levels): i64 {
+    if (levels == 1) { return gpu_texture_create_2d_sampleable(ctx, width, height, fmt); }
+    return gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, levels);
+}
+
+# 4.5.3 (audit finding 1039): true when ctx's backend fills the create and the write a
+# container of this shape is loaded through: _asset_create_2d's create (sampleable for one
+# level, fmt_mipped for a chain) and write_level, or _asset_create_layered's (array or cube)
+# and write_layer_level. gpu_ctx_supports_format answers for the format only, and RGBA8
+# answers 1 on every context, so on NVIDIA, which fills none of these, an RGBA8 KTX2 / DDS
+# passed the gate, had its levels checked (and its budget), then failed at create as
+# GPU_ERR_TEXTURE. Both loaders now refuse it before that, as GPU_ERR_FORMAT_UNSUPPORTED.
+fn _asset_backend_can_load(ctx, levels, layers, faces): bool {
+    var b = gpu_ctx_backend(ctx);
+    var create = BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE;
+    var write = BACKEND_SLOT_TEXTURE_WRITE_LEVEL;
+    if (layers * faces > 1) {
+        create = BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY;
+        if (faces == 6) { create = BACKEND_SLOT_TEXTURE_CREATE_CUBE; }
+        write = BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL;
+    } elif (levels > 1) {
+        create = BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED;
+    }
+    if (backend_get_slot(b, create) == 0) { return false; }
+    if (backend_get_slot(b, write) == 0) { return false; }
+    return true;
+}
+
 # v3.4 AA.6c — load a single-level DDS array/cube (surface-major: `total` =
 # layers*faces surfaces packed contiguously from data_off, each per_image bytes;
 # surface idx is the slice the write_layer_level targets). Returns Ok(tex)|Err.
+# 4.5.3 (audit): the file must hold every surface BEFORE the texture is created
+# (a 148-byte header made a full-size cube, then failed and released it).
 fn _dds_load_layered(ctx, bytes, len, fmt, width, height, data_off, layers, faces): i64 {
     var total = layers * faces;
-    var tex = 0;
-    if (faces == 6) { tex = gpu_texture_create_cube(ctx, width, fmt, 1); }
-    if (faces != 6) { tex = gpu_texture_create_2d_array(ctx, width, height, fmt, layers); }
-    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
+    # per_image > 0 and data_off >= 0 hold already (the loader validated the sides, and
+    # _dds_parse sets data_off to 128 or 148); kept as defense, for another caller.
     var per_image = mabda_texfmt_data_size(fmt, width, height);
-    if (per_image <= 0) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }
-    if (data_off < 0) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }
+    if (per_image <= 0) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, "DDS: a layer has no size"); }
+    var trunc_why = "DDS: the file ends before its last layer or face";
+    if (data_off < 0) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, trunc_why); }
+    if (data_off > len) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, trunc_why); }
     # Whole array/cube span must fit, overflow-safe (no total*per_image product
     # before the check): total <= (len - data_off) / per_image.
-    if (total > (len - data_off) / per_image) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }
+    if (total > (len - data_off) / per_image) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, trunc_why); }
+    var tex = _asset_create_layered(ctx, width, height, fmt, layers, faces);
+    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
     var img = 0;
     while (img < total) {
         var sub = data_off + img * per_image;
@@ -183,14 +344,21 @@ fn _dds_load_layered(ctx, bytes, len, fmt, width, height, data_off, layers, face
 }
 
 # Load a DDS texture from a byte buffer. Returns Ok(texture handle) | Err.
-# Parses the header, gates the format against the active backend's caps, creates
-# the texture, and uploads each level/image (every byte span bounds-checked vs
-# `len`). Arrays/cubes (multi-image) route to _dds_load_layered (single-level).
+# Parses the header, gates the format against the active backend's caps and the
+# file's shape against its create slots (4.5.3: a backend without them, NVIDIA,
+# fails GPU_ERR_FORMAT_UNSUPPORTED), checks that the file holds every level/image
+# (each byte span bounds-checked vs `len`), then creates the texture and uploads
+# them. Arrays/cubes (multi-image) route to _dds_load_layered (single-level); a 2D
+# texture is created by _asset_create_2d.
+# On native AMD a 2D file with a mip chain (2+ levels) loads as LINEAR storage with
+# no T#: written and read back, but refused by gpu_render_pass_bind_texture until
+# native has a sampleable mip chain (open work, docs/development/roadmap.md, "native
+# sampleable mip chains"). A single-level file (2D, array or cube) loads sampleable.
 fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
     var out[64];
     var prc = _dds_parse(bytes, len, &out);
-    if (prc != 0) { return gpu_err_result(prc); }
+    if (prc != 0) { return _asset_fail(prc, _dds_parse_why(bytes, len, prc)); }
     var fmt    = load64(&out + _DDS_OUT_FMT);
     var width  = load64(&out + _DDS_OUT_WIDTH);
     var height = load64(&out + _DDS_OUT_HEIGHT);
@@ -198,24 +366,55 @@ fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     var off    = load64(&out + _DDS_OUT_DATAOFF);
     var faces  = load64(&out + _DDS_OUT_FACES);
     var layers = load64(&out + _DDS_OUT_LAYERS);
-    # Caps gate BEFORE create - an ETC2/ASTC DDS on native (BC-only) fails loud
-    # here instead of creating an unsampleable texture.
-    if (gpu_ctx_supports_format(ctx, fmt) == 0) { return gpu_err_result(GPU_ERR_FORMAT_UNSUPPORTED); }
+    # Caps gate BEFORE create: a format the backend cannot sample (on native AMD e.g.
+    # BC6H, BGRA8 or RGBA16F; on wgpu, BC on an adapter without it) fails loud here,
+    # before anything is created. It answers for the format only: on native AMD a 2D
+    # chain passes it and loads as storage (see the doc above and _asset_create_2d).
+    if (gpu_ctx_supports_format(ctx, fmt) == 0) {
+        var why = "DDS: a format this backend cannot sample (gpu_ctx_supports_format)";
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, why);
+    }
+    # 4.5.3 (audit): and the backend must have the create / write this file's shape takes
+    # (NVIDIA has none of them, whatever the format), before the levels are checked.
+    if (_asset_backend_can_load(ctx, mipc, layers, faces) == 0) {
+        var nwhy = "DDS: this backend has no create for this texture (sampleable, mipped, array or cube)";
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, nwhy);
+    }
+    # A side past the texture limit is refused as create refuses it (GPU_ERR_TEXTURE),
+    # before the checks below size the levels (they cannot size such a side).
+    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
+        return _asset_fail(GPU_ERR_TEXTURE, "DDS: a side is past 8192");
+    }
     # v3.4 AA.6c — array / cube: single-level (parse enforced mipc==1 for total>1).
     if (layers * faces > 1) {
         return _dds_load_layered(ctx, bytes, len, fmt, width, height, off, layers, faces);
     }
     # A mip_count larger than the natural chain is a malformed container.
-    if (mipc > mip_level_count(width, height)) { return gpu_err_result(GPU_ERR_CONTAINER_PARSE); }
-    var tex = gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mipc);
+    if (mipc > mip_level_count(width, height)) {
+        return _asset_fail(GPU_ERR_CONTAINER_PARSE, "DDS: more mip levels than the natural chain");
+    }
+    # 4.5.3 (audit): every level must be in the file BEFORE the texture is created, as
+    # _ktx2_check_levels does for KTX2 (a 128-byte header made a full mip chain, then
+    # failed and released it). At most 14 levels of at most 512 MiB: the sum cannot
+    # overflow. The upload loop below keeps its own span check.
+    var trunc_why = "DDS: the file ends before its last level";
+    var need = 0;
+    for (var l = 0; l < mipc; l = l + 1) {
+        var ln = mabda_texfmt_data_size(fmt, mip_level_dim(width, l), mip_level_dim(height, l));
+        if (ln <= 0) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, "DDS: a level has no size"); }
+        need = need + ln;
+    }
+    if (need > len - off) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, trunc_why); }   # truncated
+    var tex = _asset_create_2d(ctx, width, height, fmt, mipc);
     if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
     var level = 0;
     while (level < mipc) {
         var lw = mip_level_dim(width, level);
         var lh = mip_level_dim(height, level);
         var n = mabda_texfmt_data_size(fmt, lw, lh);
-        if (n <= 0) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }
-        if (off + n > len) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }  # truncated
+        # The pre-pass above already refused both; kept as defense.
+        if (n <= 0) { return _asset_release_why(ctx, tex, GPU_ERR_CONTAINER_PARSE, "DDS: a level has no size"); }
+        if (off + n > len) { return _asset_release_why(ctx, tex, GPU_ERR_CONTAINER_PARSE, trunc_why); }  # truncated
         var wrc = gpu_texture_write_level(ctx, tex, level, bytes + off, n);
         if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
         off = off + n;
@@ -232,26 +431,23 @@ fn gpu_texture_load_dds(ctx, bytes, len): i64 {
 }
 
 # ----------------------------------------------------------------
-# KTX2 (AL.4) - the uncompressed (supercompressionScheme == 0) subset.
+# KTX2 (AL.4) - 2D textures (mipped or not), and single-level arrays and cubes
+# (v3.4 AA.6b), stored or Zstandard / ZLIB supercompressed (4.5.0).
 # ----------------------------------------------------------------
 # Layout: 12-byte identifier, then the header (vkFormat@12, typeSize@16,
 # pixelWidth@20, pixelHeight@24, pixelDepth@28, layerCount@32, faceCount@36,
 # levelCount@40, supercompressionScheme@44), then the index (dfd/kvd offsets@48..,
-# sgd u64@64/@72), then the level index @80 (levelCount entries x 24 bytes:
+# sgd u64@64/@72), then the level index @80 (max(1, levelCount) entries x 24 bytes:
 # byteOffset u64, byteLength u64, uncompressedByteLength u64), then DFD/KVD/SGD
 # and the mip data (located via each level's byteOffset). The 12-byte identifier
-# is read as three masked u32s (one byte has the high bit set, so mask to avoid
-# any sign-extension in load32).
+# is read as three u32s. load32 zero-extends, so the 0xFFFFFFFF masks on them (one
+# byte has the high bit set) change nothing; they keep the compare explicit.
 const _KTX2_ID0 = 0x58544BAB;   # 0xAB 'K' 'T' 'X'
 const _KTX2_ID1 = 0xBB303220;   # ' ' '2' '0' 0xBB
 const _KTX2_ID2 = 0x0A1A0A0D;   # 0x0D 0x0A 0x1A 0x0A
 const _KTX2_LEVELIDX_OFF = 80;  # first level-index entry
 const _KTX2_LEVELIDX_SZ  = 24;  # bytes per level-index entry
 
-# Ktx2Parse `out` (64 bytes): see _ktx2_parse below.
-# Parse a KTX2 header. Returns 0 on success, or GPU_ERR_CONTAINER_PARSE
-# (bad identifier / truncated / 1D) / GPU_ERR_FORMAT_UNSUPPORTED (super-
-# compression, array/cubemap, or an unmapped vkFormat).
 # 4.5.0 — KTX2 supercompression (supercompressionScheme, header +44). 0 none, 1 BasisLZ (a
 # transcoder, not a codec: refused), 2 Zstandard, 3 ZLIB. Schemes 2 and 3 supercompress each mip
 # level on its own; the level index's byteLength is then the compressed size and
@@ -312,19 +508,48 @@ fn gpu_ktx2_set_zlib_decoder(fp): i64 {
     return 0;
 }
 
-# Parse a KTX2 header into `out` (64 bytes): +0 MABDA_TEXFMT_*, +8 width, +16 height, +24 levels,
-# +32 layers, +40 faces, +48 sRGB, +56 supercompressionScheme (4.5.0). Returns 0 or a GPU_ERR_*.
-fn _ktx2_parse(bytes, len, out): i64 {
-    if (bytes == 0) { return GPU_ERR_CONTAINER_PARSE; }
-    if (len < 80)   { return GPU_ERR_CONTAINER_PARSE; }   # identifier + header + index
-    if ((load32(bytes + 0) & 0xFFFFFFFF) != _KTX2_ID0) { return GPU_ERR_CONTAINER_PARSE; }
-    if ((load32(bytes + 4) & 0xFFFFFFFF) != _KTX2_ID1) { return GPU_ERR_CONTAINER_PARSE; }
-    if ((load32(bytes + 8) & 0xFFFFFFFF) != _KTX2_ID2) { return GPU_ERR_CONTAINER_PARSE; }
+# The checks every KTX2 header passes before anything else is read: the bytes, the 80-byte
+# header and index, the identifier and a nonzero pixelWidth (load32 zero-extends: <= 0 is 0).
+# _ktx2_parse refuses a header that fails them first, and _ktx2_parse_why relies on it.
+fn _ktx2_header_ok(bytes, len): bool {
+    if (bytes == 0) { return false; }
+    if (len < 80)   { return false; }   # identifier + header + index
+    if ((load32(bytes + 0) & 0xFFFFFFFF) != _KTX2_ID0) { return false; }
+    if ((load32(bytes + 4) & 0xFFFFFFFF) != _KTX2_ID1) { return false; }
+    if ((load32(bytes + 8) & 0xFFFFFFFF) != _KTX2_ID2) { return false; }
+    if (load32(bytes + 20) <= 0) { return false; }   # pixelWidth
+    return true;
+}
 
+# 4.5.3 (audit finding 1040): true when a KTX2 header (_ktx2_header_ok passed) has levelCount
+# 0 and a vkFormat that maps to a block-compressed id. KTX2 (3.7) allows levelCount 0, "the
+# base level only; loaders should generate the other levels if needed", except for a
+# block-compressed format, so such a file is invalid: _ktx2_parse refuses it.
+fn _ktx2_lc0_compressed(bytes): bool {
+    if (load32(bytes + 40) != 0) { return false; }
+    var fmt = mabda_texfmt_from_vk_format(load32(bytes + 12));
+    if (fmt < 0) { return false; }
+    return mabda_texfmt_is_compressed(fmt);
+}
+
+# Parse a KTX2 header into `out` (64 bytes): +0 MABDA_TEXFMT_*, +8 width, +16 height, +24 levels,
+# +32 layers, +40 faces, +48 sRGB, +56 supercompressionScheme (4.5.0). Returns 0 on success, or
+# GPU_ERR_CONTAINER_PARSE (bad identifier / truncated / 1D / levelCount 0 with a block-compressed
+# format / a cube whose faces are not square) or GPU_ERR_FORMAT_UNSUPPORTED (BasisLZ or an
+# undefined supercompression, a cube array, a mipped array / cube, a volume (3D), or an unmapped
+# vkFormat). +24 is the levels the file holds: 1 for levelCount 0, which also asks the loader to
+# generate the others (the header's +40 keeps the 0; gpu_texture_load_ktx2_result reads it).
+fn _ktx2_parse(bytes, len, out): i64 {
+    if (_ktx2_header_ok(bytes, len) == 0) { return GPU_ERR_CONTAINER_PARSE; }
     var width  = load32(bytes + 20);
     var height = load32(bytes + 24);
-    if (width <= 0)  { return GPU_ERR_CONTAINER_PARSE; }
     if (height <= 0) { return GPU_ERR_CONTAINER_PARSE; }   # pixelHeight 0 = 1D (unsupported)
+    # 4.5.3 (audit finding 1040): it was accepted, as one level. Checked here, before the other
+    # CONTAINER_PARSE refusals, so _ktx2_parse_why can name it.
+    if (_ktx2_lc0_compressed(bytes) == 1) { return GPU_ERR_CONTAINER_PARSE; }
+    # 4.5.3 (audit): pixelDepth past 1 is a volume (3D) texture, which mabda has no texture
+    # for. It was refused already (no level is then the 2D size), as a parse error.
+    if ((load32(bytes + 28) & 0xFFFFFFFF) > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; }
 
     # supercompressionScheme: none, Zstandard or ZLIB (4.5.0). BasisLZ and anything else is
     # refused; whether 2 / 3 can be decoded in this build is the loader's check.
@@ -342,10 +567,17 @@ fn _ktx2_parse(bytes, len, out): i64 {
     if (layers > MABDA_MAX_TEXTURE_ARRAY_LAYERS) { return GPU_ERR_FORMAT_UNSUPPORTED; }
     # Cube-array (layers > 1 AND faces == 6) is gated (v3.4 = single cubes only).
     if (faces == 6) { if (layers > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; } }
+    # 4.5.3 (audit): a cube's faces are square. The cube is created width x width while the
+    # pre-pass sizes each face width x height, so a non-square one made a cube thousands of
+    # times its file (8192 x 1 RGBA16F: 3 GiB from 400 KB) before its first face write failed.
+    if (faces == 6) { if (width != height) { return GPU_ERR_CONTAINER_PARSE; } }
 
     var levels = load32(bytes + 40);
-    if (levels < 1) { levels = 1; }    # levelCount 0 = single base level present
-    # Multi-image (array/cube) is single-level in v3.4 — a mipped array/cube is later.
+    # levelCount 0: the base level is the only one in the file (the level index has one
+    # entry), and the loader is asked to generate the rest (levelCount 1: there is no rest).
+    if (levels < 1) { levels = 1; }
+    # A multi-image (array/cube) container loads single-level: a mipped array / cube is
+    # refused. Loading one is open work (docs/development/roadmap.md, "mipped array / cube loads").
     var total = layers * faces;
     if (total > 1) { if (levels > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; } }
     # The level index must fit within the buffer.
@@ -360,9 +592,30 @@ fn _ktx2_parse(bytes, len, out): i64 {
     store64(out + 24, levels);
     store64(out + 32, layers);     # v3.4 AA.6b — array layers
     store64(out + 40, faces);      # v3.4 AA.6b — cube faces (1 or 6)
-    store64(out + 48, mabda_vk_format_is_srgb(vk));   # out widened to 56 B
-    store64(out + 56, scheme);                         # 4.5.0: 64 B
+    # +48: the vkFormat's sRGB flag. Since 4.5.0 the id itself carries the encoding, so no
+    # loader reads it; the parse still reports it (as _dds_parse's +40 does).
+    store64(out + 48, mabda_vk_format_is_srgb(vk));
+    store64(out + 56, scheme);                         # 4.5.0: out widened to 64 B
     return 0;
+}
+
+# The reason the loader records for a _ktx2_parse refusal `code` (the parse returns only the
+# code). One CONTAINER_PARSE refusal is not damage: a header that passes _ktx2_header_ok with
+# pixelHeight 0 is a well-formed 1D texture, which mabda does not load (the parse checks the
+# height right after _ktx2_header_ok, so that CONTAINER_PARSE is the 1D one). The next check,
+# levelCount 0 with a block-compressed format (4.5.3), comes before any other CONTAINER_PARSE
+# refusal, so a header that has it was refused for it.
+fn _ktx2_parse_why(bytes, len, code): i64 {
+    if (code == GPU_ERR_FORMAT_UNSUPPORTED) {
+        return "KTX2: a format, supercompression or layout mabda does not load (a volume, a cube array)";
+    }
+    if (_ktx2_header_ok(bytes, len) == 1) {
+        if (load32(bytes + 24) == 0) { return "KTX2: a 1D texture (pixelHeight 0), which mabda does not load"; }
+        if (_ktx2_lc0_compressed(bytes) == 1) {
+            return "KTX2: levelCount 0 (generate the mips) with a block-compressed format, which KTX2 forbids";
+        }
+    }
+    return "KTX2: a malformed or truncated header";
 }
 
 # 1 when a level of KTX2 supercompression scheme `scheme` can be decoded now: always for none,
@@ -374,19 +627,8 @@ fn _ktx2_scheme_ready(scheme): i64 {
     return 0;
 }
 
-# One KTX2 level's bytes, uncompressed: the address of `expected` bytes, or a NEGATED GPU_ERR_*.
-# `idx` is the level's index entry (byteOffset, byteLength, uncompressedByteLength); `min_off`
-# the end of the level index. Every span is checked against `len` without computing
-# boff + blen (a huge byteOffset would wrap; the 2026-06-19 CRITICAL).
-#   scheme 0: the level as stored; byteLength == uncompressedByteLength == expected.
-#   schemes 2 / 3 (4.5.0): uncompressedByteLength must be `expected`, and the level must decode
-#     to exactly that many bytes, through the registered decoder, given `expected` as its buffer
-#     size (sankoch's stop at the buffer, so a bomb cannot grow past it). It is decoded into an
-#     anonymous mapping, freed by _ktx2_level_done: a long-running consumer loading many
-#     textures must not grow the bump heap.
-# *mapped_out is set to 1 when the caller must call _ktx2_level_done(addr, expected, 1).
-# The span checks of level-index entry `idx` (0 or a GPU_ERR_*), shared by the pre-pass that
-# runs before the texture is created and by the load (4.5.0 audit).
+# The span checks of level-index entry `idx` (0 or a POSITIVE GPU_ERR_*), shared by the
+# pre-pass that runs before the texture is created and by the load (4.5.0 audit).
 fn _ktx2_level_span(bytes, len, idx, scheme, expected, min_off): i64 {
     if (expected <= 0) { return GPU_ERR_CONTAINER_PARSE; }
     var boff = load64(bytes + idx + 0);
@@ -414,6 +656,17 @@ fn _ktx2_unmap(base, map_len): i64 {
     return 0;
 }
 
+# One KTX2 level's bytes, uncompressed: the address of `expected` bytes, or a NEGATED GPU_ERR_*.
+# `idx` is the level's index entry (byteOffset, byteLength, uncompressedByteLength); `min_off`
+# the end of the level index. Every span is checked against `len` without computing
+# boff + blen (a huge byteOffset would wrap; the 2026-06-19 CRITICAL).
+#   scheme 0: the level as stored; byteLength == uncompressedByteLength == expected.
+#   schemes 2 / 3 (4.5.0): uncompressedByteLength must be `expected`, and the level must decode
+#     to exactly that many bytes, through the registered decoder, given `expected` as its buffer
+#     size (sankoch's stop at the buffer, so a bomb cannot grow past it). It is decoded into an
+#     anonymous mapping, freed by _ktx2_level_done: a long-running consumer loading many
+#     textures must not grow the bump heap.
+# *mapped_out is set to 1 when the caller must call _ktx2_level_done(addr, expected, 1).
 fn _ktx2_level_data(bytes, len, idx, scheme, expected, min_off, mapped_out): i64 {
     store64(mapped_out, 0);
     var sr = _ktx2_level_span(bytes, len, idx, scheme, expected, min_off);
@@ -456,27 +709,51 @@ fn _ktx2_level_done(addr, expected, mapped): i64 {
     return 0;
 }
 
+# 4.5.3 (audit): why _ktx2_level_data refused a level the pre-pass had passed (`code` is its
+# negated return, made positive): only its decode can fail then.
+fn _ktx2_data_why(code): i64 {
+    if (code == GPU_ERR_OUT_OF_MEMORY) { return "KTX2: no memory to decode a supercompressed level"; }
+    if (code == GPU_ERR_FORMAT_UNSUPPORTED) { return "KTX2: the level's decoder was unregistered mid-load"; }
+    return "KTX2: a supercompressed level did not decode to its size (corrupt or cut short)";
+}
+
 # 4.5.0 audit — every level-index entry is checked, and a supercompressed file's decoded size
 # is held to the budget, BEFORE the texture is created. Until then a 104-byte header made a
-# full-size GPU allocation before its first bad entry was found. Returns 0 or a GPU_ERR_*.
+# full-size GPU allocation before its first bad entry was found. Returns 0 or a GPU_ERR_*,
+# whose reason it records on the error channel (4.5.3 audit, as it did for the budget).
 fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i64 {
     var decoded = 0;
+    var span_why = "KTX2: a level is not in the file at its format's size (truncated or a bad entry)";
+    # The parse refused a non-positive side and an unmapped format, so data_size is 0 only
+    # for a side past 8192 (each level's size, below, is then > 0).
+    var per_image = mabda_texfmt_data_size(fmt, width, height);
+    if (per_image <= 0) {
+        _gpu_err_record(GPU_ERR_CONTAINER_PARSE, "KTX2: a side is past 8192", 1);
+        return GPU_ERR_CONTAINER_PARSE;
+    }
     if (total > 1) {
-        var per_image = mabda_texfmt_data_size(fmt, width, height);
-        if (per_image <= 0) { return GPU_ERR_CONTAINER_PARSE; }
         var lvl = per_image * total;   # per_image <= 512 MiB and total <= 6 * the layer limit
         var r0 = _ktx2_level_span(bytes, len, _KTX2_LEVELIDX_OFF, scheme, lvl,
           _KTX2_LEVELIDX_OFF + _KTX2_LEVELIDX_SZ);
-        if (r0 != 0) { return r0; }
+        if (r0 != 0) {
+            _gpu_err_record(r0, span_why, 1);
+            return r0;
+        }
         decoded = lvl;
     } else {
-        if (levels > mip_level_count(width, height)) { return GPU_ERR_CONTAINER_PARSE; }
+        if (levels > mip_level_count(width, height)) {
+            _gpu_err_record(GPU_ERR_CONTAINER_PARSE, "KTX2: more levels than the natural mip chain", 1);
+            return GPU_ERR_CONTAINER_PARSE;
+        }
         for (var level = 0; level < levels; level = level + 1) {
             var idx = _KTX2_LEVELIDX_OFF + level * _KTX2_LEVELIDX_SZ;
             var expected = mabda_texfmt_data_size(fmt, mip_level_dim(width, level), mip_level_dim(height, level));
             var r1 = _ktx2_level_span(bytes, len, idx, scheme, expected,
               _KTX2_LEVELIDX_OFF + levels * _KTX2_LEVELIDX_SZ);
-            if (r1 != 0) { return r1; }
+            if (r1 != 0) {
+                _gpu_err_record(r1, span_why, 1);
+                return r1;
+            }
             decoded = decoded + expected;
         }
     }
@@ -490,25 +767,82 @@ fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i6
     return 0;
 }
 
+# 4.5.3 (audit finding 1038): BC1 without punch-through alpha. VK_FORMAT_BC1_RGB_UNORM_BLOCK
+# and _SRGB_BLOCK (vkFormat 131 / 132) map to MABDA_TEXFMT_BC1 / _BC1_SRGB (asset_format.cyr),
+# the ids of BC1 WITH it (133 / 134), as mabda has no BC1_RGB id. The two readings differ in
+# one texel value only: index 3 of a three-colour block (c0 <= c1) is opaque black in BC1_RGB
+# and transparent black in BC1_RGBA, which is what wgpu, native AMD and mabda_bc_decode give
+# for a BC1 texture. The KTX2 loader checks each BC1_RGB level before writing it and refuses a
+# file with such a texel (GPU_ERR_FORMAT_UNSUPPORTED, the texture released), where it sampled
+# those texels transparent; any other BC1_RGB file reads the same either way and loads as BC1.
+fn _ktx2_bc1_rgb(bytes): bool {
+    var vk = load32(bytes + 12);   # the header is checked (_ktx2_parse) before this is read
+    if (vk == 131) { return true; }
+    if (vk == 132) { return true; }
+    return false;
+}
+
+# The reason a BC1_RGB level _bc1_rgb_differs flags is refused with (a static string).
+fn _ktx2_bc1_rgb_why(): i64 {
+    return "KTX2: a BC1_RGB block uses index 3 of a three-colour block (opaque; mabda's BC1 reads it transparent)";
+}
+
+# true when `images` BC1 images of w x h texels at `data` (each ceil(w/4) x ceil(h/4) blocks
+# of 8 bytes, rows of blocks top to bottom: the KTX2 level layout) hold a texel the two BC1
+# readings above decode differently. A partial block's padding texels (past the image's right
+# or bottom edge) are never sampled, so they are not checked.
+fn _bc1_rgb_differs(data, w, h, images): bool {
+    var bw = (w + 3) / 4;
+    var bh = (h + 3) / 4;
+    var p = data;
+    for (var img = 0; img < images; img = img + 1) {
+        for (var by = 0; by < bh; by = by + 1) {
+            var rows = h - by * 4;
+            if (rows > 4) { rows = 4; }
+            for (var bx = 0; bx < bw; bx = bx + 1) {
+                var c0 = (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8);
+                var c1 = (load8(p + 2) & 0xFF) | ((load8(p + 3) & 0xFF) << 8);
+                if (c0 <= c1) {   # three colours: index 3 is the texel that differs
+                    var cols = w - bx * 4;
+                    if (cols > 4) { cols = 4; }
+                    var idx = load32(p + 4) & 0xFFFFFFFF;
+                    var three = idx & (idx >> 1) & 0x55555555;   # bit 2t set: texel t's index is 3
+                    var rowm = (1 << (cols * 2)) - 1;               # a row's texels inside the image
+                    var mask = 0;
+                    for (var r = 0; r < rows; r = r + 1) { mask = mask | (rowm << (r * 8)); }
+                    if ((three & mask) != 0) { return true; }
+                }
+                p = p + 8;
+            }
+        }
+    }
+    return false;
+}
+
 # v3.4 AA.6b — load a single-level KTX2 array/cube. Level 0's blen holds `total`
 # = layers*faces equal images; image_idx (0..total-1) is the slice the
 # write_layer_level targets (KTX2 within-level order layer->face matches the
 # backend slice index for a pure array or a pure cube). Returns Ok(tex) | Err.
 fn _ktx2_load_layered(ctx, bytes, len, fmt, width, height, layers, faces, scheme): i64 {
     var total = layers * faces;
-    var tex = 0;
-    if (faces == 6) { tex = gpu_texture_create_cube(ctx, width, fmt, 1); }
-    if (faces != 6) { tex = gpu_texture_create_2d_array(ctx, width, height, fmt, layers); }
+    var tex = _asset_create_layered(ctx, width, height, fmt, layers, faces);
     if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
+    # _ktx2_check_levels refused per_image <= 0 already; kept as defense, for another caller.
     var per_image = mabda_texfmt_data_size(fmt, width, height);
-    if (per_image <= 0) { return _asset_release_fail(ctx, tex, GPU_ERR_CONTAINER_PARSE); }
+    if (per_image <= 0) { return _asset_release_why(ctx, tex, GPU_ERR_CONTAINER_PARSE, "KTX2: a side is past 8192"); }
     # The level holds `total` equal images (per_image is dimension-bounded, total <= 6 * the
     # layer limit, so the product cannot overflow). Its span is checked past the 1-entry index
     # (which ends at +104), overflow-safe, and decoded if supercompressed (4.5.0).
     var mapped[8];
     var data = _ktx2_level_data(bytes, len, _KTX2_LEVELIDX_OFF, scheme, per_image * total,
       _KTX2_LEVELIDX_OFF + _KTX2_LEVELIDX_SZ, &mapped);
-    if (data < 0) { return _asset_release_fail(ctx, tex, 0 - data); }
+    if (data < 0) { return _asset_release_why(ctx, tex, 0 - data, _ktx2_data_why(0 - data)); }
+    if (_ktx2_bc1_rgb(bytes) == 1) {   # 4.5.3 (audit finding 1038)
+        if (_bc1_rgb_differs(data, width, height, total) == 1) {
+            _ktx2_level_done(data, per_image * total, load64(&mapped));
+            return _asset_release_why(ctx, tex, GPU_ERR_FORMAT_UNSUPPORTED, _ktx2_bc1_rgb_why());
+        }
+    }
     var img = 0;
     while (img < total) {
         # in bounds: img < total and the level is exactly per_image * total bytes.
@@ -523,25 +857,58 @@ fn _ktx2_load_layered(ctx, bytes, len, fmt, width, height, layers, faces, scheme
     return gpu_ok(tex);
 }
 
-# Load a KTX2 texture from a byte buffer (uncompressed subset). Returns
-# Ok(texture handle) | Err. Each mip level's data is located via its level-index
-# byteOffset; for scheme==0 byteLength == uncompressedByteLength == the format's
-# per-level size. Every span is bounds-checked vs `len`. Arrays/cubes (multi-
-# image) route to _ktx2_load_layered (single-level); single 2D is mipped here.
+# 4.5.3 (audit finding 1040): true when this context generates the mip chain a 2D KTX2 file
+# with levelCount 0 asks for (KTX2 3.7: the file holds its base level, and the loader
+# generates the others). Only wgpu does: its generate is a render blit for RGBA8, BGRA8,
+# their sRGB twins and RGBA16F (_wgpu_blit_index) into a chain it samples, the sequence
+# programs/target_tier_e2e.cyr runs on hardware. Native AMD's chain is LINEAR storage with no
+# T#, which a texture bind refuses (open work, docs/development/roadmap.md, "native sampleable
+# mip chains"), and its generate takes RGBA8 / BGRA8 only; wgpu's blit has no pipeline for R8,
+# R16F or RGB10A2. There, and for a 1 x 1 image (it has no other level), the file loads its
+# one level, sampleable, as with levelCount 1. Until 4.5.3 that was so on every backend.
+fn _ktx2_generates_chain(ctx, fmt, width, height): bool {
+    if (mip_level_count(width, height) < 2) { return false; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return false; }
+    if (backend_kind(b) != BACKEND_KIND_WGPU) { return false; }
+    if (_wgpu_blit_index(fmt) < 0) { return false; }
+    if (backend_get_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED) == 0) { return false; }
+    if (backend_get_slot(b, BACKEND_SLOT_TEXTURE_GENERATE_MIPMAPS) == 0) { return false; }
+    return true;
+}
+
+# Load a KTX2 texture from a byte buffer. Returns Ok(texture handle) | Err. Each
+# mip level's data is located via its level-index byteOffset; for scheme==0
+# byteLength == uncompressedByteLength == the format's per-level size (schemes 2
+# and 3 are decoded, 4.5.0). Every span is bounds-checked vs `len`, before the
+# texture is created, and so are the format (gpu_ctx_supports_format) and the
+# backend's create slots for the file's shape (4.5.3: none on NVIDIA, refused as
+# GPU_ERR_FORMAT_UNSUPPORTED). A BC1_RGB (vkFormat 131 / 132) level is checked as it is
+# written: a texel that reads differently as BC1 refuses the file (see _ktx2_bc1_rgb).
+# Arrays/cubes (multi-image) route to _ktx2_load_layered (single-level); a 2D texture
+# is created by _asset_create_2d and filled here.
+# On native AMD a 2D file with a mip chain (2+ levels) loads as LINEAR storage with
+# no T#: written and read back, but refused by gpu_render_pass_bind_texture until
+# native has a sampleable mip chain (open work, docs/development/roadmap.md, "native
+# sampleable mip chains"). A single-level file (2D, array or cube) loads sampleable.
+# levelCount 0 (4.5.3): the file holds one level and asks for the others to be generated.
+# On wgpu a 2D RGBA8 / BGRA8 / sRGB / RGBA16F one loads as its full chain, level 0
+# written and the rest generated (a generate failure is Err, the chain released);
+# anywhere else it loads as its one level (_ktx2_generates_chain). With a block-
+# compressed format it is refused (GPU_ERR_CONTAINER_PARSE): KTX2 forbids it.
 fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
     var out[64];
     var prc = _ktx2_parse(bytes, len, &out);
-    if (prc != 0) { return gpu_err_result(prc); }
+    if (prc != 0) { return _asset_fail(prc, _ktx2_parse_why(bytes, len, prc)); }
     var scheme = load64(&out + 56);
     if (_ktx2_scheme_ready(scheme) == 0) {
         # On the error channel too: gpu_texture_load_ktx2 (handle | 0) drops the Result's detail.
-        var why = "KTX2: a zstd level needs gpu_ktx2_set_zstd_decoder(&zstd_decompress) first";
+        var dwhy = "KTX2: a zstd level needs gpu_ktx2_set_zstd_decoder(&zstd_decompress) first";
         if (scheme == KTX2_SC_ZLIB) {
-            why = "KTX2: a zlib level needs gpu_ktx2_set_zlib_decoder(&zlib_decompress_capped) first";
+            dwhy = "KTX2: a zlib level needs gpu_ktx2_set_zlib_decoder(&zlib_decompress_capped) first";
         }
-        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, why, 1);
-        return gpu_err_result_msg(GPU_ERR_FORMAT_UNSUPPORTED, why);
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, dwhy);
     }
     var fmt    = load64(&out + 0);
     var width  = load64(&out + 8);
@@ -549,18 +916,43 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     var levels = load64(&out + 24);
     var layers = load64(&out + 32);
     var faces  = load64(&out + 40);
-    if (gpu_ctx_supports_format(ctx, fmt) == 0) { return gpu_err_result(GPU_ERR_FORMAT_UNSUPPORTED); }
+    if (gpu_ctx_supports_format(ctx, fmt) == 0) {
+        var why = "KTX2: a format this backend cannot sample (gpu_ctx_supports_format)";
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, why);
+    }
+    # 4.5.3 (audit): and the backend must have the create / write this file's shape takes
+    # (NVIDIA has none of them, whatever the format), before the levels and the budget.
+    if (_asset_backend_can_load(ctx, levels, layers, faces) == 0) {
+        var nwhy = "KTX2: this backend has no create for this texture (sampleable, mipped, array or cube)";
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, nwhy);
+    }
     # v3.4 AA.6b — array / cube: single-level (parse enforced levels==1), one
     # level's blen covers all `total` images (KTX2 is mip-outer, image-inner).
     var total = layers * faces;
     var cr = _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total);
-    if (cr != 0) { return gpu_err_result(cr); }
+    if (cr != 0) { return gpu_err_result(cr); }   # its reason is recorded (the budget's too)
     if (total > 1) {
         return _ktx2_load_layered(ctx, bytes, len, fmt, width, height, layers, faces, scheme);
     }
-    if (levels > mip_level_count(width, height)) { return gpu_err_result(GPU_ERR_CONTAINER_PARSE); }
-    var tex = gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, levels);
+    # _ktx2_check_levels refused this already; kept as defense.
+    if (levels > mip_level_count(width, height)) {
+        return _asset_fail(GPU_ERR_CONTAINER_PARSE, "KTX2: more levels than the natural mip chain");
+    }
+    # 4.5.3 (audit finding 1040): levelCount 0 (the parse's `levels` is then 1, the level the
+    # file holds) asks for the chain: created whole here, level 0 written below, the rest
+    # generated after it, where _ktx2_generates_chain says this context does that.
+    var gen = 0;
+    if (load32(bytes + 40) == 0) {
+        if (_ktx2_generates_chain(ctx, fmt, width, height) == 1) { gen = 1; }
+    }
+    var tex = 0;
+    if (gen == 1) {
+        tex = gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, 0);   # 0: the full chain
+    } else {
+        tex = _asset_create_2d(ctx, width, height, fmt, levels);
+    }
     if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
+    var bc1_rgb = _ktx2_bc1_rgb(bytes);
     var level = 0;
     var mapped[8];
     while (level < levels) {
@@ -571,11 +963,21 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
         # 2026-06-19 CRITICAL), and decodes a supercompressed level (4.5.0).
         var data = _ktx2_level_data(bytes, len, idx, scheme, expected,
           _KTX2_LEVELIDX_OFF + levels * _KTX2_LEVELIDX_SZ, &mapped);
-        if (data < 0) { return _asset_release_fail(ctx, tex, 0 - data); }
+        if (data < 0) { return _asset_release_why(ctx, tex, 0 - data, _ktx2_data_why(0 - data)); }
+        if (bc1_rgb == 1) {   # 4.5.3 (audit finding 1038)
+            if (_bc1_rgb_differs(data, mip_level_dim(width, level), mip_level_dim(height, level), 1) == 1) {
+                _ktx2_level_done(data, expected, load64(&mapped));
+                return _asset_release_why(ctx, tex, GPU_ERR_FORMAT_UNSUPPORTED, _ktx2_bc1_rgb_why());
+            }
+        }
         var wrc = gpu_texture_write_level(ctx, tex, level, data, expected);
         _ktx2_level_done(data, expected, load64(&mapped));
         if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
         level = level + 1;
+    }
+    if (gen == 1) {
+        var grc = gpu_texture_generate_mipmaps(ctx, tex);
+        if (grc != 0) { return _asset_release_fail(ctx, tex, grc); }
     }
     return gpu_ok(tex);
 }
@@ -588,38 +990,316 @@ fn gpu_texture_load_ktx2(ctx, bytes, len): i64 {
 }
 
 # ----------------------------------------------------------------
-# PNG (AL.5) - CPU-decoded by the chitra sibling package to RGBA8, uploaded
-# by mabda. The decode-in-package / upload-in-mabda split: chitra owns the
-# PNG framing/inflate/unfilter/color-normalization (color types 0/2/3/4/6 at
-# every legal bit depth 1/2/4/8/16, Adam7, PLTE/tRNS) over
-# `[deps.chitra] tag="1.4.1"`; mabda owns the GPU upload.
+# PNG (AL.5) and JPEG (v4.0.4) - CPU-decoded by the chitra sibling package to
+# RGBA8, uploaded by mabda. The decode-in-package / upload-in-mabda split: chitra
+# owns the PNG framing/inflate/unfilter/color-normalization (color types 0/2/3/4/6
+# at every legal bit depth 1/2/4/8/16, Adam7, PLTE/tRNS) and the JPEG entropy/IDCT/
+# color (baseline and progressive; grayscale, YCbCr, RGB via Adobe APP14 or R,G,B
+# ids; any Hi,Vi subsampling; restart markers) over `[deps.chitra] tag="1.4.1"`;
+# mabda owns the GPU upload. Each format is opt-in: `-D MABDA_PNG` / `-D MABDA_JPEG`
+# (siblings; both pull the one chitra dep).
+#
+# 4.5.3 (audit): the decode's memory. Through 4.5.2 the loaders called
+# chitra_png_decode_rgba8 / chitra_jpeg_decode_rgba8, which decode with chitra's
+# global allocator: the bump heap, which cannot free. Every load kept its pixels, its
+# working buffers (the inflated PNG stream, the JPEG planes) and its image record for
+# the life of the process, several bytes a pixel, and chitra's fixed 16.7 MP cap
+# (4096 x 4096) refused larger images that a texture holds. The loaders now decode
+# through chitra_image_decode_budget_via with the allocator below, held to a budget
+# (gpu_image_set_max_decoded_bytes): chitra returns every working buffer before it
+# returns, and the loader frees the image (chitra_image_free) on every path once the
+# upload has copied the pixels (every backend's write copies them before it returns).
 # ----------------------------------------------------------------
-# Decode a PNG to RGBA8 and upload as a single-level RGBA8 texture.
-# Returns Ok(texture handle) | Err (GPU_ERR_IMAGE_DECODE on a chitra failure).
-fn gpu_texture_load_png_result(ctx, bytes, len): i64 {
-    if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
-    var w = 0;
-    var h = 0;
+
+# The decode allocator: a stdlib Allocator (lib/alloc.cyr's 40-byte vtable) that maps
+# every block on its own and unmaps it when chitra frees it, so nothing a load decodes
+# outlives the load. A block is [u64 mapping length | 8 bytes pad | payload]: the payload
+# is 16-byte aligned. chitra zeroes every block it takes, and never reallocates or resets.
+var _asset_img_vt: i64[5];
+var _asset_img_live = 0;    # blocks mapped and not unmapped yet: 0 between loads
+
+fn _asset_img_alloc(st, n): i64 {
+    if (n <= 0) { return 0; }
+    if (n > 0x7FFFFFFFFFFFFFEF) { return 0; }   # n + 16 must not wrap
+    var base = mmap_anon(n + 16);
+    if (base == 0) { return 0; }                  # chitra reports it as CHITRA_ERR_OOM
+    store64(base, n + 16);
+    _asset_img_live = _asset_img_live + 1;
+    return base + 16;
+}
+
+# Unmap a block, recording a failure on the error channel (it cannot fail for the exact
+# range mmap returned, but its return is checked: checklist item 5).
+fn _asset_img_free(st, p): i64 {
+    if (p == 0) { return 0; }
+    if (cyr_munmap(p - 16, load64(p - 16)) != 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "image: unmapping a decode buffer failed", 1);
+        return 0;
+    }
+    _asset_img_live = _asset_img_live - 1;
+    return 0;
+}
+
+fn _asset_img_realloc(st, old, old_size, new_size): i64 {
+    var p = _asset_img_alloc(st, new_size);
+    if (p == 0) { return 0; }
+    if (old != 0) {
+        var m = old_size;
+        if (new_size < m) { m = new_size; }
+        if (m > 0) { memcpy(p, old, m); }
+        _asset_img_free(st, old);
+    }
+    return p;
+}
+
+fn _asset_img_reset(st): i64 { return 0; }
+
+# The allocator. The vtable is written whole on every call, with the same values, so two
+# loads filling it at once leave no slot different (soorat's chitra allocator does this).
+fn _asset_img_allocator(): i64 {
+    var a = &_asset_img_vt;
+    store64(a, &_asset_img_alloc);
+    store64(a + 8, &_asset_img_realloc);
+    store64(a + 16, &_asset_img_free);
+    store64(a + 24, &_asset_img_reset);
+    store64(a + 32, 0);
+    return a;
+}
+
+# 4.5.3 (audit): the decoded-bytes budget for a PNG / JPEG load: its RGBA8 output, width x
+# height x 4. chitra refuses a larger image before it decodes it (CHITRA_ERR_BUDGET, which
+# the load reports as GPU_ERR_IMAGE_DECODE and records on the error channel by name). The
+# default holds the largest texture, 8192 x 8192 RGBA8 (256 MiB). A budgeted decode's
+# working set is a small multiple of its output (up to about 4x, for a 16-bit Adam7 PNG),
+# all of it returned when the load ends.
+const GPU_IMAGE_MAX_DECODED_DEFAULT = 268435456;
+var _asset_img_max_decoded = 268435456;
+
+# Set the decoded-bytes budget for PNG / JPEG loads (the RGBA8 output, width x height x 4);
+# `n` <= 0 restores GPU_IMAGE_MAX_DECODED_DEFAULT (256 MiB). Returns 0. # @public
+fn gpu_image_set_max_decoded_bytes(n): i64 {
+    _asset_img_max_decoded = n;
+    if (n <= 0) { _asset_img_max_decoded = GPU_IMAGE_MAX_DECODED_DEFAULT; }
+    return 0;
+}
+
+# The current PNG / JPEG decoded-bytes budget (gpu_image_set_max_decoded_bytes). # @public
+fn gpu_image_max_decoded_bytes(): i64 { return _asset_img_max_decoded; }
+
+const _ASSET_IMG_PNG  = 0;
+const _ASSET_IMG_JPEG = 1;
+
+# Decode the PNG (`kind` _ASSET_IMG_PNG) or JPEG (_ASSET_IMG_JPEG) at bytes/len to RGBA8
+# with the decode allocator, within the budget. The file must carry its kind's signature:
+# chitra's entry decodes every format it knows (BMP and GIF too), and each loader takes its
+# own. `out` (32 B): +0 the RGBA8 pixels, +8 width, +16 height, all 0 on a failure, and +24
+# why it failed (a static string: chitra's name for its error, the budget, a missing
+# signature or a build without the format; 0 on success). Returns chitra's image, for
+# _asset_img_release once the pixels are uploaded, or 0.
+# v6.3.2 (cyrius undef-hard-error fold): a format whose define is off never names chitra
+# (an undefined function is a build error in a fold / consumer without the chitra dep), so
+# its load reports a decode failure, which says so (4.5.3).
+fn _asset_img_decode(bytes, len, kind, out): i64 {
+    store64(out + 0, 0);
+    store64(out + 8, 0);
+    store64(out + 16, 0);
+    store64(out + 24, "image: null bytes");
+    if (bytes == 0) { return 0; }
+    var why = "PNG decode needs -D MABDA_PNG and [deps.chitra]";
+    if (kind == _ASSET_IMG_JPEG) { why = "JPEG decode needs -D MABDA_JPEG and [deps.chitra]"; }
+    var over = "image: larger than the budget (gpu_image_set_max_decoded_bytes)";
+    var img = 0;
+    var err = 0;
     #ifdef MABDA_PNG
-    var pixels = chitra_png_decode_rgba8(bytes, len, &w, &h);
-    #else
-    # v6.3.2 (cyrius undef-hard-error fold): PNG decode is opt-in — build with
-    # `-D MABDA_PNG` + the `[deps.chitra]` dep. Without it the chitra call is
-    # not compiled (no undefined-fn ref in a fold/consumer that omits chitra);
-    # the load reports a normal decode failure below.
-    var pixels = 0;
+    if (kind == _ASSET_IMG_PNG) {
+        why = "PNG: no PNG signature";
+        if (chitra_png_check_signature(bytes, len) == 1) {
+            why = "PNG: chitra could not decode it";
+            img = chitra_image_decode_budget_via(_asset_img_allocator(), bytes, len, _asset_img_max_decoded, &err);
+        }
+        if (img != 0) {
+            store64(out + 0, chitra_image_pixels(img));
+            store64(out + 8, chitra_image_width(img));
+            store64(out + 16, chitra_image_height(img));
+        }
+        if (err != 0) {
+            why = chitra_err_name(chitra_err_code(err));
+            if (chitra_err_code(err) == CHITRA_ERR_BUDGET) { why = over; }
+        }
+    }
     #endif
-    if (pixels == 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (w <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (h <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    # Sampleable (not plain create_2d): a loaded texture exists to be sampled.
-    # create_2d_sampleable is the TS.5 HW-verified RGBA8 sample path (gpu_texture_
-    # write populates it); plain create_2d is LINEAR storage, not sampleable on native.
-    var tex = gpu_texture_create_2d_sampleable(ctx, w, h, MABDA_TEXFMT_RGBA8);
-    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
-    var wrc = gpu_texture_write(ctx, tex, pixels, w * h * 4);
-    if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
-    return gpu_ok(tex);
+    #ifdef MABDA_JPEG
+    if (kind == _ASSET_IMG_JPEG) {
+        why = "JPEG: no JPEG SOI marker";
+        if (chitra_jpeg_check_signature(bytes, len) == 1) {
+            why = "JPEG: chitra could not decode it";
+            img = chitra_image_decode_budget_via(_asset_img_allocator(), bytes, len, _asset_img_max_decoded, &err);
+        }
+        if (img != 0) {
+            store64(out + 0, chitra_image_pixels(img));
+            store64(out + 8, chitra_image_width(img));
+            store64(out + 16, chitra_image_height(img));
+        }
+        if (err != 0) {
+            why = chitra_err_name(chitra_err_code(err));
+            if (chitra_err_code(err) == CHITRA_ERR_BUDGET) { why = over; }
+        }
+    }
+    #endif
+    if (img != 0) { why = 0; }
+    store64(out + 24, why);
+    return img;
+}
+
+# Free what _asset_img_decode returned for `kind`: its pixels and its record (0: nothing).
+fn _asset_img_release(img, kind): i64 {
+    if (img == 0) { return 0; }
+    #ifdef MABDA_PNG
+    if (kind == _ASSET_IMG_PNG) { chitra_image_free(img); }
+    #endif
+    #ifdef MABDA_JPEG
+    if (kind == _ASSET_IMG_JPEG) { chitra_image_free(img); }
+    #endif
+    return 0;
+}
+
+# Upload w x h RGBA8 pixels: one sampleable level written whole (`mipped` 0), or a full
+# RGBA8 mip chain with level 0 written (1; the caller generates the rest). Ok(tex) | Err,
+# a texture created before the failure released.
+fn _asset_rgba8_upload(ctx, px, w, h, mipped): i64 {
+    # A decode that succeeded returns pixels and both sides (chitra's contract); kept as defense.
+    var empty = "image: the decode returned an empty image";
+    if (px == 0) { return _asset_fail(GPU_ERR_IMAGE_DECODE, empty); }
+    if (w <= 0) { return _asset_fail(GPU_ERR_IMAGE_DECODE, empty); }
+    if (h <= 0) { return _asset_fail(GPU_ERR_IMAGE_DECODE, empty); }
+    if (mipped == 0) {
+        # Sampleable (not plain create_2d): a loaded texture exists to be sampled.
+        # create_2d_sampleable is the TS.5 HW-verified RGBA8 sample path (gpu_texture_
+        # write populates it); plain create_2d is LINEAR storage, not sampleable on native.
+        var tex = gpu_texture_create_2d_sampleable(ctx, w, h, MABDA_TEXFMT_RGBA8);
+        if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
+        var wrc = gpu_texture_write(ctx, tex, px, w * h * 4);
+        if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
+        return gpu_ok(tex);
+    }
+    var mt = gpu_texture_create_2d_rgba8_mipped(ctx, w, h, 0);   # 0 = full chain
+    if (mt == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
+    var mrc = gpu_texture_write_level(ctx, mt, 0, px, w * h * 4);
+    if (mrc != 0) { return _asset_release_fail(ctx, mt, mrc); }
+    return gpu_ok(mt);
+}
+
+# Big-endian u16 / u32 at p (the PNG and JPEG headers' byte order).
+fn _asset_be16(p): i64 {
+    return ((load8(p) & 0xFF) << 8) | (load8(p + 1) & 0xFF);
+}
+fn _asset_be32(p): i64 {
+    return (_asset_be16(p) << 16) | _asset_be16(p + 2);
+}
+
+# The first SOFn segment of a JPEG: its width into *w_out and height into *h_out, true; false
+# when the markers before it cannot be walked or the scan (SOS) or the end (EOI) comes first.
+# A segment is FF, its marker, a big-endian length counting itself, then the rest; fill bytes
+# (FF) may precede a marker, and SOI, TEM and RST0-7 have no length. SOFn is C0-CF less DHT
+# (C4), JPG (C8) and DAC (CC): precision at +4, height at +5, width at +7 from the FF. Every
+# read is inside len, and each step moves forward, so the walk ends.
+fn _asset_jpeg_sof(bytes, len, w_out, h_out): bool {
+    if (len < 4) { return false; }
+    if ((load8(bytes) & 0xFF) != 0xFF) { return false; }
+    if ((load8(bytes + 1) & 0xFF) != 0xD8) { return false; }   # SOI
+    var p = 2;
+    while (p + 4 <= len) {
+        if ((load8(bytes + p) & 0xFF) != 0xFF) { return false; }   # not at a marker
+        var m = load8(bytes + p + 1) & 0xFF;
+        if (m == 0xFF) {   # a fill byte
+            p = p + 1;
+            continue;
+        }
+        if (m == 0xD9) { return false; }   # EOI
+        if (m == 0xDA) { return false; }   # SOS: the scan, and no frame header before it
+        var bare = 0;
+        if (m == 0x01) { bare = 1; }
+        if (m >= 0xD0) { if (m <= 0xD8) { bare = 1; } }   # RST0-7, SOI
+        if (bare == 1) {
+            p = p + 2;
+            continue;
+        }
+        var seg = _asset_be16(bytes + p + 2);
+        if (seg < 2) { return false; }
+        var sof = 0;
+        if (m >= 0xC0) { if (m <= 0xCF) { sof = 1; } }
+        if (m == 0xC4) { sof = 0; }
+        if (m == 0xC8) { sof = 0; }
+        if (m == 0xCC) { sof = 0; }
+        if (sof == 1) {
+            if (p + 9 > len) { return false; }
+            store64(h_out, _asset_be16(bytes + p + 5));
+            store64(w_out, _asset_be16(bytes + p + 7));
+            return true;
+        }
+        p = p + 2 + seg;
+    }
+    return false;
+}
+
+# 4.5.3 (audit): an image with a side past the 2D texture limit (MABDA_MAX_TEXTURE_DIM_2D) is
+# refused from its header, before the decode, with the code the create refuses it with after
+# (GPU_ERR_TEXTURE), as the DDS loader does. The decode budget refuses only by area, so such
+# an image decoded first when it fit (16384 x 1 is 64 KiB; 16384 x 4096 is the whole default
+# 256 MiB) and the create then refused it. PNG: IHDR, the first chunk, holds the width and
+# height big-endian at +16 / +20. JPEG: the first SOFn segment (_asset_jpeg_sof). A header
+# this does not find (a short file, IHDR not first, no SOFn before the scan) and a side of 0
+# (a malformed image) are left to the decoder, which refuses them with its own reason.
+# Returns the reason (a static string) or 0.
+fn _asset_img_side_why(bytes, len, kind): i64 {
+    if (bytes == 0) { return 0; }
+    var wh[16];
+    memset(&wh, 0, 16);
+    if (kind == _ASSET_IMG_PNG) {
+        if (len < 24) { return 0; }
+        if (load64(bytes) != 0x0A1A0A0D474E5089) { return 0; }   # the PNG signature
+        if ((load32(bytes + 12) & 0xFFFFFFFF) != 0x52444849) { return 0; }   # "IHDR"
+        store64(&wh, _asset_be32(bytes + 16));
+        store64(&wh + 8, _asset_be32(bytes + 20));
+    } else {
+        if (_asset_jpeg_sof(bytes, len, &wh, &wh + 8) == 0) { return 0; }
+    }
+    var lim = MABDA_MAX_TEXTURE_DIM_2D;
+    if (load64(&wh) > lim) {
+        if (kind == _ASSET_IMG_PNG) { return "PNG: the width is past 8192 (MABDA_MAX_TEXTURE_DIM_2D)"; }
+        return "JPEG: the width is past 8192 (MABDA_MAX_TEXTURE_DIM_2D)";
+    }
+    if (load64(&wh + 8) > lim) {
+        if (kind == _ASSET_IMG_PNG) { return "PNG: the height is past 8192 (MABDA_MAX_TEXTURE_DIM_2D)"; }
+        return "JPEG: the height is past 8192 (MABDA_MAX_TEXTURE_DIM_2D)";
+    }
+    return 0;
+}
+
+# The PNG / JPEG loaders' body: decode `kind`, upload it (`mipped` as _asset_rgba8_upload),
+# free the decode, then generate a chain's other levels from level 0 on the GPU. A side past
+# the texture limit is refused from the header first (_asset_img_side_why, 4.5.3).
+fn _asset_img_load(ctx, bytes, len, kind, mipped): i64 {
+    if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
+    var side = _asset_img_side_why(bytes, len, kind);
+    if (side != 0) { return _asset_fail(GPU_ERR_TEXTURE, side); }
+    var d[32];
+    var img = _asset_img_decode(bytes, len, kind, &d);
+    if (img == 0) { return _asset_fail(GPU_ERR_IMAGE_DECODE, load64(&d + 24)); }
+    var t, v = _asset_rgba8_upload(ctx, load64(&d + 0), load64(&d + 8), load64(&d + 16), mipped);
+    _asset_img_release(img, kind);   # every path: the upload copied the pixels, or failed
+    if (is_err_result(t) == 1) { return Err(v); }
+    if (mipped == 0) { return gpu_ok(v); }
+    var grc = gpu_texture_generate_mipmaps(ctx, v);
+    if (grc != 0) { return _asset_release_fail(ctx, v, grc); }
+    return gpu_ok(v);
+}
+
+# Decode a PNG to RGBA8 and upload as a single-level RGBA8 texture.
+# Returns Ok(texture handle) | Err (GPU_ERR_IMAGE_DECODE on a chitra failure;
+# GPU_ERR_TEXTURE for a side past 8192, refused from the IHDR before the decode, 4.5.3).
+fn gpu_texture_load_png_result(ctx, bytes, len): i64 {
+    return _asset_img_load(ctx, bytes, len, _ASSET_IMG_PNG, 0);
 }
 
 # Thin handle|0 wrapper over gpu_texture_load_png_result. # @public
@@ -630,71 +1310,33 @@ fn gpu_texture_load_png(ctx, bytes, len): i64 {
 }
 
 # Mipped PNG load: decode to RGBA8, create a full RGBA8 mip chain, write level
-# 0, GPU-generate the rest. On wgpu, gpu_texture_generate_mipmaps returns an
-# error (its compute path is a v3.x stub) - surfaced honestly via Err (no
-# silent single-level fallback); native generates the chain. Ok(handle)|Err. # @public
+# 0, generate the rest from it (wgpu: a render blit per level since 4.3.1; native AMD:
+# a compute downsample per level, or a CPU box filter for a level whose source is not
+# exactly twice as wide and at least twice as tall, such as an odd width or a
+# one-texel edge: gpu_texture_generate_mipmaps). NVIDIA fills neither the mipped
+# create nor the generate slot, so there the load fails at create (Err
+# GPU_ERR_TEXTURE). A generate failure is returned as Err, never a silent
+# single-level texture. On native AMD the chain is LINEAR storage with no T#: it is
+# not sampled there until native has a sampleable mip chain
+# (open work, docs/development/roadmap.md, "native sampleable mip chains").
+# Ok(handle)|Err. # @public
 fn gpu_texture_load_png_mipped_result(ctx, bytes, len): i64 {
-    if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
-    var w = 0;
-    var h = 0;
-    #ifdef MABDA_PNG
-    var pixels = chitra_png_decode_rgba8(bytes, len, &w, &h);
-    #else
-    # v6.3.2 (cyrius undef-hard-error fold): PNG decode is opt-in — build with
-    # `-D MABDA_PNG` + the `[deps.chitra]` dep. Without it the chitra call is
-    # not compiled (no undefined-fn ref in a fold/consumer that omits chitra);
-    # the load reports a normal decode failure below.
-    var pixels = 0;
-    #endif
-    if (pixels == 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (w <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (h <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    var tex = gpu_texture_create_2d_rgba8_mipped(ctx, w, h, 0);   # 0 = full chain
-    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
-    var wrc = gpu_texture_write_level(ctx, tex, 0, pixels, w * h * 4);
-    if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
-    var grc = gpu_texture_generate_mipmaps(ctx, tex);
-    if (grc != 0) { return _asset_release_fail(ctx, tex, grc); }
-    return gpu_ok(tex);
+    return _asset_img_load(ctx, bytes, len, _ASSET_IMG_PNG, 1);
 }
 
+# Thin handle|0 wrapper over gpu_texture_load_png_mipped_result. # @public
 fn gpu_texture_load_png_mipped(ctx, bytes, len): i64 {
     var r_tag, r = gpu_texture_load_png_mipped_result(ctx, bytes, len);
     if (is_err_result(r_tag) == 1) { return 0; }
     return r;
 }
 
-# ----------------------------------------------------------------
-# JPEG (v4.0.4) - baseline JFIF decoded by chitra (1.4.1) to RGBA8, uploaded by
-# mabda. Same decode-in-package / upload-in-mabda split as PNG: chitra owns the
-# baseline JPEG entropy/IDCT/color (grayscale, YCbCr, RGB via Adobe APP14 or
-# R,G,B ids; any Hi,Vi subsampling; restart markers; every baseline scan
-# geometry) over `[deps.chitra] tag="1.4.1"`; mabda owns the GPU upload. Opt-in
-# under `-D MABDA_JPEG` (a sibling to MABDA_PNG; both pull the one chitra dep).
-# ----------------------------------------------------------------
-# Decode a baseline JPEG to RGBA8 and upload as a single-level RGBA8 texture.
-# Returns Ok(texture handle) | Err (GPU_ERR_IMAGE_DECODE on a chitra failure). # @public
+# Decode a JPEG to RGBA8 and upload as a single-level RGBA8 texture (the PNG
+# loader's sampleable upload). Returns Ok(texture handle) | Err
+# (GPU_ERR_IMAGE_DECODE on a chitra failure; GPU_ERR_TEXTURE for a side past 8192,
+# refused from the frame header (SOFn) before the decode, 4.5.3). # @public
 fn gpu_texture_load_jpeg_result(ctx, bytes, len): i64 {
-    if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
-    var w = 0;
-    var h = 0;
-    #ifdef MABDA_JPEG
-    var pixels = chitra_jpeg_decode_rgba8(bytes, len, &w, &h);
-    #else
-    # JPEG decode is opt-in — build with `-D MABDA_JPEG` + the `[deps.chitra]`
-    # dep. Without it the chitra call is not compiled (no undefined-fn ref in a
-    # fold / consumer that omits chitra); the load reports a decode failure below.
-    var pixels = 0;
-    #endif
-    if (pixels == 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (w <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (h <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    # Sampleable path (TS.5 HW-verified RGBA8), identical upload to the PNG loader.
-    var tex = gpu_texture_create_2d_sampleable(ctx, w, h, MABDA_TEXFMT_RGBA8);
-    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
-    var wrc = gpu_texture_write(ctx, tex, pixels, w * h * 4);
-    if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
-    return gpu_ok(tex);
+    return _asset_img_load(ctx, bytes, len, _ASSET_IMG_JPEG, 0);
 }
 
 # Thin handle|0 wrapper over gpu_texture_load_jpeg_result. # @public
@@ -704,33 +1346,14 @@ fn gpu_texture_load_jpeg(ctx, bytes, len): i64 {
     return r;
 }
 
-# Mipped JPEG load: decode to RGBA8, create a full RGBA8 mip chain, write level
-# 0, GPU-generate the rest. Same honest-error contract as the PNG mipped loader
-# (wgpu's generate is a v3.x stub -> Err, no silent single-level fallback; native
-# generates the chain). Ok(handle)|Err. # @public
+# Mipped JPEG load: the mipped PNG loader's chain and contract (a generate failure
+# is Err; on native AMD the chain is storage-only; NVIDIA fails at create).
+# Ok(handle)|Err. # @public
 fn gpu_texture_load_jpeg_mipped_result(ctx, bytes, len): i64 {
-    if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
-    var w = 0;
-    var h = 0;
-    #ifdef MABDA_JPEG
-    var pixels = chitra_jpeg_decode_rgba8(bytes, len, &w, &h);
-    #else
-    # JPEG decode is opt-in — see gpu_texture_load_jpeg_result. Without
-    # `-D MABDA_JPEG` the chitra call is not compiled; report a decode failure.
-    var pixels = 0;
-    #endif
-    if (pixels == 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (w <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    if (h <= 0) { return gpu_err_result(GPU_ERR_IMAGE_DECODE); }
-    var tex = gpu_texture_create_2d_rgba8_mipped(ctx, w, h, 0);   # 0 = full chain
-    if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
-    var wrc = gpu_texture_write_level(ctx, tex, 0, pixels, w * h * 4);
-    if (wrc != 0) { return _asset_release_fail(ctx, tex, wrc); }
-    var grc = gpu_texture_generate_mipmaps(ctx, tex);
-    if (grc != 0) { return _asset_release_fail(ctx, tex, grc); }
-    return gpu_ok(tex);
+    return _asset_img_load(ctx, bytes, len, _ASSET_IMG_JPEG, 1);
 }
 
+# Thin handle|0 wrapper over gpu_texture_load_jpeg_mipped_result. # @public
 fn gpu_texture_load_jpeg_mipped(ctx, bytes, len): i64 {
     var r_tag, r = gpu_texture_load_jpeg_mipped_result(ctx, bytes, len);
     if (is_err_result(r_tag) == 1) { return 0; }
@@ -749,14 +1372,14 @@ fn gpu_texture_load_jpeg_mipped(ctx, bytes, len): i64 {
 # signature. Returns Ok(texture handle) | Err. # @public
 fn gpu_texture_load_result(ctx, bytes, len): i64 {
     if (ctx == 0)   { return gpu_err_result(GPU_ERR_OTHER); }
-    if (bytes == 0) { return gpu_err_result(GPU_ERR_CONTAINER_PARSE); }
-    if (len < 4)    { return gpu_err_result(GPU_ERR_CONTAINER_PARSE); }
+    if (bytes == 0) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, "texture load: null bytes"); }
+    if (len < 4)    { return _asset_fail(GPU_ERR_CONTAINER_PARSE, "texture load: shorter than any magic"); }
     var m = load32(bytes + 0) & 0xFFFFFFFF;
     if (m == 0x474E5089) { return gpu_texture_load_png_result(ctx, bytes, len); }   # PNG
     if (m == _KTX2_ID0)  { return gpu_texture_load_ktx2_result(ctx, bytes, len); }  # KTX2
     if (m == _DDS_MAGIC) { return gpu_texture_load_dds_result(ctx, bytes, len); }   # DDS
     if ((m & 0xFFFFFF) == 0xFFD8FF) { return gpu_texture_load_jpeg_result(ctx, bytes, len); }   # JPEG
-    return gpu_err_result(GPU_ERR_CONTAINER_PARSE);   # unknown container
+    return _asset_fail(GPU_ERR_CONTAINER_PARSE, "texture load: not a PNG, JPEG, KTX2 or DDS file");
 }
 
 # Thin handle|0 wrapper over gpu_texture_load_result. # @public

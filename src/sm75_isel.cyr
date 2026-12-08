@@ -3,7 +3,7 @@
 # (docs/proposals/n9-spirv-to-sass.md §3). Reads the same MIR the AMD path does (lowering
 # and the uniformity sweep are shared) and writes 48-byte records in the GISEL layout
 # [op, dst, a, b, c, flags] with SM75I_* op tags. Registers are still MIR <id>s here
-# (sm75_regalloc maps them to R0..R254); id 0 in an operand slot is RZ.
+# (sm75_regalloc maps them to R0..R252); id 0 in an operand slot is RZ.
 #
 # OPERANDS. A slot holds a register <id>, or — when its MIR_FLAG_{A,B,C}_IMM bit is set — a
 # raw 32-bit immediate (an int, or f32 bits). A MIR constant becomes an immediate here, so
@@ -22,7 +22,8 @@
 # from the last compare": it reads the predicate of the last MIR compare selected, which is
 # never evicted. A predicate's contents depend on the path into a label, so a label empties
 # the table (and forgets the last compare). v1 (N9.2–N9.6) used P0 alone and re-selected a
-# compare whenever another had overwritten it.
+# compare whenever another had overwritten it. A branch on an OpFOrd* (f64) result tests its
+# 0/-1 mask register, `ISETP.NE Pk, mask, 0` keyed by the mask's <id> (4.5.3; _s75_cond).
 #
 # CONTROL FLOW (N9.5). An SM75 thread keeps its own program counter (Volta independent thread
 # scheduling), so a divergent branch is just a predicated BRA: no EXEC mask to save, narrow or
@@ -113,7 +114,8 @@ const SM75I_HI_C = 8388608;     # 1 << 23
 
 const SM75I_REC = 48;   # the GISEL record shape (gfx9_isel.cyr)
 
-# Error codes — the SM75 band, 130-139 (gpu_shader_error_name in compute.cyr).
+# Error codes — the SM75 band, 130-140 (gpu_shader_error_name in compute.cyr; 135-140 are
+# sm75_regalloc.cyr's and sm75_compile.cyr's).
 const SM75_ERR_UNSUPPORTED_OP = 130;  # a MIR op / type SM75 selection does not handle yet
 const SM75_ERR_CAP_EXCEEDED   = 131;  # the selected list outgrew its buffer
 const SM75_ERR_CONTROL_FLOW   = 132;  # a branch shape SM75 selection cannot place (copies on both edges)
@@ -187,7 +189,7 @@ fn _s75_reg(m, out, st, field, is_imm, type): i64 {
     }
     if (v == 0) { return 0; }
     var sid = mir_alloc_synth_id(m);
-    if (sid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (sid < 0) { return sid; }
     var sr = _mir_set_val(m, sid, MIR_VK_SSA, type, MIR_DIVERGENT, 0 - 1, 0);
     if (sr < 0) { return sr; }
     var pr = _s75_put(out, st, SM75I_MOV, sid, 0, v, 0, MIR_FLAG_B_IMM);
@@ -340,15 +342,29 @@ fn _s75_icmp(m, out, st, op, res, a, b, fl, last): i64 {
 
 # The predicate holding condition `cond`: the one it is in, else its compare re-selected.
 # Returns the predicate (0..6) or a negative error.
+#
+# 4.5.3 (audit), as GFX9's _gisel_cond_flag: the condition must be an SSA value its own
+# instruction defines. An id nothing defines (kind NONE, e.g. an unseeded OpConstantTrue) has
+# def 0 from mir_mod_init's memset, and adopted whatever compare sat at MIR index 0. An OpFOrd*
+# result — the 0/-1 mask its CNDMASK (a SEL here) wrote to a register, typed MIR_T_BOOL — is
+# branched on as mask != 0, as GFX9 does (v_cmp_ne_u32). Only that mask: a bool phi or copy of
+# an INTEGER compare has no register (the compare lives in a predicate), so it stays refused.
 fn _s75_cond(m, out, st, cond): i64 {
     var held = _s75_pfind(st, cond);
     if (held >= 0) { _s75_ptouch(st, held); return held; }
     if (cond <= 0) { return 0 - SM75_ERR_BAD_OPERAND; }
     if (cond >= load64(m + 64)) { return 0 - SM75_ERR_BAD_OPERAND; }
+    if (mir_val_kind(m, cond) != MIR_VK_SSA) { return 0 - SM75_ERR_BAD_OPERAND; }
     var cdef = mir_val_def(m, cond);
     if (cdef < 0) { return 0 - SM75_ERR_BAD_OPERAND; }
     if (cdef >= mir_n_instrs(m)) { return 0 - SM75_ERR_BAD_OPERAND; }
+    if (mir_instr_result(m, cdef) != cond) { return 0 - SM75_ERR_BAD_OPERAND; }
     var op = mir_instr_op(m, cdef);
+    if (op == MIR_OP_CNDMASK) {
+        if (mir_type_base(mir_val_type(m, cond)) == MIR_T_BOOL) {
+            return _s75_isetp_imm(out, st, cond, cond, 0, SM75_CMP_NE, 0);    # mask != 0
+        }
+    }
     if (mir_op_is_icmp(op) == 0) { return 0 - SM75_ERR_BAD_OPERAND; }
     return _s75_icmp(m, out, st, op, cond, mir_instr_a(m, cdef), mir_instr_b(m, cdef),
       mir_instr_flags(m, cdef), 0);
@@ -371,6 +387,16 @@ fn _s75_sel(m, out, st, dst, t, tflag, f, fflag, type, p): i64 {
     var bf = _s75_src(m, f, fflag, &slot, MIR_FLAG_B_IMM);
     if (bf < 0) { return bf; }
     return _s75_put(out, st, SM75I_SEL, dst, ra, load64(&slot), 0, bf | (neg << 8) | (p << 9));
+}
+
+# A constant shift amount, reduced mod 32 (4.5.3 audit). sm75_enc_shf sets .W (wrap) only for a
+# REGISTER amount; an immediate one runs in SHF's clamp mode, so `x << 33` and `x >> 33` with a
+# constant 33 gave 0, where a register 33, GFX9 (v_lshlrev_b32 reads src0[4:0]) and
+# _spirv_const_fold (`vb & 31`) all shift by 1. Below 32 clamp and wrap agree, so every in-range
+# shift encodes as before. `sf` is _s75_src's flag: nonzero when `slot` holds an immediate.
+fn _s75_shamt(slot, sf): i64 {
+    if (sf != 0) { store64(slot, load64(slot) & 31); }
+    return 0;
 }
 
 # A single-source op (conversions, MUFU, MOV): the source rides in the src1 slot (b).
@@ -451,7 +477,7 @@ fn _s75_is_f64(m, id): bool {
 # A new f64 pair holding the constant hi:lo (two MOVs).
 fn _s75_k64(m, out, st, lo, hi): i64 {
     var sid = mir_alloc_synth_id(m);
-    if (sid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (sid < 0) { return sid; }
     var sr = _mir_set_val(m, sid, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
     if (sr < 0) { return sr; }
     var p1 = _s75_put(out, st, SM75I_MOV, sid, 0, lo & 0xFFFFFFFF, 0, MIR_FLAG_B_IMM);
@@ -464,7 +490,7 @@ fn _s75_k64(m, out, st, lo, hi): i64 {
 # A new u32 <id> (a temporary).
 fn _s75_t32(m): i64 {
     var sid = mir_alloc_synth_id(m);
-    if (sid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (sid < 0) { return sid; }
     var sr = _mir_set_val(m, sid, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
     if (sr < 0) { return sr; }
     return sid;
@@ -472,7 +498,7 @@ fn _s75_t32(m): i64 {
 
 fn _s75_t64(m): i64 {
     var sid = mir_alloc_synth_id(m);
-    if (sid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (sid < 0) { return sid; }
     var sr = _mir_set_val(m, sid, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
     if (sr < 0) { return sr; }
     return sid;
@@ -602,9 +628,6 @@ fn _s75_small_exp(m, n): i64 {
 # from the exponent field. Every step is branch-free (ISETP + SEL).
 fn _s75_ldexp64(m, out, st, i, dst, x, n): i64 {
     var key = _s75_pkey(m, i);
-    var u = MIR_T_U32;
-    var cn = n;
-    var cx = x;
     if (_s75_small_exp(m, n) == 1) {
         # 2^n is a normal f64: one multiply, rounded once — no scalbn steps
         return _s75_ldexp_pow(m, out, st, dst, x, n);
@@ -628,8 +651,8 @@ fn _s75_ldexp64(m, out, st, i, dst, x, n): i64 {
     if (up < 0) { return up; }
     var dn = _s75_k64(m, out, st, 0, 0x03600000);         # 2^-969
     if (dn < 0) { return dn; }
-    cx = x;
-    cn = nc;
+    var cx = x;
+    var cn = nc;
     var step = 0;
     while (step < 4) {
         var lim = 1023;
@@ -762,7 +785,6 @@ fn _s75_lop(m, out, st, a, b, c, lut, bimm): i64 {
 
 # f32 OpFDiv (see the header): dst = a / b.
 fn _s75_fdiv32(m, out, st, i, dst, a, b, fl): i64 {
-    var u = MIR_T_U32;
     var ra = _s75_reg(m, out, st, a, fl & MIR_FLAG_A_IMM, MIR_T_F32);
     if (ra < 0) { return ra; }
     var rb = _s75_reg(m, out, st, b, fl & MIR_FLAG_B_IMM, MIR_T_F32);
@@ -1321,7 +1343,13 @@ fn _s75_one(m, out, st, i): i64 {
     if (op == MIR_OP_XOR) { return _s75_bin(m, out, st, SM75I_LOP3, dst, a, b, fl, 0x3C << 8, 1, u); }
     if (op == MIR_OP_SHL) {
         # SHF.L.U32 d, a, s, RZ
-        return _s75_bin(m, out, st, SM75I_SHF, dst, a, b, fl, 3 << 8, 0, u);
+        var lr = _s75_reg(m, out, st, a, fl & MIR_FLAG_A_IMM, u);
+        if (lr < 0) { return lr; }
+        var ls[8];
+        var lf = _s75_src(m, b, fl & MIR_FLAG_B_IMM, &ls, MIR_FLAG_B_IMM);
+        if (lf < 0) { return lf; }
+        _s75_shamt(&ls, lf);
+        return _s75_put(out, st, SM75I_SHF, dst, lr, load64(&ls), 0, lf | (3 << 8));
     }
     if (op == MIR_OP_SHR) {
         # SHF.R.U32.HI d, RZ, s, a — the value rides in src2 (c), so it must be a register.
@@ -1330,6 +1358,7 @@ fn _s75_one(m, out, st, i): i64 {
         var ss[8];
         var sf = _s75_src(m, b, fl & MIR_FLAG_B_IMM, &ss, MIR_FLAG_B_IMM);
         if (sf < 0) { return sf; }
+        _s75_shamt(&ss, sf);
         return _s75_put(out, st, SM75I_SHF, dst, 0, load64(&ss), vr, sf | (3 << 8) | (1 << 10) | (1 << 11));
     }
     if (op == MIR_OP_ASHR) {
@@ -1338,6 +1367,7 @@ fn _s75_one(m, out, st, i): i64 {
         var s2[8];
         var sf2 = _s75_src(m, b, fl & MIR_FLAG_B_IMM, &s2, MIR_FLAG_B_IMM);
         if (sf2 < 0) { return sf2; }
+        _s75_shamt(&s2, sf2);
         return _s75_put(out, st, SM75I_SHF, dst, 0, load64(&s2), vs, sf2 | (2 << 8) | (1 << 10) | (1 << 11));
     }
     if (mir_op_is_icmp(op) == 1) {
@@ -1387,7 +1417,7 @@ fn _s75_one(m, out, st, i): i64 {
     if (op == MIR_OP_FCLAMP) {
         # clamp(x, lo, hi) = min(max(x, lo), hi): the max into a synth, then the min.
         var tmp = mir_alloc_synth_id(m);
-        if (tmp < 0) { return 0 - MIR_ERR_ID_OOR; }
+        if (tmp < 0) { return tmp; }
         var tr = _mir_set_val(m, tmp, MIR_VK_SSA, f, MIR_DIVERGENT, 0 - 1, 0);
         if (tr < 0) { return tr; }
         var r1 = _s75_bin(m, out, st, SM75I_FMNMX, tmp, a, b, fl & (MIR_FLAG_A_IMM | MIR_FLAG_B_IMM), 1 << 8, 1, f);
@@ -1396,7 +1426,7 @@ fn _s75_one(m, out, st, i): i64 {
         return _s75_bin(m, out, st, SM75I_FMNMX, dst, tmp, c, cfl, 0, 1, f);
     }
     if (op == MIR_OP_FFLOOR) { return _s75_un(m, out, st, SM75I_FRND, dst, a, fl, SM75_RND_RM << 8); }
-    if (op == MIR_OP_FSQRT) { return _s75_un(m, out, st, SM75I_MUFU, dst, a, fl, 8 << 8); }
+    if (op == MIR_OP_FSQRT) { return _s75_un(m, out, st, SM75I_MUFU, dst, a, fl, SM75_MUFU_SQRT << 8); }
     if (op == MIR_OP_RCP_IFLAG) { return _s75_un(m, out, st, SM75I_MUFU, dst, a, fl, SM75_MUFU_RCP << 8); }
     if (op == MIR_OP_CVT_F32) { return _s75_un(m, out, st, SM75I_I2F, dst, a, fl, 1 << 10); }
     if (op == MIR_OP_CVT_F32_U) { return _s75_un(m, out, st, SM75I_I2F, dst, a, fl, 0); }
@@ -1613,7 +1643,9 @@ fn _s75_loop_region(m, st, n, l, p): i64 {
 }
 
 # COND_BRANCH at MIR index i (a = cond, b = TRUE label, c = FALSE label), with the back-edge
-# phi copies that follow it. Returns how many MIR instructions it consumed (1 + copies).
+# phi copies that follow it: VMOVs, and the F64_CONST that materializes an f64 constant source
+# for one (as gfx9_isel's _gisel_edge_moves). Returns how many MIR instructions it consumed
+# (1 + copies).
 fn _s75_cond_branch(m, out, st, i, n): i64 {
     var cond = mir_instr_a(m, i);
     var bt = mir_instr_b(m, i);
@@ -1675,8 +1707,14 @@ fn _s75_cond_branch(m, out, st, i, n): i64 {
     if (p1 < 0) { return p1; }
     var j = 1;
     while (j <= nmv) {
+        # A copy (VMOV), or the F64_CONST that materializes an f64 constant source for one
+        # (4.5.3: refused before, so an f64 phi fed a constant on a conditional latch compiled
+        # on AMD alone).
         var mop = mir_instr_op(m, i + j);
-        if (mop != MIR_OP_VMOV) { return 0 - SM75_ERR_UNSUPPORTED_OP; }
+        var okop = 0;
+        if (mop == MIR_OP_VMOV) { okop = 1; }
+        if (mop == MIR_OP_F64_CONST) { okop = 1; }
+        if (okop == 0) { return 0 - SM75_ERR_UNSUPPORTED_OP; }
         var rj = _s75_one(m, out, st, i + j);
         if (rj < 0) { return rj; }
         j = j + 1;

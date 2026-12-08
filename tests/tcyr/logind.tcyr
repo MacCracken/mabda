@@ -1,0 +1,301 @@
+# tests/tcyr/logind.tcyr — gpu_surface_configure_native_logind's failure paths (4.5.3)
+#
+# The dispatcher (src/surface_v3.cyr) is compiled only under -D MABDA_LOGIND, which no
+# other CPU suite defines, so the release-and-close on its failure paths (audit
+# 2026-04-30 HIGH-2: after samvada_session_take_device succeeds, a missing backend, a
+# missing configure slot and a refused configure each give the device back to logind
+# and close the fd) ran on no gate: the one -D MABDA_LOGIND build,
+# programs/native_present_logind_e2e.cyr, takes only the success path, on hardware.
+# Deleting any of the three release / close pairs passed everything (4.5.3 audit RG-2).
+# 4.5.3 audit finding 254 moved the backend, kind and slot checks before the take, so a
+# missing backend or slot (and a wgpu context) now takes nothing at all: cases (1), (2)
+# and (2b) pin that, and the refused configure keeps its release / close pair. Case (2c)
+# (finding 1032) pins the size checks, which no build without the flag can see.
+#
+# samvada is driven through a mock backend: a pure-Cyrius fn table (samvada_ffi_alloc /
+# samvada_ffi_set_slot, kind PURE_CYRIUS) whose take_device opens /dev/null as the
+# "master" fd and whose release_device records what it was given. No dbus, no seat.
+#define MABDA_LOGIND
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+# ---------------------------------------------------------------------------
+# the mock samvada backend
+# ---------------------------------------------------------------------------
+var _lg_take_calls = 0;
+var _lg_take_fail_minor = 0 - 1;   # take_device of this minor answers -19 (ENODEV)
+var _lg_fd = 0 - 1;                # the descriptor the last successful take opened
+var _lg_fd_minor = 0 - 1;          # and the minor it was taken for
+var _lg_rel_calls = 0;
+var _lg_rel_major = 0 - 1;
+var _lg_rel_minor = 0 - 1;
+
+fn _lg_open_bus(bus_out): i64 {
+    store64(bus_out, 0xB05);
+    return 0;
+}
+fn _lg_session_path(bus, pid, out, out_len): i64 {
+    var p = "/org/freedesktop/login1/session/_31";
+    memcpy(out, p, strlen(p) + 1);
+    return 0;
+}
+fn _lg_take_device(bus, sess, major, minor, fd_out, active_out): i64 {
+    _lg_take_calls = _lg_take_calls + 1;
+    if (minor == _lg_take_fail_minor) { return 0 - 19; }
+    var fd = sys_open("/dev/null", O_RDWR, 0);
+    _lg_fd = fd;
+    _lg_fd_minor = minor;
+    store64(fd_out, fd);
+    store64(active_out, 1);
+    return 0;
+}
+fn _lg_release_device(bus, sess, major, minor): i64 {
+    _lg_rel_calls = _lg_rel_calls + 1;
+    _lg_rel_major = major;
+    _lg_rel_minor = minor;
+    return 0;
+}
+fn _lg_control(bus, sess): i64 { return 0; }
+fn _lg_close_bus(bus): i64 { return 0; }
+fn _lg_take_refused(bus, sess, major, minor, fd_out, active_out): i64 {
+    _lg_take_calls = _lg_take_calls + 1;
+    return 0 - 19;
+}
+
+# Install the mock table and initialize samvada on it (once; samvada_release at the end).
+# samvada borrows the table and reads a slot on every call, so a test may swap one. The
+# table is samvada's v1 fn-table, built here from the layout lib/samvada.cyr documents
+# (its slot accessors and samvada_ffi_alloc are private to that file): open_system_bus
+# +0, get_session_path +8, take_device +16, release_device +24, close_bus +40, kind +64
+# (2 = PURE_CYRIUS), take_control +72, release_control +80; 88 bytes.
+const _LG_SV_TAKE_DEVICE = 16;
+var _lg_tab = 0;
+fn _lg_samvada_init(): i64 {
+    var t = alloc(88);
+    memset(t, 0, 88);
+    store64(t + 0, &_lg_open_bus);
+    store64(t + 8, &_lg_session_path);
+    store64(t + _LG_SV_TAKE_DEVICE, &_lg_take_device);
+    store64(t + 24, &_lg_release_device);
+    store64(t + 40, &_lg_close_bus);
+    store64(t + 64, 2);
+    store64(t + 72, &_lg_control);
+    store64(t + 80, &_lg_control);
+    _lg_tab = t;
+    return samvada_init(t);
+}
+
+fn _lg_reset(): i64 {
+    _lg_take_calls = 0;
+    _lg_take_fail_minor = 0 - 1;
+    _lg_fd = 0 - 1;
+    _lg_fd_minor = 0 - 1;
+    _lg_rel_calls = 0;
+    _lg_rel_major = 0 - 1;
+    _lg_rel_minor = 0 - 1;
+    return 0;
+}
+
+# The configure slots the backend cases install.
+var _lg_cfg_calls = 0;
+var _lg_cfg_card_fd = 0;
+var _lg_cfg_ret = 0;
+fn _lg_configure(ctx, width, height): i64 {
+    _lg_cfg_calls = _lg_cfg_calls + 1;
+    _lg_cfg_card_fd = gpu_ctx_native_card_fd(ctx);
+    return _lg_cfg_ret;
+}
+
+# A zeroed stack backend of `kind`, its configure slot `slot` (0: none), on `ctx`.
+fn _lg_backend(ctx, be, kind, slot): i64 {
+    memset(be, 0, BACKEND_SIZE);
+    backend_set_kind(be, kind);
+    if (slot != 0) { backend_set_slot(be, BACKEND_SLOT_SURFACE_CONFIGURE, slot); }
+    store64(ctx + 32, be);
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# the cases
+# ---------------------------------------------------------------------------
+
+fn test_logind_samvada_mock() {
+    assert_eq(_lg_samvada_init(), 0, "samvada initializes on the mock backend");
+    assert_eq(BACKEND_SIZE <= 1024, 1, "the stack backends below hold BACKEND_SIZE");
+    return 0;
+}
+
+# (1) No backend on the context: refused before logind is asked for a device (4.5.3
+# finding 254: the device was taken first, then given back).
+fn test_logind_no_backend_takes_nothing() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _lg_reset();
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "no backend -> 0");
+    assert_eq(_lg_take_calls, 0, "no device taken");
+    assert_eq(_lg_rel_calls, 0, "none to give back");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "nothing stashed on the context");
+    return 0;
+}
+
+# (2) A backend without a configure slot: the same.
+fn test_logind_no_slot_takes_nothing() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, 0);
+    _lg_reset();
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "no configure slot -> 0");
+    assert_eq(_lg_take_calls, 0, "no device taken");
+    assert_eq(_lg_rel_calls, 0, "none to give back");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "nothing stashed on the context");
+    return 0;
+}
+
+# (2b) 4.5.3 audit finding 254: a wgpu context with the configure slot (gpu_surface_configure_wgpu's
+# there) is refused with its reason before anything is taken. Its slot returned a wgpu
+# record, which neither master-owned mark took, so the device and the fd stayed taken.
+fn test_logind_wgpu_context_refused() {
+    var ctx[216];
+    var be[1024];
+    var surf[232];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&surf, 0, 232);
+    _lg_backend(&ctx, &be, BACKEND_KIND_WGPU, &_lg_configure);
+    _lg_reset();
+    _lg_cfg_calls = 0;
+    _lg_cfg_ret = &surf;
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "a wgpu context -> 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "the reason recorded");
+    assert_eq(_lg_take_calls, 0, "no device taken");
+    assert_eq(_lg_cfg_calls, 0, "the slot never ran");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "nothing stashed on the context");
+    _lg_cfg_ret = 0;
+    gpu_error_clear();
+    return 0;
+}
+
+# (2c) 4.5.3 audit finding 1032: a width or height of 0 or less is refused before logind is
+# asked for a device. surface.tcyr cannot see these checks (without -D MABDA_LOGIND the entry
+# returns 0 whatever the size). The slot here would return a surface, so a missing check
+# shows as a surface returned, a device taken and the slot run.
+fn test_logind_bad_size_takes_nothing() {
+    var ctx[216];
+    var be[1024];
+    var surf[232];   # NATIVE_SURFACE_SIZE
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&surf, 0, 232);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, &_lg_configure);
+    _lg_reset();
+    _lg_cfg_calls = 0;
+    _lg_cfg_ret = &surf;
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 0, 64), 0, "zero width -> 0");
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 0), 0, "zero height -> 0");
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 0 - 64, 0 - 64), 0, "negative sides -> 0");
+    assert_eq(_lg_take_calls, 0, "no device taken");
+    assert_eq(_lg_cfg_calls, 0, "the slot never ran");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "nothing stashed on the context");
+    _lg_cfg_ret = 0;
+    gpu_error_clear();
+    return 0;
+}
+
+# (3) The configure slot refuses (discovery, modeset or FB allocation failed): the device
+# given back, the fd closed, and the context's stash of it cleared.
+fn test_logind_refused_configure_releases() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, &_lg_configure);
+    _lg_reset();
+    _lg_cfg_calls = 0;
+    _lg_cfg_ret = 0;
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "a refused configure -> 0");
+    assert_eq(_lg_cfg_calls, 1, "the slot ran");
+    assert_eq(_lg_cfg_card_fd, _lg_fd, "with the taken fd stashed on the context");
+    assert_eq(_lg_rel_calls, 1, "the device given back");
+    assert_eq(_lg_rel_minor, 0, "minor 0");
+    assert_eq(sys_close(_lg_fd), 0 - 9, "its fd already closed (EBADF)");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "the stash cleared");
+    return 0;
+}
+
+# (4) Minor 0 has no card (take_device refuses it) and minor 1 is taken: the refused
+# configure gives back minor 1, the one taken.
+fn test_logind_minor_fallback_releases_taken_minor() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, &_lg_configure);
+    _lg_reset();
+    _lg_take_fail_minor = 0;
+    _lg_cfg_ret = 0;
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "a refused configure on card1 -> 0");
+    assert_eq(_lg_take_calls, 2, "minor 0 tried, then minor 1");
+    assert_eq(_lg_fd_minor, 1, "minor 1 taken");
+    assert_eq(_lg_rel_calls, 1, "one device given back");
+    assert_eq(_lg_rel_minor, 1, "minor 1, the one taken");
+    assert_eq(sys_close(_lg_fd), 0 - 9, "its fd already closed (EBADF)");
+    return 0;
+}
+
+# (5) The controls, run last: a configure that succeeds keeps the device and the fd, and
+# marks the surface master-owned with the minor taken (AMD and NVIDIA), so
+# gpu_surface_release gives them back. Then neither path takes a device that is not there.
+fn test_logind_success_keeps_device() {
+    var ctx[216];
+    var be[1024];
+    var surf[232];   # NATIVE_SURFACE_SIZE
+    var nvs[296];    # NV_SURFACE_STRUCT_SIZE
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&surf, 0, NATIVE_SURFACE_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, &_lg_configure);
+    _lg_reset();
+    _lg_cfg_ret = &surf;
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), &surf, "AMD: the surface");
+    assert_eq(_lg_rel_calls, 0, "no device given back");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), _lg_fd, "the fd stays on the context");
+    assert_eq(load32(&surf + NATIVE_SURFACE_MASTER_OWNED), 1, "the surface owns the master fd");
+    assert_eq(load32(&surf + NATIVE_SURFACE_MASTER_MINOR), 0, "of minor 0");
+    assert_eq(samvada_session_release_device(226, 0), 0, "(the test gives it back)");
+    assert_eq(sys_close(_lg_fd), 0, "the fd was still open");
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&nvs, 0, NV_SURFACE_STRUCT_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_NVIDIA, &_lg_configure);
+    _lg_reset();
+    _lg_take_fail_minor = 0;
+    _lg_cfg_ret = &nvs;
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), &nvs, "NVIDIA on card1: the surface");
+    assert_eq(_lg_rel_calls, 0, "no device given back");
+    assert_eq(load32(&nvs + NV_SURFACE_MASTER_OWNED), 1, "the surface owns the master fd");
+    assert_eq(load32(&nvs + NV_SURFACE_MASTER_MINOR), 1, "of minor 1");
+    assert_eq(samvada_session_release_device(226, 1), 0, "(the test gives it back)");
+    assert_eq(sys_close(_lg_fd), 0, "the fd was still open");
+    # No card at all (both minors refused): nothing taken, nothing given back.
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _lg_backend(&ctx, &be, BACKEND_KIND_AMD, &_lg_configure);
+    _lg_reset();
+    _lg_cfg_calls = 0;
+    store64(_lg_tab + _LG_SV_TAKE_DEVICE, &_lg_take_refused);
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 64, 64), 0, "no card -> 0");
+    store64(_lg_tab + _LG_SV_TAKE_DEVICE, &_lg_take_device);
+    assert_eq(_lg_take_calls, 2, "both minors tried");
+    assert_eq(_lg_rel_calls, 0, "nothing given back");
+    assert_eq(_lg_cfg_calls, 0, "the slot never ran");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_logind_samvada_mock();
+    test_logind_no_backend_takes_nothing();
+    test_logind_no_slot_takes_nothing();
+    test_logind_wgpu_context_refused();
+    test_logind_bad_size_takes_nothing();
+    test_logind_refused_configure_releases();
+    test_logind_minor_fallback_releases_taken_minor();
+    test_logind_success_keeps_device();
+    samvada_release();
+    return assert_summary();
+}

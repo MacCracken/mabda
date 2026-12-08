@@ -7,10 +7,19 @@ include "lib/assert.cyr"
 
 # HIGH-2: rpb_new's allocation is large enough for the label slot at +76.
 # Writing then reading back the label must round-trip.
+# 4.5.3 (regression gap RG-9): the round trip alone passed with the original alloc(80) as
+# well (alloc rounds to 8 and keeps no header), because the label's high half (+80..+83)
+# lands in the next allocation: the bind-group vec rpb_new makes right after the builder
+# (+60), whose data pointer it cut. That vec must come through the label write intact.
 fn test_audit_rpb_label_fits() {
+    vec_new();   # the default allocator is made, so rpb_new's vec header is the next block
     var b = rpb_new(0, 0, 0);
+    var v = load64(b + 60);
+    var data = load64(v);
     rpb_label(b, "audit-label");
     assert_eq(load64(b + 76), "audit-label", "rpb_label round-trips");
+    assert_eq(load64(v), data, "the label write leaves the next allocation intact");
+    assert_neq(v, b + 80, "the vec header is not where an 80-byte builder ends");
     return 0;
 }
 
@@ -20,6 +29,25 @@ fn test_audit_rpb_label_fits() {
 fn test_audit_strnlen_short_string() {
     assert_eq(_wgpu_strnlen("hello", 4096), 5,
       "_wgpu_strnlen returns actual length when below bound");
+    return 0;
+}
+
+# LOW-4 (4.5.3, regression gap RG-10): wgpu_string_view itself stores the bounded length.
+# Only _wgpu_strnlen was pinned, so a wgpu_string_view back on strlen passed every suite.
+fn test_audit_string_view_bounded() {
+    var big[4160];   # WGPU_LABEL_MAX_BYTES + 64
+    memset(&big, 0x41, WGPU_LABEL_MAX_BYTES + 63);
+    store8(&big + WGPU_LABEL_MAX_BYTES + 63, 0);
+    var sv[16];
+    memset(&sv, 0xEE, 16);
+    wgpu_string_view(&sv, &big);
+    assert_eq(load64(&sv), &big, "the view's data is the label");
+    assert_eq(load64(&sv + 8), WGPU_LABEL_MAX_BYTES, "a 4159-byte label's length is cut at 4096 (strlen: 4159)");
+    wgpu_string_view(&sv, "hello");
+    assert_eq(load64(&sv + 8), 5, "a short label's length is its own");
+    wgpu_string_view(&sv, 0);
+    assert_eq(load64(&sv), 0, "no label: data 0");
+    assert_eq(load64(&sv + 8), 0, "and length 0");
     return 0;
 }
 
@@ -55,6 +83,15 @@ fn test_audit_rpb_pass_begin_empty_short_circuits() {
     var rpb = rpb_pass_new();
     assert_eq(rpb_pass_begin(0xDEAD, rpb), 0,
       "rpb_pass_begin with empty builder short-circuits");
+    # 4.5.3: rg_add_render(g, 0, ...) hands _rg_encode_render a null builder, which it passes on.
+    assert_eq(rpb_pass_begin(0xDEAD, 0), 0, "rpb_pass_begin with no builder -> 0 (no load from 0)");
+    return 0;
+}
+
+# 4.5.3: render_pipeline_create_simple and rpb_build return 0 on failure, and cleanup code
+# releases what it got; render_pipeline_release loaded the handle from address 0.
+fn test_render_pipeline_release_null_safe() {
+    assert_eq(render_pipeline_release(0), 0, "render_pipeline_release(0) -> 0");
     return 0;
 }
 
@@ -219,6 +256,8 @@ fn test_rtb_build_msaa_release_frees_msaa_texture() {
     assert_eq(_rtm_view_calls, 3, "3 views created");
     assert_eq(load64(_rtm_tex_samples + 0), 1, "main texture sampleCount 1");
     assert_eq(load64(_rtm_tex_samples + 8), 4, "msaa texture sampleCount 4");
+    # 4.5.3 (audit): WebGPU requires one sample count across a pass's attachments.
+    assert_eq(load64(_rtm_tex_samples + 16), 4, "depth texture sampleCount matches the 4x colour");
     assert_eq(load64(_rtm_tex_usage + 8), WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
       "msaa texture usage is RENDER_ATTACHMENT only");
     assert_eq(render_target_texture(rt), _RTM_TEX_BASE + 0, "main texture stored @ +0");
@@ -555,8 +594,10 @@ fn test_rg_build_out_of_order_chain() {
     return 0;
 }
 
-# A real cycle must still be rejected (return 1), independent of insertion
-# order: A reads r0 / writes r1, B reads r1 / writes r0.
+# A cycle is rejected (return 1), independent of insertion order: A reads r0 / writes
+# r1, B reads r1 / writes r0 (an alternating pair). 4.5.3 (audit finding 390): not
+# "still". v3.4.2 drew an edge only from an earlier-inserted writer, so it never reported
+# a cycle and built this pair as A, B; since v3.4.3 it is a cycle.
 fn test_rg_build_cycle_still_detected() {
     var g = rg_new();
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
@@ -572,8 +613,98 @@ fn test_rg_build_cycle_still_detected() {
     return 0;
 }
 
+# 4.5.3 (audit finding 390): the edge contract the code has had since v3.4.3, which the
+# comments and the guide misstated ("in-order graphs are a subset: same edge set", "sort
+# idx = insertion idx"). A reader sorts after EVERY writer of its resource, whatever the
+# insertion order, so a node that overwrites what another reads runs before that reader,
+# and one node may read and write a resource. Two nodes that each write something the
+# other reads (two in-place passes over one resource) are a cycle. Nodes with no edge
+# between them keep Kahn's FIFO drain order, which is not always the insertion order.
+fn test_rg_build_edge_contract() {
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    # Two in-place passes over r0, then a reader: each pass writes what the other reads,
+    # so each must follow the other.
+    var g = rg_new();
+    var r0 = rg_add_transient_buffer(g, 64, 0x08, "r0");
+    var a = rg_add_compute(g, 0, 0, &dims, "integrate");
+    rg_node_reads(g, a, r0);
+    rg_node_writes(g, a, r0);
+    var b = rg_add_compute(g, 0, 0, &dims, "collide");
+    rg_node_reads(g, b, r0);
+    rg_node_writes(g, b, r0);
+    var c = rg_add_compute(g, 0, 0, &dims, "draw");
+    rg_node_reads(g, c, r0);
+    assert_eq(rg_build(g, 0), 1, "two nodes that each read and write r0: a cycle (v3.4.2 built A, B, C)");
+    assert(!rg_is_built(g), "left unbuilt");
+    # A plain overwrite after a read is no cycle, and the overwriter runs first: A writes
+    # p0 and s0, B reads p0, C reads s0 and overwrites p0 (inserted after B). C writes what
+    # B reads, so B follows C and reads C's value. B writes nothing C reads: no loop.
+    # (Without the C -> B edge, as v3.4.2 drew them, Kahn's queue would give A, B, C.)
+    var o = rg_new();
+    var p0 = rg_add_transient_buffer(o, 64, 0x08, "p0");
+    var os0 = rg_add_transient_buffer(o, 64, 0x08, "s0");
+    var oa = rg_add_compute(o, 0, 0, &dims, "A");
+    rg_node_writes(o, oa, p0);
+    rg_node_writes(o, oa, os0);
+    var ob = rg_add_compute(o, 0, 0, &dims, "B reads p0");
+    rg_node_reads(o, ob, p0);
+    var oc = rg_add_compute(o, 0, 0, &dims, "C overwrites p0");
+    rg_node_reads(o, oc, os0);
+    rg_node_writes(o, oc, p0);
+    assert_eq(rg_build(o, 0), 0, "read p0, then overwrite it (the overwriter reads no B output): builds");
+    assert_eq(load64(_rg_node_by_id(o, oa) + 48), 0, "A first");
+    assert_eq(load64(_rg_node_by_id(o, oc) + 48), 1, "the overwriter C second, though inserted after B");
+    assert_eq(load64(_rg_node_by_id(o, ob) + 48), 2, "the reader B last: it reads C's write, not A's");
+    # One node that reads and writes s0 sorts after the pure writer and before the pure
+    # reader, whatever their insertion order (reader, in-place, writer).
+    var h = rg_new();
+    var s0 = rg_add_transient_buffer(h, 64, 0x08, "s0");
+    var rd = rg_add_compute(h, 0, 0, &dims, "reader");
+    rg_node_reads(h, rd, s0);
+    var ip = rg_add_compute(h, 0, 0, &dims, "in-place");
+    rg_node_reads(h, ip, s0);
+    rg_node_writes(h, ip, s0);
+    var wr = rg_add_compute(h, 0, 0, &dims, "writer");
+    rg_node_writes(h, wr, s0);
+    assert_eq(rg_build(h, 0), 0, "one node may read and write a resource");
+    assert_eq(load64(_rg_node_by_id(h, wr) + 48), 0, "the writer first");
+    assert_eq(load64(_rg_node_by_id(h, ip) + 48), 1, "the in-place node next");
+    assert_eq(load64(_rg_node_by_id(h, rd) + 48), 2, "the reader last");
+    # An in-place chain gives each step its own resource: q0 -> q1 -> q2 builds in order.
+    var k = rg_new();
+    var q0 = rg_add_transient_buffer(k, 64, 0x08, "q0");
+    var q1 = rg_add_transient_buffer(k, 64, 0x08, "q1");
+    var q2 = rg_add_transient_buffer(k, 64, 0x08, "q2");
+    var s2 = rg_add_compute(k, 0, 0, &dims, "step2");   # inserted first
+    rg_node_reads(k, s2, q1);
+    rg_node_writes(k, s2, q2);
+    var s1 = rg_add_compute(k, 0, 0, &dims, "step1");
+    rg_node_reads(k, s1, q0);
+    rg_node_writes(k, s1, q1);
+    assert_eq(rg_build(k, 0), 0, "a chain with a resource per step builds");
+    assert_eq(load64(_rg_node_by_id(k, s1) + 48), 0, "step1 first");
+    assert_eq(load64(_rg_node_by_id(k, s2) + 48), 1, "step2 second");
+    # Nodes with no edge between them keep the drain order, not the insertion order: A
+    # writes d0, B reads it, and C (no reads or writes, inserted after B) is in Kahn's
+    # queue from the start, ahead of B, which A's drain releases.
+    var m = rg_new();
+    var d0 = rg_add_transient_buffer(m, 64, 0x08, "d0");
+    var ma = rg_add_compute(m, 0, 0, &dims, "A");
+    rg_node_writes(m, ma, d0);
+    var mb = rg_add_compute(m, 0, 0, &dims, "B");
+    rg_node_reads(m, mb, d0);
+    var mc = rg_add_compute(m, 0, 0, &dims, "C");
+    assert_eq(rg_build(m, 0), 0, "built");
+    assert_eq(load64(_rg_node_by_id(m, ma) + 48), 0, "A first");
+    assert_eq(load64(_rg_node_by_id(m, mc) + 48), 1, "the independent C second (inserted third)");
+    assert_eq(load64(_rg_node_by_id(m, mb) + 48), 2, "B last (inserted second)");
+    return 0;
+}
+
 fn test_rg_execute_unbuilt_fails_fast() {
-    # rg_execute must refuse a graph that hasn't been built yet.
+    # rg_execute must refuse a graph that hasn't been built yet. (The device and queue
+    # are 0 too, so the null-device guard would refuse it as well;
+    # test_rg_execute_guards_each_refuse gives the unbuilt graph both.)
     var g = rg_new();
     assert_eq(rg_execute(g, 0, 0), 1,
       "rg_execute on unbuilt graph returns 1 (error)");
@@ -581,15 +712,15 @@ fn test_rg_execute_unbuilt_fails_fast() {
 }
 
 fn test_rg_execute_null_device_fails_fast() {
-    # After build, executing against a null device should return
-    # non-zero (the inner wgpu_device_create_command_encoder returns
-    # 0; rg_execute propagates the failure).
+    # After build, executing against a null device returns 1: the null-device
+    # guard refuses it before any wgpu call. (4.5.3, audit finding 1041: no fn
+    # table is installed here, so slot 26 would read address 208, not return 0.
+    # The queue is 0 as well, so this cannot tell the guards apart;
+    # test_rg_execute_guards_each_refuse runs each refusal alone.)
     var g = rg_new();
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
     rg_add_compute(g, 0, 0, &dims, "n");
     rg_build(g, 0);
-    # Without a real device fn-table, wgpu_device_create_command_encoder
-    # returns 0 and rg_execute returns 1.
     assert_eq(rg_execute(g, 0, 0), 1,
       "rg_execute with null device returns 1");
     return 0;
@@ -598,18 +729,25 @@ fn test_rg_execute_null_device_fails_fast() {
 # --- R.1 (v3.2.13): per-node queue affinity + rg_execute_mq entry ---
 
 fn test_rg_node_queue_defaults() {
-    # Default affinity per node kind: compute→COMPUTE, render/copy→GRAPHICS.
+    # Default affinity per node kind: compute→COMPUTE, render→GRAPHICS, copy→TRANSFER.
+    # 4.5.3 (audit finding 420): copy defaulted to GRAPHICS, where native AMD refuses
+    # every copy (it copies on the SDMA ring); see test_rg_native_copy_default_queue.
     var g = rg_new();
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    var args[72];
+    memset(&args, 0, 72);
     var c = rg_add_compute(g, 0, 0, &dims, "cmp");
     var r = rg_add_render(g, 0, 0, 0, "render");
     var cp = rg_add_copy_buf_buf(g, 0, 0, 0, 0, 64);
+    var ct = rg_add_copy_tex_buf(g, &args);
     assert_eq(rg_node_queue_get(g, c), QUEUE_KIND_COMPUTE,
       "compute node defaults to COMPUTE queue");
     assert_eq(rg_node_queue_get(g, r), QUEUE_KIND_GRAPHICS,
       "render node defaults to GRAPHICS queue");
-    assert_eq(rg_node_queue_get(g, cp), QUEUE_KIND_GRAPHICS,
-      "copy node defaults to GRAPHICS queue");
+    assert_eq(rg_node_queue_get(g, cp), QUEUE_KIND_TRANSFER,
+      "buffer copy node defaults to TRANSFER queue (it was GRAPHICS)");
+    assert_eq(rg_node_queue_get(g, ct), QUEUE_KIND_TRANSFER,
+      "texture copy node defaults to TRANSFER queue (it was GRAPHICS)");
     return 0;
 }
 
@@ -670,9 +808,620 @@ fn test_rg_execute_mq_forwards_v25() {
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
     rg_add_compute(g, 0, 0, &dims, "n");
     rg_build(g, 0);
-    var fakectx[208]; memset(&fakectx, 0, 208);   # GPU_CONTEXT_SIZE
+    var fakectx[216]; memset(&fakectx, 0, 216);   # GPU_CONTEXT_SIZE
     assert_eq(rg_execute_mq(g, &fakectx), 1,
       "rg_execute_mq forwards to v2.5 path (null device → 1)");
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# 4.5.3 audit (findings 4 / 34): the wgpu executor releases what it creates. rg_execute
+# never released its command encoder (slot 34), nor a compute node's pass encoder (slot
+# 81), and bump-allocated the 32-byte pass descriptor per node on every execute. A mock
+# 84-slot table hands out one encoder (0xE1) and one pass (0xC1) and counts each
+# create and release; every other slot is a trap.
+# ---------------------------------------------------------------------------
+var _rgx_wrong = 0;       # calls that reached a slot no mock is installed on
+var _rgx_enc_new = 0;     # slot 26
+var _rgx_enc_rel = 0;     # slot 34 with the encoder handed out
+var _rgx_pass_new = 0;    # slot 27
+var _rgx_pass_end = 0;    # slot 33
+var _rgx_pass_rel = 0;    # slot 81 with the pass handed out
+var _rgx_bad_rel = 0;     # slot 34 / 81 with any other handle
+var _rgx_dispatch = 0;    # slot 32
+var _rgx_pipe = 0;        # the pipeline handle slot 30 last got
+var _rgx_finish = 0;      # slot 29
+var _rgx_finish_ret = 0;  # what slot 29 returns (0 = wgpu refused the command buffer)
+var _rgx_submit = 0;      # slot 35
+var _rgx_label = 0;       # the last pass descriptor's label (data +8, length +16)
+var _rgx_label_len = 0;
+var _rgx_pass_ret = 0;    # what slot 27 returns (0 = wgpu began no pass)
+# 4.5.3 round 2: the render and copy nodes, the launcher's uncaptured-error record and
+# the error-scope slots (audit findings 386 / 391).
+var _rgx_copy_bb = 0;     # slot 28
+var _rgx_copy_tb = 0;     # slot 64
+var _rgx_rpass_new = 0;   # slot 58
+var _rgx_rpass_end = 0;   # slot 62
+var _rgx_rpass_rel = 0;   # slot 63
+var _rgx_takes = 0;       # slot 75
+var _rgx_take_ret = 0;    # the WGPUErrorType slot 75 reports (0 = nothing recorded)
+var _rgx_take_msg = "";   # and its message
+# 4.5.3 round 2 (audit finding 396): the debug groups rg_execute wraps each node in (slot 80).
+var _rgx_push = 0;        # pushes on the command encoder
+var _rgx_pop = 0;         # pops on it
+var _rgx_dbg_depth = 0;   # groups open now
+var _rgx_dbg_max = 0;     # the most open at once
+var _rgx_dbg_bad = 0;     # a debug op on another target or handle, or a marker
+var _rgx_push_first = 0;  # the first push's label since the install
+var _rgx_push_label = 0;  # the last push's label
+# 4.5.3 (review of audit finding 388): what the bind group and copy slots were last given.
+var _rgx_bg = 0;          # slot 31's bind group
+var _rgx_copy_src = 0;    # slot 28's source and destination buffers
+var _rgx_copy_dst = 0;
+var _rgx_tb_src = 0;      # slot 64's args: the source texture (+0) and destination buffer (+32)
+var _rgx_tb_dst = 0;
+var _rgx_tb_w = 0;        # and its copy width (+56)
+
+fn _rgx_trap(a, b, c, d, e, f): i64 {
+    _rgx_wrong = _rgx_wrong + 1;
+    return 0;
+}
+fn _rgx_create_encoder(device, label): i64 {
+    _rgx_enc_new = _rgx_enc_new + 1;
+    return 0xE1;
+}
+fn _rgx_begin_cpass(enc, desc): i64 {
+    _rgx_pass_new = _rgx_pass_new + 1;
+    _rgx_label = load64(desc + 8);
+    _rgx_label_len = load64(desc + 16);
+    return _rgx_pass_ret;
+}
+fn _rgx_finish_fn(enc, label): i64 {
+    _rgx_finish = _rgx_finish + 1;
+    return _rgx_finish_ret;
+}
+fn _rgx_set_pipeline(pass, pipe): i64 {
+    _rgx_pipe = pipe;
+    return 0;
+}
+fn _rgx_set_bg(pass, gi, bg, dc, offs): i64 {
+    _rgx_bg = bg;
+    return 0;
+}
+fn _rgx_dispatch_fn(pass, x, y, z): i64 {
+    _rgx_dispatch = _rgx_dispatch + 1;
+    return 0;
+}
+fn _rgx_end(pass): i64 {
+    _rgx_pass_end = _rgx_pass_end + 1;
+    return 0;
+}
+fn _rgx_enc_release(enc): i64 {
+    if (enc == 0xE1) { _rgx_enc_rel = _rgx_enc_rel + 1; } else { _rgx_bad_rel = _rgx_bad_rel + 1; }
+    return 0;
+}
+fn _rgx_submit_fn(queue, cmd): i64 {
+    _rgx_submit = _rgx_submit + 1;
+    return 0;
+}
+fn _rgx_debug_op(target, enc, op, label): i64 {
+    var ok = 0;
+    if (target == WGPU_DEBUG_TARGET_ENCODER) { if (enc == 0xE1) { ok = 1; } }
+    if (ok == 0) { _rgx_dbg_bad = _rgx_dbg_bad + 1; }
+    if (op == WGPU_DEBUG_OP_PUSH) {
+        if (_rgx_push == 0) { _rgx_push_first = label; }
+        _rgx_push = _rgx_push + 1;
+        _rgx_push_label = label;
+        _rgx_dbg_depth = _rgx_dbg_depth + 1;
+        if (_rgx_dbg_depth > _rgx_dbg_max) { _rgx_dbg_max = _rgx_dbg_depth; }
+    } elif (op == WGPU_DEBUG_OP_POP) {
+        _rgx_pop = _rgx_pop + 1;
+        _rgx_dbg_depth = _rgx_dbg_depth - 1;
+    } else {
+        _rgx_dbg_bad = _rgx_dbg_bad + 1;
+    }
+    return 0;
+}
+fn _rgx_pass_release(pass): i64 {
+    if (pass == 0xC1) { _rgx_pass_rel = _rgx_pass_rel + 1; } else { _rgx_bad_rel = _rgx_bad_rel + 1; }
+    return 0;
+}
+fn _rgx_copy_bb_fn(enc, src, soff, dst, doff, size): i64 {
+    _rgx_copy_bb = _rgx_copy_bb + 1;
+    _rgx_copy_src = src;
+    _rgx_copy_dst = dst;
+    return 0;
+}
+fn _rgx_copy_tb_fn(enc, args): i64 {
+    _rgx_copy_tb = _rgx_copy_tb + 1;
+    _rgx_tb_src = load64(args + 0);
+    _rgx_tb_dst = load64(args + 32);
+    _rgx_tb_w = load32(args + 56);
+    return 0;
+}
+fn _rgx_begin_rpass(enc, args): i64 {
+    _rgx_rpass_new = _rgx_rpass_new + 1;
+    return 0xA1;
+}
+fn _rgx_rpass_end_fn(pass): i64 {
+    if (pass == 0xA1) { _rgx_rpass_end = _rgx_rpass_end + 1; } else { _rgx_bad_rel = _rgx_bad_rel + 1; }
+    return 0;
+}
+fn _rgx_rpass_rel_fn(pass): i64 {
+    if (pass == 0xA1) { _rgx_rpass_rel = _rgx_rpass_rel + 1; } else { _rgx_bad_rel = _rgx_bad_rel + 1; }
+    return 0;
+}
+fn _rgx_take(buf, cap, count_out): i64 {
+    _rgx_takes = _rgx_takes + 1;
+    if (buf != 0) {
+        var n = strlen(_rgx_take_msg);
+        if (n > cap - 1) { n = cap - 1; }
+        memcpy(buf, _rgx_take_msg, n);
+        store8(buf + n, 0);
+    }
+    if (count_out != 0) { store64(count_out, 1); }
+    return _rgx_take_ret;
+}
+fn _rgx_scope_push(device, filter): i64 { return 0; }
+fn _rgx_scope_pop(device, buf, cap): i64 {
+    if (buf != 0) { store8(buf, 0); }
+    return WGPU_ERROR_TYPE_NO_ERROR;   # the shim's own scope caught the refusal
+}
+
+# Install the mock table (WGPU_FN_COUNT slots, caller-owned) with the launcher
+# reporting `reported` slots, and zero the counters.
+fn _rgx_install(table, reported): i64 {
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(table + i * 8, &_rgx_trap); }
+    store64(table + 26 * 8, &_rgx_create_encoder);
+    store64(table + 27 * 8, &_rgx_begin_cpass);
+    store64(table + 29 * 8, &_rgx_finish_fn);
+    store64(table + 30 * 8, &_rgx_set_pipeline);
+    store64(table + 31 * 8, &_rgx_set_bg);
+    store64(table + 32 * 8, &_rgx_dispatch_fn);
+    store64(table + 33 * 8, &_rgx_end);
+    store64(table + 34 * 8, &_rgx_enc_release);
+    store64(table + 35 * 8, &_rgx_submit_fn);
+    store64(table + 80 * 8, &_rgx_debug_op);
+    store64(table + 81 * 8, &_rgx_pass_release);
+    store64(table + 28 * 8, &_rgx_copy_bb_fn);
+    store64(table + 58 * 8, &_rgx_begin_rpass);
+    store64(table + 62 * 8, &_rgx_rpass_end_fn);
+    store64(table + 63 * 8, &_rgx_rpass_rel_fn);
+    store64(table + 64 * 8, &_rgx_copy_tb_fn);
+    store64(table + 73 * 8, &_rgx_scope_push);
+    store64(table + 74 * 8, &_rgx_scope_pop);
+    store64(table + 75 * 8, &_rgx_take);
+    _rgx_push = 0;
+    _rgx_pop = 0;
+    _rgx_dbg_depth = 0;
+    _rgx_dbg_max = 0;
+    _rgx_dbg_bad = 0;
+    _rgx_push_first = 0;
+    _rgx_push_label = 0;
+    _rgx_bg = 0;
+    _rgx_copy_src = 0;
+    _rgx_copy_dst = 0;
+    _rgx_tb_src = 0;
+    _rgx_tb_dst = 0;
+    _rgx_tb_w = 0;
+    _rgx_copy_bb = 0;
+    _rgx_copy_tb = 0;
+    _rgx_rpass_new = 0;
+    _rgx_rpass_end = 0;
+    _rgx_rpass_rel = 0;
+    _rgx_takes = 0;
+    _rgx_take_ret = 0;
+    _rgx_take_msg = "";
+    _rgx_wrong = 0;
+    _rgx_enc_new = 0;
+    _rgx_enc_rel = 0;
+    _rgx_pass_new = 0;
+    _rgx_pass_end = 0;
+    _rgx_pass_rel = 0;
+    _rgx_bad_rel = 0;
+    _rgx_dispatch = 0;
+    _rgx_pipe = 0;
+    _rgx_finish = 0;
+    _rgx_finish_ret = 0xCB;
+    _rgx_submit = 0;
+    _rgx_label = 0;
+    _rgx_label_len = 0;
+    _rgx_pass_ret = 0xC1;
+    wgpu_ffi_init_table(table);
+    mabda_wgpu_launcher_slots(reported);
+    gpu_error_clear();
+    return 0;
+}
+
+fn _rgx_uninstall(): i64 {
+    wgpu_ffi_init_table(0);    # reset the globals for the tests that follow
+    mabda_wgpu_launcher_slots(0);
+    return 0;
+}
+
+fn test_rg_execute_wgpu_releases_encoders() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var cp[24];       # a compute.cyr ComputePipeline: its WGPUComputePipeline at +0
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12]; store32(&dims, 2); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    var l1 = "k1";
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0xB6, &dims, "k0");
+    rg_add_compute(g, &cp, 0xB6, &dims, l1);
+    assert_eq(rg_build(g, 0), 0, "two compute nodes built");
+    _rgx_install(&table, WGPU_FN_COUNT);
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "first execute");
+    var used0 = alloc_used();
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "second execute");
+    assert_eq(alloc_used() - used0, 0, "an execute allocates nothing (32 bytes a compute node before)");
+    assert_eq(_rgx_enc_new, 2, "one command encoder an execute");
+    assert_eq(_rgx_enc_rel, 2, "each released (slot 34): it leaked on every execute");
+    assert_eq(_rgx_pass_new, 4, "one compute pass a node");
+    assert_eq(_rgx_pass_end, 4, "each ended");
+    assert_eq(_rgx_pass_rel, 4, "each pass encoder released after its end (slot 81)");
+    assert_eq(_rgx_dispatch, 4, "each node dispatched");
+    assert_eq(_rgx_pipe, 0xC0, "with its pipeline's handle");
+    assert_eq(_rgx_finish, 2, "each encoder finished");
+    assert_eq(_rgx_submit, 2, "and submitted");
+    assert_eq(_rgx_label, l1, "the node's label in the (stack) pass descriptor");
+    assert_eq(_rgx_label_len, 2, "its length");
+    # A command buffer wgpu refuses at finish: 1, nothing submitted, the encoder released.
+    _rgx_finish_ret = 0;
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "a command buffer wgpu refuses -> 1");
+    assert_eq(_rgx_enc_rel, 3, "the encoder released on that path too");
+    assert_eq(_rgx_submit, 2, "nothing submitted");
+    assert_eq(_rgx_takes, 1, "the launcher's reason taken (slot 75; audit finding 391)");
+    _rgx_finish_ret = 0xCB;
+    # rg_execute_mq sends a wgpu context here: the same releases.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, 0xD0);
+    store64(&ctx + 24, 0xE0);
+    store64(&ctx + 32, backend_wgpu_new());
+    assert_eq(rg_execute_mq(g, &ctx), 0, "rg_execute_mq on a wgpu context");
+    assert_eq(_rgx_enc_rel, 4, "its encoder released");
+    assert_eq(_rgx_pass_rel, 8, "and its pass encoders");
+    # An 81-slot (4.3.0) launcher has no slot 81: the graph still runs, as compute_dispatch
+    # does there, and the command encoder is still released.
+    mabda_wgpu_launcher_slots(81);
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "an 81-slot launcher still executes");
+    assert_eq(_rgx_pass_rel, 8, "with no pass release to call");
+    assert_eq(_rgx_enc_rel, 5, "the command encoder released");
+    assert_eq(_rgx_submit, 4, "submitted");
+    assert_eq(_rgx_bad_rel, 0, "nothing else released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# A compute node whose pipeline is 0 (rg_add_compute stores any value) or released
+# (handle 0) is refused before its pass begins: compute_pipeline_handle read address 0
+# for the first, and wgpu-native takes no NULL pipeline. The execute is abandoned, so
+# the nodes before it are not submitted either.
+fn test_rg_execute_wgpu_refuses_null_pipeline() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dead[24];     # a released pipeline: its handle is 0
+    memset(&dead, 0, 24);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    _rgx_install(&table, WGPU_FN_COUNT);
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0, &dims, "good");
+    rg_add_compute(g, &dead, 0, &dims, "released");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "a released pipeline -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "the reason recorded");
+    assert_eq(_rgx_pass_new, 1, "only the good node's pass began");
+    assert_eq(_rgx_pass_rel, 1, "and it was released");
+    assert_eq(_rgx_finish, 0, "the encoder never finished");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    assert_eq(_rgx_enc_rel, 1, "the encoder released");
+    var h = rg_new();
+    rg_add_compute(h, 0, 0, &dims, "none");
+    assert_eq(rg_build(h, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(h, 0xD0, 0xE0), 1, "pipeline 0 -> 1, not a read of address 0");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "recorded");
+    assert_eq(_rgx_pass_new, 1, "no pass began");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    # wgpu began no pass (slot 27 returned NULL): refused the same way, and nothing is
+    # set on, ended or released through the NULL.
+    var p = rg_new();
+    rg_add_compute(p, &cp, 0, &dims, "nopass");
+    assert_eq(rg_build(p, 0), 0, "built");
+    _rgx_pass_ret = 0;
+    _rgx_pipe = 0;
+    _rgx_pass_end = 0;
+    assert_eq(rg_execute(p, 0xD0, 0xE0), 1, "no pass encoder -> 1");
+    assert_eq(_rgx_pipe, 0, "no pipeline set on it");
+    assert_eq(_rgx_pass_end, 0, "nor ended");
+    assert_eq(_rgx_bad_rel, 0, "nor released");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    _rgx_pass_ret = 0xC1;
+    # Control: a zero-dimension node is still a no-op, whatever its pipeline.
+    var k = rg_new();
+    var zd[12]; store32(&zd, 0); store32(&zd + 4, 1); store32(&zd + 8, 1);
+    rg_add_compute(k, 0, 0, &zd, "empty");
+    assert_eq(rg_build(k, 0), 0, "built");
+    assert_eq(rg_execute(k, 0xD0, 0xE0), 0, "a zero-dimension node is skipped");
+    assert_eq(_rgx_submit, 1, "the command buffer submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    assert_eq(_rgx_bad_rel, 0, "nothing else released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 round 2 (audit finding 386): the wgpu executor ignored a render or copy node's
+# result. A render node with no pass (rg_add_render takes 0; native sets the pass after the
+# build, and native's draw refuses a node still without one) was skipped and the execute
+# reported 0; a copy node's NULL buffer or texture went to wgpu-native, which takes no NULL
+# handle. Each is refused now as the compute pipeline is: 1, the reason recorded, the
+# encoder released unfinished and nothing submitted.
+fn test_rg_execute_wgpu_refuses_null_handles() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgx_install(&table, WGPU_FN_COUNT);
+    # A render node never given its pass.
+    var g = rg_new();
+    var rn = rg_add_render(g, 0, 0, 0, "nopass");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "a render node with no pass -> 1 (it was skipped, 0)");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the reason recorded");
+    assert_eq(_rgx_rpass_new, 0, "no render pass began");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "the encoder released");
+    # Given a pass builder after the build (as native's pattern does), it runs.
+    var pb = rpb_pass_new();
+    rpb_pass_color(pb, 0x77, 0);
+    assert_eq(rg_node_set_pass(g, rn, pb), 0, "pass set");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "with its pass -> 0");
+    assert_eq(_rgx_rpass_new, 1, "the render pass began");
+    assert_eq(_rgx_rpass_end, 1, "ended");
+    assert_eq(_rgx_rpass_rel, 1, "released");
+    assert_eq(_rgx_submit, 1, "submitted");
+    # A buffer copy from or to buffer 0: slot 28 is never reached.
+    var c = rg_new();
+    rg_add_copy_buf_buf(c, 0, 0, 0x20, 0, 64);
+    assert_eq(rg_build(c, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(c, 0xD0, 0xE0), 1, "copy from buffer 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    var d = rg_new();
+    rg_add_copy_buf_buf(d, 0x10, 0, 0x20, 0, 64);   # a good copy first ...
+    rg_add_copy_buf_buf(d, 0x10, 0, 0, 0, 64);      # ... then one to buffer 0
+    assert_eq(rg_build(d, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(d, 0xD0, 0xE0), 1, "copy to buffer 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_eq(_rgx_copy_bb, 1, "only the good copy reached slot 28");
+    assert_eq(_rgx_submit, 1, "and was not submitted");
+    # A texture-to-buffer copy with texture 0 or buffer 0 (its 72-byte args, +0 / +32).
+    var args[72];
+    memset(&args, 0, 72);
+    store64(&args + 32, 0x30);
+    var t0 = rg_new();
+    rg_add_copy_tex_buf(t0, &args);
+    assert_eq(rg_build(t0, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(t0, 0xD0, 0xE0), 1, "copy from texture 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "GPU_ERR_TEXTURE recorded");
+    store64(&args + 0, 0x40);
+    store64(&args + 32, 0);
+    var t1 = rg_new();
+    rg_add_copy_tex_buf(t1, &args);
+    assert_eq(rg_build(t1, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(t1, 0xD0, 0xE0), 1, "copy to buffer 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_eq(_rgx_copy_tb, 0, "slot 64 never reached with a NULL handle");
+    assert_eq(_rgx_submit, 1, "nothing more submitted");
+    # Controls: both copies with real handles reach their slots and submit.
+    store64(&args + 32, 0x30);
+    var ok = rg_new();
+    rg_add_copy_buf_buf(ok, 0x10, 0, 0x20, 0, 64);
+    rg_add_copy_tex_buf(ok, &args);
+    assert_eq(rg_build(ok, 0), 0, "built");
+    assert_eq(rg_execute(ok, 0xD0, 0xE0), 0, "real handles -> 0");
+    assert_eq(_rgx_copy_bb, 2, "slot 28 reached");
+    assert_eq(_rgx_copy_tb, 1, "slot 64 reached");
+    assert_eq(_rgx_submit, 2, "submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    assert_eq(_rgx_bad_rel, 0, "nothing else released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 round 2 (audit finding 391): a command buffer wgpu refused at the graph's finish
+# left its reason in the launcher's record, where the next unrelated take reported it, and
+# an error scope the consumer had open popped 0 for the dropped frame. Every other wgpu
+# finish site takes the reason and notes the scope (_wgpu_finish_submit). The return stays
+# 1, and a refusal before the finish leaves the launcher's record alone.
+fn test_rg_execute_wgpu_refused_frame_reason() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgx_install(&table, WGPU_FN_COUNT);
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0xB6, &dims, "k");
+    assert_eq(rg_build(g, 0), 0, "built");
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, 0xD0);
+    store64(&ctx + 24, 0xE0);
+    store64(&ctx + 32, backend_wgpu_new());
+    var why = "Buffer is bound with size 0 where the shader expects 16";
+    _rgx_finish_ret = 0;   # wgpu refuses the command buffer at finish ...
+    _rgx_take_ret = WGPU_ERROR_TYPE_VALIDATION;   # ... and the launcher recorded why
+    _rgx_take_msg = why;
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a consumer error scope");
+    assert_eq(rg_execute_mq(g, &ctx), 1, "a refused frame -> 1 (the wgpu return)");
+    assert_eq(_rgx_takes, 1, "the launcher's record taken");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "its code recorded");
+    assert_streq(gpu_last_error_message(), why, "and its message");
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "the open scope reports the dropped frame (it popped 0)");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "the encoder released");
+    # The launcher recorded nothing: GPU_ERR_VALIDATION with the graph's own reason.
+    _rgx_take_ret = 0;
+    _rgx_take_msg = "";
+    gpu_error_clear();
+    assert_eq(rg_execute_mq(g, &ctx), 1, "refused, no launcher record -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "recorded as GPU_ERR_VALIDATION");
+    assert(strlen(gpu_last_error_message()) > 0, "with the graph's reason");
+    # The v2 rg_execute takes it as well (it has no context, so no scope to note).
+    _rgx_take_ret = WGPU_ERROR_TYPE_OUT_OF_MEMORY;
+    _rgx_take_msg = "out of memory";
+    gpu_error_clear();
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "v2: still 1");
+    assert_eq(gpu_last_error(), GPU_ERR_OUT_OF_MEMORY, "v2: the launcher's reason recorded");
+    # Refusals before the finish do not take: the record is another call's.
+    _rgx_finish_ret = 0xCB;
+    var takes = _rgx_takes;
+    gpu_error_clear();
+    assert_eq(rg_execute(g, 0, 0xE0), 1, "a null device -> 1");
+    assert_eq(rg_execute_mq(0, &ctx), 1, "a null graph -> 1");
+    assert_eq(_rgx_takes, takes, "no take for either");
+    assert_eq(gpu_last_error(), 0, "and nothing recorded");
+    var h = rg_new();
+    rg_add_compute(h, 0, 0, &dims, "nopipe");
+    assert_eq(rg_build(h, 0), 0, "built");
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a consumer error scope");
+    assert_eq(rg_execute_mq(h, &ctx), 1, "a node refused before the finish -> 1");
+    assert_eq(_rgx_takes, takes, "no take for it");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "its own reason recorded");
+    assert_eq(gpu_error_scope_pop(&ctx), 0, "and no wgpu error to note on the scope");
+    # A good frame: 0, and no take.
+    assert_eq(rg_execute_mq(g, &ctx), 0, "a good frame -> 0");
+    assert_eq(_rgx_takes, takes, "no take");
+    assert_eq(_rgx_submit, 1, "submitted");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit finding 1041): rg_execute refuses an unbuilt graph, a null device and a
+# null queue, each with 1, but every test passed device 0 and queue 0 together, so each
+# guard was masked by another returning the same 1 and any one could go unnoticed. Here
+# each refusal runs alone, under the mock whose slot 26 hands out an encoder: without its
+# guard the call would create, finish and submit (and return 0). wgpu-native panics on a
+# NULL device or queue (slot 26, slot 35), an abort 4.3.0's contract rules out.
+fn test_rg_execute_guards_each_refuse() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    _rgx_install(&table, WGPU_FN_COUNT);
+    var u = rg_new();
+    rg_add_compute(u, &cp, 0xB6, &dims, "unbuilt");
+    assert_eq(rg_execute(u, 0xD0, 0xE0), 1, "an unbuilt graph -> 1, given a device and a queue");
+    var e = rg_new();
+    assert_eq(rg_execute(e, 0xD0, 0xE0), 1, "an empty unbuilt graph -> 1 (not the built empty graph's 0)");
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0xB6, &dims, "k");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0, 0xE0), 1, "a null device alone -> 1");
+    assert_eq(rg_execute(g, 0xD0, 0), 1, "a null queue alone -> 1");
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, 0xD0);   # a device, no queue
+    store64(&ctx + 32, backend_wgpu_new());
+    assert_eq(rg_execute_mq(g, &ctx), 1, "rg_execute_mq on a wgpu context with no queue -> 1");
+    assert_eq(_rgx_enc_new, 0, "no command encoder created for any (slot 26)");
+    assert_eq(_rgx_finish + _rgx_submit, 0, "nothing finished or submitted (slots 29, 35)");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    # Control: the built graph with a device and a queue runs.
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "built, with a device and a queue -> 0");
+    assert_eq(_rgx_enc_new, 1, "one encoder");
+    assert_eq(_rgx_submit, 1, "submitted");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 (regression gap RG-12, 4.3.1 LOW-2): the legacy compute_dispatch keeps its pass
+# descriptor on the stack and releases the pass encoder after its end (slot 81, when the
+# launcher has it) and the command encoder after the finish (slot 34). Only its
+# short-circuits were tested, so any of the three could regress unseen. 4.5.3: a pass wgpu
+# does not begin is refused before anything is set on it, as the render graph refuses it.
+fn test_compute_dispatch_releases() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    _rgx_install(&table, WGPU_FN_COUNT);
+    assert_eq(compute_dispatch(0xD0, 0xE0, &cp, 0xB6, &dims), 0, "first dispatch");
+    var used0 = alloc_used();
+    assert_eq(compute_dispatch(0xD0, 0xE0, &cp, 0xB6, &dims), 0, "second dispatch");
+    assert_eq(alloc_used() - used0, 0, "a dispatch allocates nothing (its 32-byte descriptor is on the stack)");
+    assert_eq(_rgx_pass_new, 2, "one compute pass a dispatch");
+    assert_eq(_rgx_pass_end, 2, "each ended");
+    assert_eq(_rgx_pass_rel, 2, "each pass encoder released after its end (slot 81)");
+    assert_eq(_rgx_enc_rel, 2, "each command encoder released (slot 34)");
+    assert_eq(_rgx_submit, 2, "each submitted");
+    assert_eq(_rgx_pipe, 0xC0, "with the pipeline's handle");
+    assert_eq(_rgx_label_len, 12, "the 'compute_pass' label in the descriptor");
+    # An 81-slot (4.3.0) launcher has no slot 81: nothing to release the pass with.
+    mabda_wgpu_launcher_slots(81);
+    assert_eq(compute_dispatch(0xD0, 0xE0, &cp, 0xB6, &dims), 0, "an 81-slot launcher dispatches");
+    assert_eq(_rgx_pass_rel, 2, "with no pass release to call");
+    assert_eq(_rgx_enc_rel, 3, "the command encoder released");
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    # wgpu began no pass (slot 27 returned NULL).
+    _rgx_pass_ret = 0;
+    _rgx_pipe = 0;
+    assert_eq(compute_dispatch(0xD0, 0xE0, &cp, 0xB6, &dims), 0, "no pass encoder -> 0 (the legacy return)");
+    assert_eq(_rgx_pipe, 0, "no pipeline set on the NULL");
+    assert_eq(_rgx_dispatch, 3, "nothing dispatched");
+    assert_eq(_rgx_pass_end, 3, "nor ended");
+    assert_eq(_rgx_enc_rel, 4, "the command encoder released");
+    assert_eq(_rgx_finish, 3, "unfinished");
+    assert_eq(_rgx_submit, 3, "nothing submitted");
+    _rgx_pass_ret = 0xC1;
+    assert_eq(_rgx_bad_rel, 0, "nothing else released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit finding 396): rg_execute wraps each node in a debug group named after the
+# node (v3.4.3, slot 80), and nothing counted them: a push with no pop, or a group on the
+# wrong encoder, passed. One push and one pop a node on the graph's command encoder, never
+# nested, with the node's label ("rg_node" for a node without one).
+fn test_rg_execute_wgpu_debug_groups() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    _rgx_install(&table, WGPU_FN_COUNT);
+    var first = "first";
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0xB6, &dims, first);
+    rg_add_copy_buf_buf(g, 0x10, 0, 0x20, 0, 64);   # a copy node has no label
+    rg_add_compute(g, &cp, 0xB6, &dims, 0);
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "executed");
+    assert_eq(_rgx_push, 3, "one group pushed a node");
+    assert_eq(_rgx_pop, 3, "and popped");
+    assert_eq(_rgx_dbg_max, 1, "never nested: each node's group closes before the next opens");
+    assert_eq(_rgx_dbg_depth, 0, "none left open");
+    assert_eq(_rgx_push_first, first, "the first node's group is named after it");
+    var last = _rgx_push_label;
+    if (last == 0) { last = ""; }   # no push at all: fail, not a read of address 0
+    assert_streq(last, "rg_node", "an unlabelled node's group is rg_node");
+    assert_eq(_rgx_dbg_bad, 0, "every group on the graph's command encoder");
+    assert_eq(_rgx_submit, 1, "submitted");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
     return 0;
 }
 
@@ -850,11 +1599,16 @@ var _mq_log     = 0;
 var _mq_bar_src = 0;
 var _mq_bar_dst = 0;
 
+# Each sentinel is cached in the context's queue table, as the real fillers do: since
+# 4.5.3 (audit #224) gpu_queue_barrier and gpu_ctx_set_current_queue take only the
+# queues the table holds.
 fn _mq_qget(ctx, kind): i64 {
-    if (kind == QUEUE_KIND_GRAPHICS) { return 0x6000; }
-    if (kind == QUEUE_KIND_COMPUTE)  { return 0x6001; }
-    if (kind == QUEUE_KIND_TRANSFER) { return 0x6002; }
-    return 0;
+    var q = 0;
+    if (kind == QUEUE_KIND_GRAPHICS) { q = 0x6000; }
+    if (kind == QUEUE_KIND_COMPUTE)  { q = 0x6001; }
+    if (kind == QUEUE_KIND_TRANSFER) { q = 0x6002; }
+    if (q != 0) { gpu_ctx_set_queue_slot(ctx, kind, q); }
+    return q;
 }
 fn _mq_barrier(ctx, src, dst): i64 {
     vec_push(_mq_log, 3);
@@ -894,7 +1648,7 @@ fn test_rg_execute_native_mq_orders_and_barriers() {
     rg_node_reads(g, b, r0);
     rg_build(g, 0);
 
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64((&ctx) + 32, _mq_make_backend());
 
@@ -918,7 +1672,7 @@ fn test_rg_execute_mq_routes_native_backend() {
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
     rg_add_compute(g, 0x111, 0x222, &dims, "A");
     rg_build(g, 0);
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64((&ctx) + 32, _mq_make_backend());
     var rc = rg_execute_mq(g, &ctx);
@@ -937,7 +1691,7 @@ fn test_rg_native_dispatch_copy_offset_fails_loud() {
     rg_add_copy_buf_buf(g, 0x10, 64, 0x20, 0, 128);   # src_off = 64
     rg_build(g, 0);
     var node = vec_get(load64(g + 0), 0);
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64((&ctx) + 32, _mq_make_backend());
     assert_eq(_rg_native_dispatch_node(&ctx, node), GPU_ERR_BUFFER,
@@ -1084,7 +1838,7 @@ fn test_rg_plan_alias_of_and_queue_mask() {
 # rg_build_ctx on native AMD with aliasing on: one backing allocation, views at the
 # planner's offsets, the texture descriptors after the shared region.
 fn test_rg_build_ctx_native_layout() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     rg_aliasing(g, 1);
@@ -1116,12 +1870,14 @@ fn test_rg_build_ctx_native_layout() {
     assert_eq(rg_build_ctx(g, &ctx), 0, "native build ok");
     assert_eq(rg_is_built(g), 1, "built");
     assert_eq(_al_creates, 1, "ONE backing allocation");
-    # b1 (600 -> 768) reuses b0's 1024-byte slot; t1 (256) reuses t0's 512-byte slot.
+    # b1 (600 -> 768) reuses b0's 1024-byte slot; t1 reuses t0's slot. 4.5.3 (#290): a
+    # native texture's rows are 256 bytes apart, so t0 (16 x 8) and t1 (8 x 8) take
+    # 256 x 8 = 2048 bytes each (512 and 256 at tight rows).
     assert_eq(rg_transient_alias_of(g, b1), b0, "b1 reuses b0");
     assert_eq(rg_transient_alias_of(g, t1), t0, "t1 reuses t0");
     assert_eq(rg_transient_offset(g, b0), 0, "buffers from 0");
     assert_eq(rg_transient_offset(g, t0), 1024, "textures after the buffer region");
-    var desc = 1024 + 512;
+    var desc = 1024 + 2048;
     assert_eq(rg_backing_bytes(g), desc + 2 * 64, "backing = shared regions + 2 descriptors");
     assert_eq(_al_last_size, rg_backing_bytes(g), "allocated exactly that");
     var block = load64(g + 56);
@@ -1153,6 +1909,11 @@ fn test_rg_build_ctx_native_layout() {
     assert_eq(load64(rt + NATIVE_RT_FIELD_VA), 0x10000000 + 1024, "the target shares t0's surface");
     assert_eq(load32(rt + NATIVE_RT_FIELD_WIDTH), 16, "target width");
     assert_eq(load32(rt + NATIVE_RT_FIELD_HEIGHT), 8, "target height");
+    assert_eq(load64(rt + NATIVE_RT_FIELD_SIZE), 256 * 8, "4.5.3 (#290): the target spans 256-byte rows");
+    assert_eq(native_tex_row_pitch(rt), 256, "a target view's rows: 256 bytes apart");
+    assert_eq(native_tex_row_pitch(x0), 256, "and its texture view's");
+    assert_eq((load32(baddr + desc + 16) >> 13) & 0xFFFF, 63, "t0 T# PITCH: 64 texels - 1 (16 wide)");
+    assert_eq(load32(baddr + desc + 8) & 0x3FFF, 15, "t0 T# WIDTH stays 16 - 1");
     assert_eq(rg_transient_target(g, t1), 0, "t1 (sampled only) has no target");
     assert_eq(rg_transient_target(g, b0), 0, "a buffer has no target");
     assert_eq(rg_transient_handle(g, dead), 0, "an unused transient gets no backing");
@@ -1160,6 +1921,7 @@ fn test_rg_build_ctx_native_layout() {
     var stats[24];
     rg_plan_aliasing_stats(g, &stats);
     assert_eq(rg_transient_offset(g, t0), 1024, "offsets unchanged by a stats query");
+    assert_eq(load64(&stats + 16), 1024 + 2048, "4.5.3 (#290): a backed graph's stats count its padded rows");
     # Release frees the one allocation and clears the views.
     assert_eq(rg_release(g), 0, "release ok");
     assert_eq(_al_releases, 1, "the backing released once");
@@ -1172,7 +1934,7 @@ fn test_rg_build_ctx_native_layout() {
 # Aliasing off on native: every transient has its own bytes in the one allocation, and
 # the stats query still reports the aliased plan without moving them.
 fn test_rg_build_ctx_native_no_aliasing() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     var dims[12];
@@ -1204,7 +1966,7 @@ fn test_rg_build_ctx_native_no_aliasing() {
 
 # What the native backing refuses, before anything is allocated; the graph is left unbuilt.
 fn _al_refuse(fmt, w, h, usage, want, name): i64 {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     var dims[12];
@@ -1227,7 +1989,7 @@ fn test_rg_build_ctx_refusals() {
     _al_refuse(WGPU_TEXTURE_FORMAT_RGBA8_UNORM, 9, 8, ra, GPU_ERR_TEXTURE_DIMENSION, "odd target width");
     _al_refuse(WGPU_TEXTURE_FORMAT_RGBA8_UNORM, 8, 0, 0, GPU_ERR_TEXTURE_DIMENSION, "zero height");
     _al_refuse(WGPU_TEXTURE_FORMAT_RGBA8_UNORM, 9000, 8, 0, GPU_ERR_TEXTURE_DIMENSION, "past 8192");
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     var dims[12];
@@ -1250,7 +2012,7 @@ fn test_rg_build_ctx_refusals() {
     # Null arguments; native NVIDIA has no graph executor.
     assert_eq(rg_build_ctx(0, &ctx), GPU_ERR_OTHER, "null graph");
     assert_eq(rg_build_ctx(g, 0), GPU_ERR_OTHER, "null ctx");
-    var nctx[208];
+    var nctx[216];
     _al_ctx(&nctx, BACKEND_KIND_NVIDIA);
     var g3 = rg_new();
     rg_add_compute(g3, 0, 0, &dims, "n3");
@@ -1261,10 +2023,47 @@ fn test_rg_build_ctx_refusals() {
     return 0;
 }
 
+# 4.5.3 (audit finding 396): rg_build_ctx was run on AMD and NVIDIA contexts only. Its
+# wgpu branch (rg_build on the context's device, then the graph bound to the context, so
+# rg_execute_mq refuses another context) and its Intel refusal ran in no test, nor did
+# rg_execute_mq's Intel refusal. A context with no backend takes the wgpu branch.
+fn test_rg_build_ctx_wgpu_and_intel() {
+    var dims[12];
+    _al_dims(&dims);
+    var ctx[216];
+    _al_ctx(&ctx, BACKEND_KIND_WGPU);   # device 0: nothing is created
+    var g = rg_new();
+    rg_add_compute(g, 0x111, 0x222, &dims, "n");
+    assert_eq(rg_build_ctx(g, &ctx), 0, "wgpu: built through rg_build");
+    assert(rg_is_built(g), "built");
+    assert_eq(load64(g + 48), &ctx, "and bound to its context");
+    assert_eq(_al_creates, 0, "with no native backing");
+    var other[216];
+    _al_ctx(&other, BACKEND_KIND_WGPU);
+    assert_eq(rg_execute_mq(g, &other), GPU_ERR_OTHER, "another wgpu context refused");
+    assert_eq(rg_execute_mq(g, &ctx), 1, "its own takes the wgpu path (device 0 -> 1)");
+    var bare[216];
+    memset(&bare, 0, GPU_CONTEXT_SIZE);
+    var h = rg_new();
+    rg_add_compute(h, 0x111, 0x222, &dims, "n");
+    assert_eq(rg_build_ctx(h, &bare), 0, "no backend: the wgpu branch");
+    assert_eq(load64(h + 48), &bare, "bound to that context");
+    var ictx[216];
+    _al_ctx(&ictx, BACKEND_KIND_INTEL);
+    var k = rg_new();
+    rg_add_compute(k, 0x111, 0x222, &dims, "n");
+    assert_eq(rg_build_ctx(k, &ictx), GPU_ERR_NOT_IMPLEMENTED, "Intel: rg_build_ctx refused");   #skip-lint
+    assert(!rg_is_built(k), "left unbuilt");
+    assert_eq(rg_build(k, 0), 0, "built with no context");
+    assert_eq(rg_execute_mq(k, &ictx), GPU_ERR_NOT_IMPLEMENTED, "Intel: rg_execute_mq refused");   #skip-lint
+    assert_eq(vec_len(_mq_log), 0, "nothing dispatched or waited");
+    return 0;
+}
+
 # The waits the native executor records. The dangerous case: two nodes with no
 # dependency, on different queues, whose transients share bytes.
 fn test_rg_native_waits_alias_and_same_queue() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     rg_aliasing(g, 1);
@@ -1390,7 +2189,7 @@ fn test_rg_audit_inputs_and_outputs() {
 # (COMPUTE) and n2 (GRAPHICS) both write y, which takes x's bytes, with no edge between them:
 # n2 waited for nothing and could overlap n0 still reading x.
 fn test_rg_audit_every_user_waits() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     rg_aliasing(g, 1);
@@ -1415,10 +2214,13 @@ fn test_rg_audit_every_user_waits() {
     return 0;
 }
 
-# MED-4: the 16 IB slices wrapped with no wait, so node k+16 rewrote node k's IB while it might
-# still be pending. 17 nodes on one queue: one drain when the slices wrap, one at the end.
+# MED-4 (4.5.0): the 16 IB slices wrapped with no wait, so node k+16 rewrote node k's IB while
+# it might still be pending; the executor then drained every queue when its cursor wrapped.
+# 4.5.3 (audit HIGH-1): each submit claims its own slice and waits out the slice's previous
+# owner (native.tcyr test_native_ib_claim_*), which also covers submits outside the executor,
+# so the executor no longer drains at the wrap. 17 nodes on one queue: the one final wait.
 fn test_rg_audit_ib_wrap_drains() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     var dims[12];
@@ -1434,14 +2236,14 @@ fn test_rg_audit_ib_wrap_drains() {
             if (first_wait < 0) { first_wait = k; }
         }
     }
-    assert_eq(waits, 2, "a drain when the 16 slices wrap, and the final one");
-    assert_eq(first_wait, 16, "the first drain comes after 16 dispatches, before the 17th");
+    assert_eq(waits, 1, "no drain at the wrap (the claims guard the slices, 4.5.3): the final wait");
+    assert_eq(first_wait, 17, "the only wait comes after all 17 dispatches");
     return 0;
 }
 
 # LOW-5 / LOW-6 / LOW-7: release, a released or foreign graph, and a failed node.
 fn test_rg_audit_release_and_refusals() {
-    var ctx[208];
+    var ctx[216];
     _al_ctx(&ctx, BACKEND_KIND_AMD);
     var g = rg_new();
     var dims[12];
@@ -1457,7 +2259,7 @@ fn test_rg_audit_release_and_refusals() {
     assert_eq(_backend_native_buffer_release(&ctx, v), GPU_ERR_OTHER, "releasing a view is refused");
     assert_eq(load64(v + NATIVE_BUF_FIELD_HANDLE), 0x77, "and leaves it alone");
     # A graph built on one context is not run on another.
-    var other[208];
+    var other[216];
     _al_ctx(&other, BACKEND_KIND_AMD);
     assert_eq(rg_execute_mq(g, &other), GPU_ERR_OTHER, "another context refused");
     assert_eq(rg_execute_mq(0, &ctx), 1, "a null graph refused (it read address 16)");
@@ -1481,6 +2283,855 @@ fn test_rg_audit_release_and_refusals() {
     assert_eq(_al_releases, 1, "the backing was released once");
     assert_eq(rg_build_ctx(g, &ctx), 0, "a released graph can be built again");
     assert(rg_backing_bytes(g) > 0, "with a new backing");
+    return 0;
+}
+
+# 4.5.3 (audit finding 388): LOW-7 refused dependency edits after the build, but the
+# adders still took nodes and transients. A late node had no place in the lifetimes,
+# masks, waits or cached schedule, and native dispatched it while draining only the
+# scheduled queues. Every rg_add_* now returns -1, allocating nothing, until rg_release.
+fn test_rg_add_after_build_refused() {
+    var dims[12];
+    _al_dims(&dims);
+    var args[72];
+    memset(&args, 0, 72);
+    var g = rg_new();
+    var r0 = rg_add_transient_buffer(g, 64, 0, "r0");
+    var a = rg_add_compute(g, 0x111, 0x222, &dims, "a");
+    rg_node_writes(g, a, r0);
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_schedule(g), 0, "scheduled");
+    var used = alloc_used();
+    assert_eq(rg_add_compute(g, 0x111, 0x222, &dims, "late"), 0 - 1, "add_compute after the build -> -1");
+    assert_eq(rg_add_render(g, 0x333, 0x444, 3, "late"), 0 - 1, "add_render -> -1");
+    assert_eq(rg_add_copy_buf_buf(g, 0x10, 0, 0x20, 0, 64), 0 - 1, "add_copy_buf_buf -> -1");
+    assert_eq(rg_add_copy_tex_buf(g, &args), 0 - 1, "add_copy_tex_buf -> -1");
+    assert_eq(rg_add_transient_buffer(g, 64, 0, "late"), 0 - 1, "add_transient_buffer -> -1");
+    assert_eq(rg_add_transient_texture(g, 4, 4, WGPU_TEXTURE_FORMAT_RGBA8_UNORM, 0, "late"), 0 - 1,
+      "add_transient_texture -> -1");
+    assert_eq(alloc_used() - used, 0, "a refused add allocates nothing");
+    assert_eq(rg_node_count(g), 1, "no node added");
+    assert_eq(rg_transient_count(g), 1, "no transient added");
+    # rg_release unbuilds the graph: it takes nodes and transients again.
+    assert_eq(rg_release(g), 0, "released");
+    assert_eq(rg_node_reads(g, 0 - 1, r0), 1, "a -1 id is refused by the node calls (unbuilt graph)");
+    assert_eq(rg_add_compute(g, 0x111, 0x222, &dims, "b"), 1, "a released graph takes a node");
+    assert_eq(rg_add_transient_buffer(g, 64, 0, "r1"), 1, "and a transient");
+    # The native executor refuses a schedule made for another node count (defense in
+    # depth: here a node pushed past the adders after rg_schedule).
+    var ctx[216];
+    _al_ctx(&ctx, BACKEND_KIND_AMD);
+    var h = rg_new();
+    rg_add_compute(h, 0x111, 0x222, &dims, "c");
+    assert_eq(rg_build(h, 0), 0, "built");
+    assert_eq(rg_schedule(h), 0, "scheduled: COMPUTE only");
+    var late = _rg_node_new(NODE_RENDER, "late");
+    var pl = alloc(24);
+    store64(pl + 0, 0x333);
+    store64(pl + 8, 0x444);
+    store64(pl + 16, 3);
+    store64(late + 8, pl);
+    vec_push(load64(h + 0), late);
+    gpu_error_clear();
+    assert_eq(_rg_execute_native_mq(h, &ctx), GPU_ERR_OTHER, "a stale schedule is refused");
+    assert_eq(vec_len(_mq_log), 0, "nothing dispatched or waited (the GRAPHICS node was never drained)");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the reason recorded");
+    return 0;
+}
+
+# 4.5.3 (audit finding 420): a copy node left at its default affinity ran on GRAPHICS, and
+# native AMD's copy takes only the SDMA ring (GPU_ERR_TRANSFER on any other), so
+# rg_execute_mq stopped at every such copy. A copy defaults to TRANSFER now. The mock copy
+# slot refuses a queue other than TRANSFER (0x6002), as native does.
+var _cq_calls = 0;
+var _cq_queue = 0;
+var _cq_src = 0;      # the last copy's source, destination and size (audit finding 396)
+var _cq_dst = 0;
+var _cq_bytes = 0;
+fn _cq_copy(ctx, queue, src, dst, bytes): i64 {
+    _cq_calls = _cq_calls + 1;
+    _cq_queue = queue;
+    _cq_src = src;
+    _cq_dst = dst;
+    _cq_bytes = bytes;
+    if (queue != 0x6002) { return GPU_ERR_TRANSFER; }
+    return 0;
+}
+fn test_rg_native_copy_default_queue() {
+    var ctx[216];
+    _al_ctx(&ctx, BACKEND_KIND_AMD);
+    backend_set_slot(gpu_ctx_backend(&ctx), BACKEND_SLOT_BUFFER_COPY, &_cq_copy);
+    _cq_calls = 0;
+    _cq_queue = 0;
+    var g = rg_new();
+    var r0 = rg_add_transient_buffer(g, 64, 0, "r0");
+    var draw = rg_add_render(g, 0x333, 0x444, 3, "draw");
+    rg_node_writes(g, draw, r0);
+    var copy = rg_add_copy_buf_buf(g, 0x10, 0, 0x20, 0, 64);
+    rg_node_reads(g, copy, r0);
+    assert_eq(rg_node_queue_get(g, copy), QUEUE_KIND_TRANSFER, "the copy defaults to TRANSFER");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_schedule(g), 0, "scheduled");
+    assert_eq(rg_schedule_batch_count(g), 2, "two batches, GRAPHICS (the draw) and TRANSFER (it was one)");
+    assert_eq(rg_schedule_batch_queue(g, 1), QUEUE_KIND_TRANSFER, "batch 1 is TRANSFER");
+    assert_eq(rg_schedule_fence_count(g), 1, "one cross-queue edge, GRAPHICS -> TRANSFER");
+    assert_eq(rg_execute_mq(g, &ctx), 0, "the graph runs (it stopped at the copy: GPU_ERR_TRANSFER)");
+    assert_eq(_cq_calls, 1, "the copy dispatched once");
+    assert_eq(_cq_queue, 0x6002, "on the TRANSFER queue (it got GRAPHICS, 0x6000)");
+    assert_eq(vec_len(_al_bars), 2, "one wait before the copy");
+    assert_eq(vec_get(_al_bars, 0), 0x6000, "from the draw's GRAPHICS queue");
+    assert_eq(vec_get(_al_bars, 1), 0x6002, "to the copy's TRANSFER queue");
+    # rg_node_queue still moves a copy, and native still refuses it off the SDMA ring.
+    var h = rg_new();
+    var hc = rg_add_copy_buf_buf(h, 0x10, 0, 0x20, 0, 64);
+    assert_eq(rg_node_queue(h, hc, QUEUE_KIND_GRAPHICS), 0, "moved to GRAPHICS");
+    assert_eq(rg_build(h, 0), 0, "built");
+    assert_eq(rg_execute_mq(h, &ctx), GPU_ERR_TRANSFER, "refused off the SDMA ring");
+    assert_eq(_cq_queue, 0x6000, "it got GRAPHICS");
+    return 0;
+}
+
+# 4.5.3 (audit finding 396): the native executor's copy and queue paths no test ran. A
+# texture-to-buffer copy node (rg_add_copy_tex_buf: its 72-byte args copied into the
+# graph, TRANSFER by default) has no native path and fails loud; a buffer copy reaches the
+# copy slot with its source, destination and size, and a destination offset is refused as
+# a source offset is (the slot copies whole buffers); and a batch's queue the backend
+# cannot give stops the graph before anything is dispatched or waited.
+fn _mq_qget_no_compute(ctx, kind): i64 {
+    if (kind == QUEUE_KIND_COMPUTE) { return 0; }
+    return _mq_qget(ctx, kind);
+}
+fn test_rg_native_copy_and_queue_paths() {
+    var args[72];
+    for (var i = 0; i < 72; i = i + 1) { store8(&args + i, i + 1); }
+    var g = rg_new();
+    var id = rg_add_copy_tex_buf(g, &args);
+    var node = _rg_node_by_id(g, id);
+    assert_eq(load64(node), NODE_COPY_TEX_BUF, "a texture-to-buffer copy node");
+    var pl = load64(node + 8);
+    var same = 1;
+    for (var k = 0; k < 72; k = k + 1) {
+        if (load8(pl + k) != k + 1) { same = 0; }
+    }
+    assert_eq(same, 1, "its 72 bytes of args copied into the node");
+    store64(&args + 32, 0x999);
+    assert(load64(pl + 32) != 0x999, "a copy, not the caller's buffer: a later change does not reach it");
+    assert_eq(rg_node_queue_get(g, id), QUEUE_KIND_TRANSFER, "TRANSFER by default");
+    var ctx[216];
+    _al_ctx(&ctx, BACKEND_KIND_AMD);
+    backend_set_slot(gpu_ctx_backend(&ctx), BACKEND_SLOT_BUFFER_COPY, &_cq_copy);
+    _cq_calls = 0;
+    assert_eq(_rg_native_dispatch_node(&ctx, node), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "native has no graph texture-to-buffer copy: it fails loud");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute_mq(g, &ctx), GPU_ERR_NOT_IMPLEMENTED, "rg_execute_mq stops there");   #skip-lint
+    assert_eq(_cq_calls, 0, "the buffer copy slot never reached");
+    # A buffer copy: the slot gets the node's source, destination and size.
+    var h = rg_new();
+    rg_add_copy_buf_buf(h, 0x10, 0, 0x20, 0, 256);
+    assert_eq(rg_build(h, 0), 0, "built");
+    assert_eq(rg_execute_mq(h, &ctx), 0, "a buffer copy runs");
+    assert_eq(_cq_calls, 1, "the copy slot called once");
+    assert_eq(_cq_queue, 0x6002, "on the TRANSFER queue");
+    assert_eq(_cq_src, 0x10, "from the node's source");
+    assert_eq(_cq_dst, 0x20, "to its destination");
+    assert_eq(_cq_bytes, 256, "its size");
+    # A destination offset is refused before the slot, with a TRANSFER queue stashed (as
+    # the executor stashes it), where the copy would otherwise run.
+    var d = rg_new();
+    rg_add_copy_buf_buf(d, 0x10, 0, 0x20, 64, 128);
+    assert_eq(rg_build(d, 0), 0, "built");
+    gpu_ctx_set_current_queue(&ctx, 0x6002);
+    assert_eq(_rg_native_dispatch_node(&ctx, vec_get(load64(d + 0), 0)), GPU_ERR_BUFFER,
+      "a destination offset -> GPU_ERR_BUFFER");
+    assert_eq(_cq_calls, 1, "the copy slot not reached");
+    gpu_ctx_set_current_queue(&ctx, 0);
+    # A batch's queue the backend cannot give: GPU_ERR_OTHER before any dispatch or wait.
+    backend_set_slot(gpu_ctx_backend(&ctx), BACKEND_SLOT_QUEUE_GET, &_mq_qget_no_compute);
+    var dims[12];
+    _al_dims(&dims);
+    var m = rg_new();
+    rg_add_compute(m, 0x111, 0x222, &dims, "c");
+    assert_eq(rg_build(m, 0), 0, "built");
+    _mq_log = vec_new();
+    assert_eq(_rg_execute_native_mq(m, &ctx), GPU_ERR_OTHER, "no COMPUTE queue -> GPU_ERR_OTHER");
+    assert_eq(vec_len(_mq_log), 0, "nothing dispatched or waited");
+    return 0;
+}
+
+# 4.5.3 (review of audit finding 388): on native AMD a copy over transient buffers takes
+# their NativeBuf views, which rg_build_ctx makes; a copy node is added before the build
+# (adds are refused after it) and given the views with rg_node_set_copy.
+fn test_rg_native_copy_transient_views() {
+    var ctx[216];
+    _al_ctx(&ctx, BACKEND_KIND_AMD);
+    backend_set_slot(gpu_ctx_backend(&ctx), BACKEND_SLOT_BUFFER_COPY, &_cq_copy);
+    _cq_calls = 0;
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    var b0 = rg_add_transient_buffer(g, 256, 0, "b0");
+    var b1 = rg_add_transient_buffer(g, 256, 0, "b1");
+    var n0 = rg_add_compute(g, 0x111, 0x222, &dims, "fill b0");
+    rg_node_writes(g, n0, b0);
+    var k = rg_add_copy_buf_buf(g, 0, 0, 0, 0, 256);
+    rg_node_reads(g, k, b0);
+    rg_node_writes(g, k, b1);
+    var n1 = rg_add_compute(g, 0x111, 0x222, &dims, "read b1");
+    rg_node_reads(g, n1, b1);
+    assert_eq(rg_build_ctx(g, &ctx), 0, "built on the one backing");
+    var v0 = rg_transient_handle(g, b0);
+    var v1 = rg_transient_handle(g, b1);
+    assert(v0 != 0, "b0's view");
+    assert(v1 != 0, "b1's view");
+    assert_eq(rg_add_copy_buf_buf(g, v0, 0, v1, 0, 256), 0 - 1, "a late copy is refused");
+    assert_eq(rg_node_set_copy(g, k, v0, v1), 0, "the copy given the views");
+    assert_eq(rg_execute_mq(g, &ctx), 0, "runs");
+    assert_eq(_cq_calls, 1, "the copy dispatched once");
+    assert_eq(_cq_src, v0, "from b0's view");
+    assert_eq(_cq_dst, v1, "to b1's view");
+    assert_eq(_cq_bytes, 256, "its size");
+    assert_eq(_cq_queue, 0x6002, "on the TRANSFER queue");
+    assert_eq(rg_release(g), 0, "released");
+    assert_eq(load64(v0 + NATIVE_BUF_FIELD_SIZE), 0, "the view the copy names is zeroed, which the copy refuses");
+    return 0;
+}
+
+# 4.5.3 (audit finding 398): the native executor stashes each node's queue as the
+# context's current queue (the dispatch slots read it), and cleared the stash to 0 on the
+# way out: a queue the consumer had stashed (gpu_ctx_set_current_queue is public) was
+# lost, and its later queue-targeted dispatches silently left it. It is put back now,
+# on the failure path too. The sentinel is no queue the graph uses, so leaving the last
+# node's queue there fails as well.
+var _mqs_seen = 0;
+var _mqs_ret = 0;
+fn _mqs_compute(ctx, shmod, x, y, z, bp): i64 {
+    _mqs_seen = gpu_ctx_current_queue(ctx);
+    vec_push(_mq_log, 1);
+    return _mqs_ret;
+}
+fn test_rg_native_mq_keeps_current_queue() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    var b = _mq_make_backend();
+    backend_set_slot(b, BACKEND_SLOT_COMPUTE_DISPATCH, &_mqs_compute);
+    store64(&ctx + 32, b);
+    _mq_log = vec_new();
+    _mqs_seen = 0;
+    _mqs_ret = 0;
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    rg_add_compute(g, 0x111, 0x222, &dims, "A");
+    assert_eq(rg_build(g, 0), 0, "built");
+    # 4.5.3 (audit #224): only a queue of the context's own table can be current, so the
+    # sentinel is registered as the TRANSFER queue, which the compute-only graph never asks for.
+    assert_eq(gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_TRANSFER, 0x7777), 0, "the sentinel registered");
+    assert_eq(gpu_ctx_set_current_queue(&ctx, 0x7777), 0, "and stashed");
+    assert_eq(rg_execute_mq(g, &ctx), 0, "executed");
+    assert_eq(_mqs_seen, 0x6001, "the node dispatched with its COMPUTE queue stashed");
+    assert_eq(gpu_ctx_current_queue(&ctx), 0x7777, "the caller's stash put back (it was cleared to 0)");
+    gpu_ctx_set_current_queue(&ctx, 0);
+    assert_eq(_rg_execute_native_mq(g, &ctx), 0, "executed again");
+    assert_eq(gpu_ctx_current_queue(&ctx), 0, "0 in, 0 out (not the last node's queue)");
+    _mqs_ret = GPU_ERR_OTHER;
+    assert_eq(gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_TRANSFER, 0x7777), 0, "still registered");
+    assert_eq(gpu_ctx_set_current_queue(&ctx, 0x7777), 0, "stashed again");
+    assert_eq(_rg_execute_native_mq(g, &ctx), GPU_ERR_OTHER, "a failed dispatch is returned");
+    assert_eq(gpu_ctx_current_queue(&ctx), 0x7777, "and the stash put back on that path too");
+    _mqs_ret = 0;
+    return 0;
+}
+
+# 4.5.3 (planner R1-14): a render node's draw_verts reaches the GPU as a u32 vertex count,
+# and neither executor bounded it: wgpu drew 2^32 + 3 as 3 vertices and a negative count as
+# none (a clear-only pass that reported 0), and native's draw slot cut it to 32 bits. Both
+# refuse a count outside 0 .. 0xFFFFFFFF before the draw, GPU_ERR_OTHER with the reason
+# recorded, as gpu_render_pass_draw does.
+var _rgdv_draws = 0;
+var _rgdv_vc = 0;
+fn _rgdv_set_pipe(pass, pipe): i64 { return 0; }
+fn _rgdv_draw(pass, vc, ic, fv, fi): i64 {
+    _rgdv_draws = _rgdv_draws + 1;
+    _rgdv_vc = vc;
+    return 0;
+}
+fn test_rg_render_draw_verts_bounded() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgx_install(&table, WGPU_FN_COUNT);
+    store64(&table + 59 * 8, &_rgdv_set_pipe);
+    store64(&table + 61 * 8, &_rgdv_draw);
+    _rgdv_draws = 0;
+    _rgdv_vc = 0;
+    var pb = rpb_pass_new();
+    rpb_pass_color(pb, 0x77, 0);
+    var g = rg_new();
+    rg_add_render(g, pb, 0x99, 0x100000003, "wide");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "draw_verts 2^32 + 3 -> 1 (it drew 3 vertices)");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the reason recorded");
+    assert_eq(_rgdv_draws, 0, "no draw (slot 61)");
+    assert_eq(_rgx_rpass_new, 0, "no render pass began");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    var h = rg_new();
+    rg_add_render(h, pb, 0x99, 0 - 1, "negative");
+    assert_eq(rg_build(h, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(h, 0xD0, 0xE0), 1, "draw_verts -1 -> 1 (a clear-only pass that reported 0)");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "recorded");
+    assert_eq(_rgx_rpass_new, 0, "no render pass began");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    # The bounds themselves draw: 0xFFFFFFFF, then 3.
+    var k = rg_new();
+    rg_add_render(k, pb, 0x99, 0xFFFFFFFF, "max");
+    rg_add_render(k, pb, 0x99, 3, "three");
+    assert_eq(rg_build(k, 0), 0, "built");
+    assert_eq(rg_execute(k, 0xD0, 0xE0), 0, "draw_verts 0xFFFFFFFF and 3 run");
+    assert_eq(_rgdv_draws, 2, "both drawn");
+    assert_eq(_rgdv_vc, 3, "the last with 3 vertices");
+    assert_eq(_rgx_submit, 1, "submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    assert_eq(_rgx_bad_rel, 0, "nothing else released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    # Native: refused before the draw slot (the mock logs 2 there); 3 still draws.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, _mq_make_backend());
+    _mq_log = vec_new();
+    var n = rg_new();
+    rg_add_render(n, 0x333, 0x444, 0x100000003, "wide");
+    assert_eq(rg_build(n, 0), 0, "built");
+    var node = vec_get(load64(n + 0), 0);
+    gpu_error_clear();
+    assert_eq(_rg_native_dispatch_node(&ctx, node), GPU_ERR_OTHER, "native: 2^32 + 3 -> GPU_ERR_OTHER");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "recorded");
+    store64(load64(node + 8) + 16, 0 - 1);
+    assert_eq(_rg_native_dispatch_node(&ctx, node), GPU_ERR_OTHER, "native: -1 -> GPU_ERR_OTHER");
+    assert_eq(vec_len(_mq_log), 0, "the draw slot never reached");
+    store64(load64(node + 8) + 16, 3);
+    assert_eq(_rg_native_dispatch_node(&ctx, node), 0, "native: 3 reaches the draw");
+    assert_eq(vec_len(_mq_log), 1, "once");
+    return 0;
+}
+
+# 4.5.3 (planner R1-15): a compute node's workgroup count past 65535 went to wgpu, whose
+# refusal surfaced only as a command buffer refused at the finish. compute_dispatch and
+# gpu_compute_pass_dispatch refuse it up front, and so does the graph now:
+# GPU_ERR_WORKGROUP_LIMIT recorded and the execute abandoned before any pass began.
+fn test_rg_execute_wgpu_workgroup_limit() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgx_install(&table, WGPU_FN_COUNT);
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var bx[12]; store32(&bx, 65536); store32(&bx + 4, 1); store32(&bx + 8, 1);
+    var by[12]; store32(&by, 1); store32(&by + 4, 65536); store32(&by + 8, 1);
+    var bz[12]; store32(&bz, 1); store32(&bz + 4, 1); store32(&bz + 8, 0xFFFFFFFF);
+    var g = rg_new();
+    rg_add_compute(g, &cp, 0xB6, &bx, "x");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "x = 65536 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_WORKGROUP_LIMIT, "GPU_ERR_WORKGROUP_LIMIT recorded");
+    var h = rg_new();
+    rg_add_compute(h, &cp, 0xB6, &by, "y");
+    assert_eq(rg_build(h, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(h, 0xD0, 0xE0), 1, "y = 65536 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_WORKGROUP_LIMIT, "recorded");
+    var k = rg_new();
+    rg_add_compute(k, &cp, 0xB6, &bz, "z");
+    assert_eq(rg_build(k, 0), 0, "built");
+    gpu_error_clear();
+    assert_eq(rg_execute(k, 0xD0, 0xE0), 1, "z = 0xFFFFFFFF -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_WORKGROUP_LIMIT, "recorded");
+    assert_eq(_rgx_pass_new, 0, "no compute pass began");
+    assert_eq(_rgx_dispatch, 0, "nothing dispatched");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    # 65535 on every axis dispatches.
+    var ok[12]; store32(&ok, 65535); store32(&ok + 4, 65535); store32(&ok + 8, 65535);
+    var m = rg_new();
+    rg_add_compute(m, &cp, 0xB6, &ok, "max");
+    assert_eq(rg_build(m, 0), 0, "built");
+    assert_eq(rg_execute(m, 0xD0, 0xE0), 0, "65535 on every axis runs");
+    assert_eq(_rgx_dispatch, 1, "dispatched");
+    assert_eq(_rgx_submit, 1, "submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit finding 419): rg_build created wgpu transients from unchecked sizes. The
+# descriptor takes a texture side as a u32 (store32), so 0x100000040 made a 64-wide texture
+# while the graph recorded 0x100000040; a negative buffer size reached wgpu as a huge u64;
+# and a NULL create still built. With a device, rg_build checks every transient before it
+# sorts or creates anything, and a NULL create fails the build, releasing what it made.
+# Slots 45 / 46 / 49 / 50 are the _rtm ledger above; 8 (create) and 15 (release) count buffers.
+var _rgb_creates = 0;
+var _rgb_live = 0;
+var _rgb_bad_rel = 0;
+var _rgb_fail = 0;        # 1: slot 8 returns NULL
+fn _rgb_create(device, desc): i64 {
+    _rgb_creates = _rgb_creates + 1;
+    if (_rgb_fail == 1) { return 0; }
+    _rgb_live = _rgb_live + 1;
+    return 0x5B00 + _rgb_creates;
+}
+fn _rgb_release(buf): i64 {
+    var ok = 0;
+    if (buf > 0x5B00) { if (buf <= 0x5B00 + _rgb_creates) { ok = 1; } }
+    if (ok == 1) { _rgb_live = _rgb_live - 1; } else { _rgb_bad_rel = _rgb_bad_rel + 1; }
+    return 0;
+}
+# Error-scope mocks (slots 73 / 74; 4.5.3, finding 387): rg_build scopes each transient's
+# creates, so a table used while the launcher reports 84 slots needs them (_wgpu_has_slot
+# checks the count, not the entry: test_rg_node_set_bind_group_and_copy rebuilds on this
+# table under its _rgx table's report). Pop number _rgbs_fail_pop (1-based; 0 = none)
+# reports a Validation error.
+var _rgbs_pushes = 0;
+var _rgbs_pops = 0;
+var _rgbs_fail_pop = 0;
+fn _rgbs_push(device, filter): i64 {
+    _rgbs_pushes = _rgbs_pushes + 1;
+    return 0;
+}
+fn _rgbs_pop(device, buf, cap): i64 {
+    _rgbs_pops = _rgbs_pops + 1;
+    if (buf != 0) { store8(buf, 0); }
+    if (_rgbs_pops == _rgbs_fail_pop) { return WGPU_ERROR_TYPE_VALIDATION; }
+    return WGPU_ERROR_TYPE_NO_ERROR;
+}
+fn _rgb_install(table): i64 {
+    memset(table, 0, 84 * 8);
+    _rtm_install(table);
+    store64(table + 8 * 8, &_rgb_create);
+    store64(table + 15 * 8, &_rgb_release);
+    store64(table + 73 * 8, &_rgbs_push);
+    store64(table + 74 * 8, &_rgbs_pop);
+    _rgb_creates = 0;
+    _rgb_live = 0;
+    _rgb_bad_rel = 0;
+    _rgb_fail = 0;
+    _rgbs_pushes = 0;
+    _rgbs_pops = 0;
+    _rgbs_fail_pop = 0;
+    gpu_error_clear();
+    return 0;
+}
+# A graph whose one compute node reads a w x h transient texture.
+fn _rgb_tex_graph(w, h): i64 {
+    return _rgb_tex_graph_usage(w, h, WGPU_TEXTURE_USAGE_TEXTURE_BINDING);
+}
+fn _rgb_tex_graph_usage(w, h, usage): i64 {
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    var t = rg_add_transient_texture(g, w, h, WGPU_TEXTURE_FORMAT_RGBA8_UNORM, usage, "t");
+    var n = rg_add_compute(g, 0, 0, &dims, "n");
+    rg_node_reads(g, n, t);
+    return g;
+}
+# A graph whose one compute node reads a transient texture of format `fmt` (TEXTURE_BINDING).
+fn _rgb_tex_graph_fmt(w, h, fmt): i64 {
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    var t = rg_add_transient_texture(g, w, h, fmt, WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t");
+    var n = rg_add_compute(g, 0, 0, &dims, "n");
+    rg_node_reads(g, n, t);
+    return g;
+}
+# A graph whose one compute node writes a transient buffer.
+fn _rgb_buf_graph(size, usage): i64 {
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    var b = rg_add_transient_buffer(g, size, usage, "b");
+    var n = rg_add_compute(g, 0, 0, &dims, "n");
+    rg_node_writes(g, n, b);
+    return g;
+}
+fn test_rg_build_wgpu_validates_transients() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgb_install(&table);
+    var dev = 0xDE;
+    var g = _rgb_tex_graph(0x100000040, 64);
+    assert_eq(rg_build(g, dev), GPU_ERR_TEXTURE_DIMENSION, "width 2^32 + 64 refused (it made a 64-wide texture)");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE_DIMENSION, "the reason recorded");
+    assert(!rg_is_built(g), "left unbuilt");
+    var g2 = _rgb_tex_graph(0 - 0x100000000 + 64, 64);
+    assert_eq(rg_build(g2, dev), GPU_ERR_TEXTURE_DIMENSION, "width -2^32 + 64 refused (it passed the upper bound)");
+    var g3 = _rgb_tex_graph(64, 0);
+    assert_eq(rg_build(g3, dev), GPU_ERR_TEXTURE_DIMENSION, "height 0 refused");
+    var g4 = _rgb_tex_graph(8193, 64);
+    assert_eq(rg_build(g4, dev), GPU_ERR_TEXTURE_DIMENSION, "width 8193 refused");
+    assert_eq(_rtm_tex_calls, 0, "no texture created for any");
+    var b1 = _rgb_buf_graph(0 - 1, 0x80);
+    assert_eq(rg_build(b1, dev), GPU_ERR_BUFFER, "size -1 refused (wgpu read it as 2^64 - 1)");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "the reason recorded");
+    var b2 = _rgb_buf_graph(0, 0x80);
+    assert_eq(rg_build(b2, dev), GPU_ERR_BUFFER, "size 0 refused, as gpu_buffer_create and native refuse it");
+    var b3 = _rgb_buf_graph(64, 0x1000);
+    assert_eq(rg_build(b3, dev), GPU_ERR_BUFFER, "usage 0x1000 refused (wgpu-native's create panics on it)");
+    assert_eq(_rgb_creates, 0, "no buffer created for any");
+    assert(!rg_is_built(b3), "left unbuilt");
+    # rg_build_ctx on a wgpu context returns the same refusal.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, dev);
+    store64(&ctx + 32, backend_wgpu_new());
+    assert_eq(rg_build_ctx(g, &ctx), GPU_ERR_TEXTURE_DIMENSION, "rg_build_ctx on wgpu: the same refusal");
+    # Without a device nothing is created, so nothing is checked (CPU planning, and native's
+    # rg_build_ctx, which checks against its own backing).
+    assert_eq(rg_build(g, 0), 0, "device 0 builds");
+    assert_eq(_rtm_tex_calls, 0, "and creates nothing");
+    # Sizes at the bounds build, and are released.
+    var dims[12];
+    _al_dims(&dims);
+    var ok = rg_new();
+    var ob = rg_add_transient_buffer(ok, 64, 0x80 | 0x200, "b");
+    var ot = rg_add_transient_texture(ok, 8192, 1, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t");
+    var on = rg_add_compute(ok, 0, 0, &dims, "n");
+    rg_node_writes(ok, on, ob);
+    rg_node_reads(ok, on, ot);
+    assert_eq(rg_build(ok, dev), 0, "8192 x 1 and a 64-byte buffer (usage bit 0x200) build");
+    assert(rg_transient_handle(ok, ob) != 0, "the buffer created");
+    assert(rg_transient_view(ok, ot) != 0, "the texture and its view created");
+    assert_eq(rg_release(ok), 0, "released");
+    assert_eq(_rgb_live, 0, "the buffer released");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "the texture and view released");
+    # A NULL create fails the build and releases what it made (it built with a 0 handle).
+    var m = rg_new();
+    var mb = rg_add_transient_buffer(m, 64, 0x80, "b");
+    var t0 = rg_add_transient_texture(m, 8, 8, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t0");
+    var t1 = rg_add_transient_texture(m, 8, 8, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t1");
+    var mn = rg_add_compute(m, 0, 0, &dims, "n");
+    rg_node_writes(m, mn, mb);
+    rg_node_reads(m, mn, t0);
+    rg_node_reads(m, mn, t1);
+    _rtm_fail_tex_at = _rtm_tex_calls + 1;   # t1's texture (t0's is made first)
+    gpu_error_clear();
+    assert_eq(rg_build(m, dev), GPU_ERR_OUT_OF_MEMORY, "a NULL texture fails the build (it built)");
+    assert_eq(gpu_last_error(), GPU_ERR_OUT_OF_MEMORY, "the reason recorded");
+    assert(!rg_is_built(m), "left unbuilt");
+    assert_eq(_rgb_live, 0, "the buffer it made released");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "t0's texture and view released");
+    assert_eq(rg_transient_handle(m, mb), 0, "the buffer's handle cleared");
+    assert_eq(rg_transient_handle(m, t0), 0, "t0's handle cleared");
+    # A NULL view: the texture made for it is released as well.
+    _rtm_fail_tex_at = 0 - 1;
+    _rtm_fail_view_at = _rtm_view_calls;   # t0's view
+    assert_eq(rg_build(m, dev), GPU_ERR_OUT_OF_MEMORY, "a NULL view fails the build");
+    assert_eq(_rtm_tex_live + _rtm_view_live + _rgb_live, 0, "everything made released");
+    # A NULL buffer.
+    _rtm_fail_view_at = 0 - 1;
+    _rgb_fail = 1;
+    assert_eq(rg_build(m, dev), GPU_ERR_OUT_OF_MEMORY, "a NULL buffer fails the build");
+    assert_eq(_rtm_tex_live + _rtm_view_live + _rgb_live, 0, "nothing live");
+    _rgb_fail = 0;
+    assert_eq(rg_build(m, dev), 0, "a retry builds");
+    assert(rg_transient_handle(m, t1) != 0, "every transient made");
+    assert_eq(rg_release(m), 0, "released");
+    assert_eq(_rtm_tex_live + _rtm_view_live + _rgb_live, 0, "nothing live after the release");
+    assert_eq(_rgb_bad_rel + _rtm_bad_release, 0, "no NULL, unknown or double release");
+    _rtm_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit finding 387): rg_build created its wgpu transients outside any error scope.
+# wgpu hands back a handle for a create it refuses (a buffer past maxBufferSize, a texture
+# usage of 0), so the build reported success and the error waited in the launcher's
+# uncaptured record until rg_execute's finish was refused. Each transient's creates are now
+# scoped: a refusal fails the build and releases what it made, and rg_build_ctx notes it on
+# a scope open on its context. The descriptors moved to the stack (the v2 builders allocated
+# 48 bytes a buffer and 144 a texture on every build), and a texture usage bit past
+# RENDER_ATTACHMENT is refused before wgpu-native's create, which panics on one it cannot
+# convert. The _rgb table above with the launcher reporting WGPU_FN_COUNT slots, so the
+# scope mocks run: pop number _rgbs_fail_pop reports a Validation error.
+fn test_rg_build_wgpu_scoped_creates() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _rgb_install(&table);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    var dev = 0xDE;
+    var dims[12];
+    _al_dims(&dims);
+    var m = rg_new();
+    var mb = rg_add_transient_buffer(m, 64, 0x80, "b");
+    var t0 = rg_add_transient_texture(m, 8, 8, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t0");
+    var t1 = rg_add_transient_texture(m, 8, 8, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_TEXTURE_BINDING, "t1");
+    var mn = rg_add_compute(m, 0, 0, &dims, "n");
+    rg_node_writes(m, mn, mb);
+    rg_node_reads(m, mn, t0);
+    rg_node_reads(m, mn, t1);
+    # t0's texture refused: its scope is the second (the transients are made in res_id order).
+    _rgbs_fail_pop = 2;
+    assert_eq(rg_build(m, dev), GPU_ERR_VALIDATION, "a texture wgpu refuses fails the build (it built)");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "wgpu's reason recorded");
+    assert(!rg_is_built(m), "left unbuilt");
+    assert_eq(_rtm_tex_calls, 1, "t1 never created");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "the buffer and t0's texture and view released");
+    assert_eq(rg_transient_handle(m, mb), 0, "the buffer's handle cleared");
+    assert_eq(rg_transient_handle(m, t0), 0, "t0's handle cleared");
+    assert_eq(rg_transient_view(m, t0), 0, "and its view");
+    assert_eq(_rgbs_pushes, 2, "each create scoped");
+    assert_eq(_rgbs_pops, 2, "and each scope popped");
+    # The buffer refused (past maxBufferSize, say).
+    _rgbs_pushes = 0;
+    _rgbs_pops = 0;
+    _rgbs_fail_pop = 1;
+    assert_eq(rg_build(m, dev), GPU_ERR_VALIDATION, "a buffer wgpu refuses fails the build");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "nothing live");
+    assert_eq(_rgbs_pushes, 1, "nothing created after it");
+    # Nothing refused: it builds, every create scoped.
+    _rgbs_pushes = 0;
+    _rgbs_pops = 0;
+    _rgbs_fail_pop = 0;
+    assert_eq(rg_build(m, dev), 0, "builds");
+    assert_eq(_rgbs_pushes, 3, "three creates scoped");
+    assert_eq(_rgbs_pops, 3, "three scopes popped");
+    assert(rg_transient_view(m, t1) != 0, "every transient made");
+    assert_eq(rg_release(m), 0, "released");
+    # rg_build_ctx on a wgpu context tells an error scope open on it: the build's own scope
+    # takes wgpu's error, so without the context the consumer's pop would say 0.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, dev);
+    store64(&ctx + 32, backend_wgpu_new());
+    assert_eq(gpu_error_scope_push(&ctx), 0, "a consumer scope opened");
+    _rgbs_pops = 0;
+    _rgbs_fail_pop = 3;   # t1's texture
+    assert_eq(rg_build_ctx(m, &ctx), GPU_ERR_VALIDATION, "rg_build_ctx: the same refusal");
+    assert_eq(gpu_error_scope_pop(&ctx), GPU_ERR_VALIDATION, "noted on the consumer's scope");
+    assert(!rg_is_built(m), "left unbuilt");
+    assert_eq(load64(m + 48), 0, "and bound to no context");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "everything made released");
+    # A device build allocates what a CPU build does (nothing, once the graph's scratch is
+    # made): its descriptors are on the stack, 48 + 2 x 144 bytes before.
+    _rgbs_fail_pop = 0;
+    assert_eq(rg_build(m, dev), 0, "builds");
+    rg_release(m);
+    var a0 = alloc_used();
+    assert_eq(rg_build(m, dev), 0, "a device build");
+    var dev_bytes = alloc_used() - a0;
+    rg_release(m);
+    var a1 = alloc_used();
+    assert_eq(rg_build(m, 0), 0, "a CPU build");
+    var cpu_bytes = alloc_used() - a1;
+    assert_eq(dev_bytes - cpu_bytes, 0, "a device build allocates no descriptors (336 bytes here before)");
+    # A texture usage bit past RENDER_ATTACHMENT (0x10) is refused before any create: webgpu.h's
+    # TransientAttachment (0x20), wgpu's native STORAGE_ATOMIC (0x10000) and undefined bits alike.
+    # The reason names the bound (it said "not WebGPU's", false for 0x20).
+    var calls = _rtm_tex_calls;
+    var u1 = _rgb_tex_graph_usage(8, 8, 0x20);
+    var u2 = _rgb_tex_graph_usage(8, 8, 0x10000);
+    var u3 = _rgb_tex_graph_usage(8, 8, 0 - 1);
+    gpu_error_clear();
+    assert_eq(rg_build(u1, dev), GPU_ERR_TEXTURE, "usage bit 0x20 refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "the reason recorded");
+    assert_streq(gpu_last_error_message(),
+      "render graph: a transient texture's usage has a bit past RENDER_ATTACHMENT (0x10)", "  naming the bound");
+    assert_eq(rg_build(u2, dev), GPU_ERR_TEXTURE, "usage bit 0x10000 refused");
+    assert_eq(rg_build(u3, dev), GPU_ERR_TEXTURE, "a negative usage refused");
+    assert(!rg_is_built(u3), "left unbuilt");
+    assert_eq(_rtm_tex_calls, calls, "no texture created for any");
+    # 4.5.3 (round 3): a format wgpu-native does not convert is refused before any create: its
+    # wgpuDeviceCreateTexture panicked on Undefined (0) or a value past webgpu.h's last (0x65),
+    # and the process aborted. A format or usage past 32 bits spilled into the other half of the
+    # packed field (a usage bit 32 turned RGBA8 into another format): refused too.
+    var fmsg = _RG_FMT_BAD;
+    gpu_error_clear();
+    assert_eq(rg_build(_rgb_tex_graph_fmt(8, 8, 0), dev), GPU_ERR_TEXTURE, "format 0 (Undefined) refused");
+    assert_streq(gpu_last_error_message(), fmsg, "  with the reason");
+    assert_eq(rg_build(_rgb_tex_graph_fmt(8, 8, 0x66), dev), GPU_ERR_TEXTURE, "format 0x66 refused");
+    assert_eq(rg_build(_rgb_tex_graph_fmt(8, 8, 0x30006), dev), GPU_ERR_TEXTURE, "format 0x30006 refused");
+    var wide = "render graph: a transient texture's format or usage does not fit 32 bits";
+    assert_eq(rg_build(_rgb_tex_graph_fmt(8, 8, 0x100000016), dev), GPU_ERR_TEXTURE, "a 33-bit format refused");
+    assert_streq(gpu_last_error_message(), wide, "  with the reason");
+    assert_eq(rg_build(_rgb_tex_graph_usage(8, 8, 0x100000004), dev), GPU_ERR_TEXTURE, "usage bit 32 refused");
+    assert_streq(gpu_last_error_message(), wide, "  (it changed the format before)");
+    assert_eq(_rtm_tex_calls, calls, "no texture created for any");
+    var last = _rgb_tex_graph_fmt(8, 8, 0x65);
+    assert_eq(rg_build(last, dev), 0, "webgpu.h's last format (0x65) builds");
+    assert_eq(rg_release(last), 0, "released");
+    var nv12 = _rgb_tex_graph_fmt(8, 8, 0x30007);
+    assert_eq(rg_build(nv12, dev), 0, "wgpu.h's NV12 (0x30007) builds");
+    assert_eq(rg_release(nv12), 0, "released");
+    var all = _rgb_tex_graph_usage(8, 8, 0x1F);
+    assert_eq(rg_build(all, dev), 0, "the five WebGPU usages (0x1F) build");
+    assert_eq(rg_release(all), 0, "released");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "nothing live");
+    assert_eq(_rgb_bad_rel + _rtm_bad_release, 0, "no NULL, unknown or double release");
+    mabda_wgpu_launcher_slots(0);   # the tables that follow have no slot 73
+    gpu_error_clear();
+    _rtm_uninstall();
+    return 0;
+}
+
+# 4.5.3 (review of audit finding 388): every rg_add_* refuses a built graph, and a wgpu
+# transient has a handle only after rg_build, so no compute or copy node could use one (a
+# wgpu consumer used to add such nodes after the build, where they ran last, outside the
+# sort). A node added before the build with 0 is given the handle after it, as
+# rg_node_set_pass gives a render node its pass: rg_node_set_bind_group (a compute node's
+# bind group) and rg_node_set_copy (a copy node's source and destination). rg_release then
+# zeroes a copy's transient handles, so a rebuild executed before the node has the new ones
+# is refused, not handed a released buffer. Slots 8 / 15 and 45 / 46 / 49 / 50 create and
+# release (the _rgb / _rtm table); the executor runs on the _rgx table.
+fn test_rg_node_set_bind_group_and_copy() {
+    var btable[672];   # WGPU_FN_COUNT (84) x 8
+    var xtable[672];
+    var cp[24];
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12];
+    _al_dims(&dims);
+    var args[72];
+    memset(&args, 0, 72);
+    store32(&args + 56, 4);   # copy_w: rg_node_set_copy leaves the extent as added
+    var g = rg_new();
+    var r0 = rg_add_transient_buffer(g, 64, WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_SRC, "r0");
+    var r1 = rg_add_transient_buffer(g, 64, WGPU_BUFFER_USAGE_COPY_DST, "r1");
+    var t0 = rg_add_transient_texture(g, 4, 4, WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      WGPU_TEXTURE_USAGE_COPY_SRC | WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT, "t0");
+    var c = rg_add_compute(g, &cp, 0, &dims, "fill r0");   # its bind group binds r0
+    rg_node_writes(g, c, r0);
+    var k = rg_add_copy_buf_buf(g, 0, 0, 0, 0, 64);        # r0 -> r1
+    rg_node_reads(g, k, r0);
+    rg_node_writes(g, k, r1);
+    var t = rg_add_copy_tex_buf(g, &args);                 # t0 -> a buffer the consumer owns
+    rg_node_reads(g, t, t0);
+    _rgb_install(&btable);
+    assert_eq(rg_build(g, 0xDE), 0, "built: three transients created");
+    var h0 = rg_transient_handle(g, r0);
+    var h1 = rg_transient_handle(g, r1);
+    var ht = rg_transient_handle(g, t0);
+    assert(h0 != 0, "r0 made");
+    assert(h1 != 0, "r1 made");
+    assert(ht != 0, "t0 made");
+    assert_eq(rg_add_copy_buf_buf(g, h0, 0, h1, 0, 64), 0 - 1, "a late node is still refused");
+    # The sort is c, t, k (t has no edge, so it is drained before k). A copy never given its
+    # handles is refused at execute, and nothing is submitted.
+    _rgx_install(&xtable, WGPU_FN_COUNT);
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "the texture copy still holding texture 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "GPU_ERR_TEXTURE recorded");
+    assert_eq(rg_node_set_copy(g, t, ht, 0x8B), 0, "the texture copy given t0 and its buffer");
+    gpu_error_clear();
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "the buffer copy still holding 0 -> 1");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_eq(_rgx_copy_bb, 0, "slot 28 not reached");
+    assert_eq(_rgx_submit, 0, "nothing submitted");
+    # Given them after the build: each node runs with its transient.
+    assert_eq(rg_node_set_bind_group(g, c, 0xB6), 0, "the compute node given its bind group");
+    assert_eq(rg_node_set_copy(g, k, h0, h1), 0, "the buffer copy given r0 and r1");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "the graph runs");
+    assert_eq(_rgx_bg, 0xB6, "slot 31 got the bind group");
+    assert_eq(_rgx_copy_src, h0, "slot 28 copied from r0");
+    assert_eq(_rgx_copy_dst, h1, "to r1");
+    assert_eq(_rgx_tb_src, ht, "slot 64 copied from t0");
+    assert_eq(_rgx_tb_dst, 0x8B, "to the consumer's buffer");
+    assert_eq(_rgx_tb_w, 4, "with the extent it was added with");
+    assert_eq(_rgx_submit, 1, "submitted");
+    # The release zeroes the copies' transient handles (the consumer's buffer stays); built
+    # again (new handles) and executed before they are given, the copy is refused.
+    wgpu_ffi_init_table(&btable);
+    assert_eq(rg_release(g), 0, "released");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "every transient released");
+    var kp = load64(_rg_node_by_id(g, k) + 8);
+    var tp = load64(_rg_node_by_id(g, t) + 8);
+    assert_eq(load64(kp + 0), 0, "the buffer copy's source (r0) zeroed");
+    assert_eq(load64(kp + 16), 0, "its destination (r1) zeroed");
+    assert_eq(load64(tp + 0), 0, "the texture copy's source (t0) zeroed");
+    assert_eq(load64(tp + 32), 0x8B, "its destination, the consumer's buffer, kept");
+    assert_eq(load64(load64(_rg_node_by_id(g, c) + 8) + 8), 0xB6, "the bind group (the consumer's) kept");
+    assert_eq(rg_build(g, 0xDE), 0, "built again: new transients");
+    assert(rg_transient_handle(g, r0) != h0, "r0 is a new buffer");
+    wgpu_ffi_init_table(&xtable);
+    gpu_error_clear();
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "not given the new handles -> 1 (it got the released t0)");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "GPU_ERR_TEXTURE recorded");
+    assert_eq(_rgx_copy_tb, 2, "slot 64 never got the released texture (2: the two runs before)");
+    assert_eq(rg_node_set_copy(g, t, rg_transient_handle(g, t0), 0x8B), 0, "the texture copy given t0 again");
+    gpu_error_clear();
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 1, "the buffer copy not given them -> 1 (it got the released r0)");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_eq(_rgx_copy_bb, 1, "slot 28 never got the released buffer");
+    assert_eq(rg_node_set_copy(g, k, rg_transient_handle(g, r0), rg_transient_handle(g, r1)), 0, "given again");
+    assert_eq(rg_execute(g, 0xD0, 0xE0), 0, "runs");
+    assert_eq(_rgx_copy_src, rg_transient_handle(g, r0), "from the new r0");
+    assert_eq(_rgx_submit, 2, "submitted");
+    assert_eq(_rgx_enc_rel, _rgx_enc_new, "every encoder released");
+    assert_eq(_rgx_wrong, 0, "no other slot reached");
+    wgpu_ffi_init_table(&btable);
+    assert_eq(rg_release(g), 0, "released");
+    assert_eq(_rgb_live + _rtm_tex_live + _rtm_view_live, 0, "nothing live");
+    assert_eq(_rgb_bad_rel + _rtm_bad_release, 0, "no NULL, unknown or double release");
+    # Refusals: a node of the other kind, a bad id or a null graph; nothing is written.
+    var q = rg_new();
+    var qr = rg_add_render(q, 0, 0, 0, "r");
+    var qc = rg_add_compute(q, &cp, 0x11, &dims, "c");
+    var qk = rg_add_copy_buf_buf(q, 0x21, 0, 0x22, 0, 64);
+    assert_eq(rg_node_set_bind_group(q, qk, 0x99), 1, "a copy node has no bind group");
+    assert_eq(rg_node_set_bind_group(q, qr, 0x99), 1, "nor has a render node");
+    assert_eq(rg_node_set_bind_group(q, 9, 0x99), 1, "bad node id");
+    assert_eq(rg_node_set_bind_group(q, 0 - 1, 0x99), 1, "negative node id");
+    assert_eq(rg_node_set_bind_group(0, qc, 0x99), 1, "null graph");
+    assert_eq(rg_node_set_copy(q, qc, 0x98, 0x99), 1, "a compute node is no copy");
+    assert_eq(rg_node_set_copy(q, qr, 0x98, 0x99), 1, "nor is a render node");
+    assert_eq(rg_node_set_copy(q, 9, 0x98, 0x99), 1, "bad node id");
+    assert_eq(rg_node_set_copy(0, qk, 0x98, 0x99), 1, "null graph");
+    assert_eq(load64(load64(_rg_node_by_id(q, qc) + 8) + 8), 0x11, "the compute node's bind group unchanged");
+    var qp = load64(_rg_node_by_id(q, qk) + 8);
+    assert_eq(load64(qp + 0), 0x21, "the copy's source unchanged");
+    assert_eq(load64(qp + 16), 0x22, "its destination unchanged");
+    assert_eq(load64(load64(_rg_node_by_id(q, qr) + 8) + 0), 0, "the render node's pass unchanged");
+    # Before the build the setters work too (and never touch the offsets or size).
+    assert_eq(rg_node_set_copy(q, qk, 0x31, 0x32), 0, "set before the build");
+    assert_eq(load64(qp + 0), 0x31, "source");
+    assert_eq(load64(qp + 16), 0x32, "destination");
+    assert_eq(load64(qp + 32), 64, "the size as added");
+    _rgx_uninstall();
+    return 0;
+}
+
+# 4.5.3 (planner R1-12): gpu_render_pass_bind_texture_layer refused only a negative layer,
+# with no reason recorded. wgpu's slot refused 256 and up, but native AMD wrote any layer
+# into the descriptor its sampling shader reads, so the backends disagreed on one call. The
+# dispatcher bounds the layer for every backend before the slot, with the reason recorded.
+var _rpl_calls = 0;
+var _rpl_layer = 0;
+fn _rpl_bind(ctx, pass, tex, sampler, layer): i64 {
+    _rpl_calls = _rpl_calls + 1;
+    _rpl_layer = layer;
+    return 0;
+}
+fn test_gpu_render_pass_bind_texture_layer_bounded() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    var b = backend_new();
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER, &_rpl_bind);
+    store64(&ctx + 32, b);
+    _rpl_calls = 0;
+    _rpl_layer = 0;
+    gpu_error_clear();
+    assert_eq(gpu_render_pass_bind_texture_layer(&ctx, 0x111, 0x222, 0x333, MABDA_MAX_TEXTURE_ARRAY_LAYERS),
+      GPU_ERR_TEXTURE, "layer 256 -> GPU_ERR_TEXTURE (native wrote it)");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "the reason recorded");
+    assert(strlen(gpu_last_error_message()) > 0, "with a message");
+    assert_eq(gpu_render_pass_bind_texture_layer(&ctx, 0x111, 0x222, 0x333, 0x100000000), GPU_ERR_TEXTURE,
+      "layer 2^32 -> GPU_ERR_TEXTURE");
+    gpu_error_clear();
+    assert_eq(gpu_render_pass_bind_texture_layer(&ctx, 0x111, 0x222, 0x333, 0 - 1), GPU_ERR_TEXTURE,
+      "layer -1 -> GPU_ERR_TEXTURE");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "recorded too (it was refused with no reason)");
+    assert_eq(_rpl_calls, 0, "the slot never reached");
+    assert_eq(gpu_render_pass_bind_texture_layer(&ctx, 0x111, 0x222, 0x333, 255), 0, "layer 255 reaches the slot");
+    assert_eq(_rpl_calls, 1, "once");
+    assert_eq(_rpl_layer, 255, "with its layer");
     return 0;
 }
 
@@ -1690,6 +3341,185 @@ fn test_rg_build_no_aliasing_no_autoplan() {
     return 0;
 }
 
+# 4.5.3 (audit finding 392): a null graph or pointer argument is refused instead of read
+# or written through, as rg_node_count / rg_build_ctx / rg_to_dot / rg_release already
+# did. rg_is_scheduled(0) and every schedule accessor read address 40, rg_build(0, ..)
+# address 0, rg_label / rg_aliasing stored through 0, the adders reached load64(0), and a
+# null dims_xyz / args / stats out was read or written.
+fn test_rg_null_graph_and_pointer_guards() {
+    assert(!rg_is_scheduled(0), "rg_is_scheduled(0) -> false");
+    assert_eq(rg_schedule_batch_count(0), 0, "batch_count(0) -> 0");
+    assert_eq(rg_schedule_batch_queue(0, 0), 0 - 1, "batch_queue(0, 0) -> -1");
+    assert_eq(rg_schedule_batch_node_count(0, 0), 0, "batch_node_count(0, 0) -> 0");
+    assert_eq(rg_schedule_batch_min_sort(0, 0), 0 - 1, "batch_min_sort(0, 0) -> -1");
+    assert_eq(rg_schedule_fence_count(0), 0, "fence_count(0) -> 0");
+    assert_eq(rg_schedule_fence_producer_queue(0, 0), 0 - 1, "fence_producer_queue(0, 0) -> -1");
+    assert_eq(rg_schedule_fence_consumer_node(0, 0), 0 - 1, "fence_consumer_node(0, 0) -> -1");
+    assert_eq(rg_build(0, 0), 1, "rg_build(0, ..) -> 1");
+    assert_eq(rg_label(0, "x"), 0, "rg_label(0, ..) -> 0, nothing stored");
+    assert_eq(rg_aliasing(0, 1), 0, "rg_aliasing(0, ..) -> 0, nothing stored");
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    var args[72];
+    memset(&args, 0, 72);
+    var used = alloc_used();
+    assert_eq(rg_add_compute(0, 0, 0, &dims, "x"), 0 - 1, "add_compute(0, ..) -> -1");
+    assert_eq(rg_add_render(0, 0, 0, 0, "x"), 0 - 1, "add_render(0, ..) -> -1");
+    assert_eq(rg_add_copy_buf_buf(0, 0x10, 0, 0x20, 0, 64), 0 - 1, "add_copy_buf_buf(0, ..) -> -1");
+    assert_eq(rg_add_copy_tex_buf(0, &args), 0 - 1, "add_copy_tex_buf(0, ..) -> -1");
+    assert_eq(rg_add_transient_buffer(0, 64, 0, "x"), 0 - 1, "add_transient_buffer(0, ..) -> -1");
+    assert_eq(rg_add_transient_texture(0, 4, 4, WGPU_TEXTURE_FORMAT_RGBA8_UNORM, 0, "x"), 0 - 1,
+      "add_transient_texture(0, ..) -> -1");
+    assert_eq(alloc_used() - used, 0, "the refused adds allocate nothing");
+    var g = rg_new();
+    var used_g = alloc_used();
+    assert_eq(rg_add_compute(g, 0, 0, 0, "x"), 0 - 1, "a null dims_xyz -> -1 (it was read)");
+    assert_eq(rg_add_copy_tex_buf(g, 0), 0 - 1, "a null args -> -1 (72 bytes were copied from 0)");
+    assert_eq(alloc_used() - used_g, 0, "nor do these");
+    assert_eq(rg_node_count(g), 0, "no node added");
+    assert_eq(rg_build(g, 0), 0, "built");
+    assert_eq(rg_plan_aliasing_stats(g, 0), 1, "a null stats out -> 1 (it was stored through)");
+    return 0;
+}
+
+# 4.5.3 (audit finding 393): the planner's outputs and the nodes' batches outlived the
+# build they came from. A rebuild with the planner off kept the last plan (alias_of,
+# offset, plan_bytes), and rg_node_batch_idx kept the dropped schedule's batch while
+# rg_is_scheduled said false. The documented unplanned offset is 0 (a test below pins it).
+fn test_rg_rebuild_resets_plan_and_batches() {
+    var g = rg_new();
+    rg_aliasing(g, 1);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    var r0 = rg_add_transient_buffer(g, 256, 0, "buf0");
+    var r1 = rg_add_transient_buffer(g, 256, 0, "scratch");
+    var r2 = rg_add_transient_buffer(g, 256, 0, "buf1");
+    var a = rg_add_compute(g, 0, 0, &dims, "A");
+    var b = rg_add_compute(g, 0, 0, &dims, "B");
+    var c = rg_add_compute(g, 0, 0, &dims, "C");
+    var d = rg_add_compute(g, 0, 0, &dims, "D");
+    rg_node_writes(g, a, r0);
+    rg_node_reads(g, b, r0);
+    rg_node_writes(g, b, r1);
+    rg_node_reads(g, c, r1);
+    rg_node_writes(g, c, r2);
+    rg_node_reads(g, d, r2);
+    assert_eq(rg_build(g, 0), 0, "built with aliasing");
+    assert_eq(rg_transient_alias_of(g, r2), r0, "r2 takes r0's slot");
+    assert_eq(rg_transient_offset(g, r1), 256, "r1 at 256");
+    assert_eq(rg_schedule(g), 0, "scheduled");
+    assert_eq(rg_node_batch_idx(g, d), 0, "D in batch 0");
+    assert_eq(rg_release(g), 0, "released");
+    assert(!rg_is_scheduled(g), "the schedule is dropped");
+    assert_eq(rg_node_batch_idx(g, d), 0 - 1, "and the node's batch with it (it kept 0)");
+    rg_aliasing(g, 0);
+    assert_eq(rg_build(g, 0), 0, "rebuilt with aliasing off");
+    assert_eq(rg_transient_alias_of(g, r2), 0 - 1, "no plan: alias_of -1 (it kept r0)");
+    assert_eq(rg_transient_offset(g, r1), 0, "offset 0 (it kept 256)");
+    assert_eq(load64(vec_get(load64(g + 8), r1) + 80), 0, "plan_bytes 0 (it kept 256)");
+    assert_eq(rg_transient_first_use(g, r1), 1, "the lifetimes were rebuilt as before");
+    # A fresh transient reads the same unplanned values.
+    var h = rg_new();
+    var t0 = rg_add_transient_buffer(h, 64, 0, "t0");
+    assert_eq(rg_transient_offset(h, t0), 0, "unplanned offset 0 (the comment said -1)");
+    assert_eq(rg_transient_alias_of(h, t0), 0 - 1, "unplanned alias_of -1");
+    return 0;
+}
+
+# 4.5.3 (audit finding 394): the TransientResource header said 112 bytes; 4.5.0 added
+# plan_first (+112) and plan_last (+120) and allocates RG_RES_SIZE = 128.
+fn test_rg_transient_record_size() {
+    assert_eq(RG_RES_SIZE, 128, "TransientResource is 128 bytes (+120 plan_last)");
+    var g = rg_new();
+    var r = rg_add_transient_buffer(g, 64, 0, "r");
+    var rec = vec_get(load64(g + 8), r);
+    assert_eq(load64(rec + 112), 0, "a fresh record: plan_first 0");
+    assert_eq(load64(rec + 120), 0, "plan_last 0");
+    return 0;
+}
+
+# 4.5.3 (audit finding 389): the planner made ten vecs a call (`live` and four slot vecs for
+# each kind, 152 bytes each: 1520 bytes a call on the 5-buffer chain) and every build two more
+# for its sort (1824 bytes a rebuild with aliasing on), from alloc, which never frees: a stats
+# query every frame grew the heap without bound. They are the graph's scratch now (RenderGraph
+# +80, _rg_scratch), made at its first build or plan and reused truncated.
+# An n_nodes chain: node k writes buffer k (256 bytes) and node k + 1 reads it.
+fn _rgs_chain(n_nodes): i64 {
+    var dims[12];
+    _al_dims(&dims);
+    var g = rg_new();
+    for (var i = 0; i + 1 < n_nodes; i = i + 1) { rg_add_transient_buffer(g, 256, 0, "b"); }
+    for (var j = 0; j < n_nodes; j = j + 1) { rg_add_compute(g, 0, 0, &dims, "n"); }
+    for (var k = 0; k + 1 < n_nodes; k = k + 1) {
+        rg_node_writes(g, k, k);
+        rg_node_reads(g, k + 1, k);
+    }
+    return g;
+}
+fn test_rg_scratch_reused() {
+    assert_eq(RG_STRUCT_SIZE, 88, "RenderGraph is 88 bytes (+80 scratch)");
+    assert_eq(_RG_SCRATCH_SIZE, _RG_SCRATCH_COUNT * 8, "RgScratch: one vec ptr per _RG_SCRATCH_* index");
+    var g = _rgs_chain(6);
+    assert_eq(load64(g + 80), 0, "no scratch before the first build");
+    rg_aliasing(g, 1);
+    assert_eq(rg_build(g, 0), 0, "built with aliasing on");
+    var block = load64(g + 80);
+    assert(block != 0, "the build made the scratch");
+    var st[24];
+    assert_eq(rg_plan_aliasing_stats(g, &st), 0, "a stats query");
+    var a0 = alloc_used();
+    assert_eq(rg_plan_aliasing_stats(g, &st), 0, "another");
+    assert_eq(alloc_used() - a0, 0, "a stats query allocates nothing (1520 bytes before: ten vecs)");
+    assert_eq(load64(&st + 0), 2, "the plan as before: 2 slots");
+    assert_eq(load64(&st + 8), 1280, "naive 5 x 256");
+    assert_eq(load64(&st + 16), 512, "aliased 2 x 256");
+    assert_eq(rg_transient_alias_of(g, 2), 0, "b2 takes b0's slot");
+    assert_eq(rg_transient_offset(g, 1), 256, "b1 at 256");
+    # A rebuild (its sort, then its plan) allocates nothing once the graph has built.
+    assert_eq(rg_release(g), 0, "released");
+    var a1 = alloc_used();
+    assert_eq(rg_build(g, 0), 0, "rebuilt");
+    assert_eq(alloc_used() - a1, 0, "a rebuild with aliasing on allocates nothing (1824 bytes before)");
+    assert_eq(load64(g + 80), block, "the same scratch");
+    assert_eq(rg_transient_alias_of(g, 2), 0, "the same plan: b2 takes b0's slot");
+    assert_eq(rg_transient_alias_of(g, 4), 2, "b4 takes b2's");
+    assert_eq(rg_transient_offset(g, 3), 256, "b3 at 256");
+    # 30 buffers: the vecs grow past their 16 slots once, then are reused.
+    var h = _rgs_chain(31);
+    assert_eq(rg_build(h, 0), 0, "a 31-node chain builds");
+    assert_eq(rg_plan_aliasing_stats(h, &st), 0, "planned");
+    var a2 = alloc_used();
+    assert_eq(rg_plan_aliasing_stats(h, &st), 0, "planned again");
+    assert_eq(alloc_used() - a2, 0, "30 buffers: a query allocates nothing (1776 bytes before)");
+    assert_eq(load64(&st + 0), 2, "2 slots");
+    assert_eq(load64(&st + 8), 7680, "naive 30 x 256");
+    assert_eq(load64(&st + 16), 512, "aliased 2 x 256");
+    # Each scratch vec is made at its first use: a build with aliasing off (the default)
+    # sorts in two and never plans, so it makes those two and the block (56 + 2 x 152
+    # bytes), not all seven (1120 bytes: the fix's first form, 816 more than a build made
+    # before 4.5.3).
+    var c = _rgs_chain(3);
+    var a3 = alloc_used();
+    assert_eq(rg_build(c, 0), 0, "a fresh graph built with aliasing off");
+    assert(alloc_used() - a3 <= 56 + 2 * 152, "its first build makes only the sort's scratch");
+    var cb = load64(c + 80);
+    assert(load64(cb + _RG_SCRATCH_SORTED * 8) != 0, "the sort's vec made");
+    assert_eq(load64(cb + _RG_SCRATCH_LIVE * 8), 0, "the planner's not made");
+    assert_eq(load64(cb + _RG_SCRATCH_SLOT_OWNER * 8), 0, "  nor its slot vecs");
+    assert_eq(rg_release(c), 0, "released");
+    var a4 = alloc_used();
+    assert_eq(rg_build(c, 0), 0, "rebuilt");
+    assert_eq(alloc_used() - a4, 0, "a rebuild with aliasing off allocates nothing");
+    # A later query makes the planner's vecs then, and plans as a graph planned from the start.
+    assert_eq(rg_plan_aliasing_stats(c, &st), 0, "a stats query on it");
+    assert(load64(cb + _RG_SCRATCH_SLOT_OWNER * 8) != 0, "made the planner's vecs");
+    assert_eq(load64(c + 80), cb, "in the same block");
+    assert_eq(load64(&st + 0), 2, "2 slots");
+    assert_eq(load64(&st + 8), 512, "naive 2 x 256");
+    var a5 = alloc_used();
+    assert_eq(rg_plan_aliasing_stats(c, &st), 0, "another");
+    assert_eq(alloc_used() - a5, 0, "allocates nothing");
+    return 0;
+}
+
 fn test_rg_plan_buffers_and_textures_separate() {
     var g = rg_new();
     var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
@@ -1879,6 +3709,114 @@ fn test_rg_to_dot_empty_graph() {
     return 0;
 }
 
+# The length of the run of `b` bytes in `buf` from `at`, and the first index of `b` in
+# [0, len) (-1 when absent).
+fn _dot_run(buf, at, b): i64 {
+    var n = 0;
+    while (load8(buf + at + n) == b) { n = n + 1; }
+    return n;
+}
+fn _dot_first(buf, len, b): i64 {
+    for (var i = 0; i < len; i = i + 1) {
+        if (load8(buf + i) == b) { return i; }
+    }
+    return 0 - 1;
+}
+
+# 4.5.3 audit (finding 8): rg_to_dot measures the graph and node labels (consumer text)
+# up to WGPU_LABEL_MAX_BYTES, as every other label scan does; a longer one is cut there.
+# _dot_put took strlen of each, which walks past an unterminated label's buffer.
+fn test_rg_to_dot_label_capped() {
+    var glab[5008];
+    memset(&glab, 0x41, 5000);   # 'A' x 5000, then the NUL
+    store8(&glab + 5000, 0);
+    var nlab[5008];
+    memset(&nlab, 0x42, 5000);   # 'B' x 5000
+    store8(&nlab + 5000, 0);
+    var g = rg_new();
+    rg_label(g, &glab);
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    rg_add_compute(g, 0, 0, &dims, &nlab);
+    var out[16384];
+    memset(&out, 0, 16384);
+    var len = rg_to_dot(g, &out, 16384);
+    assert(len > 0, "a graph with 5000-byte labels emits");
+    assert_eq(_dot_run(&out, 9, 0x41), WGPU_LABEL_MAX_BYTES, "the graph label is cut at 4096 bytes");
+    assert_eq(load8(&out + 9 + WGPU_LABEL_MAX_BYTES), 0x22, "and its quote closes right after");
+    var nb = _dot_first(&out, len, 0x42);
+    assert(nb > 0, "the node label is there");
+    assert_eq(_dot_run(&out, nb, 0x42), WGPU_LABEL_MAX_BYTES, "the node label is cut at 4096 bytes");
+    assert_eq(_buf_find(&out, len, " [compute/COMPUTE]"), 1, "the node's kind follows it");
+    assert_eq(_buf_find(&out, len, "}"), 1, "the digraph is closed");
+    # A label under the cap is whole.
+    store8(&glab + 10, 0);
+    memset(&out, 0, 16384);
+    len = rg_to_dot(g, &out, 16384);
+    assert_eq(_dot_run(&out, 9, 0x41), 10, "a 10-byte label is whole");
+    return 0;
+}
+
+# 4.5.3 (audit finding 399): rg_to_dot wrote the graph and node labels raw between double
+# quotes, so a `"` ended the quoted ID early (invalid DOT, or attributes injected from a
+# label), a trailing `\` escaped the closing quote, and \N in a node label was a graphviz
+# substitution. Each `"` is written `\"` and each `\` `\\`, and the escaped length is
+# checked against the buffer before any of the label is written.
+fn test_rg_to_dot_labels_escaped() {
+    var g = rg_new();
+    rg_label(g, "a\\");    # a\ : a trailing backslash
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    rg_add_compute(g, 0, 0, &dims, "q\"x");   # q"x
+    rg_add_compute(g, 0, 0, &dims, "b\\N");   # b\N
+    var buf[1024];
+    memset(&buf, 0, 1024);
+    var len = rg_to_dot(g, &buf, 1024);
+    assert(len > 0, "emitted");
+    assert_eq(_buf_find(&buf, len, "digraph \"a\\\\\" {"), 1, "the graph label's backslash doubled");
+    assert_eq(_buf_find(&buf, len, "[label=\"q\\\"x [compute/COMPUTE]\"];"), 1, "a quote in a node label escaped");
+    assert_eq(_buf_find(&buf, len, "[label=\"b\\\\N [compute/COMPUTE]\"];"), 1, "a node label's backslash doubled");
+    # The writer: q"x takes 4 bytes; with 3 it writes nothing and gives -1 (the raw 3 fit).
+    var out[16];
+    memset(&out, 0x5A, 16);
+    assert_eq(_dot_put_escaped(&out, 3, 0, "q\"x"), 0 - 1, "an escaped label 1 byte over the cap -> -1");
+    assert_eq(load8(&out), 0x5A, "and nothing written");
+    assert_eq(_dot_put_escaped(&out, 4, 0, "q\"x"), 4, "4 bytes fit: the new pos");
+    assert_eq(load8(&out + 1), 92, "the backslash");
+    assert_eq(load8(&out + 2), 34, "then the quote");
+    assert_eq(load8(&out + 4), 0x5A, "nothing past the cap");
+    assert_eq(_dot_put_escaped(&out, 16, 0 - 1, "x"), 0 - 1, "a failed earlier put (-1) propagates");
+    assert_eq(_dot_put_escaped(&out, 16, 5, "plain"), 10, "a label with nothing to escape is copied");
+    return 0;
+}
+
+# 4.5.3 (audit finding 396): rg_to_dot into a buffer of exactly the output's length
+# returns that length and writes no NUL (there is no room for one); one byte less is -1,
+# with nothing written at or past the cap. An escaped label's extra byte is counted.
+fn test_rg_to_dot_exact_fit() {
+    var g = rg_new();
+    rg_label(g, "fit\"");
+    var dims[12]; store32(&dims, 1); store32(&dims + 4, 1); store32(&dims + 8, 1);
+    rg_add_compute(g, 0, 0, &dims, "A");
+    var big[512];
+    memset(&big, 0, 512);
+    var want = rg_to_dot(g, &big, 512);
+    assert(want > 0, "the output's length");
+    assert(want < 512, "fits the big buffer");
+    var buf[512];
+    memset(&buf, 0x5A, 512);
+    assert_eq(rg_to_dot(g, &buf, want), want, "exactly its length fits");
+    assert_eq(load8(&buf + want), 0x5A, "no NUL past the cap");
+    assert_eq(load8(&buf + want - 1), 10, "the output ends with the closing line's LF");
+    var same = 1;
+    for (var i = 0; i < want; i = i + 1) {
+        if (load8(&buf + i) != load8(&big + i)) { same = 0; }
+    }
+    assert_eq(same, 1, "the same bytes as with room to spare");
+    memset(&buf, 0x5A, 512);
+    assert_eq(rg_to_dot(g, &buf, want - 1), 0 - 1, "one byte short -> -1");
+    assert_eq(load8(&buf + want - 1), 0x5A, "nothing written at the cap");
+    return 0;
+}
+
 # 4.1.4: depth textures and cached shader modules can be released, a failed depth view no
 # longer leaks its texture, and the wgpu RT slot applies the 8192 dimension cap.
 var _rtm_shader_rel = 0;
@@ -1914,6 +3852,29 @@ fn test_depth_texture_release_and_guards() {
     return 0;
 }
 
+# 4.5.3 (R1-21): texture_release loaded through its struct pointer first, so the 0 a failed
+# texture_from_rgba / texture_from_color returns faulted (depth_texture_release, above, and
+# every v3 release take a null). A null now returns 0 with no wgpu call; a struct still
+# releases its view and texture once and zeroes them.
+fn test_texture_release_null_safe() {
+    var table[536];
+    _rtm_install(&table);
+    assert_eq(texture_release(0), 0, "texture_release(0): 0, no fault");
+    assert_eq(_rtm_tex_rel_calls + _rtm_view_rel_calls, 0, "a null struct: no wgpu call");
+    var desc[64];
+    memset(&desc, 0, 64);
+    var tx = _rtm_create_texture(0, &desc);
+    var vw = _rtm_create_view(tx, &desc);
+    var t = texture_from_handles(tx, vw, 0);
+    assert_eq(texture_release(t), 0, "a Texture struct: 0");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "its texture and view released");
+    assert_eq(texture_handle(t) + texture_view(t), 0, "and zeroed");
+    assert_eq(texture_release(t), 0, "released again: 0");
+    assert_eq(_rtm_bad_release, 0, "nothing released twice");
+    _rtm_uninstall();
+    return 0;
+}
+
 fn test_shader_cache_release() {
     var table[536];
     _rtm_install(&table);
@@ -1937,12 +3898,594 @@ fn test_shader_cache_release() {
 fn test_wgpu_rt_slot_dim_cap() {
     var table[536];
     _rtm_install(&table);
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     assert_eq(_backend_wgpu_render_target_create_2d_rgba8(&ctx, 8193, 64), 0, "width past 8192 rejected");
     assert_eq(_backend_wgpu_render_target_create_2d_rgba8(&ctx, 64, 8193), 0, "height past 8192 rejected");
     assert_eq(_rtm_tex_calls, 0, "rejected before any create call");
     _rtm_uninstall();
+    return 0;
+}
+
+# 4.5.3: rtb_build's texture + view pairs and depth_texture_new's are error-scoped. wgpu
+# hands back a handle even for a create it refuses, so an unsupported format or a sample
+# count the device does not grant came back as a target with an invalid attachment. The
+# ledger above on an 84-slot table with scope mocks: the scope pop numbered _rtm_fail_pop
+# (1-based) reports a Validation error.
+var _rtm_pushes = 0;
+var _rtm_pops = 0;
+var _rtm_fail_pop = 0;
+fn _rtm_push(device, filter): i64 {
+    _rtm_pushes = _rtm_pushes + 1;
+    return 0;
+}
+fn _rtm_pop(device, buf, cap): i64 {
+    _rtm_pops = _rtm_pops + 1;
+    if (buf != 0) { store8(buf, 0); }
+    if (_rtm_pops == _rtm_fail_pop) { return WGPU_ERROR_TYPE_VALIDATION; }
+    return WGPU_ERROR_TYPE_NO_ERROR;
+}
+
+fn _rtm_install_scoped(table): i64 {
+    memset(table, 0, WGPU_FN_COUNT * 8);
+    _rtm_install(table);
+    store64(table + 73 * 8, &_rtm_push);
+    store64(table + 74 * 8, &_rtm_pop);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    _rtm_pushes = 0;
+    _rtm_pops = 0;
+    _rtm_fail_pop = 0;
+    return 0;
+}
+
+fn _rtm_uninstall_scoped(): i64 {
+    mabda_wgpu_launcher_slots(0);   # the 67-slot ledger tables above must never see slot 73
+    gpu_error_clear();
+    _rtm_uninstall();
+    return 0;
+}
+
+fn test_rtb_build_and_depth_scoped() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var d = DEPTH_FORMAT_DEPTH32_FLOAT;
+    _rtm_install_scoped(&table);
+    var rt = rtb_build(rtb_depth(rtb_msaa(rtb_new(256, 256), 4), d), 0xDE51CE);
+    assert_neq(rt, 0, "scoped: msaa4 + depth builds");
+    assert_eq(_rtm_pushes, 3, "three pairs scoped (main, msaa, depth)");
+    assert_eq(_rtm_pops, 3, "and every scope popped");
+    render_target_release(rt);
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "scoped: release frees all");
+    # The main pair refused (an unsupported format): released, nothing more created.
+    _rtm_install_scoped(&table);
+    _rtm_fail_pop = 1;
+    gpu_error_clear();
+    assert_eq(rtb_build(rtb_depth(rtb_msaa(rtb_new(256, 256), 4), d), 0xDE51CE), 0, "main pair refused -> 0");
+    assert_eq(_rtm_tex_calls, 1, "main refused: stops before the msaa texture");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "main refused: its texture and view are released");
+    assert_eq(gpu_last_error(), GPU_ERR_VALIDATION, "the refusal is recorded");
+    # The MSAA pair refused (a sample count the device does not grant).
+    _rtm_install_scoped(&table);
+    _rtm_fail_pop = 2;
+    assert_eq(rtb_build(rtb_depth(rtb_msaa(rtb_new(256, 256), 8), d), 0xDE51CE), 0,
+      "msaa pair refused -> 0, not a target with an invalid attachment");
+    assert_eq(_rtm_tex_calls, 2, "msaa refused: stops before depth");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "msaa refused: everything released");
+    # The depth pair refused (a colour format given as the depth format).
+    _rtm_install_scoped(&table);
+    _rtm_fail_pop = 3;
+    assert_eq(rtb_build(rtb_depth(rtb_msaa(rtb_new(256, 256), 4), WGPU_TEXTURE_FORMAT_RGBA8_UNORM), 0xDE51CE),
+      0, "depth pair refused -> 0");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "depth refused: everything released");
+    # depth_texture_new on its own.
+    _rtm_install_scoped(&table);
+    _rtm_fail_pop = 1;
+    assert_eq(depth_texture_new(0xDE51CE, 64, 64, WGPU_TEXTURE_FORMAT_RGBA8_UNORM), 0, "depth_texture_new refused");
+    assert_eq(_rtm_tex_calls + _rtm_view_calls, 2, "it made its texture and view");
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "and released both");
+    assert_eq(_rtm_pushes, _rtm_pops, "every scope pushed was popped");
+    assert_eq(_rtm_bad_release, 0, "no NULL / unknown / double release");
+    _rtm_uninstall_scoped();
+    return 0;
+}
+
+# 4.5.3 (audit): rtb_build's depth texture had one sample whatever the target's count, so an
+# MSAA target's render view and depth view could never share a pass (WebGPU requires one
+# sample count across a pass's attachments). The depth texture now has the target's count;
+# depth_texture_new keeps one sample.
+fn test_rtb_build_depth_matches_sample_count() {
+    var table[536];
+    var d = DEPTH_FORMAT_DEPTH32_FLOAT;
+    _rtm_install(&table);
+    var rt = rtb_build(rtb_depth(rtb_new(64, 64), d), 0xDE51CE);
+    assert_neq(rt, 0, "1-sample + depth builds");
+    assert_eq(_rtm_tex_calls, 2, "1-sample + depth: main and depth textures");
+    assert_eq(load64(_rtm_tex_samples + 8), 1, "1-sample target: 1-sample depth");
+    render_target_release(rt);
+    _rtm_install(&table);
+    rt = rtb_build(rtb_depth(rtb_msaa(rtb_new(64, 64), 8), d), 0xDE51CE);
+    assert_neq(rt, 0, "8x + depth builds");
+    assert_eq(load64(_rtm_tex_samples + 16), 8, "8x target: 8x depth");
+    assert_eq(load64(_rtm_tex_usage + 16), WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT | WGPU_TEXTURE_USAGE_TEXTURE_BINDING,
+      "the depth texture's usage is unchanged");
+    render_target_release(rt);
+    assert_eq(_rtm_tex_live + _rtm_view_live, 0, "8x + depth: release frees all");
+    _rtm_install(&table);
+    var dt = depth_texture_new(0xDE51CE, 32, 32, d);
+    assert_neq(dt, 0, "depth_texture_new builds");
+    assert_eq(load64(_rtm_tex_samples + 0), 1, "depth_texture_new stays 1-sample");
+    depth_texture_release(dt);
+    assert_eq(_rtm_bad_release, 0, "no NULL / unknown / double release");
+    _rtm_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit): gpu_render_pass_draw passed its counts straight to the slot. wgpu takes them
+# as u32, so a vertex_count of -1 became a 4,294,967,295-vertex draw (nothing bounds a
+# vertex-less pipeline's count) and 2^32 + 3 drew 3. A count outside 0 .. 0xFFFFFFFF is
+# refused before the slot on every backend.
+var _rpd_calls = 0;
+var _rpd_vc = 0;
+var _rpd_ic = 0;
+fn _rpd_draw(ctx, pass, pipe, vc, ic): i64 {
+    _rpd_calls = _rpd_calls + 1;
+    _rpd_vc = vc;
+    _rpd_ic = ic;
+    return 0;
+}
+
+fn test_gpu_render_pass_draw_counts_checked() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    store64(&ctx + 32, &be);
+    backend_set_slot(&be, BACKEND_SLOT_RENDER_PASS_DRAW, &_rpd_draw);
+    _rpd_calls = 0;
+    gpu_error_clear();
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 0 - 1, 1), GPU_ERR_OTHER, "vertex_count -1 refused");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the refusal is recorded");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 3, 0 - 1), GPU_ERR_OTHER, "instance_count -1 refused");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 0x100000003, 1), GPU_ERR_OTHER, "vertex_count 2^32 + 3 refused");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 3, 0x100000001), GPU_ERR_OTHER, "instance_count 2^32 + 1 refused");
+    assert_eq(_rpd_calls, 0, "no refused draw reached the slot");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 3, 1), 0, "(3, 1) reaches the slot");
+    assert_eq(_rpd_calls, 1, "once");
+    assert_eq(_rpd_vc + _rpd_ic, 4, "with its counts");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 0xFFFFFFFF, 0xFFFFFFFF), 0, "the u32 maximum reaches the slot");
+    assert_eq(gpu_render_pass_draw(&ctx, 0xA, 0xB, 0, 1), 0, "a count of 0 reaches the slot (a no-op on wgpu)");
+    assert_eq(_rpd_calls, 3, "both");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit): the textured wgpu draw wrote its bind group's entries and descriptor
+# inline, while backend.tcyr pinned the bytes of the two public builders, which no draw
+# calls. All of them now fill through bind_group.cyr's _wgpu_texture_bind_group_fill;
+# this pins what the draw itself hands slot 20 (wgpuDeviceCreateBindGroup), with and
+# without a layer, and what a refused group releases.
+var _tdg_wrong = 0;
+var _tdg_desc = 0;            # copy of the 48-byte descriptor slot 20 received
+var _tdg_ents = 0;            # copy of its entries (up to 3 x 56)
+var _tdg_ents_ptr = 0;        # its entries pointer
+var _tdg_bg_ret = 0xB6;
+var _tdg_bg_creates = 0;
+var _tdg_set_bg = 0;
+var _tdg_draws = 0;
+var _tdg_buf_creates = 0;
+var _tdg_buf_size = 0;
+var _tdg_layer = 0;
+var _tdg_rel_bg = 0;
+var _tdg_rel_bgl = 0;
+var _tdg_rel_buf = 0;
+var _tdg_rel_buf_arg = 0;
+var _tdg_sampler_ret = 0x5A;  # what slot 47 (sampler), 65 (group-0 layout) and 8 (buffer)
+var _tdg_bgl_ret = 0xB1;      # return; 0 = wgpu made none (regression gap RG-20)
+var _tdg_buf_ret = 0xBF;
+
+fn _tdg_trap(a, b, c, d, e, f): i64 { _tdg_wrong = _tdg_wrong + 1; return 0; }
+fn _tdg_noop(a, b): i64 { return 0; }
+fn _tdg_sampler(device, desc): i64 { return _tdg_sampler_ret; }
+fn _tdg_get_bgl(pipe, idx): i64 { return _tdg_bgl_ret; }
+fn _tdg_create_buffer(device, desc): i64 {
+    _tdg_buf_creates = _tdg_buf_creates + 1;
+    _tdg_buf_size = load64(desc + 32);
+    return _tdg_buf_ret;
+}
+fn _tdg_write_buffer(queue, buf, off, data, size): i64 {
+    _tdg_layer = load32(data);
+    return 0;
+}
+fn _tdg_create_bg(device, desc): i64 {
+    _tdg_bg_creates = _tdg_bg_creates + 1;
+    memcpy(_tdg_desc, desc, 48);
+    _tdg_ents_ptr = load64(desc + 40);
+    var n = load64(desc + 32);
+    if (n > 3) { n = 3; }
+    if (n > 0) { memcpy(_tdg_ents, _tdg_ents_ptr, n * 56); }
+    return _tdg_bg_ret;
+}
+fn _tdg_set_bind_group(pass, idx, bg, dc, doff): i64 { _tdg_set_bg = _tdg_set_bg + 1; return 0; }
+fn _tdg_draw(pass, vc, ic, fv, fi): i64 { _tdg_draws = _tdg_draws + 1; return 0; }
+fn _tdg_release_bg(h): i64 { _tdg_rel_bg = _tdg_rel_bg + 1; return 0; }
+fn _tdg_release_bgl(h): i64 { _tdg_rel_bgl = _tdg_rel_bgl + 1; return 0; }
+fn _tdg_release_buf(h): i64 {
+    _tdg_rel_buf = _tdg_rel_buf + 1;
+    _tdg_rel_buf_arg = h;
+    return 0;
+}
+
+fn _tdg_reset(): i64 {
+    _tdg_wrong = 0;
+    _tdg_bg_ret = 0xB6;
+    _tdg_sampler_ret = 0x5A;
+    _tdg_bgl_ret = 0xB1;
+    _tdg_buf_ret = 0xBF;
+    _tdg_bg_creates = 0;
+    _tdg_set_bg = 0;
+    _tdg_draws = 0;
+    _tdg_buf_creates = 0;
+    _tdg_buf_size = 0;
+    _tdg_layer = 0;
+    _tdg_rel_bg = 0;
+    _tdg_rel_bgl = 0;
+    _tdg_rel_buf = 0;
+    _tdg_rel_buf_arg = 0;
+    _tdg_ents_ptr = 0;
+    memset(_tdg_desc, 0xEE, 48);
+    memset(_tdg_ents, 0xEE, 168);
+    return 0;
+}
+
+fn _tdg_install(table): i64 {
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(table + i * 8, &_tdg_trap); }
+    store64(table + 8 * 8, &_tdg_create_buffer);
+    store64(table + 9 * 8, &_tdg_write_buffer);
+    store64(table + 15 * 8, &_tdg_release_buf);
+    store64(table + 20 * 8, &_tdg_create_bg);
+    store64(table + 23 * 8, &_tdg_release_bg);
+    store64(table + 24 * 8, &_tdg_release_bgl);
+    store64(table + 47 * 8, &_tdg_sampler);
+    store64(table + 59 * 8, &_tdg_noop);          # set pipeline
+    store64(table + 60 * 8, &_tdg_set_bind_group);
+    store64(table + 61 * 8, &_tdg_draw);
+    store64(table + 65 * 8, &_tdg_get_bgl);
+    if (_tdg_desc == 0) {
+        _tdg_desc = alloc(48);
+        _tdg_ents = alloc(168);
+    }
+    _tdg_reset();
+    wgpu_ffi_init_table(table);
+    return 0;
+}
+
+fn test_wgpu_textured_draw_bind_group() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _tdg_install(&table);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, 0xD0);                      # device
+    store64(&ctx + 24, 0xD1);                      # queue
+    var tex[16];
+    memset(&tex, 0, 16);
+    store64(&tex + 8, 0x71E);                      # the wgpu texture record's view (+8)
+    var pass[64];
+    memset(&pass, 0, 64);
+    store64(&pass + 8, 0xE0);                      # the render pass encoder
+    var pipe[24];   # a pipeline record: handle, cached group-0 layout (4.5.3), kind
+    memset(&pipe, 0, 24);
+    store64(&pipe, 0xF0);                          # the render pipeline
+    # No layer: texture view @0, sampler @1.
+    assert_eq(_backend_wgpu_texture_bind_for_sample(&ctx, &pass, &tex, 0), 0, "texture bound");
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), 0, "textured draw");
+    assert_eq(_tdg_bg_creates, 1, "one bind group created");
+    assert_eq(load64(_tdg_desc), 0, "descriptor nextInChain NULL");
+    assert_eq(load64(_tdg_desc + 8), 0, "label data NULL");
+    assert_eq(load64(_tdg_desc + 16), 0, "label length 0");
+    assert_eq(load64(_tdg_desc + 24), 0xB1, "layout @+24: the pipeline's group-0 layout");
+    assert_eq(load64(_tdg_desc + 32), 2, "entryCount @+32 = 2");
+    assert_eq(_tdg_ents_ptr, load64(&ctx + CTX_OFF_RENDER_STATE) + _WGPU_RS_BG_ENTRIES,
+      "entries @+40: the render state's block");
+    assert_eq(load64(_tdg_ents), 0, "entry 0: nextInChain NULL");
+    assert_eq(load32(_tdg_ents + 8), 0, "entry 0: binding 0");
+    assert_eq(load64(_tdg_ents + 16), 0, "entry 0: no buffer");
+    assert_eq(load64(_tdg_ents + 40), 0, "entry 0: no sampler");
+    assert_eq(load64(_tdg_ents + 48), 0x71E, "entry 0: textureView @+48");
+    assert_eq(load32(_tdg_ents + 56 + 8), 1, "entry 1: binding 1");
+    assert_eq(load64(_tdg_ents + 56 + 40), 0x5A, "entry 1: sampler @+40");
+    assert_eq(load64(_tdg_ents + 56 + 48), 0, "entry 1: no textureView");
+    assert_eq(_tdg_buf_creates, 0, "no layer: no uniform buffer");
+    assert_eq(_tdg_set_bg, 1, "the group is set");
+    assert_eq(_tdg_draws, 1, "and the draw recorded");
+    assert_eq(_tdg_rel_bg, 1, "the group released");
+    assert_eq(_tdg_rel_bgl, 0, "its layout kept: the pipeline record caches it (4.5.3)");
+    # A layer: its 16-byte uniform buffer @2.
+    _tdg_reset();
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, &tex, 0, 5), 0, "layer 5 bound");
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), 0, "layered draw");
+    assert_eq(_tdg_buf_creates, 1, "a uniform buffer for the layer");
+    assert_eq(_tdg_buf_size, 16, "of 16 bytes");
+    assert_eq(_tdg_layer, 5, "holding the layer");
+    assert_eq(load64(_tdg_desc + 32), 3, "entryCount = 3");
+    assert_eq(load64(_tdg_ents + 48), 0x71E, "entry 0: textureView");
+    assert_eq(load64(_tdg_ents + 56 + 40), 0x5A, "entry 1: sampler");
+    assert_eq(load32(_tdg_ents + 112 + 8), 2, "entry 2: binding 2");
+    assert_eq(load64(_tdg_ents + 112 + 16), 0xBF, "entry 2: buffer @+16");
+    assert_eq(load64(_tdg_ents + 112 + 24), 0, "entry 2: offset @+24 = 0");
+    assert_eq(load64(_tdg_ents + 112 + 32), 16, "entry 2: size @+32 = 16");
+    assert_eq(load64(_tdg_ents + 112 + 40) + load64(_tdg_ents + 112 + 48), 0, "entry 2: no sampler or view");
+    assert_eq(_tdg_rel_buf, 0, "the layer buffer kept: the context owns it (4.5.3)");
+    # A refused group: nothing is set or drawn, and what the draw made is released.
+    _tdg_reset();
+    _tdg_bg_ret = 0;
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), GPU_ERR_OTHER, "no bind group -> OTHER");
+    assert_eq(_tdg_set_bg + _tdg_draws, 0, "refused group: nothing set or drawn");
+    assert_eq(_tdg_rel_buf, 0, "refused group: the context's layer buffer kept");
+    assert_eq(_tdg_rel_bgl, 0, "refused group: the cached layout kept");
+    assert_eq(_tdg_rel_bg, 0, "refused group: no group to release");
+    assert_eq(_tdg_wrong, 0, "no other wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# Regression gap RG-20 (2026-06-15 TS LOW-2): the textured draw's other three refusals ran
+# in no test (only the bind group's did). Since 4.5.3 none of them owns a per-draw object
+# (the sampler is the context's, the group-0 layout the pipeline record's, the layer buffer
+# the context's), so each must refuse before anything is set or drawn and cache nothing:
+# wgpu gives no sampler (a fresh context, so none is cached), no group-0 layout (the
+# record's +8 is 0), or no buffer for a bound layer.
+fn test_wgpu_textured_draw_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    _tdg_install(&table);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 16, 0xD0);                      # device
+    store64(&ctx + 24, 0xD1);                      # queue
+    var tex[16];
+    memset(&tex, 0, 16);
+    store64(&tex + 8, 0x71E);
+    var pass[64];
+    memset(&pass, 0, 64);
+    store64(&pass + 8, 0xE0);
+    var pipe[24];
+    memset(&pipe, 0, 24);
+    store64(&pipe, 0xF0);
+    assert_eq(_backend_wgpu_texture_bind_for_sample(&ctx, &pass, &tex, 0), 0, "texture bound");
+    _tdg_sampler_ret = 0;
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), GPU_ERR_OTHER, "no sampler -> OTHER");
+    assert_eq(_tdg_set_bg + _tdg_draws + _tdg_bg_creates, 0, "no sampler: nothing set, drawn or made");
+    var rs = load64(&ctx + CTX_OFF_RENDER_STATE);
+    assert_eq(load64(rs + _WGPU_RS_SAMPLERS), 0, "no sampler cached");
+    assert_eq(load64(&pipe + 8), 0, "the layout not fetched");
+    _tdg_reset();
+    _tdg_bgl_ret = 0;
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), GPU_ERR_OTHER, "no group-0 layout -> OTHER");
+    assert_eq(_tdg_set_bg + _tdg_draws + _tdg_bg_creates, 0, "no layout: nothing set, drawn or made");
+    assert_eq(load64(&pipe + 8), 0, "the record caches no layout");
+    _tdg_reset();
+    _tdg_buf_ret = 0;
+    assert_eq(_backend_wgpu_texture_bind_for_sample_layer(&ctx, &pass, &tex, 0, 7), 0, "layer 7 bound");
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), GPU_ERR_OTHER, "no layer buffer -> OTHER");
+    assert_eq(_tdg_buf_creates, 1, "the layer's buffer was asked for");
+    assert_eq(_tdg_set_bg + _tdg_draws + _tdg_bg_creates, 0, "no layer buffer: nothing set, drawn or made");
+    assert_eq(_tdg_rel_bg + _tdg_rel_bgl + _tdg_rel_buf, 0, "and nothing released");
+    # All three given: the draw goes through. The sampler and the layout the refused draws
+    # got are kept (the context's and the record's); the layer's buffer is made now.
+    _tdg_reset();
+    assert_eq(_backend_wgpu_render_pass_draw(&ctx, &pass, &pipe, 3, 1), 0, "the layered draw");
+    assert_eq(_tdg_draws, 1, "drawn");
+    assert_eq(_tdg_buf_creates, 1, "the layer's buffer made (no 0 was kept from the refusal)");
+    assert_eq(load64(&pipe + 8), 0xB1, "the layout cached in the record");
+    assert_eq(load64(rs + _WGPU_RS_SAMPLERS), 0x5A, "the sampler cached on the context");
+    assert_eq(_tdg_wrong, 0, "no other wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# 4.5.3 (audit): the launcher measures the labels of slots 26 (command encoder), 29
+# (finish), 58 (render pass, WgpuBeginPassArgs +32) and 80 (debug ops) with strlen(). A
+# label with no NUL in its first WGPU_LABEL_MAX_BYTES bytes now arrives as 0 (no label),
+# as the labels mabda packs itself are bounded (audit LOW-4); a terminated one is unchanged.
+var _lbm_label = 0;
+var _lbm_calls = 0;
+var _lbm_wrong = 0;
+fn _lbm_trap(a, b, c, d, e, f): i64 { _lbm_wrong = _lbm_wrong + 1; return 0; }
+fn _lbm_encoder(device, label): i64 {
+    _lbm_calls = _lbm_calls + 1;
+    _lbm_label = label;
+    return 0xE0;
+}
+fn _lbm_finish(enc, label): i64 {
+    _lbm_calls = _lbm_calls + 1;
+    _lbm_label = label;
+    return 0xC0;
+}
+fn _lbm_begin(enc, args): i64 {
+    _lbm_calls = _lbm_calls + 1;
+    _lbm_label = load64(args + 32);
+    return 0xBA55;
+}
+fn _lbm_debug(target, enc, op, label): i64 {
+    _lbm_calls = _lbm_calls + 1;
+    _lbm_label = label;
+    return 0;
+}
+
+fn test_wgpu_launcher_labels_bounded() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(&table + i * 8, &_lbm_trap); }
+    store64(&table + 26 * 8, &_lbm_encoder);
+    store64(&table + 29 * 8, &_lbm_finish);
+    store64(&table + 58 * 8, &_lbm_begin);
+    store64(&table + 80 * 8, &_lbm_debug);
+    wgpu_ffi_init_table(&table);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    _lbm_wrong = 0;
+    _lbm_calls = 0;
+    # 5000 bytes with no NUL; and 4095 bytes + NUL, the longest label that passes.
+    var lbl_long = alloc(WGPU_LABEL_MAX_BYTES + 904);
+    memset(lbl_long, 0x41, WGPU_LABEL_MAX_BYTES + 904);
+    var lbl_edge = alloc(WGPU_LABEL_MAX_BYTES);
+    memset(lbl_edge, 0x42, WGPU_LABEL_MAX_BYTES - 1);
+    store8(lbl_edge + WGPU_LABEL_MAX_BYTES - 1, 0);
+    var lbl_short = "rg_node";
+    # Slot 58 through rpb_pass_begin (rpb_pass_label).
+    var b = rpb_pass_new();
+    rpb_pass_color(b, 0x77, 0);
+    rpb_pass_label(b, lbl_long);
+    assert_eq(rpb_pass_begin(0xE0, b), 0xBA55, "the pass still begins");
+    assert_eq(_lbm_label, 0, "slot 58: an unterminated rpb_pass_label arrives as no label");
+    rpb_pass_label(b, lbl_short);
+    rpb_pass_begin(0xE0, b);
+    assert_eq(_lbm_label, lbl_short, "slot 58: a terminated label passes unchanged");
+    # Slots 26 and 29.
+    _lbm_label = 1;
+    wgpu_device_create_command_encoder(0xD0, lbl_long);
+    assert_eq(_lbm_label, 0, "slot 26: an unterminated label arrives as no label");
+    wgpu_device_create_command_encoder(0xD0, lbl_short);
+    assert_eq(_lbm_label, lbl_short, "slot 26: a terminated label passes unchanged");
+    _lbm_label = 1;
+    wgpu_command_encoder_finish(0xE0, lbl_long);
+    assert_eq(_lbm_label, 0, "slot 29: an unterminated label arrives as no label");
+    wgpu_command_encoder_finish(0xE0, lbl_edge);
+    assert_eq(_lbm_label, lbl_edge, "slot 29: a 4095-byte label passes");
+    # Slot 80 through the debug_* calls.
+    _lbm_label = 1;
+    assert_eq(debug_push(0xE0, lbl_long), 0, "debug_push still pushes");
+    assert_eq(_lbm_label, 0, "slot 80: an unterminated debug label arrives as no label");
+    _lbm_label = 1;
+    debug_compute_marker(0xE1, lbl_long);
+    assert_eq(_lbm_label, 0, "slot 80: a compute-pass marker too");
+    debug_render_marker(0xE2, lbl_short);
+    assert_eq(_lbm_label, lbl_short, "slot 80: a terminated label passes unchanged");
+    assert_eq(_lbm_calls, 9, "every call reached its slot");
+    assert_eq(_lbm_wrong, 0, "no wrong slot");
+    wgpu_ffi_init_table(0);
+    mabda_wgpu_launcher_slots(0);
+    return 0;
+}
+
+# 4.5.3 (audit): draw_cmd_draw_indexed took first_instance and dropped it (the 40-byte record
+# had no field for it). The record is DRAW_CMD_SIZE (48) bytes, first_instance at +40.
+fn test_draw_cmd_records_first_instance() {
+    assert_eq(DRAW_CMD_SIZE, 48, "DrawCommand is 48 bytes");
+    var c = draw_cmd_draw_indexed(36, 2, 6, 0 - 4, 7);
+    assert_eq(load64(c), DRAW_CMD_DRAW_INDEXED, "+0 kind");
+    assert_eq(load64(c + 8), 36, "+8 index_count");
+    assert_eq(load64(c + 16), 2, "+16 instance_count");
+    assert_eq(load64(c + 24), 6, "+24 first_index");
+    assert_eq(load64(c + 32), 0 - 4, "+32 base_vertex");
+    assert_eq(load64(c + 40), 7, "+40 first_instance (was dropped)");
+    var d = draw_cmd_draw(3, 5);
+    assert_eq(load64(d + 8) + load64(d + 16), 8, "draw_cmd_draw: +8 vertex_count, +16 instance_count");
+    assert_eq(load64(d + 40), 0, "draw_cmd_draw: +40 first_instance 0");
+    return 0;
+}
+
+# 4.5.3 (audit #415) — a built native render graph executed again draws its sampling node
+# textured again. The native draw cleared the pass's texture bind after each draw, while
+# wgpu's bind lasts for the pass, so run 2 of the graph staged the untextured stream for
+# a textured pipeline and rg_execute_mq returned 0. The REAL draw slot runs on a fake
+# context (fd -1: the CS ioctl fails after the stream is staged); a wrapper returns 0, as
+# the hardware's accepted submit would, so the executor carries on.
+var _r415_q = 0;
+var _r415_seen = 0;   # vec: BOUND_TEX the draw saw, per call
+var _r415_rc = 0;     # vec: the real draw's rc, per call
+fn _r415_qget(ctx, kind): i64 {
+    if (kind == QUEUE_KIND_GRAPHICS) { return _r415_q; }
+    return 0;
+}
+fn _r415_barrier(ctx, src, dst): i64 { return 0; }
+fn _r415_wait(ctx, q): i64 { return 0; }
+fn _r415_draw(ctx, pass, pipe, vc, ic): i64 {
+    vec_push(_r415_seen, load64(pass + NATIVE_PASS_FIELD_BOUND_TEX));
+    vec_push(_r415_rc, _backend_native_render_pass_draw(ctx, pass, pipe, vc, ic));
+    return 0;
+}
+
+fn test_rg_native_reexecute_keeps_texture_bind() {
+    _r415_seen = vec_new();
+    _r415_rc = vec_new();
+    var ctx[216];
+    var ib[65536];
+    var fence[64];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 0, 0 - 1);        # fd
+    store64(&ctx + 56, 0x10000);     # ib_va (fake)
+    store64(&ctx + 64, &ib);         # ib_addr
+    store64(&ctx + 88, &fence);      # fence_addr
+    var scratch[2048];
+    store64(&ctx + 112, &scratch);   # pm4 scratch
+    var b = backend_new();
+    backend_set_kind(b, BACKEND_KIND_AMD);
+    backend_set_slot(b, BACKEND_SLOT_QUEUE_GET, &_r415_qget);
+    backend_set_slot(b, BACKEND_SLOT_QUEUE_BARRIER, &_r415_barrier);
+    backend_set_slot(b, BACKEND_SLOT_QUEUE_WAIT_IDLE, &_r415_wait);
+    backend_set_slot(b, BACKEND_SLOT_RENDER_PASS_DRAW, &_r415_draw);
+    store64(&ctx + 32, b);
+    _r415_q = queue_new(QUEUE_KIND_GRAPHICS);
+    queue_set_ring(_r415_q, AMDGPU_HW_IP_GFX);
+    queue_set_syncobj(_r415_q, 9);
+    gpu_ctx_set_queue_slot(&ctx, QUEUE_KIND_GRAPHICS, _r415_q);
+    # A sampleable texture (fake BO, descriptor tail at +256) and an 8x8 target.
+    var tbo[512];
+    memset(&tbo, 0, 512);
+    for (var i = 0; i < 48; i = i + 1) { store8(&tbo + 256 + i, i + 1); }
+    var tex[64];
+    memset(&tex, 0, 64);
+    store64(&tex + NATIVE_TEX_FIELD_HANDLE, 5);
+    store64(&tex + NATIVE_TEX_FIELD_VA, 0x200000);
+    store64(&tex + NATIVE_TEX_FIELD_ADDR, &tbo);
+    store32(&tex + NATIVE_TEX_FIELD_WIDTH, 8);
+    store32(&tex + NATIVE_TEX_FIELD_HEIGHT, 8);
+    native_tex_set_t_va(&tex, 0x200000 + 256);
+    var px[2048];   # 8 x 8 at 256-byte rows (#290): the clear fills 7 * 256 + 32 bytes
+    var rt[64];
+    memset(&rt, 0, NATIVE_RT_STRUCT_SIZE);
+    store64(&rt + NATIVE_RT_FIELD_HANDLE, 6);
+    store64(&rt + NATIVE_RT_FIELD_VA, _NATIVE_RT_VA_BASE);   # a target's VA (its rows padded, #290)
+    store64(&rt + NATIVE_RT_FIELD_ADDR, &px);
+    store64(&rt + NATIVE_RT_FIELD_SIZE, native_rt_size_2d_rgba8(8, 8));
+    store32(&rt + NATIVE_RT_FIELD_WIDTH, 8);
+    store32(&rt + NATIVE_RT_FIELD_HEIGHT, 8);
+    var pipe[1000];
+    memset(&pipe, 0, 1000);
+    store64(&pipe + NATIVE_PIPE_FIELD_VS_HANDLE, 7);
+    store64(&pipe + NATIVE_PIPE_FIELD_FS_HANDLE, 8);
+    var col[32];
+    store64(&col + 0, F64_0);
+    store64(&col + 8, F64_0);
+    store64(&col + 16, F64_0);
+    store64(&col + 24, F64_1);
+    # The guide's native flow: add the node with pass 0, build, begin the pass, bind the
+    # texture on it, give it to the node. Then run the built graph three times.
+    var g = rg_new();
+    var n = rg_add_render(g, 0, &pipe, 3, "sample");
+    assert_eq(rg_build(g, 0), 0, "built");
+    var pass = _backend_native_render_pass_begin(&ctx, &rt, &col);
+    assert(pass != 0, "pass begun");
+    assert_eq(_backend_native_texture_bind_for_sample(&ctx, pass, &tex, 0), 0, "the texture bound on the node's pass");
+    assert_eq(rg_node_set_pass(g, n, pass), 0, "the pass given to the node");
+    var textured[2048];
+    var nt = native_render_pass_pm4_compose(&textured, 2048, &pipe, _NATIVE_RT_VA_BASE, 8, 8, true,
+      0x10000 + _NATIVE_IB_DESC_OFF, 3);
+    assert(nt > 0, "the textured reference stream");
+    memset(&ib, 0xEE, 65536);
+    assert_eq(rg_execute_mq(g, &ctx), 0, "run 1");
+    assert_eq(vec_get(_r415_seen, 0), &tex, "run 1: the draw saw the bound texture");
+    assert_eq(memeq(&ib, &textured, nt), 1, "run 1: the textured stream staged");
+    assert_eq(load64(pass + NATIVE_PASS_FIELD_BOUND_TEX), &tex, "the bind lasts for the pass");
+    memset(&ib, 0xEE, 65536);
+    assert_eq(rg_execute_mq(g, &ctx), 0, "run 2");
+    assert_eq(vec_len(_r415_seen), 2, "run 2 drew the node again");
+    assert_eq(vec_get(_r415_seen, 1), &tex, "run 2: the draw saw the bound texture again");
+    assert_eq(memeq(&ib, &textured, nt), 1, "run 2: the textured stream staged again (it was the untextured one)");
+    # A released texture (what rg_release does to a view): the draw refuses it, run after run.
+    memset(&tex, 0, 64);
+    gpu_error_clear();
+    rg_execute_mq(g, &ctx);
+    assert_eq(vec_get(_r415_rc, 2), GPU_ERR_TEXTURE, "run 3: the released texture is refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "  with the reason recorded");
+    gpu_error_clear();
     return 0;
 }
 
@@ -1953,10 +4496,15 @@ fn main() {
     test_rg_to_dot_cross_queue_dashed();
     test_rg_to_dot_guards();
     test_rg_to_dot_empty_graph();
+    test_rg_to_dot_label_capped();
+    test_rg_to_dot_labels_escaped();
+    test_rg_to_dot_exact_fit();
     test_audit_rpb_label_fits();
     test_audit_strnlen_short_string();
+    test_audit_string_view_bounded();
     test_audit_rpb_pass_color_offsets();
     test_audit_rpb_pass_begin_empty_short_circuits();
+    test_render_pipeline_release_null_safe();
     test_audit_render_target_rgba8_rejects_invalid();
     test_render_target_struct_layout_msaa_texture();
     test_rtb_build_msaa_release_frees_msaa_texture();
@@ -1978,6 +4526,7 @@ fn main() {
     test_rg_build_out_of_order_raw();
     test_rg_build_out_of_order_chain();
     test_rg_build_cycle_still_detected();
+    test_rg_build_edge_contract();
     test_rg_execute_unbuilt_fails_fast();
     test_rg_execute_null_device_fails_fast();
     test_rg_node_queue_defaults();
@@ -1985,6 +4534,13 @@ fn main() {
     test_rg_node_queue_guards();
     test_rg_execute_mq_null_ctx_fails();
     test_rg_execute_mq_forwards_v25();
+    test_rg_execute_wgpu_releases_encoders();
+    test_rg_execute_wgpu_refuses_null_pipeline();
+    test_rg_execute_wgpu_refuses_null_handles();
+    test_rg_execute_wgpu_refused_frame_reason();
+    test_rg_execute_guards_each_refuse();
+    test_compute_dispatch_releases();
+    test_rg_execute_wgpu_debug_groups();
     test_rg_schedule_requires_build();
     test_rg_schedule_node_batch_idx_default();
     test_rg_schedule_single_queue_no_fences();
@@ -2002,6 +4558,7 @@ fn main() {
     test_rg_build_ctx_native_layout();
     test_rg_build_ctx_native_no_aliasing();
     test_rg_build_ctx_refusals();
+    test_rg_build_ctx_wgpu_and_intel();
     test_rg_native_waits_alias_and_same_queue();
     test_rg_node_set_pass();
     test_rg_audit_node_ids_after_build();
@@ -2009,6 +4566,17 @@ fn main() {
     test_rg_audit_every_user_waits();
     test_rg_audit_ib_wrap_drains();
     test_rg_audit_release_and_refusals();
+    test_rg_add_after_build_refused();
+    test_rg_native_copy_default_queue();
+    test_rg_native_copy_and_queue_paths();
+    test_rg_native_mq_keeps_current_queue();
+    test_rg_render_draw_verts_bounded();
+    test_rg_execute_wgpu_workgroup_limit();
+    test_rg_build_wgpu_validates_transients();
+    test_rg_build_wgpu_scoped_creates();
+    test_rg_node_set_bind_group_and_copy();
+    test_rg_native_copy_transient_views();
+    test_gpu_render_pass_bind_texture_layer_bounded();
     test_rg_transient_handle_out_of_range();
     test_rg_release_null_is_safe();
     test_rg_aliasing_flag_round_trip();
@@ -2024,9 +4592,22 @@ fn main() {
     test_rg_plan_reclaim_ratio_chain();
     test_rg_build_aliasing_flag_auto_plans();
     test_rg_build_no_aliasing_no_autoplan();
+    test_rg_null_graph_and_pointer_guards();
+    test_rg_rebuild_resets_plan_and_batches();
+    test_rg_transient_record_size();
+    test_rg_scratch_reused();
     test_gpu_render_dispatchers_null_ctx_safe();
     test_depth_texture_release_and_guards();
+    test_texture_release_null_safe();
     test_shader_cache_release();
     test_wgpu_rt_slot_dim_cap();
+    test_rtb_build_and_depth_scoped();
+    test_rtb_build_depth_matches_sample_count();
+    test_gpu_render_pass_draw_counts_checked();
+    test_wgpu_textured_draw_bind_group();
+    test_wgpu_textured_draw_refusals();
+    test_wgpu_launcher_labels_bounded();
+    test_draw_cmd_records_first_instance();
+    test_rg_native_reexecute_keeps_texture_bind();
     return assert_summary();
 }

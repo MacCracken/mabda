@@ -6,6 +6,7 @@
 include "tests/tcyr/compiler_common.cyr"
 include "tests/tcyr/spirv_cf_kernels.cyr"
 include "tests/tcyr/spirv_ranga_kernels.cyr"
+include "tests/tcyr/spirv_nv_probes.cyr"
 
 fn _cfk2(name, spv): i64 {
     var k = 0;
@@ -54,6 +55,40 @@ fn test_sm75_regalloc_rules() {
     assert_eq(load64(&hw) <= 3, 1, "at most R0..R2 used");
     assert_eq(sm75_regalloc(&m, &isel, 7, &alloc, 511, &hw), 0 - SM75_ERR_ALLOC_SHORT,
       "alloc[] one byte short of cap_ids records");
+    return 0;
+}
+
+# 4.5.3 audit (370): the dead-load rule covers LDG64 as well (gfx9_regalloc covers both widths). A dead
+# f64 load's pair was freed at its def, so the next value took its low register. v3 R0, v4 R1 (live
+# to record 5), v5 R0, the dead pair v8 R2:R3; then v9 must not land in R2 or R3.
+fn test_sm75_regalloc_dead_ldg64() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var i = 3;
+    while (i < 12) { _mir_set_val(&m, i, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0); i = i + 1; }
+    _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[480];
+    _gisel_emit(&isel, 0, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);         # v3 = tid
+    _gisel_emit(&isel, 1, SM75I_IADD3, 4, 3, 1, 0, MIR_FLAG_B_IMM);            # v4 = v3 + 1
+    _gisel_emit(&isel, 2, SM75I_IADD3, 5, 4, 1, 0, MIR_FLAG_B_IMM);            # v5 = v4 + 1
+    _gisel_emit(&isel, 3, SM75I_LDG64, 8, 5, 0, 0, MIR_FLAG_B_IMM | (4 << 8)); # v8 = [v5], f64 (dead)
+    _gisel_emit(&isel, 4, SM75I_MOV, 9, 0, 9, 0, MIR_FLAG_B_IMM);              # v9 = 9
+    _gisel_emit(&isel, 5, SM75I_STG, 0, 5, 4, 0, MIR_FLAG_C_IMM | (4 << 8));   # [v5] = v4
+    _gisel_emit(&isel, 6, SM75I_STG, 0, 5, 9, 0, MIR_FLAG_C_IMM | (4 << 8));   # [v5] = v9
+    _gisel_emit(&isel, 7, SM75I_EXIT, 0, 0, 0, 0, 0);
+    var alloc[512];
+    var hw[16];
+    assert_eq(sm75_regalloc(&m, &isel, 8, &alloc, 512, &hw), 0, "regalloc ok");
+    assert_eq(sm75_reg(&alloc, 5), 0, "v5 in R0");
+    assert_eq(sm75_reg(&alloc, 4), 1, "v4 in R1, live past the load");
+    assert_eq(sm75_reg(&alloc, 8), 2, "the dead f64 load's pair: R2:R3");
+    assert_eq(load64(&alloc + 8 * RA_REC + 8), 8, "kept live to the end of the program");
+    assert_neq(sm75_reg(&alloc, 9), 2, "v9 does not take the pair's low register");
+    assert_neq(sm75_reg(&alloc, 9), 3, "nor its high one");
     return 0;
 }
 
@@ -147,8 +182,8 @@ fn _spv_set_bindings(spv, n, v): i64 {
 # program-BO ioctl fails with EBADF), which proves the compile ran to completion: the failure is
 # at staging, after it. Refusals keep the compile stage's own code.
 fn test_nv_spirv_module_create_path() {
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64(&ctx + NV_CTX_FD, 0 - 1);
     var spv[2048];
     var n = _spv_build_saxpy_lid(&spv);
@@ -173,6 +208,91 @@ fn test_nv_spirv_module_create_path() {
       "SHMOD_ERR_LOCAL_SIZE named");
     assert_eq(_backend_nvidia_shader_module_create(0, &spv, n, SHADER_SRC_SPIRV), 0, "null ctx");
     assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_NULL_CTX, "SHMOD_ERR_NULL_CTX");
+    _gpu_set_last_shader_err(0);
+    return 0;
+}
+
+# 4.5.3 — the SAXPY-LID prefix through `%19 = LID.x`, then `nload` loads of buffer %13 at
+# %19, all live until they are summed in order, the sum stored to buffer %14 at %19, with
+# OpExecutionMode LocalSize lsx 1 1. Each load holds a register until the add that takes
+# it, so the register count grows with nload (nload + 4 today). id_bound 20 + 3 * nload;
+# byte length 472 + 60 * nload (`buf` must hold it).
+fn _spv_build_live_loads(buf, nload, lsx): i64 {
+    _spv_build_saxpy_lid(buf);
+    store32(buf + 76, lsx);
+    var p = 448;
+    var k = 0;
+    while (k < nload) {
+        store32(buf + p, (6 << 16) | 65);        # OpAccessChain %10 %(20+2k) %13 %16 %19
+        store32(buf + p + 4, 10);
+        store32(buf + p + 8, 20 + 2 * k);
+        store32(buf + p + 12, 13);
+        store32(buf + p + 16, 16);
+        store32(buf + p + 20, 19);
+        store32(buf + p + 24, (4 << 16) | 61);   # OpLoad %3 %(21+2k) %(20+2k)
+        store32(buf + p + 28, 3);
+        store32(buf + p + 32, 21 + 2 * k);
+        store32(buf + p + 36, 20 + 2 * k);
+        p = p + 40;
+        k = k + 1;
+    }
+    var base = 20 + 2 * nload;
+    var acc = 21;
+    k = 1;
+    while (k < nload) {
+        store32(buf + p, (5 << 16) | 129);       # OpFAdd %3 %(base+k-1) acc %(21+2k)
+        store32(buf + p + 4, 3);
+        store32(buf + p + 8, base + k - 1);
+        store32(buf + p + 12, acc);
+        store32(buf + p + 16, 21 + 2 * k);
+        acc = base + k - 1;
+        p = p + 20;
+        k = k + 1;
+    }
+    var out = base + nload - 1;
+    store32(buf + p, (6 << 16) | 65);            # OpAccessChain %10 %out %14 %16 %19
+    store32(buf + p + 4, 10);
+    store32(buf + p + 8, out);
+    store32(buf + p + 12, 14);
+    store32(buf + p + 16, 16);
+    store32(buf + p + 20, 19);
+    store32(buf + p + 24, (3 << 16) | 62);       # OpStore %out acc
+    store32(buf + p + 28, out);
+    store32(buf + p + 32, acc);
+    store32(buf + p + 36, (1 << 16) | 253);      # OpReturn
+    store32(buf + p + 40, (1 << 16) | 56);       # OpFunctionEnd
+    store32(buf + 12, out + 1);                  # id_bound
+    return p + 44;
+}
+
+# 4.5.3 (audit #341 / #381): a compiled kernel's REGISTER_COUNT must fit one block of its
+# LocalSize on the SM (65,536 registers: 64 a thread at 1024 threads). It was stored
+# unchecked, so the module was made and its launch failed on the GPU. 70 live loads need
+# more than 64 registers: refused at 1024 threads, before staging; made at 256 (here the
+# staging fails on the fake context, after the check). 50 loads fit 1024 threads. (The
+# exact boundary, 64 / 65, is test_nv_register_budget's in nvidia.tcyr.)
+fn test_nv_spirv_register_budget() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + NV_CTX_FD, 0 - 1);
+    var spv[4800];
+    var sass[16384];
+    var desc[24];
+    var n = _spv_build_live_loads(&spv, 70, 1024);
+    assert_eq(n, 472 + 60 * 70, "the builder's length");
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0, "70 live loads compile");
+    assert(load64(&desc + SM75_DESC_REGS) > 64, "to more than 64 registers (74 today)");
+    _gpu_set_last_shader_err(0);
+    assert_eq(_backend_nvidia_shader_module_create(&ctx, &spv, n, SHADER_SRC_SPIRV), 0, "x 1024 threads: refused");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_REG_BUDGET, "SHMOD_ERR_REG_BUDGET, before staging");
+    n = _spv_build_live_loads(&spv, 70, 256);
+    assert_eq(_backend_nvidia_shader_module_create(&ctx, &spv, n, SHADER_SRC_SPIRV), 0, "256 threads: no module here");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_BO_CREATE, "it passed the budget; staging failed (fd -1)");
+    n = _spv_build_live_loads(&spv, 50, 1024);
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0, "50 live loads compile");
+    assert(load64(&desc + SM75_DESC_REGS) <= 64, "to 64 registers or fewer (54 today)");
+    assert_eq(_backend_nvidia_shader_module_create(&ctx, &spv, n, SHADER_SRC_SPIRV), 0, "x 1024: no module here");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_BO_CREATE, "it fits 1024 threads; staging failed (fd -1)");
     _gpu_set_last_shader_err(0);
     return 0;
 }
@@ -449,14 +569,19 @@ fn test_sm75_unread_binding_not_loaded() {
 # ================================================================
 # It DECODES the emitted SASS — opcode, operand form, register fields, control word — instead
 # of reusing sm75_schedule's operand table, walks the program in order with the cycle counts
-# the stall fields give, and checks every hazard against its own copy of the Turing latencies
-# (NAK sm75_instr_latencies.rs): coupled read-after-write, a decoupled result read or
-# overwritten only after its scoreboard was waited on, a register a decoupled op still reads
-# overwritten only after its read (or write) scoreboard was waited on, a scoreboard waited no
-# sooner than 2 cycles after its set, ISETP -> SEL 4 / -> guarded BRA 12, ULDC -> LDG/STG 2,
-# coupled -> decoupled write of one register 6, every branch waiting on all outstanding
-# scoreboards and draining coupled writes (6) before its target, every result-producing
-# decoupled op owning a write scoreboard, stall 1..15, yield clear. Returns the violations.
+# the stall fields give, and checks every hazard against its OWN copy of the Turing latency
+# table (_ck_raw .. _ck_pwar below, row by row from NAK; 4.5.3, item 1016 — before, its numbers
+# mirrored sm75_schedule's condensed ones and folded the f64 ops into "decoupled", so a wrong or
+# missing row in the shared model passed both): register read-after-write, write-after-write and
+# write-after-read, the predicate rows, ULDC -> LDG/STG 2, a scoreboarded result (decoupled or
+# RedirectedFP64) read or overwritten only after its scoreboard was waited on, a register a
+# scoreboarded op still reads overwritten only after its read (or write) scoreboard was waited
+# on, a scoreboard waited no sooner than 2 cycles after its set, every branch waiting on all
+# outstanding scoreboards and draining every fixed latency (the worst read-after-write of each
+# register's writer) before its target, every result-producing scoreboarded op owning a write
+# scoreboard, only a branch guarded (the rows are the unpredicated ones), stall 1..15, and yield
+# clear — mabda's choice, not the table's: NAK's needs_yield sets it on BSYNC (see the
+# sm75_compile.cyr header). Returns the violations.
 var _ck_first = 0;
 fn _ck_bad(j, why): i64 {
     if (_ck_first < 4) {
@@ -472,17 +597,32 @@ fn _ck_bad(j, why): i64 {
     return 1;
 }
 
-# 1 coupled ALU, 2 coupled FMA / IMAD, 3 decoupled, 0 anything else; by 12-bit opcode.
 # 0 when `ok`, else one reported violation.
 fn _ck_need(ok, j, why): i64 {
     if (ok == 1) { return 0; }
     return _ck_bad(j, why);
 }
 
+# The checker's own copy of NVIDIA's Turing latency table: Mesa NAK
+# src/nouveau/compiler/nak/sm75_instr_latencies.rs (MIT; "register scheduling information provided
+# by NVIDIA") at Mesa ef5fe8c047f0, the file's last change on main when the 4.5.3 audit fetched it
+# (2026-12-07; git blob a59ad5e49726, sha256 441fa0790f8f; `git show ef5fe8c047f0:<that path>`
+# re-checks every row), transcribed by its own functions and categories, for the categories mabda
+# emits — a fact reference, not copied code. sm75_schedule keeps its own condensed constants; the
+# two are compared only through this check.
+# NAK's categories (RegLatencySM75), by opcode (_ck_cls):
+const _CK_ALU = 1;     # CoupledAlu: IADD3 LOP3 SHF ISETP SEL MOV FMNMX
+const _CK_FMA = 2;     # CoupledFMA / IMADLo (the same rows): FADD FMUL FFMA IMAD; IMAD.HI (not in NAK)
+const _CK_DEC = 3;     # Decoupled: S2R LDG STG MUFU I2F F2I FRND, F2F and the 64-bit conversions
+const _CK_F64 = 4;     # RedirectedFP64: DADD DMUL DFMA DSETP — a scoreboard AND the delays below
+const _CK_GUARD = 5;   # GuardPredicate: the predicate a guarded branch reads
+const _CK_UR_RAW = 2;  # URegLatencySM75 read_after_write(Uldc, VectorDecoupled): ULDC -> LDG / STG
+
+# A category above, or 0 (no register operands: ULDC, the branches, the barriers, NOP).
 fn _ck_cls(op12): i64 {
-    if (op12 == SM75_OP_S2R) { return 3; }
-    if (op12 == SM75_OP_LDG) { return 3; }
-    if (op12 == SM75_OP_STG) { return 3; }
+    if (op12 == SM75_OP_S2R) { return _CK_DEC; }
+    if (op12 == SM75_OP_LDG) { return _CK_DEC; }
+    if (op12 == SM75_OP_STG) { return _CK_DEC; }
     if (op12 == SM75_OP_ULDC) { return 0; }
     if (op12 == SM75_OP_BRA) { return 0; }
     if (op12 == SM75_OP_EXIT) { return 0; }
@@ -491,30 +631,122 @@ fn _ck_cls(op12): i64 {
     if (op12 == SM75_OP_BSSY) { return 0; }
     if (op12 == SM75_OP_BSYNC) { return 0; }
     var base = op12 & 0x1FF;
-    if (base == SM75_OP_DMUL) { return 3; }   # f64: scoreboarded (NAK RedirectedFP64)
-    if (base == SM75_OP_DADD) { return 3; }
-    if (base == SM75_OP_DSETP) { return 3; }
-    if (base == SM75_OP_DFMA) { return 3; }
-    if (base == SM75_OP_F2F) { return 3; }
-    if (base == SM75_OP_F2I64) { return 3; }
-    if (base == SM75_OP_I2F64) { return 3; }
-    if (base == SM75_OP_FRND64) { return 3; }
-    if (base == SM75_OP_MUFU) { return 3; }
-    if (base == SM75_OP_I2F) { return 3; }
-    if (base == SM75_OP_F2I) { return 3; }
-    if (base == SM75_OP_FRND) { return 3; }
-    if (base == SM75_OP_FADD) { return 2; }
-    if (base == SM75_OP_FMUL) { return 2; }
-    if (base == SM75_OP_FFMA) { return 2; }
-    if (base == SM75_OP_IMAD) { return 2; }
-    if (base == SM75_OP_IMADHI) { return 2; }
+    if (base == SM75_OP_DMUL) { return _CK_F64; }
+    if (base == SM75_OP_DADD) { return _CK_F64; }
+    if (base == SM75_OP_DSETP) { return _CK_F64; }
+    if (base == SM75_OP_DFMA) { return _CK_F64; }
+    if (base == SM75_OP_F2F) { return _CK_DEC; }     # "Conversion functions all decoupled"
+    if (base == SM75_OP_F2I64) { return _CK_DEC; }
+    if (base == SM75_OP_I2F64) { return _CK_DEC; }
+    if (base == SM75_OP_FRND64) { return _CK_DEC; }
+    if (base == SM75_OP_MUFU) { return _CK_DEC; }
+    if (base == SM75_OP_I2F) { return _CK_DEC; }
+    if (base == SM75_OP_F2I) { return _CK_DEC; }
+    if (base == SM75_OP_FRND) { return _CK_DEC; }
+    if (base == SM75_OP_FADD) { return _CK_FMA; }
+    if (base == SM75_OP_FMUL) { return _CK_FMA; }
+    if (base == SM75_OP_FFMA) { return _CK_FMA; }
+    if (base == SM75_OP_IMAD) { return _CK_FMA; }
+    if (base == SM75_OP_IMADHI) { return _CK_FMA; }
+    return _CK_ALU;
+}
+
+# needs_scoreboards: Decoupled and RedirectedFP64 write a scoreboard; coupled ops never do.
+fn _ck_sbd(c): i64 {
+    if (c == _CK_DEC) { return 1; }
+    if (c == _CK_F64) { return 1; }
+    return 0;
+}
+
+# read_after_write(writer, reader), GPRs. A decoupled writer is `_ => 1`: its scoreboard covers it.
+fn _ck_raw(w, r): i64 {
+    if (w == _CK_DEC) { return 1; }
+    if (r == _CK_ALU) {
+        if (w == _CK_ALU) { return 4; }
+        if (w == _CK_FMA) { return 5; }
+        return 9;
+    }
+    if (r == _CK_FMA) {
+        if (w == _CK_ALU) { return 5; }
+        if (w == _CK_FMA) { return 4; }
+        return 9;
+    }
+    if (r == _CK_F64) {
+        if (w == _CK_F64) { return 8; }
+        return 6;
+    }
+    if (r == _CK_DEC) {
+        if (w == _CK_F64) { return 9; }
+        return 6;
+    }
     return 1;
 }
 
-fn _ck_raw(wc, rc): i64 {
-    if (rc == 3) { return 6; }
-    if (wc == rc) { return 4; }
-    return 5;
+# The worst read-after-write of writer category w over every reader: what a branch must drain.
+fn _ck_raw_worst(w): i64 {
+    var worst = 1;
+    var r = _CK_ALU;
+    while (r <= _CK_F64) {
+        if (_ck_raw(w, r) > worst) { worst = _ck_raw(w, r); }
+        r = r + 1;
+    }
+    return worst;
+}
+
+# write_after_write(writer1, writer2), GPRs, unpredicated (pred(has_pred, a, b) = b).
+fn _ck_waw(w1, w2): i64 {
+    if (w2 == _CK_DEC) {
+        if (w1 == _CK_DEC) { return 1; }
+        return 6;
+    }
+    if (w2 == _CK_F64) {
+        if (w1 == _CK_ALU) { return 2; }
+        if (w1 == _CK_FMA) { return 2; }
+        return 1;
+    }
+    return 1;
+}
+
+# write_after_read(reader, writer), GPRs.
+fn _ck_war(r, w): i64 {
+    if (w == _CK_F64) {
+        if (r == _CK_ALU) { return 2; }
+        if (r == _CK_FMA) { return 2; }
+        return 1;
+    }
+    if (w == _CK_DEC) {
+        if (r == _CK_DEC) { return 1; }
+        return 2;
+    }
+    return 1;
+}
+
+# pred_read_after_write(writer, reader): a SEL (CoupledAlu) or a guarded branch reading Pk.
+fn _ck_praw(w, r): i64 {
+    if (r == _CK_GUARD) {
+        if (w == _CK_F64) { return 15; }
+        return 12;
+    }
+    if (w == _CK_F64) { return 9; }
+    return 4;
+}
+
+# pred_write_after_write(writer1, writer2), unpredicated: a DSETP 2 after an ISETP.
+fn _ck_pwaw(w1, w2): i64 {
+    if (w2 == _CK_F64) {
+        if (w1 == _CK_ALU) { return 2; }
+        return 1;
+    }
+    return 1;
+}
+
+# pred_write_after_read(reader, writer): a DSETP 2 after a SEL (CoupledAlu) read the predicate.
+fn _ck_pwar(r, w): i64 {
+    if (w == _CK_F64) {
+        if (r == _CK_ALU) { return 2; }
+        return 1;
+    }
+    return 1;
 }
 
 fn _ck_is3(base): i64 {
@@ -634,23 +866,26 @@ fn _ck_in32(arr, n, r): i64 {
 }
 
 fn _ck_sched(sass, len): i64 {
-    var lwk[2048];      # per GPR: last writer 0 none / 1 coupled / 2 decoupled
+    var lwk[2048];      # per GPR: last writer 0 none / 1 coupled / 2 scoreboarded (Decoupled, FP64)
     var lwt[2048];      #   its issue cycle
-    var lwc[2048];      #   its class
-    var lwo[2048];      #   its instruction (decoupled)
+    var lwc[2048];      #   its category (_CK_*)
+    var lwo[2048];      #   its instruction (scoreboarded)
     var ow[8192];       # per instruction (<= 1024, SM75_EMIT_MAX_RECS): write SB
     var orr[8192];      #   read SB
     var ot[8192];       #   issue cycle
     var odw[8192];      #   result waited
     var odr[8192];      #   reads waited
-    var odc[8192];      #   decoupled?
+    var odc[8192];      #   scoreboarded?
     var od[8192];       #   its result register count
     var osr[24576];     #   its sources (6 each, u32: the frame stays under Cyrius's per-fn budget)
     var ons[8192];      #   source count
     var urt[512];
     var prt[64];        # P0..P6 (and PT): issue cycle of the ISETP / DSETP that wrote each
-    var prk[64];        #   0 none / 1 ISETP (coupled) / 2 DSETP (scoreboarded)
+    var prk[64];        #   its category: 0 none / _CK_ALU (ISETP) / _CK_F64 (DSETP, scoreboarded)
     var pro[64];        #   the DSETP's instruction
+    var lrt[2048];      # per GPR: issue cycle of its last coupled (ALU / FMA) read
+    var lrf[2048];      #   and of its last RedirectedFP64 read (the WAR rows)
+    var prr[64];        # P0..P7: issue cycle of the last SEL that read each
     var srcs[48];
     var dsts[16];
     memset(&prk, 0, 64);
@@ -659,7 +894,9 @@ fn _ck_sched(sass, len): i64 {
     var r = 0;
     while (r < 64) { store64(&urt + r * 8, 0 - 1000); r = r + 1; }
     r = 0;
-    while (r < 8) { store64(&prt + r * 8, 0 - 1000); r = r + 1; }
+    while (r < 8) { store64(&prt + r * 8, 0 - 1000); store64(&prr + r * 8, 0 - 1000); r = r + 1; }
+    r = 0;
+    while (r < 256) { store64(&lrt + r * 8, 0 - 1000); store64(&lrf + r * 8, 0 - 1000); r = r + 1; }
     var t = 0;
     var bad = 0;
     var nins = len / 16;
@@ -677,6 +914,9 @@ fn _ck_sched(sass, len): i64 {
         if (sm75_get(ins, 109, 1) != 0) { bad = bad + _ck_bad(j, "yield set"); }
         if (wr == 6) { bad = bad + _ck_bad(j, "write SB 6"); }
         if (rd == 6) { bad = bad + _ck_bad(j, "read SB 6"); }
+        if (op12 != SM75_OP_BRA) {
+            if (sm75_get(ins, 12, 4) != SM75_PT) { bad = bad + _ck_bad(j, "a guarded non-branch (rows unpredicated)"); }
+        }
         # 1. this instruction's waits complete the ops on those scoreboards
         var k = 0;
         while (k < 6) {
@@ -701,49 +941,60 @@ fn _ck_sched(sass, len): i64 {
         var cls = _ck_cls(op12);
         var ns = _ck_srcs(ins, &srcs);
         var nd = _ck_dsts(ins, &dsts);
-        # 2. sources
+        # 2. sources: read_after_write from the register's last writer, and its scoreboard
         k = 0;
         while (k < ns) {
             var s = load64(&srcs + k * 8);
-            if (load64(&lwk + s * 8) == 1) {
+            if (load64(&lwk + s * 8) != 0) {
                 var need = _ck_raw(load64(&lwc + s * 8), cls);
-                bad = bad + _ck_need(t - load64(&lwt + s * 8) >= need, j, "coupled RAW too soon");
+                bad = bad + _ck_need(t - load64(&lwt + s * 8) >= need, j, "read too soon after its write (RAW row)");
             }
             if (load64(&lwk + s * 8) == 2) {
                 var ws = load64(&odw + load64(&lwo + s * 8) * 8);
-                bad = bad + _ck_need(ws == 1, j, "reads a decoupled result unwaited");
+                bad = bad + _ck_need(ws == 1, j, "reads a scoreboarded result unwaited");
             }
             k = k + 1;
         }
-        # 3. the predicate, 4. the uniform registers
+        # 3. the predicates (pred_* rows), 4. the uniform registers
         if ((op12 & 0x1FF) == SM75_OP_SEL) {
             var spk = sm75_get(ins, 87, 3);
-            var sp = load64(&prt + spk * 8);
-            if (load64(&prk + spk * 8) == 2) {
-                bad = bad + _ck_need(t - sp >= 9, j, "SEL < 9 after its DSETP");
+            if (load64(&prk + spk * 8) != 0) {
+                var sneed = _ck_praw(load64(&prk + spk * 8), _CK_ALU);
+                bad = bad + _ck_need(t - load64(&prt + spk * 8) >= sneed, j, "SEL too soon after its compare");
+            }
+            if (load64(&prk + spk * 8) == _CK_F64) {
                 bad = bad + _ck_need(load64(&odw + load64(&pro + spk * 8) * 8) == 1, j, "SEL on a DSETP unwaited");
-            } else {
-                bad = bad + _ck_need(t - sp >= 4, j, "SEL < 4 after its ISETP");
             }
         }
         if (op12 == SM75_OP_BRA) {
             if (sm75_get(ins, 12, 3) != SM75_PT) {
                 var gpk = sm75_get(ins, 12, 3);
-                var gp = load64(&prt + gpk * 8);
-                if (load64(&prk + gpk * 8) == 2) {
-                    bad = bad + _ck_need(t - gp >= 15, j, "guarded BRA < 15 after its DSETP");
+                if (load64(&prk + gpk * 8) != 0) {
+                    var gneed = _ck_praw(load64(&prk + gpk * 8), _CK_GUARD);
+                    var gt = t - load64(&prt + gpk * 8);
+                    bad = bad + _ck_need(gt >= gneed, j, "guarded BRA too soon after its compare");
+                }
+                if (load64(&prk + gpk * 8) == _CK_F64) {
                     bad = bad + _ck_need(load64(&odw + load64(&pro + gpk * 8) * 8) == 1, j, "BRA on a DSETP unwaited");
-                } else {
-                    bad = bad + _ck_need(t - gp >= 12, j, "guarded BRA < 12 after its ISETP");
                 }
             }
         }
-        # a predicate a DSETP still owes is not overwritten
+        # a compare writing Pk: after the last write (pred WAW) and the last SEL read (pred WAR) of
+        # it, and never over a DSETP's predicate still owed (its scoreboard)
         var pwk = 0 - 1;
         if ((op12 & 0x1FF) == SM75_OP_ISETP) { pwk = sm75_get(ins, 81, 3); }
         if ((op12 & 0x1FF) == SM75_OP_DSETP) { pwk = sm75_get(ins, 81, 3); }
         if (pwk >= 0) {
-            if (load64(&prk + pwk * 8) == 2) {
+            var pk = load64(&prk + pwk * 8);
+            if (pk != 0) {
+                var pw = _ck_pwaw(pk, cls);
+                var pt = t - load64(&prt + pwk * 8);
+                bad = bad + _ck_need(pt >= pw, j, "compare too soon after its predicate's write");
+            }
+            var pr = _ck_pwar(_CK_ALU, cls);
+            var prd = t - load64(&prr + pwk * 8);
+            bad = bad + _ck_need(prd >= pr, j, "compare too soon after a SEL read its predicate");
+            if (pk == _CK_F64) {
                 var pwo = load64(&pro + pwk * 8);
                 bad = bad + _ck_need(load64(&odw + pwo * 8) == 1, j, "overwrites a DSETP's predicate unwaited");
             }
@@ -751,33 +1002,40 @@ fn _ck_sched(sass, len): i64 {
         var ur = 0 - 1;
         if (op12 == SM75_OP_LDG) { ur = sm75_get(ins, 32, 6); }
         if (op12 == SM75_OP_STG) { ur = sm75_get(ins, 64, 6); }
-        if (ur >= 0) { if (t - load64(&urt + ur * 8) < 2) { bad = bad + _ck_bad(j, "LDG/STG < 2 after its ULDC"); } }
-        # 5. the result registers
+        if (ur >= 0) {
+            bad = bad + _ck_need(t - load64(&urt + ur * 8) >= _CK_UR_RAW, j, "LDG/STG too soon after its ULDC");
+        }
+        # 5. the result registers: write_after_write from the last writer, write_after_read from
+        # the last coupled and FP64 reads, and nothing a scoreboarded op still reads or owes
         var dk = 0;
         while (dk < nd) {
             var d = load64(&dsts + dk * 8);
             dk = dk + 1;
             if (load64(&lwk + d * 8) == 2) {
                 var wd = load64(&odw + load64(&lwo + d * 8) * 8);
-                bad = bad + _ck_need(wd == 1, j, "overwrites a decoupled result unwaited");
+                bad = bad + _ck_need(wd == 1, j, "overwrites a scoreboarded result unwaited");
             }
-            if (load64(&lwk + d * 8) == 1) {
-                if (cls == 3) {
-                    bad = bad + _ck_need(t - load64(&lwt + d * 8) >= 6, j, "decoupled write < 6 after a coupled one");
-                }
+            if (load64(&lwk + d * 8) != 0) {
+                var ww = _ck_waw(load64(&lwc + d * 8), cls);
+                bad = bad + _ck_need(t - load64(&lwt + d * 8) >= ww, j, "write too soon after a write (WAW row)");
             }
+            var wa = _ck_war(_CK_ALU, cls);
+            bad = bad + _ck_need(t - load64(&lrt + d * 8) >= wa, j, "write too soon after a coupled read (WAR row)");
+            var wf = _ck_war(_CK_F64, cls);
+            bad = bad + _ck_need(t - load64(&lrf + d * 8) >= wf, j, "write too soon after an FP64 read (WAR row)");
             var o2 = 0;
             while (o2 < j) {
                 if (load64(&odc + o2 * 8) == 1) {
                     if (load64(&odr + o2 * 8) == 0) {
                         var rdg = _ck_in32(&osr + o2 * 24, load64(&ons + o2 * 8), d);
-                        bad = bad + _ck_need(rdg == 0, j, "overwrites a register a decoupled op still reads");
+                        bad = bad + _ck_need(rdg == 0, j, "overwrites a register a scoreboarded op still reads");
                     }
                 }
                 o2 = o2 + 1;
             }
         }
-        # 6. branches (and BSYNC, a reconvergence point) and EXIT
+        # 6. branches (and BSYNC, a reconvergence point) and EXIT: whatever runs next may read any
+        # register, so every fixed latency is drained (each writer's worst read-after-write)
         var waits_all = 0;
         if (op12 == SM75_OP_BRA) { waits_all = 1; }
         if (op12 == SM75_OP_BSYNC) { waits_all = 1; }
@@ -794,8 +1052,9 @@ fn _ck_sched(sass, len): i64 {
             }
             r = 0;
             while (r < 256) {
-                if (load64(&lwk + r * 8) == 1) {
-                    bad = bad + _ck_need(t + st - load64(&lwt + r * 8) >= 6, j, "target < 6 after a write");
+                if (load64(&lwk + r * 8) != 0) {
+                    var dn = _ck_raw_worst(load64(&lwc + r * 8));
+                    bad = bad + _ck_need(t + st - load64(&lwt + r * 8) >= dn, j, "target too soon after a write");
                 }
                 r = r + 1;
             }
@@ -825,10 +1084,10 @@ fn _ck_sched(sass, len): i64 {
         store64(&ons + j * 8, ns);
         k = 0;
         while (k < ns) { store32(&osr + j * 24 + k * 4, load64(&srcs + k * 8)); k = k + 1; }
-        if (cls == 3) {
+        if (_ck_sbd(cls) == 1) {
             store64(&odc + j * 8, 1);
             if (load64(&od + j * 8) > 0) {
-                if (wr == 7) { bad = bad + _ck_bad(j, "a decoupled result with no write SB"); }
+                if (wr == 7) { bad = bad + _ck_bad(j, "a scoreboarded result with no write SB"); }
             }
         } else {
             store64(&odc + j * 8, 0);
@@ -837,23 +1096,19 @@ fn _ck_sched(sass, len): i64 {
         dk = 0;
         while (dk < nd) {
             var dr = load64(&dsts + dk * 8);
-            if (cls == 3) {
-                store64(&lwk + dr * 8, 2);
-                store64(&lwo + dr * 8, j);
-            } else {
-                store64(&lwk + dr * 8, 1);
-                store64(&lwt + dr * 8, t);
-                store64(&lwc + dr * 8, cls);
-            }
+            store64(&lwk + dr * 8, 1 + _ck_sbd(cls));
+            store64(&lwt + dr * 8, t);
+            store64(&lwc + dr * 8, cls);
+            store64(&lwo + dr * 8, j);
             dk = dk + 1;
         }
         if ((op12 & 0x1FF) == SM75_OP_ISETP) {
             store64(&prt + sm75_get(ins, 81, 3) * 8, t);
-            store64(&prk + sm75_get(ins, 81, 3) * 8, 1);
+            store64(&prk + sm75_get(ins, 81, 3) * 8, cls);
         }
         if ((op12 & 0x1FF) == SM75_OP_DSETP) {
             store64(&prt + sm75_get(ins, 81, 3) * 8, t);
-            store64(&prk + sm75_get(ins, 81, 3) * 8, 2);
+            store64(&prk + sm75_get(ins, 81, 3) * 8, cls);
             store64(&pro + sm75_get(ins, 81, 3) * 8, j);
         }
         if (op12 == SM75_OP_ULDC) {
@@ -861,6 +1116,13 @@ fn _ck_sched(sass, len): i64 {
             store64(&urt + u * 8, t);
             store64(&urt + (u + 1) * 8, t);
         }
+        # the reads the WAR rows count from: a coupled or FP64 op's GPRs, a SEL's predicate
+        var rl = 0;
+        if (cls == _CK_ALU) { rl = &lrt; }
+        if (cls == _CK_FMA) { rl = &lrt; }
+        if (cls == _CK_F64) { rl = &lrf; }
+        if (rl != 0) { k = 0; while (k < ns) { store64(rl + load64(&srcs + k * 8) * 8, t); k = k + 1; } }
+        if ((op12 & 0x1FF) == SM75_OP_SEL) { store64(&prr + sm75_get(ins, 87, 3) * 8, t); }
         t = t + st;
         j = j + 1;
     }
@@ -1185,12 +1447,631 @@ fn test_sm75_f64_corpus() {
     return 0;
 }
 
+# 4.5.3 (audit #317 / #335) — a value operand <id> of 0 is invalid SPIR-V. SM75 read it as RZ and
+# compiled `OpIAdd %v %av %0` as av + 0 (GFX9 refused it only at encode); one at id_bound named a
+# lowering temporary. The lowering refuses both, for both targets, with the same code.
+fn test_sm75_operand_id_refused() {
+    var spv[1680];
+    var sass[16384];
+    var desc[24];
+    var isa[8192];
+    var gdesc[72];
+    var n = _cfk2("smod_uniform", &spv);
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0, "smod_uniform compiles for SM75");
+    var at = 0 - 1;
+    var off = 5;
+    while (off < n / 4) {
+        var w0 = load32(&spv + off * 4);
+        if ((w0 & 0xFFFF) == SPIRV_OP_IADD) { at = off; }
+        off = off + (w0 >> 16);
+        if ((w0 >> 16) == 0) { off = n; }
+    }
+    assert_eq(at > 0, 1, "the kernel's OpIAdd %v %av %s");
+    var b = load32(&spv + (at + 4) * 4);
+    store32(&spv + (at + 4) * 4, 0);
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "SM75: OpIAdd %v %av %0 is refused (it compiled av + RZ)");
+    assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 8192, &gdesc), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "GFX9: the same code (was CMP_ERR_UNSUPPORTED_OPERAND at encode)");
+    store32(&spv + (at + 4) * 4, spirv_hdr_id_bound(&spv));
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0 - MIR_ERR_ID_OOR,
+      "SM75: an operand at id_bound (a lowering temporary) is refused");
+    assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 8192, &gdesc), 0 - MIR_ERR_ID_OOR, "GFX9 likewise");
+    store32(&spv + (at + 4) * 4, b);
+    assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0, "restored, it compiles");
+    return 0;
+}
+
+# 4.5.3 audit (363): an operand with no register is refused, never read as RZ. An integer compare's
+# result lives only in a predicate (ISETP has dst 0), so a bool phi's edge copy of it (a VMOV) read
+# R255 and an OpSelect on the phi returned its FALSE value on every lane, with the compile
+# succeeding. Pass 3 of sm75_regalloc refuses it, and an operand no record defines, and one at
+# cap_ids (pass 1 skips that one, so it used to be read past the table at encode).
+fn test_sm75_regalloc_unallocated_operand() {
+    var m[80];
+    var vals[1280];
+    var instrs[1024];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 1024, &ptrs, 64, &blocks, 32, 16);
+    mir_set_const(&m, 1, MIR_T_U32, 5);
+    mir_emit(&m, MIR_OP_VMOV, 3, MIR_T_U32, 7, 0, 0, MIR_FLAG_A_IMM);     # v3 = 7
+    mir_emit(&m, MIR_OP_ICMP_ULT, 4, MIR_T_U32, 3, 1, 0, 0);               # c4 = v3 < 5: a predicate
+    mir_emit(&m, MIR_OP_VMOV, 5, MIR_T_BOOL, 4, 0, 0, 0);                  # p5 = c4 (a bool phi's copy)
+    mir_emit(&m, MIR_OP_SELECT, 6, MIR_T_U32, 5, 3, 3, 0);                 # p5 ? v3 : v3 (mask blend)
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var isel[960];
+    var k = sm75_isel(&m, &isel, 960);
+    assert_eq(k, 5, "MOV, ISETP, MOV p5 <- c4, LOP3, EXIT");
+    assert_eq(sm75i_b(&isel, 2), 4, "the copy reads the compare's <id>");
+    var alloc[512];
+    var hw[16];
+    assert_eq(sm75_regalloc(&m, &isel, k, &alloc, 512, &hw), 0 - SM75_ERR_BAD_OPERAND,
+      "a compare result read as a value: refused, not encoded as RZ");
+    _gisel_emit(&isel, 0, SM75I_MOV, 3, 0, 7, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_IADD3, 9, 3, 8, 0, 0);             # v9 = v3 + v8: no record writes v8
+    _gisel_emit(&isel, 2, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0 - SM75_ERR_BAD_OPERAND, "an undefined operand");
+    _gisel_emit(&isel, 1, SM75I_IADD3, 9, 3, 3, load64(&m + 64), 0);
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0 - SM75_ERR_BAD_OPERAND, "an operand <id> at cap_ids");
+    _gisel_emit(&isel, 1, SM75I_IADD3, 9, 3, 3, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0, "v3 + v3 + RZ: every operand allocated");
+    # immediates are values, not reads: the ULDC's UR 4 and offset 0x160 name no register
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 4, 0x160, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_MOV, 3, 0, 0x160, 0, MIR_FLAG_B_IMM);
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0, "flagged operands are immediates");
+    return 0;
+}
+
+# sm75_regalloc's other refusals (4.5.3 audit, item 368): a dst at cap_ids, and REG_OVERFLOW for a
+# single and a pair claim — 256 u32 values live at once, and 128 f64 pairs (256 registers): either
+# is more than R0..R252 hold (the boundary: test_sm75_regalloc_gpr_cap).
+fn test_sm75_regalloc_refusals() {
+    var m[80];
+    var vals[12000];     # 300 ids
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 12000, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var isel[24624];     # 513 records
+    var alloc[4800];     # 300 RA_REC records
+    var hw[16];
+    _gisel_emit(&isel, 0, SM75I_MOV, load64(&m + 64), 0, 7, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 2, &alloc, 4800, &hw), 0 - SM75_ERR_BAD_OPERAND, "a dst at cap_ids");
+    var v = 0;
+    while (v < 256) {
+        _gisel_emit(&isel, v, SM75I_MOV, 3 + v, 0, v, 0, MIR_FLAG_B_IMM);
+        _gisel_emit(&isel, 256 + v, SM75I_STG, 0, 0, 3 + v, 0, MIR_FLAG_C_IMM | (4 << 8));
+        v = v + 1;
+    }
+    _gisel_emit(&isel, 512, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 513, &alloc, 4800, &hw), 0 - SM75_ERR_REG_OVERFLOW, "256 values live at once");
+    v = 0;
+    while (v < 128) {
+        _mir_set_val(&m, 3 + v, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+        _gisel_emit(&isel, v, SM75I_MOV, 3 + v, 0, 0, 0, MIR_FLAG_B_IMM);
+        _gisel_emit(&isel, 128 + v, SM75I_STG64, 0, 0, 3 + v, 0, MIR_FLAG_C_IMM | (4 << 8));
+        v = v + 1;
+    }
+    _gisel_emit(&isel, 256, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 257, &alloc, 4800, &hw), 0 - SM75_ERR_REG_OVERFLOW, "128 f64 pairs at once");
+    return 0;
+}
+
+# `nf` f64 pairs and `nu` u32 values defined (MOVs), then all read (STG64 / STG), then EXIT: every
+# one live at once. <id>s from 3, the pairs first; m is re-initialized over the caller's buffers
+# (vals: 12000 bytes). Returns the record count.
+fn _t_live(m, vals, instrs, ptrs, blocks, isel, nf, nu): i64 {
+    mir_mod_init(m, vals, 12000, instrs, 512, ptrs, 64, blocks, 32, 16);
+    var n = nf + nu;
+    var v = 0;
+    while (v < n) {
+        var ty = if (v < nf) { MIR_T_F64 } else { MIR_T_U32 };
+        _mir_set_val(m, 3 + v, MIR_VK_SSA, ty, MIR_DIVERGENT, 0 - 1, 0);
+        _gisel_emit(isel, v, SM75I_MOV, 3 + v, 0, v, 0, MIR_FLAG_B_IMM);
+        var st = if (v < nf) { SM75I_STG64 } else { SM75I_STG };
+        _gisel_emit(isel, n + v, st, 0, 0, 3 + v, 0, MIR_FLAG_C_IMM | (4 << 8));
+        v = v + 1;
+    }
+    _gisel_emit(isel, 2 * n, SM75I_EXIT, 0, 0, 0, 0, 0);
+    return 2 * n + 1;
+}
+
+# 4.5.3 audit (338 / 364): the GPR file is R0..R252. Volta+ adds two registers for the program
+# counter to REGISTER_COUNT, which is at most 255 (NAK: num_regs = 255 - hw_reserved_gprs). With
+# R0..R254 a kernel reaching R253 / R254 compiled with a count of 256 / 257, past the hardware's
+# limit: 254 live values, 127 live f64 pairs (the last at R252:R253), or 254 dead loads (each keeps
+# its register to the end) all compiled. Now each is SM75_ERR_REG_OVERFLOW, and one fewer fits with
+# a count of exactly 255 (254 for the pairs).
+fn test_sm75_regalloc_gpr_cap() {
+    var m[80];
+    var vals[12000];     # 300 ids
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    var isel[24624];     # 513 records
+    var alloc[4800];     # 300 RA_REC records
+    var hw[16];
+    assert_eq(SM75_GPR_CAP, 253, "R0..R252");
+    var n = _t_live(&m, &vals, &instrs, &ptrs, &blocks, &isel, 0, 253);
+    assert_eq(sm75_regalloc(&m, &isel, n, &alloc, 4800, &hw), 0, "253 live values fit");
+    assert_eq(load64(&hw), 253, "R0..R252 used");
+    assert_eq(sm75_register_count(load64(&hw)), 255, "REGISTER_COUNT 255: the hardware's limit");
+    n = _t_live(&m, &vals, &instrs, &ptrs, &blocks, &isel, 0, 254);
+    assert_eq(sm75_regalloc(&m, &isel, n, &alloc, 4800, &hw), 0 - SM75_ERR_REG_OVERFLOW, "254 live values: refused");
+    n = _t_live(&m, &vals, &instrs, &ptrs, &blocks, &isel, 126, 0);
+    assert_eq(sm75_regalloc(&m, &isel, n, &alloc, 4800, &hw), 0, "126 f64 pairs fit");
+    assert_eq(sm75_reg(&alloc, 3 + 125), 250, "the last pair at R250:R251");
+    n = _t_live(&m, &vals, &instrs, &ptrs, &blocks, &isel, 127, 0);
+    assert_eq(sm75_regalloc(&m, &isel, n, &alloc, 4800, &hw), 0 - SM75_ERR_REG_OVERFLOW, "127 pairs: refused");
+    n = _t_live(&m, &vals, &instrs, &ptrs, &blocks, &isel, 126, 1);
+    assert_eq(sm75_regalloc(&m, &isel, n, &alloc, 4800, &hw), 0, "126 pairs and a u32");
+    assert_eq(sm75_reg(&alloc, 3 + 126), 252, "the u32 in R252, single-only");
+    assert_eq(sm75_register_count(load64(&hw)), 255, "count 255");
+    # dead loads: each keeps its register to the end of the program (pass 1b)
+    mir_mod_init(&m, &vals, 12000, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var v = 0;
+    while (v < 254) {
+        _mir_set_val(&m, 3 + v, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+        _gisel_emit(&isel, v, SM75I_LDG, 3 + v, 0, 0, 0, MIR_FLAG_B_IMM | (4 << 8));
+        v = v + 1;
+    }
+    _gisel_emit(&isel, 254, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 255, &alloc, 4800, &hw), 0 - SM75_ERR_REG_OVERFLOW, "254 dead loads: refused");
+    _gisel_emit(&isel, 253, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 254, &alloc, 4800, &hw), 0, "253 dead loads fit");
+    assert_eq(sm75_register_count(load64(&hw)), 255, "at count 255");
+    return 0;
+}
+
+# sm75_emit's record cap (4.5.3 audit, item 368): SM75_EMIT_MAX_RECS records are emitted, one more is
+# refused before anything is written (sm75_schedule's ctl[] holds that many).
+fn test_sm75_emit_record_cap() {
+    var isel[49200];     # 1025 * SM75I_REC
+    var sass[16512];     # 1032 instructions: 1025 EXITs, the BRA-self, 6 NOPs
+    var alloc[512];
+    var k = 0;
+    while (k < 1025) { _gisel_emit(&isel, k, SM75I_EXIT, 0, 0, 0, 0, 0); k = k + 1; }
+    memset(&sass, 0xEE, 16512);
+    assert_eq(sm75_emit(&isel, 1025, &alloc, &sass, 16512), 0 - SM75_ERR_CAP_EXCEEDED, "1025 records: refused");
+    assert_eq(load8(&sass), 0xEE, "and nothing written");
+    assert_eq(sm75_emit(&isel, 1024, &alloc, &sass, 16512), 16512, "1024 (SM75_EMIT_MAX_RECS): emitted");
+    return 0;
+}
+
+# 4.5.3 audit (344): a program must END in EXIT or an unguarded BRA. The BRA-to-itself after the
+# last instruction is a trap: a program that runs off its end (a final block with no terminator, a
+# branch to a label after the last instruction, a guarded branch last) compiled, and every thread
+# spun there until the channel was killed.
+fn test_sm75_emit_needs_exit() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[480];
+    var alloc[512];
+    var hw[16];
+    var sass[512];
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 4, 0x160, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_MOV, 3, 0, 7, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 2, SM75I_STG, 0, 0, 3, 0, MIR_FLAG_C_IMM | (4 << 8));
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0, "regalloc");
+    assert_eq(sm75_emit(&isel, 3, &alloc, &sass, 512), 0 - SM75_ERR_NO_EXIT, "MOV, STG and no EXIT: refused");
+    _gisel_emit(&isel, 3, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_emit(&isel, 4, &alloc, &sass, 512), 128, "with the EXIT: emitted");
+    # [BRA L12][L11: EXIT][L12:] — L12 is the trap's offset
+    _gisel_emit(&isel, 0, SM75I_BRA, 0, 12, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 1, SM75I_LABEL, 0, 11, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 2, SM75I_EXIT, 0, 0, 0, 0, 0);
+    _gisel_emit(&isel, 3, SM75I_LABEL, 0, 12, 0, 0, MIR_FLAG_A_IMM);
+    assert_eq(sm75_emit(&isel, 4, &alloc, &sass, 512), 0 - SM75_ERR_NO_EXIT, "a label after the last instruction");
+    # an unguarded back-edge last is a loop, not a fall-through; a guarded one falls through
+    _gisel_emit(&isel, 0, SM75I_LABEL, 0, 11, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 1, SM75I_BRA, 0, 11, 0, 0, MIR_FLAG_A_IMM);
+    assert_eq(sm75_emit(&isel, 2, &alloc, &sass, 512), 128, "an unguarded BRA last: emitted");
+    _gisel_emit(&isel, 1, SM75I_BRA, 0, 11, 0, 0, MIR_FLAG_A_IMM | (1 << 8) | (1 << 9));
+    assert_eq(sm75_emit(&isel, 2, &alloc, &sass, 512), 0 - SM75_ERR_NO_EXIT, "a guarded BRA last");
+    assert_eq(sm75_emit(&isel, 0, &alloc, &sass, 512), 0 - SM75_ERR_NO_EXIT, "no records: the trap alone");
+    # from SPIR-V: an entry body with no terminator (OpStore, OpFunctionEnd), and a branch to an
+    # empty block at the end (OpBranch %45; %44: OpReturn; %45: OpFunctionEnd)
+    var spv[1680];
+    var sass2[4096];
+    var desc[24];
+    _cfk_head(&spv);
+    store32(&spv + 12, 44);   # id_bound
+    _cfk_w4(&spv, 229, 4, 0x0003003E, 0x0000002B, 0x00000018, 0x00010038);
+    assert_eq(sm75_compile_spirv(&spv, 932, &sass2, 4096, &desc), 0 - SM75_ERR_NO_EXIT, "SPIR-V with no OpReturn");
+    _cfk_head(&spv);
+    store32(&spv + 12, 46);
+    _cfk_w4(&spv, 229, 4, 0x000200F9, 0x0000002D, 0x000200F8, 0x0000002C);
+    _cfk_w4(&spv, 233, 4, 0x000100FD, 0x000200F8, 0x0000002D, 0x00010038);
+    assert_eq(sm75_compile_spirv(&spv, 948, &sass2, 4096, &desc), 0 - SM75_ERR_NO_EXIT, "SPIR-V branching to the end");
+    assert_neq(gpu_shader_error_name(0 - SM75_ERR_NO_EXIT), gpu_shader_error_name(0 - 9999), "SM75_ERR_NO_EXIT named");
+    return 0;
+}
+
+# 4.5.3 audit (342): the 64-bit loads and stores read their binding pointer's UR like the 32-bit ones
+# (the same flag bits), so they wait SM75_LAT_UR (2) after the ULDC too. The checker (by opcode,
+# both widths) agrees.
+fn test_sm75_schedule_ur_64bit() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[480];
+    var alloc[512];
+    var hw[16];
+    var ctl[48];
+    var sass[256];
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 4, 0x160, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_LDG64, 3, 0, 0, 0, MIR_FLAG_B_IMM | (4 << 8));    # v3 = [RZ + UR4], f64
+    _gisel_emit(&isel, 2, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0, "regalloc");
+    assert_eq(sm75_schedule(&isel, 3, &alloc, &ctl, 48), 0, "schedule");
+    assert_eq(load64(&ctl) & 15, 2, "ULDC -> LDG64 reading its UR: 2");
+    assert_eq(sm75_emit(&isel, 3, &alloc, &sass, 256), 128, "emits");
+    assert_eq(_ck_sched(&sass, 128), 0, "the independent check agrees");
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 6, 0x168, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, SM75I_STG64, 0, 0, 0, 0, MIR_FLAG_C_IMM | (6 << 8));     # [RZ + UR6] = RZ:RZ
+    assert_eq(sm75_regalloc(&m, &isel, 3, &alloc, 512, &hw), 0, "regalloc 2");
+    assert_eq(sm75_schedule(&isel, 3, &alloc, &ctl, 48), 0, "schedule 2");
+    assert_eq(load64(&ctl) & 15, 2, "ULDC -> STG64 reading its UR: 2");
+    assert_eq(sm75_emit(&isel, 3, &alloc, &sass, 256), 128, "emits 2");
+    assert_eq(_ck_sched(&sass, 128), 0, "and the check agrees");
+    return 0;
+}
+
+# 4.5.3 audit (1015): NVIDIA's non-RAW rows above 1 (NAK sm75_instr_latencies.rs): a Decoupled or
+# RedirectedFP64 write 2 after a coupled read of its register (write_after_read), and a DSETP 2
+# after a SEL read its predicate (pred_write_after_read) or an ISETP wrote it (pred_write_after_write).
+# Each program puts the writer right after the reader, with nothing else ordering them; the checker
+# catches each gap at 1 (the stall moved to the next instruction, so nothing else shifts).
+fn test_sm75_schedule_war_rows() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var i = 3;
+    while (i < 16) { _mir_set_val(&m, i, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0); i = i + 1; }
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[960];
+    var alloc[512];
+    var hw[16];
+    var ctl[160];
+    var sass[256];
+    var bi = MIR_FLAG_B_IMM;
+    # (1) IADD3 reads v3 last; regalloc hands its register to the next S2R (v3 was written by a
+    #     decoupled op, so the coupled-write WAW rule does not order them)
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 4, 0x160, 0, MIR_FLAG_A_IMM | bi);
+    _gisel_emit(&isel, 1, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);
+    _gisel_emit(&isel, 2, SM75I_IADD3, 4, 3, 1, 0, bi);
+    _gisel_emit(&isel, 3, SM75I_S2R, 5, 0, 0, 0, SM75_SR_CTAID_X << 8);
+    _gisel_emit(&isel, 4, SM75I_STG, 0, 4, 5, 0, MIR_FLAG_C_IMM | (4 << 8));
+    _gisel_emit(&isel, 5, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 6, &alloc, 512, &hw), 0, "regalloc 1");
+    assert_eq(sm75_reg(&alloc, 5), sm75_reg(&alloc, 3), "v5 reuses v3's register");
+    assert_eq(sm75_schedule(&isel, 6, &alloc, &ctl, 160), 0, "schedule 1");
+    assert_eq(load64(&ctl + 16) & 15, 2, "IADD3 reads R -> S2R writes R: 2");
+    assert_eq(sm75_emit(&isel, 6, &alloc, &sass, 256), 128, "emit 1");
+    assert_eq(_ck_sched(&sass, 128), 0, "the check agrees");
+    _ck_first = 4;
+    sm75_set(&sass + 32, 105, 4, 1);
+    sm75_set(&sass + 48, 105, 4, sm75_get(&sass + 48, 105, 4) + 1);
+    assert_eq(_ck_sched(&sass, 128), 1, "the check catches the write 1 after the read");
+    _ck_first = 0;
+    # (2) LOP3 reads v3 and v9 last; the DADD's pair takes their registers
+    _gisel_emit(&isel, 0, SM75I_MOV, 8, 0, 0, 0, bi);                          # v8 = 2.0
+    _gisel_emit(&isel, 1, SM75I_MOV, 8, 0, 0x40000000, 0, bi | SM75I_HI_D);
+    _gisel_emit(&isel, 2, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);
+    _gisel_emit(&isel, 3, SM75I_S2R, 9, 0, 0, 0, SM75_SR_CTAID_X << 8);
+    _gisel_emit(&isel, 4, SM75I_MOV, 10, 0, 1, 0, bi);                         # fillers: v8's RAW is done
+    _gisel_emit(&isel, 5, SM75I_MOV, 11, 0, 2, 0, bi);
+    _gisel_emit(&isel, 6, SM75I_MOV, 12, 0, 3, 0, bi);
+    _gisel_emit(&isel, 7, SM75I_LOP3, 4, 3, 9, 0, 0xC0 << 8);                 # v4 = v3 & v9
+    _gisel_emit(&isel, 8, SM75I_DADD, 6, 8, 8, 0, 0);                         # v6 = v8 + v8
+    _gisel_emit(&isel, 9, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 10, &alloc, 512, &hw), 0, "regalloc 2");
+    assert_eq(sm75_reg(&alloc, 6), sm75_reg(&alloc, 3), "v6's pair starts at v3's register");
+    assert_eq(sm75_schedule(&isel, 10, &alloc, &ctl, 160), 0, "schedule 2");
+    assert_eq(load64(&ctl + 56) & 15, 2, "LOP3 reads R -> DADD writes R: 2");
+    assert_eq(sm75_emit(&isel, 10, &alloc, &sass, 256), 256, "emit 2");
+    assert_eq(_ck_sched(&sass, 256), 0, "the check agrees (2)");
+    # (3) SEL reads P0, then (past a label, which frees P0 in selection) a DSETP writes P0
+    _gisel_emit(&isel, 0, SM75I_MOV, 6, 0, 0, 0, bi);                          # v6 = 1.0
+    _gisel_emit(&isel, 1, SM75I_MOV, 6, 0, 0x3FF00000, 0, bi | SM75I_HI_D);
+    _gisel_emit(&isel, 2, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);
+    _gisel_emit(&isel, 3, SM75I_ISETP, 0, 3, 5, 0, bi | (SM75_CMP_LT << 8));   # P0 = v3 < 5
+    _gisel_emit(&isel, 4, SM75I_SEL, 4, 3, 7, 0, bi);                          # v4 = P0 ? v3 : 7
+    _gisel_emit(&isel, 5, SM75I_LABEL, 0, 9, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 6, SM75I_DSETP, 0, 6, 6, 0, SM75_CMP_LT << 8);          # P0 = v6 < v6
+    _gisel_emit(&isel, 7, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 8, &alloc, 512, &hw), 0, "regalloc 3");
+    assert_eq(sm75_schedule(&isel, 8, &alloc, &ctl, 160), 0, "schedule 3");
+    assert_eq(load64(&ctl + 32) & 15, 2, "SEL reads P0 -> DSETP writes P0: 2");
+    assert_eq(sm75_emit(&isel, 8, &alloc, &sass, 256), 128, "emit 3");
+    assert_eq(_ck_sched(&sass, 128), 0, "the check agrees (3)");
+    _ck_first = 4;
+    sm75_set(&sass + 64, 105, 4, 1);
+    sm75_set(&sass + 80, 105, 4, sm75_get(&sass + 80, 105, 4) + 1);
+    assert_eq(_ck_sched(&sass, 128), 1, "the check catches the DSETP 1 after the SEL");
+    _ck_first = 0;
+    # (4) ISETP writes P0, then (past a label) a DSETP writes it again
+    _gisel_emit(&isel, 3, SM75I_MOV, 10, 0, 1, 0, bi);                         # fillers: v6's RAW is done
+    _gisel_emit(&isel, 4, SM75I_MOV, 11, 0, 2, 0, bi);
+    _gisel_emit(&isel, 5, SM75I_MOV, 12, 0, 3, 0, bi);
+    _gisel_emit(&isel, 6, SM75I_ISETP, 0, 3, 5, 0, bi | (SM75_CMP_LT << 8));
+    _gisel_emit(&isel, 7, SM75I_LABEL, 0, 9, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 8, SM75I_DSETP, 0, 6, 6, 0, SM75_CMP_LT << 8);
+    _gisel_emit(&isel, 9, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 10, &alloc, 512, &hw), 0, "regalloc 4");
+    assert_eq(sm75_schedule(&isel, 10, &alloc, &ctl, 160), 0, "schedule 4");
+    assert_eq(load64(&ctl + 48) & 15, 2, "ISETP writes P0 -> DSETP writes P0: 2");
+    assert_eq(sm75_emit(&isel, 10, &alloc, &sass, 256), 256, "emit 4");
+    assert_eq(_ck_sched(&sass, 256), 0, "the check agrees (4)");
+    _ck_first = 4;
+    sm75_set(&sass + 96, 105, 4, 1);
+    sm75_set(&sass + 112, 105, 4, sm75_get(&sass + 112, 105, 4) + 1);
+    assert_eq(_ck_sched(&sass, 256), 1, "the check catches the DSETP 1 after the ISETP");
+    _ck_first = 0;
+    return 0;
+}
+
+# Put byte `v` in the 16 KiB of stack below the caller's frame, where the caller's next call keeps
+# its locals (sm75_schedule's take about 13 KiB): a slot that call reads unwritten holds `v`.
+fn _s75_dirty_stack(v): i64 {
+    var junk[16384];
+    memset(&junk, v, 16384);
+    return load8(&junk + 16383);
+}
+
+# 4.5.3 audit (#345): sm75_schedule's predicate tables held P0..P6 (pcyc / pcls 56 bytes, sbw 256 +
+# 7 entries), but a record's predicate field is 3 bits and 7 is PT, a guard or SEL operand the
+# encoder takes (isel never emits it). A branch guarded by PT read pcyc[7] past its table, so the
+# stall before it came from stack residue: 12 over zeroed bytes, SM75_ERR_SCHEDULE over 0x40s. The
+# tables hold P0..P7 now: PT's entries start empty, a compare that writes PT stays inside them, and
+# a DSETP writing PT keeps the predicate WAR / WAW rows (skipped for PT before; the check refused it).
+fn test_sm75_schedule_pt_predicate() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var i = 3;
+    while (i < 16) { _mir_set_val(&m, i, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0); i = i + 1; }
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[960];
+    var alloc[512];
+    var hw[16];
+    var ctl[160];
+    var sass[256];
+    var bi = MIR_FLAG_B_IMM;
+    _gisel_emit(&isel, 0, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);
+    _gisel_emit(&isel, 1, SM75I_BRA, 0, 7, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 2, SM75I_LABEL, 0, 7, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 3, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 4, &alloc, 512, &hw), 0, "regalloc 1");
+    assert_eq(sm75_schedule(&isel, 4, &alloc, &ctl, 160), 0, "S2R, BRA: schedules");
+    assert_eq(load64(&ctl) & 15, 2, "  the S2R stalls 2 (the branch waits on its scoreboard)");
+    _gisel_emit(&isel, 1, SM75I_BRA, 0, 7, 0, 0, MIR_FLAG_A_IMM | (1 << 8) | (SM75_PT << 10));   # @PT
+    _s75_dirty_stack(0x40);
+    assert_eq(sm75_schedule(&isel, 4, &alloc, &ctl, 160), 0, "S2R, @PT BRA over 0x40s: schedules");
+    assert_eq(load64(&ctl) & 15, 2, "  the S2R stalls 2, as before the unguarded BRA");
+    _s75_dirty_stack(0);
+    assert_eq(sm75_schedule(&isel, 4, &alloc, &ctl, 160), 0, "S2R, @PT BRA over zeroes: schedules");
+    assert_eq(load64(&ctl) & 15, 2, "  the S2R stalls 2 (it was 12: 0 + the guard's 12)");
+    assert_eq(sm75_emit(&isel, 4, &alloc, &sass, 256), 128, "emit 1");
+    assert_eq(sm75_get(&sass + 16, 12, 3), SM75_PT, "  the BRA's guard is PT");
+    assert_eq(_ck_sched(&sass, 128), 0, "  the check agrees");
+    # An ISETP and a DSETP writing PT, each read by a SEL: PT's entries, kept like P0..P6's.
+    _gisel_emit(&isel, 0, SM75I_MOV, 6, 0, 0, 0, bi);                                          # v6 = 1.0
+    _gisel_emit(&isel, 1, SM75I_MOV, 6, 0, 0x3FF00000, 0, bi | SM75I_HI_D);
+    _gisel_emit(&isel, 2, SM75I_S2R, 3, 0, 0, 0, SM75_SR_TID_X << 8);
+    _gisel_emit(&isel, 3, SM75I_ISETP, 0, 3, 5, 0, bi | (SM75_CMP_LT << 8) | (SM75_PT << 12));   # PT = v3 < 5
+    _gisel_emit(&isel, 4, SM75I_SEL, 4, 3, 7, 0, bi | (SM75_PT << 9));                          # v4 = PT ? v3 : 7
+    _gisel_emit(&isel, 5, SM75I_DSETP, 0, 6, 6, 0, (SM75_CMP_LT << 8) | (SM75_PT << 12));       # PT = v6 < v6
+    _gisel_emit(&isel, 6, SM75I_SEL, 5, 3, 9, 0, bi | (SM75_PT << 9));                          # v5 = PT ? v3 : 9
+    _gisel_emit(&isel, 7, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 8, &alloc, 512, &hw), 0, "regalloc 2");
+    _s75_dirty_stack(0x40);
+    assert_eq(sm75_schedule(&isel, 8, &alloc, &ctl, 160), 0, "compares writing PT: schedules");
+    var c0 = load64(&ctl + 24);
+    var c1 = load64(&ctl + 40);
+    _s75_dirty_stack(0);
+    assert_eq(sm75_schedule(&isel, 8, &alloc, &ctl, 160), 0, "  again over zeroes");
+    assert_eq(load64(&ctl + 24) == c0, 1, "  the same ISETP control word");
+    assert_eq(load64(&ctl + 40) == c1, 1, "  the same DSETP control word");
+    assert_eq(load64(&ctl + 24) & 15, 4, "  the ISETP -> SEL on PT: 4, as on P0");
+    var dsb = (load64(&ctl + 40) >> 4) & 7;
+    assert_neq(dsb, 7, "  the DSETP sets a scoreboard");
+    assert_eq(((load64(&ctl + 48) >> 12) >> dsb) & 1, 1, "  and the SEL on its PT waits on it");
+    assert_eq(sm75_emit(&isel, 8, &alloc, &sass, 256), 256, "emit 2");
+    assert_eq(sm75_get(&sass + 48, 81, 3), SM75_PT, "  the ISETP writes PT");
+    assert_eq(_ck_sched(&sass, 256), 0, "  the check agrees");
+    return 0;
+}
+
+# 4.5.3 audit (1016): the checker's table is its own (_ck_raw .. _ck_pwar, NAK's rows by NAK's
+# categories), so it now holds the f64 (RedirectedFP64) rows the old one folded into "decoupled",
+# checking only their scoreboards. The faults injected in (1) and (2) keep every scoreboard wait
+# and shift nothing else (the stall removed from one instruction moves to the next), so only that
+# row is broken; (4) guards a MOV. The old checker passed all three. (3): a branch drains each
+# register's worst read-after-write, 9 after an f64 write (sm75_schedule drained 6, so a jump
+# target could read a DADD's result at +6; the new table caught it).
+fn test_sm75_checker_own_table() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1280, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var i = 3;
+    while (i < 16) { _mir_set_val(&m, i, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0); i = i + 1; }
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0 - 1, 0);
+    var isel[960];
+    var alloc[512];
+    var hw[16];
+    var ctl[160];
+    var sass[256];
+    var bi = MIR_FLAG_B_IMM;
+    var sf = MIR_FLAG_C_IMM | (4 << 8);
+    # (1) RedirectedFP64 -> a coupled reader: 9 (and the DADD's scoreboard)
+    _gisel_emit(&isel, 0, SM75I_ULDC, 0, 4, 0x160, 0, MIR_FLAG_A_IMM | bi);
+    _gisel_emit(&isel, 1, SM75I_MOV, 8, 0, 0, 0, bi);                          # v8 = 2.0
+    _gisel_emit(&isel, 2, SM75I_MOV, 8, 0, 0x40000000, 0, bi | SM75I_HI_D);
+    _gisel_emit(&isel, 3, SM75I_DADD, 6, 8, 8, 0, 0);                         # v6 = v8 + v8
+    _gisel_emit(&isel, 4, SM75I_MOV, 10, 0, 6, 0, 0);                          # v10 = lo(v6)
+    _gisel_emit(&isel, 5, SM75I_STG, 0, 0, 10, 0, sf);
+    _gisel_emit(&isel, 6, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 7, &alloc, 512, &hw), 0, "regalloc 1");
+    assert_eq(sm75_schedule(&isel, 7, &alloc, &ctl, 160), 0, "schedule 1");
+    assert_eq(load64(&ctl + 24) & 15, 9, "DADD -> MOV reading its result: 9");
+    assert_eq(sm75_emit(&isel, 7, &alloc, &sass, 256), 128, "emit 1");
+    assert_eq(_ck_sched(&sass, 128), 0, "the check agrees (1)");
+    _ck_first = 4;
+    sm75_set(&sass + 48, 105, 4, 2);
+    sm75_set(&sass + 64, 105, 4, sm75_get(&sass + 64, 105, 4) + 7);
+    assert_eq(_ck_sched(&sass, 128), 1, "the check catches the read 2 after the DADD (scoreboard waited)");
+    _ck_first = 0;
+    # (2) RedirectedFP64 write -> a decoupled write of the same register: 6. v8 stays live (the
+    #     STG64), so the S2R takes the dead v6's low register
+    _gisel_emit(&isel, 4, SM75I_S2R, 10, 0, 0, 0, SM75_SR_TID_X << 8);         # v10 = tid
+    _gisel_emit(&isel, 5, SM75I_STG64, 0, 0, 8, 0, sf);                         # [RZ] = v8
+    _gisel_emit(&isel, 6, SM75I_STG, 0, 0, 10, 0, sf);                          # [RZ] = v10
+    _gisel_emit(&isel, 7, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 8, &alloc, 512, &hw), 0, "regalloc 2");
+    assert_eq(sm75_reg(&alloc, 10), sm75_reg(&alloc, 6), "the S2R reuses the DADD's register");
+    assert_eq(sm75_schedule(&isel, 8, &alloc, &ctl, 160), 0, "schedule 2");
+    assert_eq(load64(&ctl + 24) & 15, 6, "DADD writes R -> S2R writes R: 6");
+    assert_eq(sm75_emit(&isel, 8, &alloc, &sass, 256), 256, "emit 2");
+    assert_eq(_ck_sched(&sass, 256), 0, "the check agrees (2)");
+    _ck_first = 4;
+    sm75_set(&sass + 48, 105, 4, 2);
+    sm75_set(&sass + 64, 105, 4, sm75_get(&sass + 64, 105, 4) + 4);
+    assert_eq(_ck_sched(&sass, 256), 1, "the check catches the S2R 2 after the DADD (scoreboard waited)");
+    _ck_first = 0;
+    # (3) a branch after an f64 write: its target may read the result, so the BRA's stall drains 9
+    _gisel_emit(&isel, 4, SM75I_BRA, 0, 9, 0, 0, MIR_FLAG_A_IMM);              # BRA L9
+    _gisel_emit(&isel, 5, SM75I_MOV, 11, 0, 5, 0, bi);                          # (skipped) v11 = 5
+    _gisel_emit(&isel, 6, SM75I_LABEL, 0, 9, 0, 0, MIR_FLAG_A_IMM);            # L9:
+    _gisel_emit(&isel, 7, SM75I_MOV, 10, 0, 6, 0, 0);                          # v10 = lo(v6)
+    _gisel_emit(&isel, 8, SM75I_STG, 0, 0, 10, 0, sf);
+    _gisel_emit(&isel, 9, SM75I_STG, 0, 0, 11, 0, sf);
+    _gisel_emit(&isel, 10, SM75I_EXIT, 0, 0, 0, 0, 0);
+    assert_eq(sm75_regalloc(&m, &isel, 11, &alloc, 512, &hw), 0, "regalloc 3");
+    assert_eq(sm75_schedule(&isel, 11, &alloc, &ctl, 160), 0, "schedule 3");
+    var gap = (load64(&ctl + 24) & 15) + (load64(&ctl + 32) & 15);
+    assert_eq(gap >= 9, 1, "DADD -> BRA -> the target: 9 drained");
+    assert_eq(sm75_emit(&isel, 11, &alloc, &sass, 256), 256, "emit 3");
+    assert_eq(_ck_sched(&sass, 256), 0, "the check agrees (3)");
+    # (4) the rows are the unpredicated ones: only a branch may carry a guard
+    _ck_first = 4;
+    sm75_set_guard(&sass + 80, 0, 0);
+    assert_eq(_ck_sched(&sass, 256), 1, "a guarded MOV is caught");
+    _ck_first = 0;
+    return 0;
+}
+
+# The NVIDIA probes (tests/tcyr/spirv_nv_probes.cyr; the gate runs them on chew): a branch on an f64
+# compare (339), an F64_CONST among a conditional latch's copies (340), the signed paths (1021),
+# constant shift amounts past 31 (343 / 365) and f32 Sqrt (367) compile for SM75 and pass the
+# independent schedule and barrier checks; all but the signed ones compile for GFX9 too (backend
+# parity). The lanes the gate expects are spot-checked by hand here. First (4.5.3, review of 340):
+# the generated cf heads still define every id the hand-assembled bodies name, and the check sees
+# a renumbered head — two constants declared the other way round, which would make the signed
+# probes divide by -5 and take mod 3, or the f64 loop start at 2.0, while still compiling.
+fn test_sm75_nv_probes_compile() {
+    var spv[1680];
+    var sass[16384];
+    var desc[24];
+    var isa[16384];
+    var gd[48];
+    var want[256];
+    assert_eq(NVP_MAX_BYTES <= 1680, 1, "the probes fit spv[]");
+    assert_eq(NVP_COUNT, 8, "eight probes");
+    assert_eq(nvp_head_drift(&spv), 0, "the cf heads define the ids the probes name (else: the fact)");
+    _cfk_head(&spv);
+    var c3 = _nvp_at(&spv, 229, 43, 2, 30);         # %30 = OpConstant %10 3
+    var c5 = _nvp_at(&spv, 229, 43, 2, 31);         # %31 = OpConstant %10 5
+    assert_eq(c3 > 0, 1, "u32 head: %30 found");
+    assert_eq(c5 > 0, 1, "u32 head: %31 found");
+    store32(&spv + c3 * 4 + 12, 5);
+    store32(&spv + c5 * 4 + 12, 3);
+    assert_eq(_nvp_u32_facts(&spv), 11, "%c3 / %c5 swapped: fact 11");
+    _cfk_head_f64(&spv);
+    var d15 = _nvp_at(&spv, 249, 43, 2, 16);        # %16 = OpConstant %14 1.5
+    var d2 = _nvp_at(&spv, 249, 43, 2, 17);         # %17 = OpConstant %14 2.0
+    assert_eq(d15 > 0, 1, "f64 head: %16 found");
+    assert_eq(d2 > 0, 1, "f64 head: %17 found");
+    store32(&spv + d15 * 4 + 16, 0x40000000);
+    store32(&spv + d2 * 4 + 16, 0x3FF80000);
+    assert_eq(_nvp_f64_facts(&spv), 18, "%d15 / %d2 swapped: fact 18");
+    nvp_want(2, &want);    # n sdiv -3, n = 16 - i
+    assert_eq(load32(&want), 0xFFFFFFFB, "16 sdiv -3 = -5");
+    assert_eq(load32(&want + 64), 0, "0 sdiv -3 = 0");
+    assert_eq(load32(&want + 76), 1, "-3 sdiv -3 = 1");
+    assert_eq(load32(&want + 252), 15, "-47 sdiv -3 = 15");
+    nvp_want(3, &want);    # n srem 5
+    assert_eq(load32(&want), 1, "16 srem 5 = 1");
+    assert_eq(load32(&want + 252), 0xFFFFFFFE, "-47 srem 5 = -2");
+    nvp_want(4, &want);    # n smod -3
+    assert_eq(load32(&want), 0xFFFFFFFE, "16 smod -3 = -2");
+    assert_eq(load32(&want + 4), 0, "15 smod -3 = 0");
+    assert_eq(load32(&want + 72), 0xFFFFFFFE, "-2 smod -3 = -2");
+    assert_eq(load32(&want + 252), 0xFFFFFFFE, "-47 smod -3 = -2");
+    nvp_want(5, &want);
+    assert_eq(load32(&want + 64), 222, "0 <s 0 is false");
+    assert_eq(load32(&want + 68), 111, "-1 <s 0");
+    nvp_want(6, &want);    # (i << 1000) + ((i << 16) >> 333), the amounts mod 32
+    assert_eq(load32(&want + 4), 264, "1 << 8 plus (1 << 16) >> 13");
+    assert_eq(load32(&want + 252), 63 * 264, "lane 63");
+    nvp_want(7, &want);
+    assert_eq(load32(&want + 252), 63, "sqrt(63 * 63) rounds to 63");
+    # the sqrt probe's splice: the import after OpCapability Shader, OpFunction moved up by 13
+    assert_eq(nvp_build(7, &spv), 1084, "sqrt_f32: 271 words");
+    assert_eq(load32(&spv + 28), 0x0006000B, "word 7: OpExtInstImport");
+    assert_eq(load32(&spv + 52), 0x0003000E, "word 13: OpMemoryModel");
+    assert_eq(load32(&spv + 776), 0x00030016, "word 194: OpTypeFloat");
+    assert_eq(load32(&spv + 804), 0x00050036, "word 201: OpFunction");
+    assert_eq(load32(&spv + 968), 0x00050084, "word 242: the body (OpIMul)");
+    var k = 0;
+    while (k < NVP_COUNT) {
+        var n = nvp_build(k, &spv);
+        assert_eq(sm75_compile_spirv(&spv, n, &sass, 16384, &desc), 0, nvp_name(k));
+        assert_eq(_ck_sched(&sass, load64(&desc + SM75_DESC_LEN)), 0, "its schedule checks");
+        assert_eq(_ck_barriers(&sass, load64(&desc + SM75_DESC_LEN)), 0, "its barriers");
+        # backend parity for 339 / 340 (GFX9 compiled those before SM75 did) and the shift / sqrt
+        # probes; the signed probes are the NVIDIA gate's, and GFX9 refuses a constant divisor there
+        # (-73 CMP_ERR_BAD_SALU_OPERAND, a GFX9 item, not pinned here)
+        var par = 0;
+        if (k < 2) { par = 1; }
+        if (k >= 6) { par = 1; }
+        if (par == 1) { assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 16384, &gd), 0, "and GFX9 compiles it"); }
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main(): i64 {
     test_sm75_register_count();
     test_sm75_regalloc_rules();
+    test_sm75_regalloc_dead_ldg64();
     test_sm75_compile_saxpy();
     test_sm75_compile_kernels_and_limits();
     test_nv_spirv_module_create_path();
+    test_nv_spirv_register_budget();
     test_nv_qmd_block_dims();
     test_sm75_cf_kernels_compile();
     test_sm75_branch_shapes();
@@ -1204,6 +2085,17 @@ fn main(): i64 {
     test_sm75_schedule_per_predicate();
     test_sm75_bssy_shared_merge();
     test_sm75_f64_corpus();
+    test_sm75_operand_id_refused();
+    test_sm75_regalloc_unallocated_operand();
+    test_sm75_regalloc_refusals();
+    test_sm75_regalloc_gpr_cap();
+    test_sm75_emit_record_cap();
+    test_sm75_emit_needs_exit();
+    test_sm75_schedule_ur_64bit();
+    test_sm75_schedule_war_rows();
+    test_sm75_schedule_pt_predicate();
+    test_sm75_checker_own_table();
+    test_sm75_nv_probes_compile();
     return assert_summary();
 }
 

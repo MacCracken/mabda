@@ -20,8 +20,8 @@ and burned in ~30¾h of soak (RSS-flat, dmesg Δ=0). **v4.0.1 deprecates
 AMD-on-wgpu** (one-shot warning, still works; `-D MABDA_AMD_WGPU_STRICT` enforces
 native-only; retirement deferred). **v4.3.0 starts the render tier** a geometry
 renderer draws through (a pipeline descriptor, bind groups, vertex/index buffers,
-indexed draws with dynamic offsets, viewport and scissor), and a validation error
-returns a `GPU_ERR_*` with wgpu's reason instead of aborting the process. **v4.3.1
+indexed draws with dynamic offsets, viewport and scissor), and a validation error at
+create or finish returns a `GPU_ERR_*` with wgpu's reason instead of aborting the process. **v4.3.1
 completes it** (MB2–MB5): depth targets and shadow passes, sRGB / BGRA8 / RGBA16F textures, MSAA,
 texture views, mip generation and copies on wgpu, compute passes and `gpu_compute_dispatch` on
 wgpu, and a Wayland window surface. **v4.4.0 compiles SPIR-V for NVIDIA in-tree**
@@ -36,25 +36,31 @@ context), surface alpha modes, the RGB10A2 surface format, and ships the Wayland
 `dist/mabda-wlclient.cyr`. **v4.5.2** closes soorat's remaining filings: a texture's size and format
 read back (`gpu_texture_width` / `_height` / `_format`), the single-channel R8 / R16F formats, the
 device's own limits (`gpu_caps_from_device`, launcher slot 83), and builders and records that are
-freed (`gpu_*_free`, record pools), plus BC1 / BC3 / BC4 / BC5 CPU encoders beside BC7. See
-[CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
+freed (`gpu_*_free`, record pools), plus BC1 / BC3 / BC4 / BC5 CPU encoders beside BC7. **v4.5.3**
+is a deep P(-1) audit: 490 of its 521 confirmed findings fixed across the three backends, both
+compilers, the asset loaders, the render graph and the build, each repair pinned by a test, among
+them native AMD submits that could restage a queued job's command stream (each IB slice is now
+owned until its job retires), a GFX9 register choice that corrupted f64 values, and native AMD
+targets and textures whose rows were not a multiple of 256 bytes drawing and sampling at the wrong
+pitch (a 1366-wide window, a 36-wide texture); the context record is 216 bytes. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware
+support* below.
 
 ## Features
 
-- **Three backends, one API** — wgpu-native (cross-vendor default), pure-Cyrius **native AMD** (amdgpu DRM / GFX9 / PM4), pure-Cyrius **native NVIDIA** (nouveau DRM / SM75). Backend chosen at build time via `MABDA_BACKEND_KIND`; the `@public` API is byte-identical across all three.
+- **Three backends, one API** — wgpu-native (cross-vendor default), pure-Cyrius **native AMD** (amdgpu DRM / GFX9 / PM4), pure-Cyrius **native NVIDIA** (nouveau DRM / SM75). The context constructor picks the backend (`gpu_context_from_preinit`, `gpu_context_new_native()`, `gpu_context_new_native_nvidia()`); the `@public` API is byte-identical across all three.
 - **Device lifecycle** — GpuContext creation with adapter/device/queue management
 - **Buffer management** — storage, uniform, vertex, index, staging, indirect buffers; synchronous readback; buffer-to-buffer copy; GrowableBuffer with generation tracking
 - **Compute pipelines** — shader compilation, bind group layout, dispatch, PingPongBuffer; on wgpu (4.3.1) `gpu_compute_desc_*` pipelines with explicit mixed layouts, compute passes with dynamic offsets, and `gpu_compute_dispatch`
 - **Render pipelines** — the `gpu_pipeline_desc_*` descriptor (named entry points, optional fragment stage, vertex layouts incl. the 2D / 3D / skinned / line presets, topology, culling, blending, depth state, explicit bind group layouts); `render_pipeline_create_simple` for full-screen effects, legacy `rpb_*` builder for back-compat
 - **Bind groups and draw-time calls** — `gpu_bind_group_layout_*` / `gpu_bind_group_*` (uniform, storage, texture, sampler and comparison-sampler entries), `gpu_sampler_object_create`; vertex and u16/u32 index buffers, `gpu_render_pass_draw_indexed`, dynamic offsets, viewport, scissor, blend constant (wgpu; the native backends serve the vertex-less subset)
-- **An error channel** — validation errors return a `GPU_ERR_*` with the API's reason (`gpu_last_error_message`); error scopes; nothing aborts the host process
+- **An error channel** — validation errors at create and encode return a `GPU_ERR_*` with the API's reason (`gpu_last_error_message`); error scopes; on wgpu-native v29 a lost device, or an error wgpu raises at submit, still aborts the host process (the native backends return `GPU_ERR_DEVICE_LOST`)
 - **Textures** — RGBA + block-compressed (BC1/3/4/5/7) + array/cubemap; creation, TextureCache, mip levels, GPU sampling, dimension validation; sRGB ids for RGBA8 / BGRA8 and the compressed formats, decoded on sampling on wgpu and native AMD (4.5.0); single-channel R8 / R16F textures and render targets on wgpu, and any texture's or target's size and format read back on every backend (4.5.2)
 - **Render graph** — DAG pass orchestration with multi-queue scheduling (native runs nodes on distinct HW rings); on native AMD the transients live in one allocation, and with aliasing on, disjoint-lifetime ones share bytes (4.5.0)
 - **Render targets and passes** — `gpu_render_target_create` in RGBA8 / sRGB / BGRA8 / RGBA16F / Depth32F with 4x MSAA, the `gpu_pass_desc_*` pass descriptor (up to 8 colour targets, depth with load / clear / store / read-only, resolve), texture views (a cube face or mip level as an attachment), texture copies, mip generation and render-target readback (wgpu; the native backends serve one RGBA8 target)
 - **Window surfaces** — a wgpu surface from a Wayland `wl_display` / `wl_surface`, its capabilities, BGRA8 formats, AUTO_VSYNC / AUTO_NO_VSYNC, frames as texture objects, resize; native KMS present on AMD and NVIDIA. Since 4.5.1 a window can have a surface of its own (`gpu_surface_wayland_new`, any number per context), configured with an alpha mode the surface lists, in RGB10A2 too
 - **Wayland test client** (4.5.1) — `dist/mabda-wlclient.cyr`, a support bundle beside the core (`[lib.wlclient]`): opens xdg_toplevel windows for a consumer's tests and examples, through the loaded libc's `dlopen`
 - **Texture encoding** — deterministic CPU encoders and decoders for BC7 (`mabda_bc7_encode` / `mabda_bc7_decode`, 4.5.0) and BC1 / BC3 / BC4 / BC5 (`mabda_bc1_encode` … `mabda_bc5_decode`, or `mabda_bc_encode(fmt, …)`, 4.5.2), checked against the GPU's own decode, with a quality bar per format
-- **Asset loading** — KTX2 / DDS parsers in-tree (KTX2 Zstandard / ZLIB supercompression since 4.5.0, through decoders the consumer registers) + PNG / baseline-JPEG via the `chitra` package (opt-in, `-D MABDA_PNG` / `-D MABDA_JPEG`)
+- **Asset loading** — KTX2 / DDS parsers in-tree (KTX2 Zstandard / ZLIB supercompression since 4.5.0, through decoders the consumer registers) + PNG / JPEG (baseline and progressive) via the `chitra` package (opt-in, `-D MABDA_PNG` / `-D MABDA_JPEG`)
 - **Native SPIR-V compilers** — in-tree compute-shader lowering to GFX9 (AMD) and, since 4.4.0, to SM75 SASS (NVIDIA): structured control flow, int div/mod, vectors, f64; HW-verified on Cezanne and TU116
 - **KMS present** — pure-Cyrius modeset + double-buffered vsync page-flip (native path)
 - **Profiling** — FrameProfiler with EMA smoothing, frame history, pass timings, JSON / CSV export, explicit scope timing
@@ -65,14 +71,15 @@ freed (`gpu_*_free`, record pools), plus BC1 / BC3 / BC4 / BC5 CPU encoders besi
 
 mabda is an **opt-in** distlib — it is *not* auto-prepended (at ~1.9 MB — 1,861,396 B at 4.4.0 — it would
 blow the stdlib preprocess cap). The base stdlib (`string`/`alloc`/`str`/`fmt`/
-`vec`/`io`/…) is auto-prepended by `cyrius`; a minimal consumer includes only
-these three manually, in this order, before `mabda`:
+`vec`/`io`/…) is auto-prepended by `cyrius`; a minimal wgpu-path consumer includes
+only these four manually, in this order, before `mabda`:
 
 ```cyrius
-include "lib/mmap.cyr"     # mmap flags (MAP_SHARED, …) — GPU buffer mapping
-include "lib/dynlib.cyr"   # dlopen/dlsym — wgpu-native FFI binding
-include "lib/sakshi.cyr"   # structured logging
-include "lib/mabda.cyr"    # mabda itself — MUST come last
+include "lib/mmap.cyr"          # mmap flags (MAP_SHARED, …) — GPU buffer mapping
+include "lib/dynlib.cyr"        # dlopen/dlsym — wgpu-native FFI binding
+include "lib/sakshi.cyr"        # structured logging
+include "lib/thread_local.cyr"  # the C launcher calls thread_local_use_foreign_tls()
+include "lib/mabda.cyr"         # mabda itself — MUST come last
 
 fn mabda_main(fn_table_ptr, preinit_ptr) {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -101,12 +108,17 @@ fn mabda_main(fn_table_ptr, preinit_ptr) {
 }
 ```
 
-`_cyrius_init()` and `alloc_init()` are called by the C launcher before
-`mabda_main` runs — see [docs/stdlib-integration.md](docs/stdlib-integration.md)
-for the full wiring. (The C launcher + `wgpu_ffi_init_table` shown above are the
-**wgpu path**; native backends select via `MABDA_BACKEND_KIND` +
-`gpu_context_new_native()` / `gpu_context_new_native_nvidia()` and don't use the
-launcher.)
+`_cyrius_init()`, `alloc_init()` and `thread_local_use_foreign_tls()` are called
+by the C launcher before `mabda_main` runs — see
+[docs/stdlib-integration.md](docs/stdlib-integration.md) for the full wiring. Keep
+the `thread_local` include: nothing on the Cyrius side calls that function, so
+without it the object compiles clean and the link fails with an undefined
+reference. Declare `thread_local` and `dynlib` in your `[deps].stdlib` as that
+guide's section 1 does: `cyrius deps` copies only the modules you declare plus the
+bundle's own leaves (`dist/mabda.deps`). (The C launcher + `wgpu_ffi_init_table` shown above are the
+**wgpu path**; a program enters the native backends through
+`gpu_context_new_native()` / `gpu_context_new_native_nvidia()` and needs no
+launcher. The constructor picks the backend: no build flag does.)
 
 Extra deps opt in via compile flags: **PNG / JPEG asset loading**
 (`-D MABDA_PNG` / `-D MABDA_JPEG`) both pull `[deps.chitra]` (tag 1.4.1) + stdlib
@@ -151,8 +163,8 @@ A minimal consumer needs none of these — the dist compiles the flagged paths o
 
 Mabda owns the GPU boundary. Consumers depend on mabda, not on wgpu or the
 kernel driver directly. The `@public` API is identical across all backends; the
-backend is a compile-time choice (`MABDA_BACKEND_KIND`), routed through an
-`@internal` `Backend` slot table.
+context constructor a program calls picks the backend, and every call on that
+context routes through its `@internal` `Backend` slot table.
 
 ```
 Consumer (soorat, bijli, ...)
@@ -226,22 +238,25 @@ only `cyrius`).
 # Resolve stdlib deps
 cyrius deps
 
-# Full gate sweep (lint, fmt, vet, version-check, distlib-sync, tests, bench)
+# The local mirror of CI's gates: lint, fmt, vet, version + doc checks, the security scan,
+# static gates, fixtures, program compile check, dist regen (every bundle), smoke build, tests,
+# fuzz, recipe self-tests, example link. The bench is separate (below); no GPU is touched
 make test-all
 
-# CPU-only unit suite (5695 assertions across 18 domain files)
-make test            # globs tests/tcyr/*.tcyr (count via scripts/count-test-assertions.sh)
+# CPU-only unit suites, one per domain (count their assertions with scripts/count-test-assertions.sh)
+make test            # globs tests/tcyr/*.tcyr
 
-# CPU-only benchmark harness (9 benches; GPU benches via `make bench-gpu`)
+# CPU-only benchmark harness (GPU benches via `make bench-gpu`)
 cyrius bench tests/bcyr/mabda.bcyr
 
-# Regenerate the dist bundle
-cyrius distlib                                # → dist/mabda.cyr
-cyrius distlib wlclient                       # → dist/mabda-wlclient.cyr (the Wayland test client)
+# Regenerate the dist bundles
+make dist                                     # cyrius distlib --all → dist/mabda.cyr + dist/mabda-wlclient.cyr
+make dist-check                               # name a stale bundle, change nothing (CI's gate)
 
 # GPU integration tests (need wgpu-native in deps/wgpu-native/)
 sh deps/fetch-wgpu.sh                         # one-time
-make test-gpu                                 # phase0 + compute_e2e + render_e2e + render_graph_e2e
+make test-gpu                                 # every headless wgpu gate, tallied
+# Native boxes: make test-native-all (AMD) / make test-nvidia-all (nouveau), also tallied
 make bench-gpu                                # 13 GPU benches
 ```
 
@@ -249,17 +264,16 @@ make bench-gpu                                # 13 GPU benches
 
 ```
 mabda/
-├── src/                 57 modules (32 @public + 25 @internal FFI/backend)
-│                        (src/lib.cyr is the single include chain)
+├── src/                 Domain modules, each @public (stable API) or @internal (FFI, backends,
+│                        compilers); src/lib.cyr is the single include chain
 ├── tests/
-│   ├── tcyr/                     18 functionality-named domain suites — core,
-│   │                            buffer, compute, texture, graphics, render,
-│   │                            backend, caches, surface, native, nvidia, kms,
-│   │                            queue, asset_load,
-│   │                            compiler_{lower,backend,compile,encode}
-│   │                            (5695 asserts; `make test` globs them all)
-│   └── bcyr/mabda.bcyr           CPU-only benchmark harness (9 benches)
-├── programs/            GPU integration programs (wgpu + native) + dev spikes + `benchmarks.cyr`
+│   ├── tcyr/                     Functionality-named domain suites (core, buffer, texture,
+│   │                            render, backend, native, nvidia, kms, the compilers, ...);
+│   │                            `make test` globs them all, and
+│   │                            scripts/count-test-assertions.sh counts their asserts
+│   └── bcyr/mabda.bcyr           CPU-only benchmark harness
+├── programs/            GPU integration programs (wgpu + native) + dev spikes + `benchmarks.cyr`;
+│                        a few of them:
 │   ├── smoke.cyr                Link-check — `cyrius build` entry point
 │   ├── phase0.cyr               wgpu buffer/texture/pipeline smoke
 │   ├── compute_e2e.cyr          wgpu compute dispatch round-trip
@@ -280,7 +294,8 @@ mabda/
 ├── dist/mabda-wlclient.cyr  The Wayland test client, a support bundle (`cyrius distlib wlclient`)
 ├── examples/stdlib-consumer/   Minimal "hello GPU" reference project
 ├── docs/                Architecture, roadmap, ADRs, audit history, guides
-├── scripts/             version-check.sh, version-bump.sh
+├── scripts/             The gate scripts the Makefile runs (version-check.sh, check-*.sh, ...),
+│                        the soak and seat-closeout runners, fixture generators, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
 ├── VERSION              4.5.3
@@ -301,8 +316,8 @@ at [docs/rust-v1-bench-history.csv](docs/rust-v1-bench-history.csv).
 ## Security
 
 Mabda ships as a first-party trusted AGNOS package with a per-arc security
-audit. The audit history lives in [docs/audit/](docs/audit/) (latest:
-`2026-09-16-audit.md`, v4.1.3).
+audit. The reports live in [docs/audit/](docs/audit/), one dated file per pass, and
+[SECURITY.md](SECURITY.md)'s Audit History table lists each pass with its findings.
 Report vulnerabilities via the repository's
 [Security tab](../../security/advisories). See [SECURITY.md](SECURITY.md)
 for the policy.

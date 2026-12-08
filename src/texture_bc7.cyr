@@ -25,6 +25,9 @@
 # DirectXTex (BC6HBC7.cpp, g_aPartitionTable / g_aFixUp; MIT). Every entry is checked by
 # programs/native_bc7_e2e.cyr, which compares this decoder with the Cezanne's hardware sampler
 # on random blocks of every mode.
+#
+# The image loops of mabda_bc7_encode and mabda_bc7_decode are texture_bcn.cyr's
+# (_bc_encode_image, _bc_decode_image; 4.5.3 audit), shared with BC1 / BC3 / BC4 / BC5.
 
 # The tables, built at first use (_bc7_init): u64 entries, at entry index
 #   0..63 P2 (a 2-subset partition's 16 subset bits)    64..127 P3 (16 x 2 bits)
@@ -344,19 +347,24 @@ fn _bc7_decode_block(blk, out): i64 {
 # A subset is fitted along its principal axis (power iteration on the covariance), quantized
 # under every p-bit choice, given each texel's nearest palette index, then refitted twice by
 # least squares. Every candidate is packed and decoded with _bc7_decode_block, and the error is
-# measured on what the decoder returns, so it is the real one.
+# measured on what the decoder returns, so it is the real one. A partial block's padding is left
+# out of every rank and error, and out of every fit but that of a subset holding nothing else
+# (4.5.3 audit).
 
 var _bc7_best = 0;        # the block search's running best error
 var _bc7_best_cfg = 0;    # and its configuration: m | part << 8 | rot << 16 | isel << 24
 var _bc7_polishing = 0;   # 1 while the winner is re-fitted with _bc7_polish (_bc7_fit)
 
+# The _bc_ helpers (_bc_rdiv, _bc_clamp8, _bc_stats, _bc_axis and its parts) serve the BC1 / BC3
+# encoders in texture_bcn.cyr too (4.5.3 audit: they were _bc7_-prefixed).
+
 # a / b rounded half away from zero (b > 0).
-fn _bc7_rdiv(a, b): i64 {
+fn _bc_rdiv(a, b): i64 {
     if (a >= 0) { return (a + b / 2) / b; }
     return 0 - ((0 - a + b / 2) / b);
 }
 
-fn _bc7_clamp8(v): i64 {
+fn _bc_clamp8(v): i64 {
     if (v < 0) { return 0; }
     if (v > 255) { return 255; }
     return v;
@@ -394,7 +402,7 @@ fn _bc7_dq(code, bits, p, has_p): i64 {
 
 # Mean (x16) and covariance (of the x16 deviations) of the texels of `mask`, over the `nch`
 # channels chs[] picks from px (16 texels x 4 channels, i64). Returns the texel count.
-fn _bc7_stats(px, mask, chs, nch, mean, cov): i64 {
+fn _bc_stats(px, mask, chs, nch, mean, cov): i64 {
     var sum[32];
     memset(&sum, 0, 32);
     memset(cov, 0, 128);
@@ -414,7 +422,7 @@ fn _bc7_stats(px, mask, chs, nch, mean, cov): i64 {
     if (n == 0) { return 0; }
     var c1 = 0;
     while (c1 < nch) {
-        store64(mean + c1 * 8, _bc7_rdiv(load64(&sum + c1 * 8) * 16, n));
+        store64(mean + c1 * 8, _bc_rdiv(load64(&sum + c1 * 8) * 16, n));
         c1 = c1 + 1;
     }
     var t2 = 0;
@@ -438,15 +446,24 @@ fn _bc7_stats(px, mask, chs, nch, mean, cov): i64 {
 }
 
 # The principal axis of `cov` (nch x nch, rows of 4) by power iteration, into v (nch i64,
-# largest component scaled to 1024). Starts from the column of the largest variance, which is
-# never orthogonal to the axis. Returns 0, or -1 when every variance is 0 (v is then the unit
-# x-axis).
-fn _bc7_axis(cov, nch, v, iters): i64 {
+# largest component scaled to 1024). It starts from the column of the largest variance. A start
+# column can be orthogonal to the axis: column j is cov times the unit vector j, so it has no
+# component along an axis with no weight on channel j, and the iteration then stays on another
+# eigenvector (a block whose R in {0, 120} varies independently of G = B in {0, 100} locked onto
+# R, though more of its variance lies along G = B). So when the axis found holds less than half
+# the trace (v'Cv / v'v < trace / 2; an eigenvector holding half or more is the principal one,
+# as the eigenvalues sum to the trace), every other column with a nonzero variance is a start
+# too, and the axis with the largest v'Cv / v'v is kept (4.5.3 audit). Returns 0, or -1 when
+# every variance is 0 (v is then the unit x-axis).
+fn _bc_axis(cov, nch, v, iters): i64 {
     var j = 0;
     var big = 0;
+    var tr = 0;
     var c = 0;
     while (c < nch) {
-        if (load64(cov + (c * 4 + c) * 8) > big) { big = load64(cov + (c * 4 + c) * 8); j = c; }
+        var vc = load64(cov + (c * 4 + c) * 8);
+        tr = tr + vc;
+        if (vc > big) { big = vc; j = c; }
         c = c + 1;
     }
     var c0 = 0;
@@ -455,9 +472,59 @@ fn _bc7_axis(cov, nch, v, iters): i64 {
         c0 = c0 + 1;
     }
     if (big == 0) { store64(v, 1024); return 0 - 1; }
+    _bc_axis_from(cov, nch, v, iters, j);
+    var q = _bc_rayleigh(cov, nch, v);
+    if (q * 2 >= tr) { return 0; }
+    var v2[32];
+    var s = 0;
+    while (s < nch) {
+        if (s != j) {
+            if (load64(cov + (s * 4 + s) * 8) > 0) {
+                _bc_axis_from(cov, nch, &v2, iters, s);
+                var q2 = _bc_rayleigh(cov, nch, &v2);
+                if (q2 > q) {
+                    q = q2;
+                    var c2 = 0;
+                    while (c2 < nch) {
+                        store64(v + c2 * 8, load64(&v2 + c2 * 8));
+                        c2 = c2 + 1;
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+    return 0;
+}
+
+# v'Cv / v'v (integer; 0 for v = 0): how much of `cov`'s variance lies along v. Divided rather
+# than cross-multiplied, which would overflow (v'Cv reaches about 4.5e15 and v'v 4.2e6).
+fn _bc_rayleigh(cov, nch, v): i64 {
+    var vv = 0;
+    var vcv = 0;
+    var r = 0;
+    while (r < nch) {
+        var vr = load64(v + r * 8);
+        vv = vv + vr * vr;
+        var row = 0;
+        var k = 0;
+        while (k < nch) {
+            row = row + load64(cov + (r * 4 + k) * 8) * load64(v + k * 8);
+            k = k + 1;
+        }
+        vcv = vcv + vr * row;
+        r = r + 1;
+    }
+    if (vv == 0) { return 0; }
+    return vcv / vv;
+}
+
+# The power iteration of _bc_axis from column j of `cov` (its diagonal nonzero), into v.
+fn _bc_axis_from(cov, nch, v, iters, j): i64 {
     var w[32];
     var c1 = 0;
     while (c1 < nch) {
+        store64(v + c1 * 8, 0);
         store64(&w + c1 * 8, load64(cov + (c1 * 4 + j) * 8));
         c1 = c1 + 1;
     }
@@ -474,7 +541,7 @@ fn _bc7_axis(cov, nch, v, iters): i64 {
         if (m == 0) { break; }
         var c3 = 0;
         while (c3 < nch) {
-            store64(v + c3 * 8, _bc7_rdiv(load64(&w + c3 * 8) * 1024, m));
+            store64(v + c3 * 8, _bc_rdiv(load64(&w + c3 * 8) * 1024, m));
             c3 = c3 + 1;
         }
         if (it == iters) { break; }
@@ -602,10 +669,10 @@ fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
     store64(res + 80, 1 << 60);
     var mean[32];
     var cov[128];
-    var n = _bc7_stats(px, mask, chs, nch, &mean, &cov);
+    var n = _bc_stats(px, mask, chs, nch, &mean, &cov);
     if (n == 0) { store64(res + 80, 0); return 0; }
     var v[32];
-    _bc7_axis(&cov, nch, &v, 8);
+    _bc_axis(&cov, nch, &v, 8);
     var vv = 0;
     var c = 0;
     while (c < nch) {
@@ -635,8 +702,8 @@ fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
     while (c2 < nch) {
         var mc = load64(&mean + c2 * 8);
         var vc = load64(&v + c2 * 8);
-        store64(&e0f + c2 * 8, _bc7_clamp8(_bc7_rdiv(mc + _bc7_rdiv(tmin * vc, vv), 16)));
-        store64(&e1f + c2 * 8, _bc7_clamp8(_bc7_rdiv(mc + _bc7_rdiv(tmax * vc, vv), 16)));
+        store64(&e0f + c2 * 8, _bc_clamp8(_bc_rdiv(mc + _bc_rdiv(tmin * vc, vv), 16)));
+        store64(&e1f + c2 * 8, _bc_clamp8(_bc_rdiv(mc + _bc_rdiv(tmax * vc, vv), 16)));
         c2 = c2 + 1;
     }
     _bc7_try_endpoints(px, mask, chs, nch, bits, pk, ib, &e0f, &e1f, res, idx);
@@ -667,8 +734,8 @@ fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
             }
             var det = sa * sc - sb * sb;
             if (det > 0) {
-                store64(&e0f + c3 * 8, _bc7_clamp8(_bc7_rdiv(64 * (sc * x0 - sb * x1), det)));
-                store64(&e1f + c3 * 8, _bc7_clamp8(_bc7_rdiv(64 * (sa * x1 - sb * x0), det)));
+                store64(&e0f + c3 * 8, _bc_clamp8(_bc_rdiv(64 * (sc * x0 - sb * x1), det)));
+                store64(&e1f + c3 * 8, _bc_clamp8(_bc_rdiv(64 * (sa * x1 - sb * x0), det)));
                 moved = 1;
             }
             c3 = c3 + 1;
@@ -769,26 +836,54 @@ fn _bc7_mask(nsub, part, sub): i64 {
     return m;
 }
 
-# Squared RGBA error between a decoded block (16 u32) and px.
-fn _bc7_block_err(dec, px): i64 {
+# Squared RGBA error between a decoded block (16 u32) and px, over the texels of `valid`.
+fn _bc7_block_err(dec, px, valid): i64 {
     var err = 0;
     var t = 0;
     while (t < 16) {
-        var v = load32(dec + t * 4);
-        var c = 0;
-        while (c < 4) {
-            var d = ((v >> (c * 8)) & 0xFF) - load64(px + (t * 4 + c) * 8);
-            err = err + d * d;
-            c = c + 1;
+        if (((valid >> t) & 1) == 1) {
+            var v = load32(dec + t * 4);
+            var c = 0;
+            while (c < 4) {
+                var d = ((v >> (c * 8)) & 0xFF) - load64(px + (t * 4 + c) * 8);
+                err = err + d * d;
+                c = c + 1;
+            }
         }
         t = t + 1;
     }
     return err;
 }
 
+# Give the texels of `mask` their nearest index (into idx[t]) for the fitted subset `res`: its
+# codes (`bits` bits, `nch` channels chs[]) and p-bits (kind `pk`) decoded as
+# _bc7_try_endpoints decodes them. A partial block's padding is left out of the fit; this gives
+# it a colour of its own subset all the same. Returns the squared error over mask.
+fn _bc7_assign_fitted(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
+    var hp = 0;
+    if (pk != 0) { hp = 1; }
+    var d0[32];
+    var d1[32];
+    var c = 0;
+    while (c < nch) {
+        store64(&d0 + c * 8, _bc7_dq(load64(res + c * 8), bits, load64(res + 64), hp));
+        store64(&d1 + c * 8, _bc7_dq(load64(res + 32 + c * 8), bits, load64(res + 72), hp));
+        c = c + 1;
+    }
+    return _bc7_assign(px, mask, chs, nch, &d0, &d1, ib, idx);
+}
+
 # Encode px (16 texels x 4 channels, i64) in mode m with partition `part`, rotation `rot` and
 # index selection `isel` into the 16-byte `out`. Returns the decoded block's squared error.
 fn _bc7_encode_mode(px, m, part, rot, isel, out): i64 {
+    return _bc7_encode_mode_v(px, m, part, rot, isel, 0xFFFF, out);
+}
+
+# _bc7_encode_mode fitted to the texels of `valid` only (4.5.3 audit); the others are a partial
+# block's padding, which take their nearest index once their subset is fitted. A subset holding
+# padding only is fitted to that padding, so it decodes near the texels it repeats. Returns the
+# squared error over `valid`.
+fn _bc7_encode_mode_v(px, m, part, rot, isel, valid, out): i64 {
     var rp[512];
     memcpy(&rp, px, 512);
     if (rot > 0) {
@@ -819,11 +914,17 @@ fn _bc7_encode_mode(px, m, part, rot, isel, out): i64 {
     var sep = 0;
     if (m == 4) { sep = 1; cib = 2; aib = 3; if (isel == 1) { cib = 3; aib = 2; } }
     if (m == 5) { sep = 1; cib = 2; aib = 2; }
+    var pad = 0xFFFF - valid;    # a partial block's padding: fitted around, then indexed
     if (sep == 1) {
-        _bc7_fit(&rp, 0xFFFF, &chs, 3, cb, 0, cib, &res, &idx);
+        # one subset, which holds texel 0, always the image's
+        _bc7_fit(&rp, valid, &chs, 3, cb, 0, cib, &res, &idx);
         var cha[8];
         store64(&cha, 3);
-        _bc7_fit(&rp, 0xFFFF, &cha, 1, ab, 0, aib, &resa, &idxa);
+        _bc7_fit(&rp, valid, &cha, 1, ab, 0, aib, &resa, &idxa);
+        if (pad != 0) {
+            _bc7_assign_fitted(&rp, pad, &chs, 3, cb, 0, cib, &res, &idx);
+            _bc7_assign_fitted(&rp, pad, &cha, 1, ab, 0, aib, &resa, &idxa);
+        }
         if (load64(&idx) >= (1 << (cib - 1))) { _bc7_flip(&res, 3, 0xFFFF, cib, &idx); }
         if (load64(&idxa) >= (1 << (aib - 1))) { _bc7_flip(&resa, 1, 0xFFFF, aib, &idxa); }
     } else {
@@ -831,7 +932,15 @@ fn _bc7_encode_mode(px, m, part, rot, isel, out): i64 {
         var s = 0;
         while (s < nsub) {
             var mask = _bc7_mask(nsub, part, s);
-            _bc7_fit(&rp, mask, &chs, nch, cb, pk, ib, &res + s * _BC7_RES, &idx);
+            # fitted to its image texels, or a subset of padding only to its padding (4.5.3 audit:
+            # it kept an empty fit, every code 0, and that padding decoded as black). No image
+            # texel decodes through such a subset, so its fit leaves the error over `valid` alone.
+            var fit = mask & valid;
+            if (fit == 0) { fit = mask; }
+            _bc7_fit(&rp, fit, &chs, nch, cb, pk, ib, &res + s * _BC7_RES, &idx);
+            if (fit != mask) {
+                _bc7_assign_fitted(&rp, mask - fit, &chs, nch, cb, pk, ib, &res + s * _BC7_RES, &idx);
+            }
             if (load64(&idx + _bc7_anchor(nsub, part, s) * 8) >= (1 << (ib - 1))) {
                 _bc7_flip(&res + s * _BC7_RES, nch, mask, ib, &idx);
             }
@@ -908,15 +1017,15 @@ fn _bc7_encode_mode(px, m, part, rot, isel, out): i64 {
     if (load64(&pos) != 128) { return 1 << 61; }
     var dec[64];
     _bc7_decode_block(out, &dec);
-    return _bc7_block_err(&dec, px);
+    return _bc7_block_err(&dec, px, valid);
 }
 
 # Every partition's rank for `nsub` subsets, into errs[64]: the sum over its subsets of the
-# squared error left off each subset's principal axis (trace - largest eigenvalue of the
-# subset's covariance), over `nch` channels. Each texel's values and pairwise products are
-# formed once, so a partition costs one pass of adds (the encoder's hot spot before 4.5.0's
-# first measurement: ~0.4 ms a block).
-fn _bc7_part_errs(px, nsub, nch, errs): i64 {
+# squared error left off each subset's principal axis (trace - the largest eigenvalue of the
+# subset's covariance, as _bc_axis finds it), over `nch` channels and the texels of `valid`.
+# Each texel's values and pairwise products are formed once, so a partition costs one pass of
+# adds (the encoder's hot spot before 4.5.0's first measurement: ~0.4 ms a block).
+fn _bc7_part_errs(px, nsub, nch, valid, errs): i64 {
     # the covariance is symmetric: only the a <= b products (6 for RGB, 10 for RGBA), listed
     # in pairs[] as a * 4 + b
     var pairs[80];
@@ -950,17 +1059,19 @@ fn _bc7_part_errs(px, nsub, nch, errs): i64 {
         memset(&acc, 0, 504);
         var t1 = 0;
         while (t1 < 16) {
-            var sb = &acc + _bc7_subset(nsub, p, t1) * 168;
-            store64(sb, load64(sb) + 1);
-            var c = 0;
-            while (c < nch) {
-                store64(sb + 8 + c * 8, load64(sb + 8 + c * 8) + load64(px + (t1 * 4 + c) * 8));
-                c = c + 1;
-            }
-            var k = 0;
-            while (k < np) {
-                store64(sb + 40 + k * 8, load64(sb + 40 + k * 8) + load64(&prod + (t1 * 10 + k) * 8));
-                k = k + 1;
+            if (((valid >> t1) & 1) == 1) {
+                var sb = &acc + _bc7_subset(nsub, p, t1) * 168;
+                store64(sb, load64(sb) + 1);
+                var c = 0;
+                while (c < nch) {
+                    store64(sb + 8 + c * 8, load64(sb + 8 + c * 8) + load64(px + (t1 * 4 + c) * 8));
+                    c = c + 1;
+                }
+                var k = 0;
+                while (k < np) {
+                    store64(sb + 40 + k * 8, load64(sb + 40 + k * 8) + load64(&prod + (t1 * 10 + k) * 8));
+                    k = k + 1;
+                }
             }
             t1 = t1 + 1;
         }
@@ -980,7 +1091,7 @@ fn _bc7_part_errs(px, nsub, nch, errs): i64 {
                     store64(&cov + (rb * 4 + ra) * 8, cv);
                     q2 = q2 + 1;
                 }
-                _bc7_axis(&cov, nch, &v, 4);
+                _bc_axis(&cov, nch, &v, 4);
                 var vv = 0;
                 var vcv = 0;
                 var tr = 0;
@@ -1037,9 +1148,9 @@ fn _bc7_top_parts(errs, nparts, k, out): i64 {
     return 0;
 }
 
-fn _bc7_cand(px, m, part, rot, isel, out): i64 {
+fn _bc7_cand(px, m, part, rot, isel, valid, out): i64 {
     var tmp[16];
-    var e = _bc7_encode_mode(px, m, part, rot, isel, &tmp);
+    var e = _bc7_encode_mode_v(px, m, part, rot, isel, valid, &tmp);
     if (e < _bc7_best) {
         _bc7_best = e;
         _bc7_best_cfg = m | (part << 8) | (rot << 16) | (isel << 24);
@@ -1051,6 +1162,13 @@ fn _bc7_cand(px, m, part, rot, isel, out): i64 {
 # Encode one block (px: 16 texels x 4 channels, i64) into the 16 bytes at `out`. Returns its
 # squared error.
 fn _bc7_encode_block(px, out): i64 {
+    return _bc7_encode_block_v(px, 0xFFFF, out);
+}
+
+# _bc7_encode_block fitted to the texels of `valid` only (4.5.3 audit): every candidate's
+# partition rank and error, and the fit of every subset holding texels of `valid`, leave a
+# partial block's padding out. Returns the squared error over `valid`.
+fn _bc7_encode_block_v(px, valid, out): i64 {
     _bc7_best = 1 << 62;
     var opaque = 1;
     var t = 0;
@@ -1058,42 +1176,42 @@ fn _bc7_encode_block(px, out): i64 {
         if (load64(px + (t * 4 + 3) * 8) != 255) { opaque = 0; }
         t = t + 1;
     }
-    _bc7_cand(px, 6, 0, 0, 0, out);
+    _bc7_cand(px, 6, 0, 0, 0, valid, out);
     if (_bc7_best == 0) { return 0; }
     var parts[32];
     var errs[512];
     if (opaque == 1) {
-        _bc7_cand(px, 5, 0, 0, 0, out);
-        _bc7_cand(px, 4, 0, 0, 0, out);
-        _bc7_cand(px, 4, 0, 0, 1, out);
-        _bc7_part_errs(px, 2, 3, &errs);
+        _bc7_cand(px, 5, 0, 0, 0, valid, out);
+        _bc7_cand(px, 4, 0, 0, 0, valid, out);
+        _bc7_cand(px, 4, 0, 0, 1, valid, out);
+        _bc7_part_errs(px, 2, 3, valid, &errs);
         _bc7_top_parts(&errs, 64, 4, &parts);
         var i = 0;
         while (i < 4) {
-            _bc7_cand(px, 1, load64(&parts + i * 8), 0, 0, out);
-            _bc7_cand(px, 3, load64(&parts + i * 8), 0, 0, out);
+            _bc7_cand(px, 1, load64(&parts + i * 8), 0, 0, valid, out);
+            _bc7_cand(px, 3, load64(&parts + i * 8), 0, 0, valid, out);
             i = i + 1;
         }
-        _bc7_part_errs(px, 3, 3, &errs);
+        _bc7_part_errs(px, 3, 3, valid, &errs);
         _bc7_top_parts(&errs, 16, 2, &parts);       # mode 0 has the first 16 partitions
-        _bc7_cand(px, 0, load64(&parts), 0, 0, out);
-        _bc7_cand(px, 0, load64(&parts + 8), 0, 0, out);
+        _bc7_cand(px, 0, load64(&parts), 0, 0, valid, out);
+        _bc7_cand(px, 0, load64(&parts + 8), 0, 0, valid, out);
         _bc7_top_parts(&errs, 64, 2, &parts);
-        _bc7_cand(px, 2, load64(&parts), 0, 0, out);
-        _bc7_cand(px, 2, load64(&parts + 8), 0, 0, out);
+        _bc7_cand(px, 2, load64(&parts), 0, 0, valid, out);
+        _bc7_cand(px, 2, load64(&parts + 8), 0, 0, valid, out);
     } else {
         var rot = 0;
         while (rot < 4) {
-            _bc7_cand(px, 5, 0, rot, 0, out);
-            _bc7_cand(px, 4, 0, rot, 0, out);
-            _bc7_cand(px, 4, 0, rot, 1, out);
+            _bc7_cand(px, 5, 0, rot, 0, valid, out);
+            _bc7_cand(px, 4, 0, rot, 0, valid, out);
+            _bc7_cand(px, 4, 0, rot, 1, valid, out);
             rot = rot + 1;
         }
-        _bc7_part_errs(px, 2, 4, &errs);
+        _bc7_part_errs(px, 2, 4, valid, &errs);
         _bc7_top_parts(&errs, 64, 4, &parts);
         var i2 = 0;
         while (i2 < 4) {
-            _bc7_cand(px, 7, load64(&parts + i2 * 8), 0, 0, out);
+            _bc7_cand(px, 7, load64(&parts + i2 * 8), 0, 0, valid, out);
             i2 = i2 + 1;
         }
     }
@@ -1101,110 +1219,38 @@ fn _bc7_encode_block(px, out): i64 {
     if (_bc7_best > 0) {
         var cfg = _bc7_best_cfg;
         _bc7_polishing = 1;
-        _bc7_cand(px, cfg & 0xFF, (cfg >> 8) & 0xFF, (cfg >> 16) & 0xFF, (cfg >> 24) & 0xFF, out);
+        _bc7_cand(px, cfg & 0xFF, (cfg >> 8) & 0xFF, (cfg >> 16) & 0xFF, (cfg >> 24) & 0xFF, valid, out);
         _bc7_polishing = 0;
     }
     return _bc7_best;
 }
 
-# 1 when a `width` x `height` RGBA8 image with `pitch` bytes a row fits in `len` bytes: the
-# last row ends at (height - 1) * pitch + width * 4. Divide-first, so a huge pitch or height
-# cannot overflow the product (4.5.0 audit). Dimensions are already 1..8192 here.
-fn _bc7_rows_fit(len, width, height, pitch): i64 {
-    if (pitch < width * 4) { return 0; }
-    if (len < width * 4) { return 0; }
-    if (height == 1) { return 1; }
-    if (pitch > (len - width * 4) / (height - 1)) { return 0; }
-    return 1;
-}
-
 # Encode an RGBA8 image to BC7: `width` x `height` texels at `src` (`src_len` bytes,
 # `src_pitch` bytes a row, each texel R, G, B, A bytes), into `dst` (`dst_len` bytes; it needs
 # mabda_texfmt_data_size(MABDA_TEXFMT_BC7, width, height)). Blocks run row-major; a partial
-# block at the right or bottom edge repeats the edge texels. Returns the bytes written, or a
-# negative GPU_ERR_*: -GPU_ERR_TEXTURE_DIMENSION for a size outside 1..MABDA_MAX_TEXTURE_DIM_2D,
-# -GPU_ERR_BUFFER for a null buffer, a short pitch, a src too short for its rows or a short
-# dst. CPU only; deterministic; not thread-safe: the block search keeps its state in module
-# globals, like mabda's other CPU state, so call it from one thread at a time.
+# block at the right or bottom edge repeats the edge texels into its padding and is fitted to
+# the image's own texels only (4.5.3 audit). Each padding texel then takes the nearest colour of
+# its own subset: in its edge texel's subset it decodes as that texel, and a subset holding
+# padding only is fitted to that padding. Returns the bytes written, or a negative GPU_ERR_*:
+# -GPU_ERR_TEXTURE_DIMENSION for a size outside 1..MABDA_MAX_TEXTURE_DIM_2D, -GPU_ERR_BUFFER for
+# a null buffer, a short pitch, a src too short for its rows or a short dst. CPU only;
+# deterministic; not thread-safe: the block search keeps its state in module globals, like
+# mabda's other CPU state, so call it from one thread at a time. The image loop is
+# _bc_encode_image (texture_bcn.cyr), shared with the BC1 / BC3 / BC4 / BC5 encoders.
 # The blocks are the same for MABDA_TEXFMT_BC7_SRGB (4.5.0): encode the sRGB-encoded bytes
 # and create the texture in that id, and sampling decodes them to linear.
 # 4.5.0 audit: `src_len` is new. Without it the strided read could not be bounded.
 # @public
 fn mabda_bc7_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
-    if (width < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (height < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (width > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (height > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (src == 0) { return 0 - GPU_ERR_BUFFER; }
-    if (dst == 0) { return 0 - GPU_ERR_BUFFER; }
-    if (_bc7_rows_fit(src_len, width, height, src_pitch) == 0) { return 0 - GPU_ERR_BUFFER; }
-    var need = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, width, height);
-    if (dst_len < need) { return 0 - GPU_ERR_BUFFER; }
-    if (_bc7_init() != 0) { return 0 - GPU_ERR_OUT_OF_MEMORY; }
-    var bxn = (width + 3) / 4;
-    var byn = (height + 3) / 4;
-    var px[512];
-    var by = 0;
-    while (by < byn) {
-        var bx = 0;
-        while (bx < bxn) {
-            var t = 0;
-            while (t < 16) {
-                var x = bx * 4 + (t % 4);
-                var y = by * 4 + (t / 4);
-                if (x >= width) { x = width - 1; }
-                if (y >= height) { y = height - 1; }
-                var p = src + y * src_pitch + x * 4;
-                var c = 0;
-                while (c < 4) {
-                    store64(&px + (t * 4 + c) * 8, load8(p + c) & 0xFF);
-                    c = c + 1;
-                }
-                t = t + 1;
-            }
-            _bc7_encode_block(&px, dst + (by * bxn + bx) * 16);
-            bx = bx + 1;
-        }
-        by = by + 1;
-    }
-    return need;
+    return _bc_encode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, src_pitch, dst, dst_len);
 }
 
 # Decode a BC7 image (`width` x `height`, the blocks mabda_bc7_encode writes; `src_len` bytes)
 # to RGBA8 at `dst` (`dst_len` bytes, `dst_pitch` bytes a row). Returns 0, or a negative
 # GPU_ERR_* as mabda_bc7_encode (a dst too short for its rows is -GPU_ERR_BUFFER). CPU only.
+# The image loop is _bc_decode_image (texture_bcn.cyr).
 # 4.5.0 audit: `dst_len` is new. Without it the strided write could not be bounded.
 # @public
 fn mabda_bc7_decode(src, src_len, width, height, dst, dst_len, dst_pitch): i64 {
-    if (width < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (height < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (width > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (height > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
-    if (src == 0) { return 0 - GPU_ERR_BUFFER; }
-    if (dst == 0) { return 0 - GPU_ERR_BUFFER; }
-    if (_bc7_rows_fit(dst_len, width, height, dst_pitch) == 0) { return 0 - GPU_ERR_BUFFER; }
-    if (src_len < mabda_texfmt_data_size(MABDA_TEXFMT_BC7, width, height)) { return 0 - GPU_ERR_BUFFER; }
-    if (_bc7_init() != 0) { return 0 - GPU_ERR_OUT_OF_MEMORY; }
-    var bxn = (width + 3) / 4;
-    var byn = (height + 3) / 4;
-    var dec[64];
-    var by = 0;
-    while (by < byn) {
-        var bx = 0;
-        while (bx < bxn) {
-            _bc7_decode_block(src + (by * bxn + bx) * 16, &dec);
-            var t = 0;
-            while (t < 16) {
-                var tx = bx * 4 + (t % 4);
-                var ty = by * 4 + (t / 4);
-                if (tx < width) {
-                    if (ty < height) { store32(dst + ty * dst_pitch + tx * 4, load32(&dec + t * 4)); }
-                }
-                t = t + 1;
-            }
-            bx = bx + 1;
-        }
-        by = by + 1;
-    }
-    return 0;
+    return _bc_decode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, dst, dst_len, dst_pitch);
 }

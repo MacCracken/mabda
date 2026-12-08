@@ -125,7 +125,8 @@ fn rtb_depth(b, depth_format): i64 {
 
 # wgpu texture sampleCount values rtb_build accepts: 1 (no MSAA) or 2, 4, 8, 16 — the counts
 # wgpu-core's per-format multisample flags can grant (WebGPU core guarantees 1 and 4; the rest
-# are adapter-specific and wgpu validates them). Anything else, 0 included, is a caller error.
+# are adapter-specific and wgpu validates them: since 4.5.3 a count the device refuses makes
+# rtb_build return 0). Anything else, 0 included, is a caller error.
 fn _render_target_sample_count_ok(n): i64 {
     if (n == 1)  { return 1; }
     if (n == 2)  { return 1; }
@@ -141,19 +142,28 @@ fn _render_target_sample_count_ok(n): i64 {
 # Single-sampled build: one texture (usage = RENDER_ATTACHMENT | TEXTURE_BINDING
 # | COPY_SRC) + default view.
 # MSAA build: a resolve-side 1-sample texture (same usage, stored at +0 / view at +8)
-# PLUS an N-sample MSAA texture (RENDER_ATTACHMENT only — multisampled textures cannot carry
-# TEXTURE_BINDING, wgpu rejects that combo) stored at +64 with its view at +48. A render pass
+# PLUS an N-sample MSAA texture (RENDER_ATTACHMENT only: a pass draws into it and resolves
+# it, and nothing samples it) stored at +64 with its view at +48. A render pass
 # draws into the MSAA view (render_target_render_view) and resolves into the 1-sample view
 # (render_target_resolve) at pass end — rpb_pass_color_msaa(b, render_view, resolve_view, ...).
-# With depth_format != 0, a matching depth_texture_new is attached at +56.
+# With depth_format != 0, a DepthTexture with the target's sample count is attached at +56
+# (_depth_texture_new_samples; depth_texture_new's at 1 sample). 4.5.3 (audit): it had one
+# sample whatever the target's count, and WebGPU requires every attachment of a pass to have
+# the same count, so an MSAA target's render view and depth view could never share a pass.
 #
 # Rejected before any allocation or FFI call: width or height outside 1..MABDA_MAX_TEXTURE_DIM_2D
 # (the cap every other texture create path uses; it also keeps the u32 descriptor extents exact)
 # and a sample count outside _render_target_sample_count_ok. All or nothing: if any texture or
-# view it asks for comes back 0, everything already created is released (render_target_release)
-# and the build returns 0 — it never hands back a target with a missing MSAA or depth attachment
-# while sample_count / depth_format say it has one. Release a built target with
-# render_target_release.
+# view it asks for comes back 0 or is refused by wgpu, everything already created is released
+# (render_target_release) and the build returns 0 — it never hands back a target with a missing
+# MSAA or depth attachment while sample_count / depth_format say it has one. Release a built
+# target with render_target_release.
+#
+# 4.5.3: each texture + view pair is error-scoped (the depth pair inside _depth_texture_new_samples).
+# wgpu hands back a handle even for a create it refuses, so an unsupported format or a sample
+# count the device does not grant came back as a target with an invalid attachment. A refusal
+# now returns 0 with wgpu's reason in gpu_last_error_message(). The scopes are mabda's own,
+# so a consumer's gpu_error_scope_push / pop around the build does not see the refusal.
 fn rtb_build(b, device): i64 {
     var width        = load64(b + 0);
     var height       = load64(b + 8);
@@ -178,17 +188,22 @@ fn rtb_build(b, device): i64 {
     | WGPU_TEXTURE_USAGE_COPY_SRC;
     var main_desc = wgpu_texture_descriptor("render_target", main_usage,
       WGPU_TEXTURE_DIMENSION_2D, width, height, format);
-    var main_tex = wgpu_device_create_texture(device, main_desc);
-    if (main_tex == 0) { return 0; }
-    store64(rt + 0, main_tex);
     var main_view_desc = wgpu_texture_view_descriptor(0, format,
       WGPU_TEXTURE_VIEW_DIMENSION_2D);
-    var main_view = wgpu_texture_create_view(main_tex, main_view_desc);
-    if (main_view == 0) {
+    var scoped = _wgpu_scope_open(device);
+    var main_tex = wgpu_device_create_texture(device, main_desc);
+    var main_view = 0;
+    if (main_tex != 0) { main_view = wgpu_texture_create_view(main_tex, main_view_desc); }
+    # Stored BEFORE the checks so every exit below can release them.
+    store64(rt + 0, main_tex);
+    store64(rt + 8, main_view);
+    var failed = 0;
+    if (_wgpu_scope_end(0, scoped, device) != 0) { failed = 1; }
+    if (main_view == 0) { failed = 1; }
+    if (failed == 1) {
         render_target_release(rt);
         return 0;
     }
-    store64(rt + 8, main_view);
 
     # --- Optional MSAA texture (N samples, RENDER_ATTACHMENT only) ---
     if (sample_count > 1) {
@@ -197,30 +212,30 @@ fn rtb_build(b, device): i64 {
           msaa_usage, WGPU_TEXTURE_DIMENSION_2D, width, height, format);
         # Override sampleCount @ +56 (wgpu_texture_descriptor bakes in 1).
         store32(msaa_desc + 56, sample_count);
+        scoped = _wgpu_scope_open(device);
         var msaa_tex = wgpu_device_create_texture(device, msaa_desc);
-        if (msaa_tex == 0) {
-            render_target_release(rt);
-            return 0;
-        }
-        # Store the texture BEFORE its view so every exit below can release it.
+        var msaa_view = 0;
+        if (msaa_tex != 0) { msaa_view = wgpu_texture_create_view(msaa_tex, main_view_desc); }
+        # Stored BEFORE the checks so every exit below can release them.
         store64(rt + 64, msaa_tex);
-        var msaa_view = wgpu_texture_create_view(msaa_tex, main_view_desc);
-        if (msaa_view == 0) {
+        store64(rt + 48, msaa_view);
+        if (_wgpu_scope_end(0, scoped, device) != 0) { failed = 1; }
+        if (msaa_view == 0) { failed = 1; }
+        if (failed == 1) {
             render_target_release(rt);
             return 0;
         }
-        store64(rt + 48, msaa_view);
     }
 
-    # --- Optional depth attachment ---
+    # --- Optional depth attachment (the target's sample count) ---
     if (depth_format != 0) {
-        var depth = depth_texture_new(device, width, height, depth_format);
+        var depth = _depth_texture_new_samples(device, width, height, depth_format, sample_count);
         if (depth == 0) {
             render_target_release(rt);
             return 0;
         }
         store64(rt + 56, depth);
-        # depth_texture_new keeps a 0 view without failing; release its texture too.
+        # A backstop: _depth_texture_new_samples returns 0 rather than a texture without a view (4.1.4).
         if (depth_texture_view(depth) == 0) {
             render_target_release(rt);
             return 0;
@@ -237,13 +252,23 @@ fn rtb_build(b, device): i64 {
 # wgpu programs that build their own RenderTarget directly continue
 # to work, and new programs can use the dispatcher for backend-
 # agnostic code. Returned rt_ptr is opaque and backend-shaped: the WGPU_TEX_SIZE
-# record on wgpu, 48 bytes on native AMD (NATIVE_RT_STRUCT_SIZE) and NVIDIA (NV_RT_STRUCT_SIZE)
+# record on wgpu, 64 bytes on native AMD (NATIVE_RT_STRUCT_SIZE; 48 before 4.5.3) and 56
+# on NVIDIA (NV_RT_STRUCT_SIZE; 48 before 4.5.3), each the backend's texture record size
 # — see docs/archive/proposals/v3-backend-interface.md v2.1. These slot RTs
 # are single-sample RGBA8 on every backend (no MSAA texture to own); release
 # them with gpu_render_target_release, never render_target_release.
 
+# 4.5.3: the size is checked here, with gpu_render_target_create's checks and
+# reasons (GPU_ERR_TEXTURE). Every backend's slot refused the same sizes, without
+# a reason, so gpu_last_error_message() showed an older, unrelated one.
 fn gpu_render_target_create_2d_rgba8(ctx, width, height): i64 {
     if (ctx == 0) { return 0; }
+    if (width <= 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "render target: width must be positive"); return 0; }
+    if (height <= 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "render target: height must be positive"); return 0; }
+    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
+        _gpu_target_fail(GPU_ERR_TEXTURE, "render target: a dimension is past 8192");
+        return 0;
+    }
     var b = gpu_ctx_backend(ctx);
     if (b == 0) { return 0; }
     var slot = backend_get_slot(b, BACKEND_SLOT_RENDER_TARGET_CREATE_2D_RGBA8);

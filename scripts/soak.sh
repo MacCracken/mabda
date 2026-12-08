@@ -7,8 +7,8 @@
 # (~96 samples/24h per the rc.4 punchlist target), coarser past
 # 24h up to the 3-day observation horizon.
 #
-# Aligned with docs/development/3-0-rc-3-punchlist.md (6h gate)
-# and docs/development/3-0-rc-4-punchlist.md (24h GA gate, 72h
+# Aligned with docs/archive/punchlists/3-0-rc-3-punchlist.md (6h gate)
+# and docs/archive/punchlists/3-0-rc-4-punchlist.md (24h GA gate, 72h
 # observation window).
 #
 # Workloads (singletons):
@@ -45,7 +45,10 @@
 # self-asserts its readback / pixel / frame-count invariants and
 # returns non-zero on mismatch), or a new driver dmesg line (the
 # watched driver is workload-aware: amdgpu/drm for AMD, nouveau/drm/Xid/GSP
-# for nvidia-* — see "Driver-aware dmesg watch" below).
+# for nvidia-* — see "Driver-aware dmesg watch" below), or a kernel log
+# it cannot read (4.5.3: at the start, the soak refuses to begin; at a
+# checkpoint, it fails — a blind detector would pass a reset). Run it
+# under sudo, or as a member of systemd-journal / adm / wheel.
 # Captures the last iteration's stdout/stderr + a dmesg tail
 # for triage.
 #
@@ -70,7 +73,7 @@ set -euo pipefail
 # while the orphaned workload loops keep spinning — that's the
 # 2026-06-02 24h-soak failure (monitor died ~15 min from the finish,
 # final checkpoint never recorded). See
-# docs/issues/2026-06-01-soak-stale-binary.md (monitor-death amendment).
+# docs/archive/issues/2026-06-01-soak-stale-binary.md (monitor-death amendment).
 trap '' HUP PIPE
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -265,8 +268,16 @@ log "checkpoint schedule (s): ${SCHEDULE[*]}"
 # Always invoke make so it rebuilds on *staleness*, not just absence.
 # A pre-existing-but-stale binary (older than its src/*.cyr deps, or
 # built on a superseded toolchain) silently soaks the wrong bundle —
-# see docs/issues/2026-06-01-soak-stale-binary.md. `make` no-ops when the
-# target is genuinely up to date, so this is cheap on the common path.
+# see docs/archive/issues/2026-06-01-soak-stale-binary.md. Each program
+# rule depends on the Makefile's PROG_DEPS: src/*.cyr, the stdlib leaves
+# in lib/ (what `cyrius deps` resolved) and cyrius.cyml (the toolchain
+# pin, and the tags of the git-dep bundles, which every cyrius compile
+# re-copies and so are not listed themselves), so since 4.5.3 a pin bump
+# or a deps refresh rebuilds too; before, make tracked src/*.cyr alone
+# and that issue's "Residual gap" (rm -f the binaries by hand) applied.
+# `make` no-ops when the target is genuinely up to date, and one build
+# no longer makes the binaries built before it stale, so this is cheap
+# on the common path.
 for b in "${BINS_TO_BUILD[@]}"; do
     log "building $b (make resolves up-to-date)"
     make "$b" >> "$SOAK_LOG" 2>&1 || { log "FAIL: $b did not build"; exit 1; }
@@ -281,15 +292,33 @@ done
 # Filter to the active driver's lines ($DMESG_RE, set per-workload). For
 # nvidia-* this is `nouveau|drm|Xid|GSP` so a GSP-RM Xid fault trips the
 # regression detector the same way an amdgpu ring TDR does for AMD.
+#
+# The CONTENT decides whether a source worked, not its exit status: with
+# dmesg_restrict=1 dmesg refuses anyone but root, and `journalctl -k`
+# exits 0 with nothing on stdout for a user who can read only their own
+# journal. Returns 1, with $1 empty, when no source gave a line. Until
+# 4.5.3 that case wrote an empty snapshot, so the baseline and every
+# checkpoint counted 0 lines and the soak ran with its dmesg detector
+# blind (`make check-kernel-log` proves it no longer does).
 snapshot_dmesg() {
-    if dmesg -t 2>/dev/null > "$1.raw"; then :
-    elif command -v journalctl >/dev/null && journalctl -k -o cat --no-pager > "$1.raw" 2>/dev/null; then :
-    else echo "" > "$1.raw"; fi
+    if dmesg -t 2>/dev/null > "$1.raw" && [ -s "$1.raw" ]; then :
+    elif command -v journalctl >/dev/null \
+            && journalctl -k -q -o cat --no-pager > "$1.raw" 2>/dev/null && [ -s "$1.raw" ]; then :
+    else
+        rm -f "$1.raw"
+        : > "$1"
+        return 1
+    fi
     grep -iE "$DMESG_RE" "$1.raw" > "$1" || true
     rm -f "$1.raw"
 }
 
-snapshot_dmesg "$DMESG_BASELINE"
+if ! snapshot_dmesg "$DMESG_BASELINE"; then
+    log "FAIL: the kernel log is unreadable (dmesg refused or empty, journalctl -k empty), so no"
+    log "      new $DRIVER_LABEL line could ever be seen. Run under sudo, or as a member of"
+    log "      systemd-journal / adm / wheel."
+    exit 1
+fi
 BASELINE_COUNT=$(wc -l < "$DMESG_BASELINE" | tr -d ' ')
 log "dmesg $DRIVER_LABEL baseline lines: $BASELINE_COUNT"
 
@@ -371,8 +400,14 @@ sum_rss_kb() {
     echo "$total"
 }
 
+# New $DRIVER_LABEL lines since the baseline, or "unreadable" when the
+# kernel log stopped yielding any line (the checkpoint then FAILs: the
+# detector cannot see a reset, so the soak cannot claim there was none).
 dmesg_drm_delta() {
-    snapshot_dmesg "$DMESG_FINAL"
+    if ! snapshot_dmesg "$DMESG_FINAL"; then
+        echo unreadable
+        return 0
+    fi
     local current
     current=$(wc -l < "$DMESG_FINAL" | tr -d ' ')
     echo $((current - BASELINE_COUNT))
@@ -449,7 +484,9 @@ for ms in "${SCHEDULE[@]}"; do
         s=$(status_for "$i")
         if [ "$s" != "ok" ]; then status="FAIL"; fail_reason="${NAMES[$i]}: $s"; break; fi
     done
-    if [ "$dmesg_d" -gt 0 ]; then
+    if [ "$dmesg_d" = unreadable ]; then
+        status="FAIL"; fail_reason="the kernel log became unreadable: no new $DRIVER_LABEL line could be seen"
+    elif [ "$dmesg_d" -gt 0 ]; then
         status="FAIL"; fail_reason="new $DRIVER_LABEL dmesg lines: $dmesg_d"
     fi
 
@@ -488,7 +525,7 @@ log "soak end — exit=$EXIT_CODE — see $LOGDIR/soak.csv for milestone table"
 # back to the invoking user. Otherwise the artifacts are root-owned, and
 # committing them makes a later `git checkout`/merge fail on the untracked
 # root-owned copies — the 3.0.0 GA-merge papercut. See
-# docs/issues/2026-06-01-soak-stale-binary.md.
+# docs/archive/issues/2026-06-01-soak-stale-binary.md.
 if [ -n "${SUDO_USER:-}" ]; then
     chown -R "$SUDO_USER" "$LOGDIR" 2>/dev/null || true
 fi

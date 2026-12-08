@@ -1,27 +1,37 @@
 # @internal — N9.3: register allocation for the SPIR-V → SASS (SM75) compiler.
 # sm75_regalloc.cyr — maps the MIR <id>s in sm75_isel's records to physical GPRs. One file
-# (R0..R254; R255 is RZ, which operand <id> 0 already means), linear scan in record order.
+# (R0..R252, so REGISTER_COUNT stays <= 255 — see SM75_GPR_CAP; R255 is RZ, which operand <id> 0
+# already means), linear scan in record order.
 # docs/proposals/n9-spirv-to-sass.md §4.
 #
 # The rules gfx9_regalloc learned, applied here from the start:
 #   - an operand flagged MIR_FLAG_{A,B,C}_IMM is a value, not a register use;
-#   - a DEAD load keeps its register to the end of the program: a load writes its register
-#     whenever memory returns, so a register freed at the def could be claimed by the next
-#     value and then overwritten (the 4.4.0 phi-swap finding on GFX9).
+#   - a DEAD load (LDG or LDG64) keeps its register(s) to the end of the program: a load writes
+#     its register whenever memory returns, so a register freed at the def could be claimed by
+#     the next value and then overwritten (the 4.4.0 phi-swap finding on GFX9). On SM75 the
+#     schedule orders that too (a later writer waits on the load's write scoreboard), so here
+#     the rule is a second guard.
 #   - (N9.5) a value whose last use falls INSIDE a loop stays live to the loop's back-edge,
 #     because the next iteration reads it again (the v4.1.0 GFX9 rule, to a fixed point over
 #     nested loops);
 #   - (N9.5) each value is allocated ONCE: a phi is defined by a copy on every incoming edge,
 #     and all of them must land in the same register;
 #   - (4.4.0) an f64 value takes an even-aligned PAIR (Rn, Rn+1, n even), as SM75's 64-bit
-#     operands require; a 32-bit op on one half names the pair and a half flag (SM75I_HI_*).
+#     operands require; a 32-bit op on one half names the pair and a half flag (SM75I_HI_*);
+#   - (4.5.3) every register operand must HAVE a register (pass 3). A compare's result lives
+#     only in a predicate and a value no record defines never gets one; reading either encoded
+#     R255 (RZ), and the compile succeeded with a 0 in its place.
 #
 # The per-<id> table reuses gfx9_regalloc's record (RA_REC: +0 physical register, +8 last
 # use) and its _ra_claim free-at scan.
 
-const SM75_ERR_REG_OVERFLOW = 135;   # more simultaneously live values than R0..R254
+const SM75_ERR_REG_OVERFLOW = 135;   # more simultaneously live values than R0..R252 hold
 const SM75_ERR_ALLOC_SHORT  = 136;   # alloc[] shorter than the module's cap_ids records
-const SM75_GPR_CAP = 255;            # R0..R254 allocatable; R255 = RZ
+# R0..R252 allocatable (a pair at most R250:R251). Volta+ burns two more GPRs per thread for the
+# program counter (sm75_register_count), and the QMD's REGISTER_COUNT is at most 255 (NAK sm70.rs:
+# num_regs(GPR) = 255 - hw_reserved_gprs; its count is a u8). Before 4.5.3 the cap was 255
+# (R0..R254), and a kernel that reached R253 / R254 compiled with a count of 256 / 257.
+const SM75_GPR_CAP = 253;
 
 # Volta+ burns two GPRs per thread for the program counter (NAK sm70.rs hw_reserved_gprs,
 # citing the Volta whitepaper), and the QMD's REGISTER_COUNT must include them, with a floor
@@ -56,9 +66,18 @@ fn _s75_use(m, alloc, id, i): i64 {
     return 0;
 }
 
+# 1 when register operand `id` has no register after pass 2: an <id> at or past cap_ids (pass 1
+# skips it), or one no record wrote a GPR for (alloc[] keeps -1). <id> 0 is RZ, never one.
+fn _s75_no_reg(alloc, cap_ids, id): i64 {
+    if (id <= 0) { return 0; }
+    if (id >= cap_ids) { return 1; }
+    if (load64(alloc + id * RA_REC + 0) < 0) { return 1; }
+    return 0;
+}
+
 # Allocate a GPR to every result in `isel` (n records). `alloc` (`alloc_len` bytes) must hold
 # the module's cap_ids RA_REC records; `hw` gets the GPR high-water at +0 (registers used).
-# Returns 0 or a NEGATIVE error.
+# Returns 0 or a NEGATIVE error (-SM75_ERR_BAD_OPERAND for an operand with no register).
 fn sm75_regalloc(m, isel, n, alloc, alloc_len, hw): i64 {
     var cap_ids = load64(m + 64);
     if (cap_ids <= 0) { return 0 - SM75_ERR_ALLOC_SHORT; }
@@ -78,10 +97,15 @@ fn sm75_regalloc(m, isel, n, alloc, alloc_len, hw): i64 {
         if ((fl & MIR_FLAG_C_IMM) == 0) { _s75_use(m, alloc, sm75i_c(isel, i), i); }
         i = i + 1;
     }
-    # Pass 1b: a dead load (no use after its def) keeps its register to the end.
+    # Pass 1b: a dead load (no use after its def) keeps its register to the end. Both widths, as
+    # gfx9_regalloc's GLOBAL_LOAD / _DWORDX2 (4.5.3: a dead LDG64's pair was freed at its def).
     i = 0;
     while (i < n) {
-        if (sm75i_op(isel, i) == SM75I_LDG) {
+        var lop = sm75i_op(isel, i);
+        var is_ld = 0;
+        if (lop == SM75I_LDG) { is_ld = 1; }
+        if (lop == SM75I_LDG64) { is_ld = 1; }
+        if (is_ld == 1) {
             var ld = sm75i_dst(isel, i);
             if (ld > 0) { if (load64(alloc + ld * RA_REC + 8) <= i) { store64(alloc + ld * RA_REC + 8, n); } }
         }
@@ -120,7 +144,7 @@ fn sm75_regalloc(m, isel, n, alloc, alloc_len, hw): i64 {
         rounds = rounds + 1;
     }
     # Pass 2: claim the lowest register free at each definition.
-    var freeat[2048];   # SM75_GPR_CAP (255) + 1 i64
+    var freeat[2048];   # 256 i64: a free-at cycle for every GPR number (SM75_GPR_CAP is 253)
     memset(&freeat, 0, 2048);
     var high = 0;
     i = 0;
@@ -144,6 +168,20 @@ fn sm75_regalloc(m, isel, n, alloc, alloc_len, hw): i64 {
                 }
             }
         }
+        i = i + 1;
+    }
+    # Pass 3 (4.5.3 audit): every operand slot whose IMM flag is clear is a register read (the
+    # control records flag their labels, barriers and URs), so each must name a register. An
+    # integer compare's result (ISETP / DSETP have dst 0) copied as a value, e.g. by a bool
+    # OpPhi's edge VMOV, read RZ and an OpSelect on it returned its FALSE value on every lane.
+    i = 0;
+    while (i < n) {
+        var f3 = sm75i_flags(isel, i);
+        var bad = 0;
+        if ((f3 & MIR_FLAG_A_IMM) == 0) { bad = bad | _s75_no_reg(alloc, cap_ids, sm75i_a(isel, i)); }
+        if ((f3 & MIR_FLAG_B_IMM) == 0) { bad = bad | _s75_no_reg(alloc, cap_ids, sm75i_b(isel, i)); }
+        if ((f3 & MIR_FLAG_C_IMM) == 0) { bad = bad | _s75_no_reg(alloc, cap_ids, sm75i_c(isel, i)); }
+        if (bad != 0) { return 0 - SM75_ERR_BAD_OPERAND; }
         i = i + 1;
     }
     store64(hw, high);

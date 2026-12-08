@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.3** (in progress). Module/assertion/bundle counts live in the
+> **v4.5.3**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -12,7 +12,7 @@ sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21
 2026-06-19; v4.0–v4.0.2 2026-07-02; v4.0.3–v4.2.0 and the render tier MB1–MB5, v4.3.0–v4.3.1,
 2026-11-16; v4.4.0, compilers + NVIDIA, 2026-11-17; v4.5.0, textures + language, 2026-11-17;
 v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remaining filings and the
-BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07).
+BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07).
 
 ## The Long Arc
 
@@ -37,7 +37,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.2  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.3  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -52,9 +52,13 @@ every consumer to rebuild its launcher copy (84 slots since 4.5.2).
 
 Open but in no release: the texture-encoder follow-ons still outside a release (the ASTC
 encoder, a GPU compute encoder, KTX2 supercompression *encode*; BC1 / BC3 / BC4 / BC5 shipped in
-4.5.2 beside 4.5.0's BC7), tracked in `issues/2026-10-13-gpu-texture-compression-encoder.md`.
-They wait for a consumer's request or the maintainer's call. ASTC cannot be checked against the
-Cezanne's texture unit, which does not sample it.
+4.5.2 beside 4.5.0's BC7), tracked in `issues/2026-10-13-gpu-texture-compression-encoder.md`,
+and the native GFX9 compiler's open limits (each fails loud: a buffer indexed by a uniform
+value, `OpConvertFToU`, f32 and unordered float compares, vector `OpSelect`, f32 `Ldexp`, a bool
+`OpPhi` of integer compares, ...), tracked in
+`issues/2026-12-07-native-gfx9-compiler-open-limits.md`. They wait for a consumer's request or
+the maintainer's call. ASTC cannot be checked against the Cezanne's texture unit, which does not
+sample it.
 
 ### wgpu retirement policy
 
@@ -109,6 +113,32 @@ bind groups, depth, blending, MSAA, the render formats, views and copies run nat
 needs a render-capable native shader path (a WGSL front end, or SPIR-V render lowering beside
 the compute lowering), plus native BGRA8 / RGBA16F sampling and sRGB render targets (the
 sRGB decode on sampling landed in 4.5.0).
+
+Native sampling and render-pass work the 4.5.3 audit tracked here, because each needs the
+render-capable native path above:
+- **BC6H sampling** on native AMD, gated on an HDR (RGBA16F) render target since 3.2.3
+  (`native_texfmt_sampleable`); BC1-5 and BC7 sample natively.
+- **Edge-faithful normalized-UV sampling**: a UV-export VS plus an `image_sample` FS, in place
+  of the unnormalized scaled FS (TS.8) whose bilinear weights and edges drift under arbitrary
+  scaling.
+- **Native sampleable mip chains**: on native AMD a mip chain (`gpu_texture_create_2d_fmt_mipped`,
+  `_rgba8_mipped`) is LINEAR storage with no T#, so a 2+ level DDS / KTX2 load and
+  `gpu_texture_load_png_mipped` / `_jpeg_mipped` cannot be bound for sampling; single-level
+  loads can, since 4.5.3. It needs a T# over the levels and a per-level tiled upload for the
+  compressed formats. A T# has one PITCH for every level, so a linear chain behind one keeps
+  every level at the level-0 padded pitch (256-byte rows, #290), levels stacked: that changes
+  `native_tex_level_offset` / `native_mip_level_offset`, `native_texture_level_va`, the
+  downsample kernel's ABI (a pitch SGPR), `_native_mip_box_cpu`, `write_level` and
+  `native_mipmap_e2e` (or the chain is tiled instead). When it lands, `_ktx2_generates_chain` (`src/asset_load.cyr`) takes native
+  AMD RGBA8 / BGRA8 too, so a 2D KTX2 with levelCount 0 generates its chain there, as on wgpu
+  since 4.5.3.
+- **An in-IB render-pass clear** (a CP DMA_DATA fill of the target ahead of the draw): since
+  4.5.3 the native AMD clear is a CPU fill at the pass's first draw, after the context's queued
+  work is waited out, so each render node of `rg_execute_mq` is a CPU sync point (audit #42).
+- **GPU mip levels for non-2x sources**: since 4.5.3 a native level whose source is not exactly
+  twice its size is box-filtered on the CPU (an odd-width 4K level 0 costs about a second). A
+  downsample kernel that takes the source size (USER_DATA), with its llvm-mc check and a Cezanne
+  gate, moves them back to the GPU (audit #159).
 
 **A native NVIDIA render-graph executor** (found in 4.5.0; placed here because a graph
 consumer cannot leave wgpu on NVIDIA without it). `rg_execute_mq` runs native graphs on AMD only,
@@ -189,10 +219,110 @@ across every supported vendor.
   reaches it only under `-D MABDA_LOGIND`) — to be filed in samvada once its tree is clean.
 - **M11: `cyrius fmt --check dist/mabda.cyr` refuses the file** (>1028 KB, cyrfmt's `_MAX_FILE`) —
   cyrius's cap to raise; CI fmt-checks the sources only.
+- **wgpu-native fatal errors** (4.5.3 audit #1010) — on the pinned v29.0.1.1 a device loss, or a
+  validation error wgpu raises at submit, aborts the process: `handle_error_fatal` runs in
+  `wgpuQueueSubmit`, `wgpuDevicePoll`, `wgpuBufferGetConstMappedRange`, `wgpuSurfaceConfigure`,
+  `wgpuSurfaceGetCurrentTexture` and the device's drop. Blocked on wgpu-native PRs #641 / #650
+  (open) and wgpu #10593 (v30 only). When the pin reaches a release with them: map a lost device
+  to `GPU_ERR_DEVICE_LOST` on wgpu, retire the "a lost device still aborts" wording (CLAUDE.md,
+  README, `docs/guides/integration.md`, `docs/architecture/overview.md`) and its check-doc-claims
+  rows, and add a HW gate that loads a Vulkan layer answering `VK_ERROR_DEVICE_LOST` (PR #650's
+  `tests/device_lost/layer`). The `mapped == 0` fallbacks after `GetConstMappedRange`
+  (`backend_wgpu.cyr`, `buffer.cyr`) are dead on v29.
+- **wgpu-native fixes still to come** (4.5.3 CVE sweep): wgpu-native v29.0.1.1 builds on
+  wgpu-core / naga 29.0.3, which lack the fixes for CVE-2026-135500 (total `var<workgroup>`
+  storage and override-sized workgroups are not validated; wgpu #9732 / #10430), the naga
+  panics that abort the process on shader input (wgpu #10451, #10897, #9957), the inlined-size
+  limit (wgpu #11044) and the mapped-buffer use-after-free on a lost device (wgpu #10593).
+  wgpu-native #638 (an unsubmitted command buffer is never dropped; PR #649) leaks what a refused
+  frame referenced. Each lands with a wgpu-native release built on wgpu 31 or later (#11044 is
+  unreleased); mabda screens what it can until then (the source screens of 4.5.3, audit #1001 /
+  #1002, for CVE-2026-124921). Blocked on that release; then bump the launcher's wgpu-native.
 
 New work lands in the release it belongs to, or here with its blocker named. Before calling
 anything hardware-blocked, check the box (`lspci`): the dev box's GPU has been swapped between
 vendors.
+
+## Awaiting placement — open work the 4.5.3 audit found, no blocker, no release yet
+
+Each is tracked here until the maintainer places it in a release (the source comments point
+at these names):
+- **Legacy bitmask DDS**: a legacy uncompressed (bitmask, non-FourCC) DDS such as A8R8G8B8 /
+  X8R8G8B8 is refused (`GPU_ERR_CONTAINER_PARSE`, with a reason naming the layout). Loading one
+  means reading its DDPF_RGB bit count, channel masks and byte order into an RGBA8 / BGRA8
+  upload (`_dds_parse`).
+- **Mipped array / cube loads**: a DDS or KTX2 array or cube with more than one level is refused
+  (`GPU_ERR_FORMAT_UNSUPPORTED`). wgpu can hold a mipped cube (`gpu_texture_create_cube`'s
+  mip_count, 4.3.1); a mipped array needs a mip count on `gpu_texture_create_2d_array`, native
+  AMD a mipped cube create and layered writes past level 0, and the loader a per-level span
+  pre-pass (KTX2 is level-outer, DDS face-outer).
+- **wgpu block-compressed readback**: `gpu_texture_read` of a BC / ETC2 / ASTC texture on wgpu
+  returns `GPU_ERR_NOT_IMPLEMENTED`; `_wgpu_tex_read_sub` needs a block-row un-pad (audit
+  2026-06-15 T#1). The wgpu path leaves the tree at v5.1.
+- **wgpu mip blit for RGB10A2 / R8 / R16F** (the blit cache from 5 formats to 8; audit #111):
+  4.5.2 kept them out of the blit (soorat's L30), and taking them needs the wgpu hardware gate.
+  A 2D KTX2 with levelCount 0 in those formats then generates its chain on wgpu too
+  (`_ktx2_generates_chain` follows `_wgpu_blit_index`).
+- **Native AMD odd render targets** (audit #292 / #446): the viewport half extents are f64 since
+  4.5.3, exact for an odd side, but `native_rt_create_2d_rgba8`,
+  `_backend_native_render_target_create_2d_rgba8`, `_native_rt_attachment_check` and
+  `_rg_native_validate` (`src/render_graph.cyr`) still refuse an odd width or height
+  (`GPU_ERR_TEXTURE_DIMENSION`, reason recorded) until an odd target is proven on the Cezanne: a
+  full-coverage readback of 255x255 and of an odd width (e.g. 51x41), corner `(w-1, h-1)` and the
+  CB's linear `CB_MRT0_EPITCH` (the padded row pitch in texels - 1 since 4.5.3, #290) included;
+  `programs/native_npot_target_e2e.cyr` is the even-width pattern to extend. Then drop the checks, invert
+  `test_native_rt_create_rejects_odd_dims` and the refusal tests, and remove the constraint from
+  `docs/guides/native-migration.md`. Native NVIDIA takes odd sides since 4.5.3.
+- **Native KMS mode selection** (audit #446): both native surfaces set the first connected
+  connector's preferred (EDID) mode and, since 4.5.3, refuse any other size
+  (`GPU_ERR_SURFACE_CONFIG`, both sizes recorded; `native_kms_first_connected_mode` reads the size
+  without DRM master). Choosing another listed mode by `(w, h)`, or another connector, needs the
+  connector's mode list carried to SETCRTC and the frame buffers sized to that mode
+  (`native_kms_pick_preferred_mode` is the only selection today). Proving it needs DRM master on
+  the Cezanne and on chew.
+- **Native multi-GPU device selection** (audit #256): the native contexts open
+  `/dev/dri/renderD128`, and `gpu_surface_configure_native_logind` takes card0, else card1,
+  whichever logind grants first; when card0 is another GPU or a KMS-only device (simpledrm, ast,
+  vkms) the configure fails and card1 is never tried. The fix chooses the render node and the
+  card by device identity before any TakeDevice (the minor whose `/sys/dev/char/226:N/device`
+  resolves to the render node's PCI device; on NVIDIA, `native_nv_open_card_node`'s
+  driver-checked index), and never takes or modesets a card that is not the context's GPU. CPU
+  test: the loop factored as `_logind_try_cards(ctx, slot, take_fn, release_fn)`. Its HW gate
+  needs a two-GPU box (neither the Cezanne nor chew is one).
+- **Native NVIDIA configure on an unbound connector** (audit #257): 4.5.3 (#247) replaced its
+  `crtc_ids[0]` default with `_nv_pick_idle_crtc` (an idle CRTC the connector's encoders can drive);
+  AMD's `_kms_unbound_crtc_via` takes a free encoder and a CRTC with `mode_valid` 0. Share one
+  policy after re-checking on chew.
+- **One connector walk for the native surfaces** (audit #261): the first-CONNECTED walk and the
+  preferred-mode pick are written three times (`native_kms_first_connected_mode`, the modeset's
+  `_kms_pick_output_via` + `_kms_pick_mode_via`, `_backend_nvidia_surface_configure`). A
+  behaviour-preserving split: `_kms_first_connected(fd, state, meta)` and
+  `_kms_preferred_mode(fd, conn_id, out)`, each backend's CRTC policy kept at its call site; CPU
+  test: the query and the modeset pick agree on one fake connector list.
+- **Native robust buffer access** (audit #1008): the native compilers emit plain FLAT / LDG / STG
+  accesses with the index unchecked, and a binding passes only its address, so a kernel that
+  indexes past a buffer reaches the context's other objects (documented at
+  `gpu_shader_module_create_spirv` since 4.5.3). Closing it needs every binding's size (a
+  `(handle, va, size)` entry, or sizes derived from the records) and a clamp or
+  ReadZeroSkipWrite in `spirv_lower` behind a robust flag; widening the shared binding entries
+  touches the wgpu slot, the programs and ranga, and the AMD USER_DATA binding cap.
+- **Native SDMA buffer copies above 584 MiB** (audit #295): one copy is 146 `COPY_LINEAR` packets
+  of 4 MiB in one 4096-byte IB slice; a longer one is refused (`GPU_ERR_BUFFER`, reason recorded
+  since 4.5.3). A multi-submission split (a window loop in `_backend_native_buffer_copy`, with a
+  queue wait per window so the slice is not rewritten in flight) lifts the limit; it needs a
+  >584 MiB HW leg in `programs/native_sdma_copy_e2e.cyr`. wgpu caps a buffer at 256 MiB, so no
+  portable copy reaches it.
+- **Native errno map** (audit #278, `src/backend_native_amdgpu.cyr`): whether a compute wait's
+  timeout (ETIME / ETIMEDOUT, today `GPU_ERR_SURFACE_TIMEOUT`) and a missing syncobj (ENOENT,
+  today `GPU_ERR_ADAPTER_NOT_FOUND`) get `GPU_ERR_*` codes of their own. New codes are additive
+  public API and need a minor.
+- **Removals 4.5.3 deprecated** (a removal is breaking, so v5.0 at the earliest): the unused
+  native primitives `native_cs_submit`, `native_bo_create_vram` and `native_probe_device` (audit
+  #280), and `native_pm4_context_control` with `IT_CONTEXT_CONTROL`; and, internal, the
+  vestigial MIR block record (audit #327 / #411: `mir_finalize_block0`, `mir_block_*`,
+  `MIR_BLOCK_REC`, the MirMod +24 slot and `mir_mod_init`'s `blocks, blocks_len` arguments, about
+  157 test and 20 program call sites) with the ptr record's unused `const_off` / `dynamic` fields,
+  unless the FLAT immediate offset lands first.
 
 ---
 

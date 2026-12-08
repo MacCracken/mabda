@@ -23,7 +23,7 @@
 # Value kinds (value record slot 0)
 # ================================================================
 const MIR_VK_NONE  = 0;   # id is not (yet) a value — the memset-0 default
-const MIR_VK_CONST = 1;   # payload = 32-bit constant bits
+const MIR_VK_CONST = 1;   # payload = the constant's bits (all 64 for an f64: the lowering keeps both words)
 const MIR_VK_BUILTIN = 2;   # payload = MIR_BI_* code
 const MIR_VK_BUFVAR  = 3;   # payload = binding number (a StorageBuffer/Uniform var)
 const MIR_VK_SSA   = 4;   # def = defining instruction index
@@ -44,9 +44,9 @@ const MIR_T_F32       = 3;
 const MIR_T_BOOL      = 4;
 # v3.2 F.7a — f64 (double): a 64-bit scalar occupying an even-aligned register PAIR
 # downstream (v[2:3] / s[0:1]); the base byte stays < 256 so vec2/3/4 f64 still encode
-# as MIR_T_F64 | (count << 8). Production stays gated by MABDA_NATIVE_F64 until F.7 is
-# complete end-to-end, so the partial back end (isel/regalloc/encode landing across
-# F.7b–F.7d) is only reachable via the compiler_*.tcyr tests, never a real dispatch.
+# as MIR_T_F64 | (count << 8). F.7 completed the f64 back end and set MABDA_NATIVE_F64 to 1
+# (backend_native.cyr), so f64 modules compile and dispatch natively; the F.3 gate that held
+# them back until then no longer scans for f64 at all.
 const MIR_T_F64       = 5;
 const MIR_T_UNSUPPORTED = 255;
 
@@ -55,7 +55,8 @@ const MIR_BI_LOCAL_INVOC_ID  = 0;
 const MIR_BI_WORKGROUP_ID  = 1;
 const MIR_BI_GLOBAL_INVOC_ID = 2;
 
-# Block terminators (block record slot 3). N.7 adds _BRANCH / _COND_BRANCH.
+# Block terminators (block record slot 3). RETURN is the only one: N.7's branches are
+# instructions in the flat list (MIR_OP_LABEL / _BRANCH / _COND_BRANCH, below).
 const MIR_TERM_RETURN = 1;
 
 # MIR op codes — 1:1 with the gfx9_encode formats N.3 selects (the MIR→GFX9
@@ -83,7 +84,7 @@ const MIR_OP_RET   = 18;
 # branch's PC-relative offset to its target LABEL. LABEL: a = label <id>, 0 bytes.
 # BRANCH: a = target label. COND_BRANCH: a = cond value, b = true label (the
 # fall-through then-block), c = false label (the merge). ICMP_*: a,b -> a bool result
-# (a uniform compare sets SCC; the divergent VCC path is N.7c).
+# (a uniform compare sets SCC, a divergent one VCC: N.7c).
 const MIR_OP_LABEL     = 19;
 const MIR_OP_BRANCH    = 20;
 const MIR_OP_COND_BRANCH = 21;
@@ -150,11 +151,12 @@ const MIR_OP_F64_MUL_HALF = 56;   # v_mul_f64(a, 0.5) — inline-0.5 src1
 const MIR_OP_F64_CONST    = 57;   # materialize f64 const (a = lo dword imm, b = hi dword imm)
 const MIR_OP_F64_LDEXP    = 58;   # v_ldexp_f64 (a = f64, b = i32 exponent)
 const MIR_OP_F64_CMP_GT   = 59;   # v_cmp_gt_f64 (a, b) → VCC; dst unused
-# v3.2 F.7f.10 — i32<->f64 conversions (the exp range reduction: k_i32 = round(x*invln2),
-# k_f64 = (f64)k_i32). VOP1, round-to-nearest-even (GFX9 v_cvt_i32_f64). NOT forced-DIVERGENT
-# (general conversions, meet-classified like the i32<->f32 CVTs; the exp chain gets divergence
-# from the F64_CONST operands anyway). The f32<->f64 FCONVERT (45) is a different op.
-const MIR_OP_CVT_I32_F64  = 60;   # (i32)f64 round-to-nearest (v_cvt_i32_f64 0x03)
+# v3.2 F.7f.10 — i32<->f64 conversions (OpConvertFToS / OpConvertSToF of a double), VOP1.
+# CVT_I32_F64 TRUNCATES toward zero, as OpConvertFToS requires: GFX9 v_cvt_i32_f64 does
+# (HW-verified on the Cezanne by programs/native_spirv_f64_i32_cvt_e2e.cyr) and SM75 selects
+# F2I.RZ. NOT forced-DIVERGENT (general conversions, meet-classified like the i32<->f32 CVTs).
+# The f32<->f64 FCONVERT (45) is a different op.
+const MIR_OP_CVT_I32_F64  = 60;   # (i32)f64, truncated toward zero (v_cvt_i32_f64 0x03)
 const MIR_OP_CVT_F64_I32  = 61;   # (f64)i32 (v_cvt_f64_i32 0x04)
 # v3.2 F.7f.8 — f64 ordered compare (OpFOrd*): writes the implicit VCC (dst=0), the f64 VOPC opcode
 # rides in flags bits 8+ (like the integer V_CMP). The bool result is realized by a following cndmask
@@ -189,6 +191,18 @@ const MIR_OP_ISELECT      = 70;
 # expands it. The GFX9 target keeps its 11-op DIV_SCALE / DIV_FMAS / DIV_FIXUP macro, which has
 # no SM75 counterpart. Uniformity is the ordinary meet.
 const MIR_OP_FDIV         = 71;
+# 4.5.3 (audit) — (f64)u32, OpConvertUToF with an f64 result (GFX9 v_cvt_f64_u32, VOP1 0x16).
+# Before 4.5.3 every OpConvertUToF lowered to the SIGNED 32-bit CVT_F32, so a u32 >= 2^31
+# converted negative and an f64 result kept a stale high dword. Meet-classified like
+# CVT_F64_I32 (outside every forced-DIVERGENT range). SM75 does not select it yet (its f64
+# path refuses the u32 operand, SM75_ERR_BAD_OPERAND).
+const MIR_OP_CVT_F64_U32  = 72;
+# 4.5.3 (audit #336) — set the wave's f32 denormal mode (GFX9 s_setreg_imm32_b32 on MODE's f32
+# FP_DENORM field). a = 1 keeps f32 denormals, a = 0 restores the kernel's mode (flushed); a is
+# immediate (MIR_FLAG_A_IMM). No result, no register operand, so it has no uniformity. Only the
+# GFX9 f32 division macro emits it, around its residual FMA and v_div_fmas (_spirv_lower_fdiv_f32);
+# SM75 never sees one (its target takes the portable MIR_OP_FDIV).
+const MIR_OP_F32_DENORM_MODE = 73;
 
 # Is `op` an integer compare? The ICMP opcodes are split across two ranges
 # (22-27 unsigned/equality, 32-35 signed), so a single range test would silently
@@ -231,7 +245,8 @@ const MIR_MAX_CAP_IDS        = 1024;
 # Record sizes (bytes). One i64 per field — no bit-packing of load-bearing
 # fields (uniformity especially). The instr/ptr records pack two <id>/flag
 # halves per slot only where both halves are < 2^32 (SPIR-V id_bound is a
-# 32-bit header field, capped < 2^30 by _spirv_validate).
+# 32-bit header field, capped < 2^30 by _spirv_validate); mir_emit refuses an
+# instruction field that is not (MIR_ERR_OVERFLOW, 4.5.3).
 const MIR_VAL_REC = 40;   # [kind, type, unif, def, payload]
 const MIR_INSTR_REC = 32;   # [op, result|type<<32, a|b<<32, c|flags<<32]
 const MIR_PTR_REC = 32;   # [binding, elem_type, off_id, const_off|dynamic<<32]
@@ -341,12 +356,16 @@ fn mir_mod_init(m, vals, vals_len, instrs, instrs_len, ptrs, ptrs_len, blocks, b
 # Allocate a fresh <id> >= id_bound (for synthesized terms, e.g. the
 # GlobalInvocationId = WorkgroupId*localsize + LocalInvocationId expansion).
 # Allocate the next synthetic <id> (for lowering-introduced values: access-chain
-# offsets, the GID expansion). Returns -1 when the cap_ids ceiling is reached
-# rather than handing out an out-of-range id that would OOB-write vals[] — callers
-# MUST check for < 0. (N.5c-2b review.)
+# offsets, the GID expansion). Returns a NEGATIVE error rather than handing out an
+# out-of-range id that would OOB-write vals[] (N.5c-2b review) — callers MUST check
+# for < 0 and return it as is: MIR_ERR_ID_OOR once the cap_ids ceiling is reached,
+# MIR_ERR_MOD_UNINIT for a header never written (4.5.3, #322). Until 4.5.3 both were
+# -1, which every caller turned into ID_OOR, so a zeroed header read as "out of ids":
+# cap_ids <= 0 is tested first, as in mir_emit / _mir_set_val / mir_add_ptr.
 fn mir_alloc_synth_id(m): i64 {
+    if (load64(m + 64) <= 0) { return 0 - MIR_ERR_MOD_UNINIT; }
     var s = load64(m + 72);
-    if (s >= load64(m + 64)) { return 0 - 1; }
+    if (s >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
     store64(m + 72, s + 1);
     return s;
 }
@@ -423,7 +442,8 @@ fn _mir_set_val_unif(m, id, unif): i64 {
 # ================================================================
 # Append an instruction. If result != 0 the result <id> becomes an SSA value
 # (kind SSA, type, unif UNKNOWN until mir_run_uniformity, def = this index).
-# Returns the instruction index (>= 0), or a NEGATIVE error.
+# Returns the instruction index (>= 0), or a NEGATIVE error: MIR_ERR_OVERFLOW when
+# an operand, an immediate, the type or the flags does not fit 32 bits.
 fn mir_emit(m, op, result, type, a, b, c, flags): i64 {
     # ⚠ The uninit check MUST come before every other field read. A zeroed header
     # has cap_instrs == 0 too, so an n >= cap_instrs test placed first reports
@@ -434,6 +454,18 @@ fn mir_emit(m, op, result, type, a, b, c, flags): i64 {
     if (cap <= 0) { return 0 - MIR_ERR_MOD_UNINIT; }
     var n = load64(m + 32);
     if (n >= load64(m + 40)) { return 0 - MIR_ERR_CAP_EXCEEDED; }
+    # 4.5.3 (audit #320): the record packs two fields to a slot (result | type << 32, a | b << 32,
+    # c | flags << 32), so each must fit 32 bits. Immediates were stored raw: a negative one (sign-
+    # extended) or one past 2^32 ORed into its neighbour, so `b` read back as 0xFFFFFFFF and the
+    # uniformity sweep indexed vals[] with it, and a `c` could set flag bits (the F.7f.7c class).
+    # `>>` is logical, so a negative value fails too: a non-immediate id among them, which passed
+    # the `>= cap` bound below and was read as vals[-n].
+    if ((a >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    if ((b >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    if ((c >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    if ((type >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    if ((flags >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    if (result < 0) { return 0 - MIR_ERR_ID_OOR; }
     if (result != 0) {
         if (result >= cap) { return 0 - MIR_ERR_ID_OOR; }
     }
@@ -495,7 +527,11 @@ fn mir_instr_flags(m, i): i64 { return (load64(load64(m + 8) + i * MIR_INSTR_REC
 # <id> giving the dynamic byte offset (0 = none → const offset only). Sets
 # vals[result_id] = PTR (payload = ptr index). Returns the ptr index or a
 # NEGATIVE error.
+# 4.5.3 (audit #322): the uninit check comes first, as in mir_emit and _mir_set_val. A zeroed
+# header has cap_ptrs == 0 too, so the n >= cap_ptrs test reported MIR_ERR_CAP_EXCEEDED for a
+# module mir_mod_init never set up.
 fn mir_add_ptr(m, result_id, binding, elem_type, off_id, const_off, dynamic): i64 {
+    if (load64(m + 64) <= 0) { return 0 - MIR_ERR_MOD_UNINIT; }
     var n = load64(m + 48);
     if (n >= load64(m + 56)) { return 0 - MIR_ERR_CAP_EXCEEDED; }
     if (result_id == 0) { return 0 - MIR_ERR_ID_OOR; }
@@ -518,8 +554,11 @@ fn mir_ptr_const_off(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR
 fn mir_ptr_dynamic(m, idx): i64 { return (load64(load64(m + 16) + idx * MIR_PTR_REC + 24) >> 32) & 0xFFFFFFFF; }
 
 # ================================================================
-# Blocks (blocks + b * 32) — MVP is a single block
+# Blocks (blocks + b * 32) — the MVP's one block record, vestigial
 # ================================================================
+# mir_mod_init and mir_finalize_block0 write block 0, which spans every instruction; no back end
+# reads it. Control flow has lived in the instruction list since N.7 (MIR_OP_LABEL / _BRANCH /
+# _COND_BRANCH), so a module with branches still has this one record.
 fn mir_finalize_block0(m): i64 {
     store64(load64(m + 24) + 8, load64(m + 32));   # block0.instr_count = n_instrs
     return 0;
@@ -529,7 +568,7 @@ fn mir_block_first(m, b): i64 { return load64(load64(m + 24) + b * MIR_BLOCK_REC
 fn mir_block_count(m, b): i64 { return load64(load64(m + 24) + b * MIR_BLOCK_REC + 8); }
 fn mir_block_label(m, b): i64 { return load64(load64(m + 24) + b * MIR_BLOCK_REC + 16); }
 fn mir_block_term(m, b): i64 { return load64(load64(m + 24) + b * MIR_BLOCK_REC + 24); }
-fn mir_block_count_total(m): i64 { return 1; }   # MVP: one block (N.7 adds n_blocks)
+fn mir_block_count_total(m): i64 { return 1; }   # one block record: N.7's control flow is LABEL instructions
 
 # ================================================================
 # Type distillation (SPIR-V type table → MIR type byte)
@@ -593,7 +632,7 @@ fn mir_type_count(t): i64 {
 # ================================================================
 # Uniformity classification (GFX9 SGPR/SALU vs VGPR/VALU)
 # ================================================================
-# meet: DIVERGENT dominates (no || in Cyrius → nested ifs).
+# meet: DIVERGENT dominates.
 fn _mir_meet(u0, u1): i64 {
     if (u0 == MIR_DIVERGENT) { return MIR_DIVERGENT; }
     if (u1 == MIR_DIVERGENT) { return MIR_DIVERGENT; }
@@ -657,10 +696,14 @@ fn _mir_instr_unif(m, i): i64 {
     return u;
 }
 
-# Single forward sweep over instrs 0..n_instrs. Exact for straight-line SSA (no
-# back-edges; every operand is defined before use). Writes each result's
-# uniformity into its value record. N.7 (control flow) adds a worklist +
-# divergent-region re-seed. After this, no live SSA result is MIR_UNKNOWN.
+# Single forward sweep over instrs 0..n_instrs: writes each result's uniformity into its value
+# record; after it no live SSA result is MIR_UNKNOWN. Loops (4.1.0) need no worklist. A non-phi
+# value is defined before its uses (SPIR-V's dominance order), and a phi's result is written only
+# by the VMOV copies on its incoming edges (_spirv_emit_phi_moves), which are forced DIVERGENT: in
+# the structured layout the back ends accept, the copy on a forward edge (a loop's entry, an if's
+# arm) comes before the phi's block, so every use of the phi reads DIVERGENT, even when all its
+# inputs are uniform (the safe direction: a VGPR, never a wrong SGPR). The OpPhi's own DIVERGENT
+# seed is not what holds this: mir_emit of a later copy resets the record to MIR_UNKNOWN.
 fn mir_run_uniformity(m): i64 {
     var n = load64(m + 32);
     var i = 0;

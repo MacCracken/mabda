@@ -3,16 +3,15 @@
 # Ported from mabda/src/render_pipeline.rs
 #
 # The WGPURenderPipelineDescriptor is the most complex struct in the wgpu
-# API (168 bytes, verified via offsetof). To keep the Cyrius builder under
-# the 6-parameter ceiling, we expose two entry points:
+# API (168 bytes, verified via offsetof). The v2 entry point is
 #
 #   render_pipeline_create_simple(device, module, color_format)
 #     — no vertex buffers, no depth, no MSAA, TriangleList, no cull, no blend
 #       Matches what a full-screen triangle / fragment-only effect needs.
 #
-#   render_pipeline_create_from_config(device, config)
-#     — accepts a heap-allocated RenderPipelineConfig struct for anything
-#       beyond the simple case. See `rpc_new` / `rpc_*` setters below.
+# and rpb_build below delegates to it. Vertex buffers, depth, MSAA, blending and
+# explicit layouts are the render tier's: gpu_render_pipeline_create_desc
+# (src/gpu_pipeline.cyr).
 #
 # The v29 render pipeline layout:
 #   +0:   nextInChain                    (8)
@@ -37,10 +36,14 @@
 #   +8:  reserved
 #   +16: reserved
 # We drop the old bind_group_layout array because the simple path uses
-# auto-layout; complex cases set their own layout via rpc_layout.
+# auto-layout; an explicit layout is gpu_render_pipeline_create_desc's
+# (gpu_pipeline_desc_bind_group_layout, src/gpu_pipeline.cyr).
 
 fn render_pipeline_handle(rp): i64 { return load64(rp); }
+# Release the pipeline and zero the handle; a repeat call releases nothing. Null-safe (4.5.3):
+# render_pipeline_create_simple and rpb_build return 0 on failure, and cleanup releases that.
 fn render_pipeline_release(rp): i64 {
+    if (rp == 0) { return 0; }
     var h = load64(rp);
     if (h != 0) { wgpu_render_pipeline_release(h); }
     store64(rp, 0);
@@ -174,7 +177,9 @@ fn render_pipeline_create_simple(device, module, color_format): i64 {
     store64(desc + 160, fragment);
 
     # 9. Create the pipeline. v4.3.0: scoped, so a pipeline the API rejects
-    # returns 0 (reason in gpu_last_error_message) instead of aborting the process.
+    # returns 0 (reason in gpu_last_error_message). A panic inside naga, which
+    # translates the module for the driver here, still aborts the process: the scope
+    # catches reported errors only (src/backend_wgpu.cyr, the error channel).
     var scoped = _wgpu_scope_open(device);
     var handle = wgpu_device_create_render_pipeline(device, desc);
     if (scoped == 0) {
@@ -193,31 +198,44 @@ fn render_pipeline_create_simple(device, module, color_format): i64 {
 }
 
 # ================================================================
-# DrawCommand (40 bytes) — unchanged from the stub
+# DrawCommand (48 bytes) — a plain record of a draw's arguments
 # ================================================================
+# Layout:
+#   +0:  kind            (DRAW_CMD_*)
+#   +8:  vertex_count / index_count
+#   +16: instance_count
+#   +24: first_vertex (0 for draw_cmd_draw) / first_index
+#   +32: base_vertex (draw_cmd_draw_indexed; 0 otherwise)
+#   +40: first_instance (0 for draw_cmd_draw)
+# 4.5.3 (audit): 40 bytes until then, with no field for draw_cmd_draw_indexed's
+# first_instance, which it took and dropped. +0..+32 keep their offsets. Nothing in
+# mabda reads these records; they are the caller's.
 
 const DRAW_CMD_DRAW           = 0;
 const DRAW_CMD_DRAW_INDEXED   = 1;
 const DRAW_CMD_INDIRECT       = 2;
 const DRAW_CMD_INDEXED_INDIRECT = 3;
+const DRAW_CMD_SIZE           = 48;
 
 fn draw_cmd_draw(vertex_count, instance_count): i64 {
-    var cmd = alloc(40);
+    var cmd = alloc(DRAW_CMD_SIZE);
     store64(cmd, DRAW_CMD_DRAW);
     store64(cmd + 8, vertex_count);
     store64(cmd + 16, instance_count);
     store64(cmd + 24, 0);
     store64(cmd + 32, 0);
+    store64(cmd + 40, 0);
     return cmd;
 }
 
 fn draw_cmd_draw_indexed(index_count, instance_count, first_index, base_vertex, first_instance): i64 {
-    var cmd = alloc(40);
+    var cmd = alloc(DRAW_CMD_SIZE);
     store64(cmd, DRAW_CMD_DRAW_INDEXED);
     store64(cmd + 8, index_count);
     store64(cmd + 16, instance_count);
     store64(cmd + 24, first_index);
     store64(cmd + 32, base_vertex);
+    store64(cmd + 40, first_instance);
     return cmd;
 }
 
@@ -230,7 +248,21 @@ fn draw_cmd_draw_indexed(index_count, instance_count, first_index, base_vertex, 
 # configured the builder fields (vertex layouts, bind groups, blend)
 # will still compile but only the minimal-path fields take effect.
 #
-# Builder struct layout (80 bytes) — field map unchanged.
+# Builder struct layout (88 bytes):
+#   +0:  device         (WGPUDevice, 8)
+#   +8:  shader_source  (8: the WGPUShaderModule handle, see rpb_build)
+#   +16: vs_entry       (cstr, 8)
+#   +24: fs_entry       (cstr, 8; rpb_fragment_entry)
+#   +32: color format   (u32 WGPUTextureFormat; default BGRA8UnormSrgb)
+#   +36: blend          (ptr, 8; rpb_color_target)
+#   +44: depth format   (u32; rpb_depth)
+#   +48: cull mode      (u32; rpb_cull_mode)
+#   +52: topology       (u32; default TriangleList)
+#   +56: sample count   (u32; default 1)
+#   +60: bind group layouts (vec, 8; rpb_bind_group)
+#   +68: vertex layouts (vec, 8; rpb_vertex_layout)
+#   +76: label          (cstr, 8; rpb_label) — ends at +84; +84..+87 are padding
+# rpb_build reads +0, +8 and +32 only; the other fields are recorded and ignored.
 
 # Builder allocation bumped from 80 → 88 bytes in 2.3.0: the label field
 # at +76 is 8 bytes wide and used to overflow the last 4 bytes of the
@@ -273,7 +305,7 @@ fn rpb_vertex_layout(b, layout_ptr): i64 {
 
 # Build — delegates to the simple path. The builder's additional knobs
 # (vertex layouts, bind groups, depth, blend) are ignored on this path.
-# To use them, construct the descriptor directly via the helpers above.
+# A pipeline that needs them is gpu_render_pipeline_create_desc's (src/gpu_pipeline.cyr).
 fn rpb_build(b): i64 {
     var device = load64(b + 0);
     # In the old builder, the caller passed a pre-compiled shader module as
@@ -289,9 +321,13 @@ fn rpb_build(b): i64 {
 # ================================================================
 # These dispatch through ctx->backend->render_pipeline_* slots. They
 # coexist with the v2.x render_pipeline_create_simple / rpb_* path —
-# the v2.x path returns a 24-byte struct holding handle+layout+bgl;
-# the v3 path returns whatever shape the backend chose (16 bytes on
-# wgpu — handle only; native uses pipeline_sh_block + pipeline_ctx_block).
+# the v2.x path returns a 24-byte struct (the handle at +0; +8 and +16
+# reserved, 0); the v3 path returns whatever shape the backend chose: on
+# wgpu a pooled 16-byte record (the handle at +0; +8 is a compute
+# pipeline's layout, 0 here), on native AMD a NATIVE_PIPE_STRUCT_SIZE
+# record holding the prebuilt SH and context register blocks, on NVIDIA
+# an NV_PIPE_STRUCT_SIZE record of program VAs and register counts (and,
+# 4.5.3, the two shader modules, which it keeps bound until its release).
 # Slot signatures from docs/archive/proposals/v3-backend-interface.md v2.1.
 
 fn gpu_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {

@@ -1,0 +1,164 @@
+# programs/native_bo_create_fail_e2e.cyr — 4.5.3 audit RG-25 hardware gate
+#
+# _native_bo_create_domain (src/backend_native_amdgpu.cyr) closes the GEM handle and zeroes
+# out+0 when the mmap-offset query or the mmap fails after a successful GEM_CREATE. No CPU
+# test reaches that branch (it needs the kernel's GEM_CREATE to succeed), and before this
+# gate no hardware run forced it either. A leak shows as a skipped handle number: the
+# kernel hands out GEM handles lowest-free-first (idr_alloc from 1), so a closed handle is
+# the next create's.
+#
+#   open(/dev/dri/renderD128), no context: this fd holds no other GEM handle
+#   BO A, 4 KiB GTT                         -> handle a
+#   RLIMIT_AS lowered to the process's size + 64 MiB
+#   BO B, 256 MiB GTT: GEM_CREATE succeeds, the mmap fails (ENOMEM)
+#                                           -> nonzero rc, out+0 == 0
+#   RLIMIT_AS restored
+#   BO C, 4 KiB GTT                         -> handle a + 1 (a leak gives a + 2)
+#
+# Masterless (render node only). Not in CI (hardware). Run via
+# `make test-native-bo-create-fail-e2e`; test-native-all runs it.
+#
+# Exit codes:
+#   0 — the failed create closed its handle
+#   1 — open failed
+#   2 — BO A's create failed
+#   3 — getrlimit / setrlimit / reading /proc/self/statm failed
+#   4 — INCONCLUSIVE: BO B's create succeeded under the lowered limit (the branch never ran)
+#   5 — BO B's create failed but left a handle in out+0
+#   6 — BO C's create failed
+#   7 — BO C's handle is not a + 1: the failed create leaked its GEM handle
+
+include "src/lib.cyr"
+
+fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
+fn print_i64(n): i64 {
+    var buf[32];
+    memset(&buf, 0, 32);
+    var len = fmt_int_buf(n, &buf);
+    syscall(1, 1, &buf, len);
+    return 0;
+}
+
+const _BCF_SYS_READ = 0;
+const _BCF_SYS_OPEN = 2;
+const _BCF_SYS_CLOSE = 3;
+const _BCF_SYS_GETRLIMIT = 97;
+const _BCF_SYS_SETRLIMIT = 160;
+const _BCF_RLIMIT_AS = 9;
+const _BCF_BIG = 268435456;   # 256 MiB: past the 64 MiB headroom
+const _BCF_HEADROOM = 67108864;
+
+# The process's virtual size in bytes: /proc/self/statm's first field (pages) x 4096, or -1.
+fn _bcf_vm_bytes(): i64 {
+    var fd = syscall(_BCF_SYS_OPEN, "/proc/self/statm", 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var buf[64];
+    memset(&buf, 0, 64);
+    var n = syscall(_BCF_SYS_READ, fd, &buf, 63);
+    syscall(_BCF_SYS_CLOSE, fd);
+    if (n <= 0) { return 0 - 1; }
+    var pages = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(&buf + i);
+        if (c < 48) { i = n; }
+        else {
+            if (c > 57) { i = n; }
+            else { pages = pages * 10 + (c - 48); i = i + 1; }
+        }
+    }
+    if (pages <= 0) { return 0 - 1; }
+    return pages * 4096;
+}
+
+fn main(): i64 {
+    alloc_init();
+    print_cstr("mabda native BO create failure: the GEM handle is closed (4.5.3 audit RG-25)\n");
+
+    var fd = native_open_render_node();
+    if (fd < 0) {
+        print_cstr("FAIL: open "); print_cstr(DRM_RENDER_NODE_PATH);
+        print_cstr(" (errno "); print_i64(0 - fd); print_cstr(")\n");
+        return 1;
+    }
+
+    var a[16];
+    var rc = native_bo_create_gtt(fd, 4096, &a);
+    if (rc != 0) {
+        print_cstr("FAIL: BO A create, rc "); print_i64(rc); print_cstr("\n");
+        sys_close(fd);
+        return 2;
+    }
+    var ha = load64(&a + 0);
+    print_cstr("BO A: handle "); print_i64(ha); print_cstr("\n");
+
+    var old[16];
+    if (syscall(_BCF_SYS_GETRLIMIT, _BCF_RLIMIT_AS, &old) != 0) {
+        print_cstr("FAIL: getrlimit(RLIMIT_AS)\n");
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 3;
+    }
+    var vm = _bcf_vm_bytes();
+    if (vm <= 0) {
+        print_cstr("FAIL: /proc/self/statm\n");
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 3;
+    }
+    var lim[16];
+    store64(&lim + 0, vm + _BCF_HEADROOM);
+    store64(&lim + 8, load64(&old + 8));
+    if (syscall(_BCF_SYS_SETRLIMIT, _BCF_RLIMIT_AS, &lim) != 0) {
+        print_cstr("FAIL: setrlimit(RLIMIT_AS)\n");
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 3;
+    }
+    print_cstr("RLIMIT_AS lowered to "); print_i64((vm + _BCF_HEADROOM) / 1048576); print_cstr(" MiB\n");
+
+    var b[16];
+    store64(&b + 0, 0x5A5A);
+    var brc = native_bo_create_gtt(fd, _BCF_BIG, &b);
+    syscall(_BCF_SYS_SETRLIMIT, _BCF_RLIMIT_AS, &old);   # restored before anything else allocates
+    if (brc == 0) {
+        print_cstr("INCONCLUSIVE: the 256 MiB BO mapped under the lowered limit; the failure branch never ran\n");
+        native_bo_release_gtt(fd, load64(&b + 0), load64(&b + 8), _BCF_BIG);
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 4;
+    }
+    print_cstr("BO B (256 MiB): refused, rc "); print_i64(brc); print_cstr("\n");
+    if (load64(&b + 0) != 0) {
+        print_cstr("FAIL: the refused create left handle "); print_i64(load64(&b + 0)); print_cstr(" in out+0\n");
+        native_gem_close(fd, load64(&b + 0));
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 5;
+    }
+    print_cstr("PASS: the refused create cleared out+0\n");
+
+    var c[16];
+    rc = native_bo_create_gtt(fd, 4096, &c);
+    if (rc != 0) {
+        print_cstr("FAIL: BO C create, rc "); print_i64(rc); print_cstr("\n");
+        native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+        sys_close(fd);
+        return 6;
+    }
+    var hc = load64(&c + 0);
+    print_cstr("BO C: handle "); print_i64(hc); print_cstr("\n");
+    native_bo_release_gtt(fd, hc, load64(&c + 8), 4096);
+    native_bo_release_gtt(fd, ha, load64(&a + 8), 4096);
+    sys_close(fd);
+    if (hc != ha + 1) {
+        print_cstr("FAIL: BO C's handle is not BO A's + 1: the failed create leaked its GEM handle\n");
+        return 7;
+    }
+    print_cstr("PASS: BO C took the failed create's handle (A + 1): it was closed, not leaked\n");
+    print_cstr("OK\n");
+    return 0;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

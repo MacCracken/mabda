@@ -12,6 +12,10 @@
 #   5. gpu_error_scope_push/pop around a refused call, nested scopes, and a pop
 #      with no scope open
 #   6. gpu_error_take for an error nothing scoped
+#   7. gpu_buffer_write's guards
+#   8. (4.5.3) the scoped buffer create and v2 builders: a buffer past maxBufferSize,
+#      compute_pipeline_new with invalid WGSL and rtb_build at 8x MSAA each return 0
+#      with wgpu's reason recorded (they returned invalid objects)
 #
 # Linked with deps/wgpu_main.c via `make test-error-channel-e2e`.
 include "src/lib.cyr"
@@ -204,6 +208,45 @@ fn _check_buffer_write_guards(ctx): i64 {
     return 0;
 }
 
+# 8 (4.5.3 audit #92 / #169 / #170): the buffer create and the v2 builders are scoped. wgpu
+# hands back a handle even for a create it refuses, so a buffer past maxBufferSize (256 MiB:
+# the launcher asks for no limits) was an invalid buffer whose writes reported success, and
+# compute_pipeline_new / rtb_build returned objects wgpu had refused. Each returns 0 now,
+# with wgpu's reason. 8x MSAA needs TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES, which the
+# launcher does not request (WebGPU guarantees 1 and 4), so it is refused on every device.
+var _BAD_COMPUTE = "@compute @workgroup_size(1) fn cs() { let x: u32 = 1.5; }";
+
+fn _check_scoped_creates(ctx): i64 {
+    gpu_error_clear();
+    if (gpu_buffer_create(ctx, 536870912, GPU_BUFFER_USAGE_STORAGE) != 0) {
+        return _fail("8: a 512 MiB buffer (past maxBufferSize) was returned");
+    }
+    if (gpu_last_error() != GPU_ERR_VALIDATION) { return _fail("8: the buffer refusal is not VALIDATION"); }
+    if (_contains(gpu_last_error_message(), "maximum buffer size") == 0) {
+        return _fail("8: the reason lacks wgpu's maxBufferSize message");
+    }
+    _pass("8: a buffer past maxBufferSize -> 0 + GPU_ERR_VALIDATION + wgpu's reason");
+    _info(gpu_last_error_message());
+    gpu_error_clear();
+    if (compute_pipeline_new(gpu_ctx_device(ctx), _BAD_COMPUTE, "cs", 1) != 0) {
+        return _fail("8: compute_pipeline_new built a pipeline from invalid WGSL");
+    }
+    if (gpu_last_error() != GPU_ERR_VALIDATION) { return _fail("8: compute_pipeline_new: not VALIDATION"); }
+    if (gpu_last_shader_error() != 0 - SHMOD_ERR_VALIDATION) { return _fail("8: compute_pipeline_new: shader error"); }
+    _pass("8: compute_pipeline_new with invalid WGSL -> 0 + SHMOD_ERR_VALIDATION + naga's reason");
+    _info(gpu_last_error_message());
+    gpu_error_clear();
+    if (rtb_build(rtb_msaa(rtb_new(64, 64), 8), gpu_ctx_device(ctx)) != 0) {
+        return _fail("8: rtb_build returned an 8x MSAA target");
+    }
+    if (gpu_last_error() != GPU_ERR_VALIDATION) { return _fail("8: the 8x refusal is not VALIDATION"); }
+    _pass("8: rtb_build at 8x MSAA (not granted by default) -> 0 + GPU_ERR_VALIDATION");
+    _info(gpu_last_error_message());
+    if (gpu_error_take(ctx) != 0) { return _fail("8: a refused create reached the uncaptured-error channel"); }
+    _pass("8: nothing reached the uncaptured-error channel");
+    return 0;
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
     var res_tag, res = gpu_context_from_preinit(preinit_ptr);
@@ -219,6 +262,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     if (_check_scopes(ctx) != 0) { return 1; }
     if (_check_take(ctx) != 0) { return 1; }
     if (_check_buffer_write_guards(ctx) != 0) { return 1; }
+    if (_check_scoped_creates(ctx) != 0) { return 1; }
     _e2e_summary();
     return 0;
 }

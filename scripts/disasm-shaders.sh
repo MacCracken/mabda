@@ -61,20 +61,38 @@ dwords_to_bytes \
     | llvm-mc --disassemble --arch=amdgcn --mcpu=gfx90c
 
 echo
+# 4.5.3 (audit): in every textured FS the T# load (s[0:7], over the base s[0:1]) is
+# the last SMEM before s_waitcnt lgkmcnt(0); GFX9 does not interlock SMEM destinations.
 echo "=== FS (textured_load, image_load + TS.8 scale, 60 bytes instr; v3.2 TS.4/TS.8) ==="
 dwords_to_bytes \
-    C00E0000 00000000 C0060300 00000030 BF8CC07F \
+    C0060300 00000030 C00E0000 00000000 BF8CC07F \
     0A04040C 0A06060D 7E081102 7E0A1103 \
     F0001F00 00000004 BF8C0F70 C400180F 03020100 \
     BF810000 \
     | llvm-mc --disassemble --arch=amdgcn --mcpu=gfx90c
 
 echo
+echo "=== FS (textured_load_array, image_load DA + slice, 64 bytes instr; v3.4 AA.2b) ==="
+dwords_to_bytes \
+    C00A0300 00000030 C00E0000 00000000 BF8CC07F \
+    0A04040C 0A06060D 7E081102 7E0A1103 7E0C020E \
+    F0005F00 00000004 BF8C0F70 C400180F 03020100 \
+    BF810000 \
+    | llvm-mc --disassemble --arch=amdgcn --mcpu=gfx90c
+
+echo
 echo "=== FS (textured_sample, image_sample/BC + TS.8 scale, unnormalized S#, 60 bytes instr; v3.2 TS.7/TS.8) ==="
 dwords_to_bytes \
-    C00A0200 00000020 C00E0000 00000000 C0060300 00000030 BF8CC07F \
+    C00A0200 00000020 C0060300 00000030 C00E0000 00000000 BF8CC07F \
     0A08040C 0A0A060D F0800F00 00400004 BF8C0F70 C400180F 03020100 \
     BF810000 \
+    | llvm-mc --disassemble --arch=amdgcn --mcpu=gfx90c
+
+echo
+echo "=== CS (fma_f64, out = fma(a, b, c) over f64, 56 bytes instr; v3.2 F.4) ==="
+dwords_to_bytes \
+    24020083 DC548000 02000001 DC548000 04020001 DC548000 06040001 \
+    BF8C0F70 D1CC0008 041A0902 DC748000 00060801 BF8C0070 BF810000 \
     | llvm-mc --disassemble --arch=amdgcn --mcpu=gfx90c
 
 # ================================================================

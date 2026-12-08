@@ -1,0 +1,560 @@
+# tests/tcyr/spirv_audit_kernels.cyr — the SPIR-V kernels behind the 4.5.3 audit's compiler
+# fixes, shared by the CPU suites (compiler_compile.tcyr / compiler_lower.tcyr) and the hardware
+# probes that run them on the Cezanne (programs/native_spirv_f64_ldexp_e2e.cyr,
+# programs/native_spirv_f32_div_e2e.cyr). NOT a .tcyr: `make test` does not run it, and it
+# includes nothing — each includer has src/lib.cyr already. Every kernel was assembled from the
+# SPIR-V text above its builder (spirv-as / spirv-val) and is written four words a line.
+
+# Store n (1..4) words at word index i of b.
+fn _spv_w4(b, i, n, w0, w1, w2, w3): i64 {
+    store32(b + i * 4, w0);
+    if (n > 1) { store32(b + i * 4 + 4, w1); }
+    if (n > 2) { store32(b + i * 4 + 8, w2); }
+    if (n > 3) { store32(b + i * 4 + 12, w3); }
+    return 0;
+}
+
+# The word index of the first instruction with opcode `op` in the `n`-byte module, or -1.
+fn _spv_find_op(b, n, op): i64 {
+    var total = n / 4;
+    var off = 5;
+    while (off < total) {
+        var w0 = load32(b + off * 4);
+        var wc = w0 >> 16;
+        if (wc == 0) { return 0 - 1; }
+        if ((w0 & 0xFFFF) == op) { return off; }
+        off = off + wc;
+    }
+    return 0 - 1;
+}
+
+# The word index of the first word equal to `w` past the header, or -1 (a constant's value word,
+# for a test or probe to patch).
+fn _spv_find_word(b, n, w): i64 {
+    var i = 5;
+    while (i < n / 4) {
+        if (load32(b + i * 4) == w) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 4.5.3 (audit #350) — the materialization-scratch GRANT kernel: out[x] = ldexp(a[x], -1) (a
+# literal exponent, so v_ldexp_f64 takes it through the scratch VGPR), then five u32 loads held
+# live at once (q[x] = u[x+8] + u[x+16] + u[x+24] + u[x+32] + u[x+40]) so the VGPR high-water is
+# a SINGLE value at v7: hw 8, a multiple of 4. The scratch is v8, past the 8 VGPRs the
+# high-water alone earns; before 4.5.3 the RSRC1 bump did not count v_ldexp_f64, so the wave
+# wrote v8 outside its allocation. Bindings: 0 = a (f64), 1 = o (f64), 2 = u (u32), 3 = q (u32).
+# spirv-as --target-env vulkan1.1, spirv-val-clean; 338 words / 1352 bytes, id-bound 57:
+#   OpCapability Shader
+#   OpCapability Float64
+#   %ext = OpExtInstImport "GLSL.std.450"
+#   OpMemoryModel Logical GLSL450
+#   OpEntryPoint GLCompute %main "main" %lid
+#   OpExecutionMode %main LocalSize 8 1 1
+#   OpDecorate %lid BuiltIn LocalInvocationId
+#   OpDecorate %arrd ArrayStride 8
+#   OpDecorate %arru ArrayStride 4
+#   OpMemberDecorate %Sd 0 Offset 0
+#   OpMemberDecorate %Su 0 Offset 0
+#   OpDecorate %Sd Block
+#   OpDecorate %Su Block
+#   OpDecorate %a DescriptorSet 0
+#   OpDecorate %a Binding 0
+#   OpDecorate %o DescriptorSet 0
+#   OpDecorate %o Binding 1
+#   OpDecorate %u DescriptorSet 0
+#   OpDecorate %u Binding 2
+#   OpDecorate %q DescriptorSet 0
+#   OpDecorate %q Binding 3
+#   %void = OpTypeVoid
+#   %fn = OpTypeFunction %void
+#   %uint = OpTypeInt 32 0
+#   %int = OpTypeInt 32 1
+#   %v3u = OpTypeVector %uint 3
+#   %pin = OpTypePointer Input %v3u
+#   %f64 = OpTypeFloat 64
+#   %arrd = OpTypeRuntimeArray %f64
+#   %arru = OpTypeRuntimeArray %uint
+#   %Sd = OpTypeStruct %arrd
+#   %Su = OpTypeStruct %arru
+#   %pSd = OpTypePointer StorageBuffer %Sd
+#   %pSu = OpTypePointer StorageBuffer %Su
+#   %pD = OpTypePointer StorageBuffer %f64
+#   %pU = OpTypePointer StorageBuffer %uint
+#   %c0 = OpConstant %uint 0
+#   %c8 = OpConstant %uint 8
+#   %c16 = OpConstant %uint 16
+#   %c24 = OpConstant %uint 24
+#   %c32 = OpConstant %uint 32
+#   %c40 = OpConstant %uint 40
+#   %cm1 = OpConstant %int -1
+#   %lid = OpVariable %pin Input
+#   %a = OpVariable %pSd StorageBuffer
+#   %o = OpVariable %pSd StorageBuffer
+#   %u = OpVariable %pSu StorageBuffer
+#   %q = OpVariable %pSu StorageBuffer
+#   %main = OpFunction %void None %fn
+#   %entry = OpLabel
+#   %lv = OpLoad %v3u %lid
+#   %x = OpCompositeExtract %uint %lv 0
+#   %pa = OpAccessChain %pD %a %c0 %x
+#   %av = OpLoad %f64 %pa
+#   %r = OpExtInst %f64 %ext Ldexp %av %cm1
+#   %po = OpAccessChain %pD %o %c0 %x
+#   OpStore %po %r
+#   %x1 = OpIAdd %uint %x %c8
+#   %p1 = OpAccessChain %pU %u %c0 %x1
+#   %u1 = OpLoad %uint %p1
+#   %x2 = OpIAdd %uint %x %c16
+#   %p2 = OpAccessChain %pU %u %c0 %x2
+#   %u2 = OpLoad %uint %p2
+#   %x3 = OpIAdd %uint %x %c24
+#   %p3 = OpAccessChain %pU %u %c0 %x3
+#   %u3 = OpLoad %uint %p3
+#   %x4 = OpIAdd %uint %x %c32
+#   %p4 = OpAccessChain %pU %u %c0 %x4
+#   %u4 = OpLoad %uint %p4
+#   %x5 = OpIAdd %uint %x %c40
+#   %p5 = OpAccessChain %pU %u %c0 %x5
+#   %u5 = OpLoad %uint %p5
+#   %s1 = OpIAdd %uint %u1 %u2
+#   %s2 = OpIAdd %uint %s1 %u3
+#   %s3 = OpIAdd %uint %s2 %u4
+#   %s4 = OpIAdd %uint %s3 %u5
+#   %pq = OpAccessChain %pU %q %c0 %x
+#   OpStore %pq %s4
+#   OpReturn
+#   OpFunctionEnd
+fn _spv_build_f64_ldexp_grant(b): i64 {
+    _spv_w4(b, 0, 4, 0x07230203, 0x00010300, 0x00070000, 0x00000039);
+    _spv_w4(b, 4, 4, 0x00000000, 0x00020011, 0x00000001, 0x00020011);
+    _spv_w4(b, 8, 4, 0x0000000A, 0x0006000B, 0x00000001, 0x4C534C47);
+    _spv_w4(b, 12, 4, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E);
+    _spv_w4(b, 16, 4, 0x00000000, 0x00000001, 0x0006000F, 0x00000005);
+    _spv_w4(b, 20, 4, 0x00000002, 0x6E69616D, 0x00000000, 0x00000003);
+    _spv_w4(b, 24, 4, 0x00060010, 0x00000002, 0x00000011, 0x00000008);
+    _spv_w4(b, 28, 4, 0x00000001, 0x00000001, 0x00040047, 0x00000003);
+    _spv_w4(b, 32, 4, 0x0000000B, 0x0000001B, 0x00040047, 0x00000004);
+    _spv_w4(b, 36, 4, 0x00000006, 0x00000008, 0x00040047, 0x00000005);
+    _spv_w4(b, 40, 4, 0x00000006, 0x00000004, 0x00050048, 0x00000006);
+    _spv_w4(b, 44, 4, 0x00000000, 0x00000023, 0x00000000, 0x00050048);
+    _spv_w4(b, 48, 4, 0x00000007, 0x00000000, 0x00000023, 0x00000000);
+    _spv_w4(b, 52, 4, 0x00030047, 0x00000006, 0x00000002, 0x00030047);
+    _spv_w4(b, 56, 4, 0x00000007, 0x00000002, 0x00040047, 0x00000008);
+    _spv_w4(b, 60, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000008);
+    _spv_w4(b, 64, 4, 0x00000021, 0x00000000, 0x00040047, 0x00000009);
+    _spv_w4(b, 68, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000009);
+    _spv_w4(b, 72, 4, 0x00000021, 0x00000001, 0x00040047, 0x0000000A);
+    _spv_w4(b, 76, 4, 0x00000022, 0x00000000, 0x00040047, 0x0000000A);
+    _spv_w4(b, 80, 4, 0x00000021, 0x00000002, 0x00040047, 0x0000000B);
+    _spv_w4(b, 84, 4, 0x00000022, 0x00000000, 0x00040047, 0x0000000B);
+    _spv_w4(b, 88, 4, 0x00000021, 0x00000003, 0x00020013, 0x0000000C);
+    _spv_w4(b, 92, 4, 0x00030021, 0x0000000D, 0x0000000C, 0x00040015);
+    _spv_w4(b, 96, 4, 0x0000000E, 0x00000020, 0x00000000, 0x00040015);
+    _spv_w4(b, 100, 4, 0x0000000F, 0x00000020, 0x00000001, 0x00040017);
+    _spv_w4(b, 104, 4, 0x00000010, 0x0000000E, 0x00000003, 0x00040020);
+    _spv_w4(b, 108, 4, 0x00000011, 0x00000001, 0x00000010, 0x00030016);
+    _spv_w4(b, 112, 4, 0x00000012, 0x00000040, 0x0003001D, 0x00000004);
+    _spv_w4(b, 116, 4, 0x00000012, 0x0003001D, 0x00000005, 0x0000000E);
+    _spv_w4(b, 120, 4, 0x0003001E, 0x00000006, 0x00000004, 0x0003001E);
+    _spv_w4(b, 124, 4, 0x00000007, 0x00000005, 0x00040020, 0x00000013);
+    _spv_w4(b, 128, 4, 0x0000000C, 0x00000006, 0x00040020, 0x00000014);
+    _spv_w4(b, 132, 4, 0x0000000C, 0x00000007, 0x00040020, 0x00000015);
+    _spv_w4(b, 136, 4, 0x0000000C, 0x00000012, 0x00040020, 0x00000016);
+    _spv_w4(b, 140, 4, 0x0000000C, 0x0000000E, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 144, 4, 0x00000017, 0x00000000, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 148, 4, 0x00000018, 0x00000008, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 152, 4, 0x00000019, 0x00000010, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 156, 4, 0x0000001A, 0x00000018, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 160, 4, 0x0000001B, 0x00000020, 0x0004002B, 0x0000000E);
+    _spv_w4(b, 164, 4, 0x0000001C, 0x00000028, 0x0004002B, 0x0000000F);
+    _spv_w4(b, 168, 4, 0x0000001D, 0xFFFFFFFF, 0x0004003B, 0x00000011);
+    _spv_w4(b, 172, 4, 0x00000003, 0x00000001, 0x0004003B, 0x00000013);
+    _spv_w4(b, 176, 4, 0x00000008, 0x0000000C, 0x0004003B, 0x00000013);
+    _spv_w4(b, 180, 4, 0x00000009, 0x0000000C, 0x0004003B, 0x00000014);
+    _spv_w4(b, 184, 4, 0x0000000A, 0x0000000C, 0x0004003B, 0x00000014);
+    _spv_w4(b, 188, 4, 0x0000000B, 0x0000000C, 0x00050036, 0x0000000C);
+    _spv_w4(b, 192, 4, 0x00000002, 0x00000000, 0x0000000D, 0x000200F8);
+    _spv_w4(b, 196, 4, 0x0000001E, 0x0004003D, 0x00000010, 0x0000001F);
+    _spv_w4(b, 200, 4, 0x00000003, 0x00050051, 0x0000000E, 0x00000020);
+    _spv_w4(b, 204, 4, 0x0000001F, 0x00000000, 0x00060041, 0x00000015);
+    _spv_w4(b, 208, 4, 0x00000021, 0x00000008, 0x00000017, 0x00000020);
+    _spv_w4(b, 212, 4, 0x0004003D, 0x00000012, 0x00000022, 0x00000021);
+    _spv_w4(b, 216, 4, 0x0007000C, 0x00000012, 0x00000023, 0x00000001);
+    _spv_w4(b, 220, 4, 0x00000035, 0x00000022, 0x0000001D, 0x00060041);
+    _spv_w4(b, 224, 4, 0x00000015, 0x00000024, 0x00000009, 0x00000017);
+    _spv_w4(b, 228, 4, 0x00000020, 0x0003003E, 0x00000024, 0x00000023);
+    _spv_w4(b, 232, 4, 0x00050080, 0x0000000E, 0x00000025, 0x00000020);
+    _spv_w4(b, 236, 4, 0x00000018, 0x00060041, 0x00000016, 0x00000026);
+    _spv_w4(b, 240, 4, 0x0000000A, 0x00000017, 0x00000025, 0x0004003D);
+    _spv_w4(b, 244, 4, 0x0000000E, 0x00000027, 0x00000026, 0x00050080);
+    _spv_w4(b, 248, 4, 0x0000000E, 0x00000028, 0x00000020, 0x00000019);
+    _spv_w4(b, 252, 4, 0x00060041, 0x00000016, 0x00000029, 0x0000000A);
+    _spv_w4(b, 256, 4, 0x00000017, 0x00000028, 0x0004003D, 0x0000000E);
+    _spv_w4(b, 260, 4, 0x0000002A, 0x00000029, 0x00050080, 0x0000000E);
+    _spv_w4(b, 264, 4, 0x0000002B, 0x00000020, 0x0000001A, 0x00060041);
+    _spv_w4(b, 268, 4, 0x00000016, 0x0000002C, 0x0000000A, 0x00000017);
+    _spv_w4(b, 272, 4, 0x0000002B, 0x0004003D, 0x0000000E, 0x0000002D);
+    _spv_w4(b, 276, 4, 0x0000002C, 0x00050080, 0x0000000E, 0x0000002E);
+    _spv_w4(b, 280, 4, 0x00000020, 0x0000001B, 0x00060041, 0x00000016);
+    _spv_w4(b, 284, 4, 0x0000002F, 0x0000000A, 0x00000017, 0x0000002E);
+    _spv_w4(b, 288, 4, 0x0004003D, 0x0000000E, 0x00000030, 0x0000002F);
+    _spv_w4(b, 292, 4, 0x00050080, 0x0000000E, 0x00000031, 0x00000020);
+    _spv_w4(b, 296, 4, 0x0000001C, 0x00060041, 0x00000016, 0x00000032);
+    _spv_w4(b, 300, 4, 0x0000000A, 0x00000017, 0x00000031, 0x0004003D);
+    _spv_w4(b, 304, 4, 0x0000000E, 0x00000033, 0x00000032, 0x00050080);
+    _spv_w4(b, 308, 4, 0x0000000E, 0x00000034, 0x00000027, 0x0000002A);
+    _spv_w4(b, 312, 4, 0x00050080, 0x0000000E, 0x00000035, 0x00000034);
+    _spv_w4(b, 316, 4, 0x0000002D, 0x00050080, 0x0000000E, 0x00000036);
+    _spv_w4(b, 320, 4, 0x00000035, 0x00000030, 0x00050080, 0x0000000E);
+    _spv_w4(b, 324, 4, 0x00000037, 0x00000036, 0x00000033, 0x00060041);
+    _spv_w4(b, 328, 4, 0x00000016, 0x00000038, 0x0000000B, 0x00000017);
+    _spv_w4(b, 332, 4, 0x00000020, 0x0003003E, 0x00000038, 0x00000037);
+    _spv_w4(b, 336, 2, 0x000100FD, 0x00010038, 0x00000000, 0x00000000);
+    return 1352;
+}
+
+# 4.5.3 (audit #354) — f32 division by a CONSTANT, both ways: o[x] = a[x] / K and p[x] = K / a[x],
+# K = `%k = OpConstant %float 255` (the tests and the hardware probe patch its value word, the
+# last word of the instruction, to try 3.0, 2.0, ...). DIV_SCALE / DIV_FIXUP are 3-source VOP3s
+# with no literal form, so a K outside GFX9's inline floats used to fail with
+# CMP_ERR_VOP3_LITERAL; the lowering now copies it into a VGPR first.
+# Bindings: 0 = a, 1 = o, 2 = p (f32). LocalSize 8.
+# spirv-as --target-env vulkan1.1, spirv-val-clean; 176 words / 704 bytes, id-bound 27:
+#   OpCapability Shader
+#   OpMemoryModel Logical GLSL450
+#   OpEntryPoint GLCompute %main "main" %lid
+#   OpExecutionMode %main LocalSize 8 1 1
+#   OpDecorate %lid BuiltIn LocalInvocationId
+#   OpDecorate %arr ArrayStride 4
+#   OpMemberDecorate %S 0 Offset 0
+#   OpDecorate %S Block
+#   OpDecorate %a DescriptorSet 0
+#   OpDecorate %a Binding 0
+#   OpDecorate %o DescriptorSet 0
+#   OpDecorate %o Binding 1
+#   OpDecorate %p DescriptorSet 0
+#   OpDecorate %p Binding 2
+#   %void = OpTypeVoid
+#   %fn = OpTypeFunction %void
+#   %uint = OpTypeInt 32 0
+#   %float = OpTypeFloat 32
+#   %v3u = OpTypeVector %uint 3
+#   %pin = OpTypePointer Input %v3u
+#   %arr = OpTypeRuntimeArray %float
+#   %S = OpTypeStruct %arr
+#   %pS = OpTypePointer StorageBuffer %S
+#   %pF = OpTypePointer StorageBuffer %float
+#   %c0 = OpConstant %uint 0
+#   %k = OpConstant %float 255
+#   %lid = OpVariable %pin Input
+#   %a = OpVariable %pS StorageBuffer
+#   %o = OpVariable %pS StorageBuffer
+#   %p = OpVariable %pS StorageBuffer
+#   %main = OpFunction %void None %fn
+#   %entry = OpLabel
+#   %lv = OpLoad %v3u %lid
+#   %x = OpCompositeExtract %uint %lv 0
+#   %pa = OpAccessChain %pF %a %c0 %x
+#   %av = OpLoad %float %pa
+#   %q = OpFDiv %float %av %k
+#   %po = OpAccessChain %pF %o %c0 %x
+#   OpStore %po %q
+#   %r = OpFDiv %float %k %av
+#   %pp = OpAccessChain %pF %p %c0 %x
+#   OpStore %pp %r
+#   OpReturn
+#   OpFunctionEnd
+fn _spv_build_f32_div_const(b): i64 {
+    _spv_w4(b, 0, 4, 0x07230203, 0x00010300, 0x00070000, 0x0000001B);
+    _spv_w4(b, 4, 4, 0x00000000, 0x00020011, 0x00000001, 0x0003000E);
+    _spv_w4(b, 8, 4, 0x00000000, 0x00000001, 0x0006000F, 0x00000005);
+    _spv_w4(b, 12, 4, 0x00000001, 0x6E69616D, 0x00000000, 0x00000002);
+    _spv_w4(b, 16, 4, 0x00060010, 0x00000001, 0x00000011, 0x00000008);
+    _spv_w4(b, 20, 4, 0x00000001, 0x00000001, 0x00040047, 0x00000002);
+    _spv_w4(b, 24, 4, 0x0000000B, 0x0000001B, 0x00040047, 0x00000003);
+    _spv_w4(b, 28, 4, 0x00000006, 0x00000004, 0x00050048, 0x00000004);
+    _spv_w4(b, 32, 4, 0x00000000, 0x00000023, 0x00000000, 0x00030047);
+    _spv_w4(b, 36, 4, 0x00000004, 0x00000002, 0x00040047, 0x00000005);
+    _spv_w4(b, 40, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000005);
+    _spv_w4(b, 44, 4, 0x00000021, 0x00000000, 0x00040047, 0x00000006);
+    _spv_w4(b, 48, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000006);
+    _spv_w4(b, 52, 4, 0x00000021, 0x00000001, 0x00040047, 0x00000007);
+    _spv_w4(b, 56, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000007);
+    _spv_w4(b, 60, 4, 0x00000021, 0x00000002, 0x00020013, 0x00000008);
+    _spv_w4(b, 64, 4, 0x00030021, 0x00000009, 0x00000008, 0x00040015);
+    _spv_w4(b, 68, 4, 0x0000000A, 0x00000020, 0x00000000, 0x00030016);
+    _spv_w4(b, 72, 4, 0x0000000B, 0x00000020, 0x00040017, 0x0000000C);
+    _spv_w4(b, 76, 4, 0x0000000A, 0x00000003, 0x00040020, 0x0000000D);
+    _spv_w4(b, 80, 4, 0x00000001, 0x0000000C, 0x0003001D, 0x00000003);
+    _spv_w4(b, 84, 4, 0x0000000B, 0x0003001E, 0x00000004, 0x00000003);
+    _spv_w4(b, 88, 4, 0x00040020, 0x0000000E, 0x0000000C, 0x00000004);
+    _spv_w4(b, 92, 4, 0x00040020, 0x0000000F, 0x0000000C, 0x0000000B);
+    _spv_w4(b, 96, 4, 0x0004002B, 0x0000000A, 0x00000010, 0x00000000);
+    _spv_w4(b, 100, 4, 0x0004002B, 0x0000000B, 0x00000011, 0x437F0000);
+    _spv_w4(b, 104, 4, 0x0004003B, 0x0000000D, 0x00000002, 0x00000001);
+    _spv_w4(b, 108, 4, 0x0004003B, 0x0000000E, 0x00000005, 0x0000000C);
+    _spv_w4(b, 112, 4, 0x0004003B, 0x0000000E, 0x00000006, 0x0000000C);
+    _spv_w4(b, 116, 4, 0x0004003B, 0x0000000E, 0x00000007, 0x0000000C);
+    _spv_w4(b, 120, 4, 0x00050036, 0x00000008, 0x00000001, 0x00000000);
+    _spv_w4(b, 124, 4, 0x00000009, 0x000200F8, 0x00000012, 0x0004003D);
+    _spv_w4(b, 128, 4, 0x0000000C, 0x00000013, 0x00000002, 0x00050051);
+    _spv_w4(b, 132, 4, 0x0000000A, 0x00000014, 0x00000013, 0x00000000);
+    _spv_w4(b, 136, 4, 0x00060041, 0x0000000F, 0x00000015, 0x00000005);
+    _spv_w4(b, 140, 4, 0x00000010, 0x00000014, 0x0004003D, 0x0000000B);
+    _spv_w4(b, 144, 4, 0x00000016, 0x00000015, 0x00050088, 0x0000000B);
+    _spv_w4(b, 148, 4, 0x00000017, 0x00000016, 0x00000011, 0x00060041);
+    _spv_w4(b, 152, 4, 0x0000000F, 0x00000018, 0x00000006, 0x00000010);
+    _spv_w4(b, 156, 4, 0x00000014, 0x0003003E, 0x00000018, 0x00000017);
+    _spv_w4(b, 160, 4, 0x00050088, 0x0000000B, 0x00000019, 0x00000011);
+    _spv_w4(b, 164, 4, 0x00000016, 0x00060041, 0x0000000F, 0x0000001A);
+    _spv_w4(b, 168, 4, 0x00000007, 0x00000010, 0x00000014, 0x0003003E);
+    _spv_w4(b, 172, 4, 0x0000001A, 0x00000019, 0x000100FD, 0x00010038);
+    return 704;
+}
+
+# 4.5.3 (audit #349 / #312) — o[x] = float(u[x]), OpConvertUToF %float of a u32 buffer. It lowered
+# to the SIGNED v_cvt_f32_i32 before 4.5.3, so a u32 >= 2^31 converted negative (0x80000000 ->
+# -2^31, 0xFFFFFFFF -> -1.0); it is v_cvt_f32_u32 now. Bindings: 0 = u (u32), 1 = o (f32).
+# spirv-as --target-env vulkan1.1, spirv-val-clean; 171 words / 684 bytes, id-bound 27:
+#   OpCapability Shader
+#   OpMemoryModel Logical GLSL450
+#   OpEntryPoint GLCompute %main "main" %lid
+#   OpExecutionMode %main LocalSize 8 1 1
+#   OpDecorate %lid BuiltIn LocalInvocationId
+#   OpDecorate %arru ArrayStride 4
+#   OpDecorate %arrf ArrayStride 4
+#   OpMemberDecorate %Su 0 Offset 0
+#   OpMemberDecorate %Sf 0 Offset 0
+#   OpDecorate %Su Block
+#   OpDecorate %Sf Block
+#   OpDecorate %u DescriptorSet 0
+#   OpDecorate %u Binding 0
+#   OpDecorate %o DescriptorSet 0
+#   OpDecorate %o Binding 1
+#   %void = OpTypeVoid
+#   %fn = OpTypeFunction %void
+#   %uint = OpTypeInt 32 0
+#   %float = OpTypeFloat 32
+#   %v3u = OpTypeVector %uint 3
+#   %pin = OpTypePointer Input %v3u
+#   %arru = OpTypeRuntimeArray %uint
+#   %arrf = OpTypeRuntimeArray %float
+#   %Su = OpTypeStruct %arru
+#   %Sf = OpTypeStruct %arrf
+#   %pSu = OpTypePointer StorageBuffer %Su
+#   %pSf = OpTypePointer StorageBuffer %Sf
+#   %pU = OpTypePointer StorageBuffer %uint
+#   %pF = OpTypePointer StorageBuffer %float
+#   %c0 = OpConstant %uint 0
+#   %lid = OpVariable %pin Input
+#   %u = OpVariable %pSu StorageBuffer
+#   %o = OpVariable %pSf StorageBuffer
+#   %main = OpFunction %void None %fn
+#   %entry = OpLabel
+#   %lv = OpLoad %v3u %lid
+#   %x = OpCompositeExtract %uint %lv 0
+#   %pu = OpAccessChain %pU %u %c0 %x
+#   %uv = OpLoad %uint %pu
+#   %f = OpConvertUToF %float %uv
+#   %po = OpAccessChain %pF %o %c0 %x
+#   OpStore %po %f
+#   OpReturn
+#   OpFunctionEnd
+fn _spv_build_utof_f32(b): i64 {
+    _spv_w4(b, 0, 4, 0x07230203, 0x00010300, 0x00070000, 0x0000001B);
+    _spv_w4(b, 4, 4, 0x00000000, 0x00020011, 0x00000001, 0x0003000E);
+    _spv_w4(b, 8, 4, 0x00000000, 0x00000001, 0x0006000F, 0x00000005);
+    _spv_w4(b, 12, 4, 0x00000001, 0x6E69616D, 0x00000000, 0x00000002);
+    _spv_w4(b, 16, 4, 0x00060010, 0x00000001, 0x00000011, 0x00000008);
+    _spv_w4(b, 20, 4, 0x00000001, 0x00000001, 0x00040047, 0x00000002);
+    _spv_w4(b, 24, 4, 0x0000000B, 0x0000001B, 0x00040047, 0x00000003);
+    _spv_w4(b, 28, 4, 0x00000006, 0x00000004, 0x00040047, 0x00000004);
+    _spv_w4(b, 32, 4, 0x00000006, 0x00000004, 0x00050048, 0x00000005);
+    _spv_w4(b, 36, 4, 0x00000000, 0x00000023, 0x00000000, 0x00050048);
+    _spv_w4(b, 40, 4, 0x00000006, 0x00000000, 0x00000023, 0x00000000);
+    _spv_w4(b, 44, 4, 0x00030047, 0x00000005, 0x00000002, 0x00030047);
+    _spv_w4(b, 48, 4, 0x00000006, 0x00000002, 0x00040047, 0x00000007);
+    _spv_w4(b, 52, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000007);
+    _spv_w4(b, 56, 4, 0x00000021, 0x00000000, 0x00040047, 0x00000008);
+    _spv_w4(b, 60, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000008);
+    _spv_w4(b, 64, 4, 0x00000021, 0x00000001, 0x00020013, 0x00000009);
+    _spv_w4(b, 68, 4, 0x00030021, 0x0000000A, 0x00000009, 0x00040015);
+    _spv_w4(b, 72, 4, 0x0000000B, 0x00000020, 0x00000000, 0x00030016);
+    _spv_w4(b, 76, 4, 0x0000000C, 0x00000020, 0x00040017, 0x0000000D);
+    _spv_w4(b, 80, 4, 0x0000000B, 0x00000003, 0x00040020, 0x0000000E);
+    _spv_w4(b, 84, 4, 0x00000001, 0x0000000D, 0x0003001D, 0x00000003);
+    _spv_w4(b, 88, 4, 0x0000000B, 0x0003001D, 0x00000004, 0x0000000C);
+    _spv_w4(b, 92, 4, 0x0003001E, 0x00000005, 0x00000003, 0x0003001E);
+    _spv_w4(b, 96, 4, 0x00000006, 0x00000004, 0x00040020, 0x0000000F);
+    _spv_w4(b, 100, 4, 0x0000000C, 0x00000005, 0x00040020, 0x00000010);
+    _spv_w4(b, 104, 4, 0x0000000C, 0x00000006, 0x00040020, 0x00000011);
+    _spv_w4(b, 108, 4, 0x0000000C, 0x0000000B, 0x00040020, 0x00000012);
+    _spv_w4(b, 112, 4, 0x0000000C, 0x0000000C, 0x0004002B, 0x0000000B);
+    _spv_w4(b, 116, 4, 0x00000013, 0x00000000, 0x0004003B, 0x0000000E);
+    _spv_w4(b, 120, 4, 0x00000002, 0x00000001, 0x0004003B, 0x0000000F);
+    _spv_w4(b, 124, 4, 0x00000007, 0x0000000C, 0x0004003B, 0x00000010);
+    _spv_w4(b, 128, 4, 0x00000008, 0x0000000C, 0x00050036, 0x00000009);
+    _spv_w4(b, 132, 4, 0x00000001, 0x00000000, 0x0000000A, 0x000200F8);
+    _spv_w4(b, 136, 4, 0x00000014, 0x0004003D, 0x0000000D, 0x00000015);
+    _spv_w4(b, 140, 4, 0x00000002, 0x00050051, 0x0000000B, 0x00000016);
+    _spv_w4(b, 144, 4, 0x00000015, 0x00000000, 0x00060041, 0x00000011);
+    _spv_w4(b, 148, 4, 0x00000017, 0x00000007, 0x00000013, 0x00000016);
+    _spv_w4(b, 152, 4, 0x0004003D, 0x0000000B, 0x00000018, 0x00000017);
+    _spv_w4(b, 156, 4, 0x00040070, 0x0000000C, 0x00000019, 0x00000018);
+    _spv_w4(b, 160, 4, 0x00060041, 0x00000012, 0x0000001A, 0x00000008);
+    _spv_w4(b, 164, 4, 0x00000013, 0x00000016, 0x0003003E, 0x0000001A);
+    _spv_w4(b, 168, 3, 0x00000019, 0x000100FD, 0x00010038, 0x00000000);
+    return 684;
+}
+
+# 4.5.3 (audit #314) — a module that states its workgroup size twice, as glslang emits every
+# compute shader: OpExecutionMode LocalSize 64 1 1 AND `OpDecorate %wgs BuiltIn WorkgroupSize` on
+# `%wgs = OpConstantComposite %v3u %c64 %c1 %c1` (WorkgroupSize takes precedence). Equal, so it
+# compiles; the tests patch the composite to disagree, or into an OpSpecConstantComposite.
+# o[x] = x over LocalInvocationId.x, one u32 binding.
+# spirv-as --target-env vulkan1.1, spirv-val-clean; 134 words / 536 bytes, id-bound 21:
+#   OpCapability Shader
+#   OpMemoryModel Logical GLSL450
+#   OpEntryPoint GLCompute %main "main" %lid
+#   OpExecutionMode %main LocalSize 64 1 1
+#   OpDecorate %lid BuiltIn LocalInvocationId
+#   OpDecorate %wgs BuiltIn WorkgroupSize
+#   OpDecorate %arr ArrayStride 4
+#   OpMemberDecorate %S 0 Offset 0
+#   OpDecorate %S Block
+#   OpDecorate %o DescriptorSet 0
+#   OpDecorate %o Binding 0
+#   %void = OpTypeVoid
+#   %fn = OpTypeFunction %void
+#   %uint = OpTypeInt 32 0
+#   %v3u = OpTypeVector %uint 3
+#   %pin = OpTypePointer Input %v3u
+#   %arr = OpTypeRuntimeArray %uint
+#   %S = OpTypeStruct %arr
+#   %pS = OpTypePointer StorageBuffer %S
+#   %pU = OpTypePointer StorageBuffer %uint
+#   %c0 = OpConstant %uint 0
+#   %c1 = OpConstant %uint 1
+#   %c64 = OpConstant %uint 64
+#   %wgs = OpConstantComposite %v3u %c64 %c1 %c1
+#   %lid = OpVariable %pin Input
+#   %o = OpVariable %pS StorageBuffer
+#   %main = OpFunction %void None %fn
+#   %entry = OpLabel
+#   %lv = OpLoad %v3u %lid
+#   %x = OpCompositeExtract %uint %lv 0
+#   %po = OpAccessChain %pU %o %c0 %x
+#   OpStore %po %x
+#   OpReturn
+#   OpFunctionEnd
+fn _spv_build_wgsize(b): i64 {
+    _spv_w4(b, 0, 4, 0x07230203, 0x00010300, 0x00070000, 0x00000015);
+    _spv_w4(b, 4, 4, 0x00000000, 0x00020011, 0x00000001, 0x0003000E);
+    _spv_w4(b, 8, 4, 0x00000000, 0x00000001, 0x0006000F, 0x00000005);
+    _spv_w4(b, 12, 4, 0x00000001, 0x6E69616D, 0x00000000, 0x00000002);
+    _spv_w4(b, 16, 4, 0x00060010, 0x00000001, 0x00000011, 0x00000040);
+    _spv_w4(b, 20, 4, 0x00000001, 0x00000001, 0x00040047, 0x00000002);
+    _spv_w4(b, 24, 4, 0x0000000B, 0x0000001B, 0x00040047, 0x00000003);
+    _spv_w4(b, 28, 4, 0x0000000B, 0x00000019, 0x00040047, 0x00000004);
+    _spv_w4(b, 32, 4, 0x00000006, 0x00000004, 0x00050048, 0x00000005);
+    _spv_w4(b, 36, 4, 0x00000000, 0x00000023, 0x00000000, 0x00030047);
+    _spv_w4(b, 40, 4, 0x00000005, 0x00000002, 0x00040047, 0x00000006);
+    _spv_w4(b, 44, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000006);
+    _spv_w4(b, 48, 4, 0x00000021, 0x00000000, 0x00020013, 0x00000007);
+    _spv_w4(b, 52, 4, 0x00030021, 0x00000008, 0x00000007, 0x00040015);
+    _spv_w4(b, 56, 4, 0x00000009, 0x00000020, 0x00000000, 0x00040017);
+    _spv_w4(b, 60, 4, 0x0000000A, 0x00000009, 0x00000003, 0x00040020);
+    _spv_w4(b, 64, 4, 0x0000000B, 0x00000001, 0x0000000A, 0x0003001D);
+    _spv_w4(b, 68, 4, 0x00000004, 0x00000009, 0x0003001E, 0x00000005);
+    _spv_w4(b, 72, 4, 0x00000004, 0x00040020, 0x0000000C, 0x0000000C);
+    _spv_w4(b, 76, 4, 0x00000005, 0x00040020, 0x0000000D, 0x0000000C);
+    _spv_w4(b, 80, 4, 0x00000009, 0x0004002B, 0x00000009, 0x0000000E);
+    _spv_w4(b, 84, 4, 0x00000000, 0x0004002B, 0x00000009, 0x0000000F);
+    _spv_w4(b, 88, 4, 0x00000001, 0x0004002B, 0x00000009, 0x00000010);
+    _spv_w4(b, 92, 4, 0x00000040, 0x0006002C, 0x0000000A, 0x00000003);
+    _spv_w4(b, 96, 4, 0x00000010, 0x0000000F, 0x0000000F, 0x0004003B);
+    _spv_w4(b, 100, 4, 0x0000000B, 0x00000002, 0x00000001, 0x0004003B);
+    _spv_w4(b, 104, 4, 0x0000000C, 0x00000006, 0x0000000C, 0x00050036);
+    _spv_w4(b, 108, 4, 0x00000007, 0x00000001, 0x00000000, 0x00000008);
+    _spv_w4(b, 112, 4, 0x000200F8, 0x00000011, 0x0004003D, 0x0000000A);
+    _spv_w4(b, 116, 4, 0x00000012, 0x00000002, 0x00050051, 0x00000009);
+    _spv_w4(b, 120, 4, 0x00000013, 0x00000012, 0x00000000, 0x00060041);
+    _spv_w4(b, 124, 4, 0x0000000D, 0x00000014, 0x00000006, 0x0000000E);
+    _spv_w4(b, 128, 4, 0x00000013, 0x0003003E, 0x00000014, 0x00000013);
+    _spv_w4(b, 132, 2, 0x000100FD, 0x00010038, 0x00000000, 0x00000000);
+    return 536;
+}
+
+# 4.5.3 (audit #314) — the same kernel with its size in `OpExecutionModeId %main LocalSizeId %c64
+# %c1 %c1` (SPIR-V 1.2+: the sizes are constant <id>s) and no LocalSize. spirv_find_local_size
+# reads only LocalSize, so this compiled as 1 x 1 x 1 before 4.5.3; it is refused now.
+# spirv-as --target-env vulkan1.1, spirv-val --allow-localsizeid clean;
+# 124 words / 496 bytes, id-bound 20:
+#   OpCapability Shader
+#   OpMemoryModel Logical GLSL450
+#   OpEntryPoint GLCompute %main "main" %lid
+#   OpExecutionModeId %main LocalSizeId %c64 %c1 %c1
+#   OpDecorate %lid BuiltIn LocalInvocationId
+#   OpDecorate %arr ArrayStride 4
+#   OpMemberDecorate %S 0 Offset 0
+#   OpDecorate %S Block
+#   OpDecorate %o DescriptorSet 0
+#   OpDecorate %o Binding 0
+#   %void = OpTypeVoid
+#   %fn = OpTypeFunction %void
+#   %uint = OpTypeInt 32 0
+#   %v3u = OpTypeVector %uint 3
+#   %pin = OpTypePointer Input %v3u
+#   %arr = OpTypeRuntimeArray %uint
+#   %S = OpTypeStruct %arr
+#   %pS = OpTypePointer StorageBuffer %S
+#   %pU = OpTypePointer StorageBuffer %uint
+#   %c0 = OpConstant %uint 0
+#   %c1 = OpConstant %uint 1
+#   %c64 = OpConstant %uint 64
+#   %lid = OpVariable %pin Input
+#   %o = OpVariable %pS StorageBuffer
+#   %main = OpFunction %void None %fn
+#   %entry = OpLabel
+#   %lv = OpLoad %v3u %lid
+#   %x = OpCompositeExtract %uint %lv 0
+#   %po = OpAccessChain %pU %o %c0 %x
+#   OpStore %po %x
+#   OpReturn
+#   OpFunctionEnd
+fn _spv_build_local_size_id(b): i64 {
+    _spv_w4(b, 0, 4, 0x07230203, 0x00010300, 0x00070000, 0x00000014);
+    _spv_w4(b, 4, 4, 0x00000000, 0x00020011, 0x00000001, 0x0003000E);
+    _spv_w4(b, 8, 4, 0x00000000, 0x00000001, 0x0006000F, 0x00000005);
+    _spv_w4(b, 12, 4, 0x00000001, 0x6E69616D, 0x00000000, 0x00000002);
+    _spv_w4(b, 16, 4, 0x0006014B, 0x00000001, 0x00000026, 0x00000003);
+    _spv_w4(b, 20, 4, 0x00000004, 0x00000004, 0x00040047, 0x00000002);
+    _spv_w4(b, 24, 4, 0x0000000B, 0x0000001B, 0x00040047, 0x00000005);
+    _spv_w4(b, 28, 4, 0x00000006, 0x00000004, 0x00050048, 0x00000006);
+    _spv_w4(b, 32, 4, 0x00000000, 0x00000023, 0x00000000, 0x00030047);
+    _spv_w4(b, 36, 4, 0x00000006, 0x00000002, 0x00040047, 0x00000007);
+    _spv_w4(b, 40, 4, 0x00000022, 0x00000000, 0x00040047, 0x00000007);
+    _spv_w4(b, 44, 4, 0x00000021, 0x00000000, 0x00020013, 0x00000008);
+    _spv_w4(b, 48, 4, 0x00030021, 0x00000009, 0x00000008, 0x00040015);
+    _spv_w4(b, 52, 4, 0x0000000A, 0x00000020, 0x00000000, 0x00040017);
+    _spv_w4(b, 56, 4, 0x0000000B, 0x0000000A, 0x00000003, 0x00040020);
+    _spv_w4(b, 60, 4, 0x0000000C, 0x00000001, 0x0000000B, 0x0003001D);
+    _spv_w4(b, 64, 4, 0x00000005, 0x0000000A, 0x0003001E, 0x00000006);
+    _spv_w4(b, 68, 4, 0x00000005, 0x00040020, 0x0000000D, 0x0000000C);
+    _spv_w4(b, 72, 4, 0x00000006, 0x00040020, 0x0000000E, 0x0000000C);
+    _spv_w4(b, 76, 4, 0x0000000A, 0x0004002B, 0x0000000A, 0x0000000F);
+    _spv_w4(b, 80, 4, 0x00000000, 0x0004002B, 0x0000000A, 0x00000004);
+    _spv_w4(b, 84, 4, 0x00000001, 0x0004002B, 0x0000000A, 0x00000003);
+    _spv_w4(b, 88, 4, 0x00000040, 0x0004003B, 0x0000000C, 0x00000002);
+    _spv_w4(b, 92, 4, 0x00000001, 0x0004003B, 0x0000000D, 0x00000007);
+    _spv_w4(b, 96, 4, 0x0000000C, 0x00050036, 0x00000008, 0x00000001);
+    _spv_w4(b, 100, 4, 0x00000000, 0x00000009, 0x000200F8, 0x00000010);
+    _spv_w4(b, 104, 4, 0x0004003D, 0x0000000B, 0x00000011, 0x00000002);
+    _spv_w4(b, 108, 4, 0x00050051, 0x0000000A, 0x00000012, 0x00000011);
+    _spv_w4(b, 112, 4, 0x00000000, 0x00060041, 0x0000000E, 0x00000013);
+    _spv_w4(b, 116, 4, 0x00000007, 0x0000000F, 0x00000012, 0x0003003E);
+    _spv_w4(b, 120, 4, 0x00000013, 0x00000012, 0x000100FD, 0x00010038);
+    return 496;
+}

@@ -9,20 +9,33 @@
 
 // === C callbacks ===
 
+static void copy_string_view(char* dst, long cap, WGPUStringView sv);   // defined below
+
+// 4.5.3: a failed request says why, on stderr. wgpu's message is valid only inside the
+// callback, and mabda sees a failed pre-init only as a NULL preinit, which
+// gpu_context_from_preinit reports as GPU_ERR_ADAPTER_NOT_FOUND whichever step failed.
 static void c_on_adapter(WGPURequestAdapterStatus status, WGPUAdapter adapter,
     WGPUStringView message, void* ud1, void* ud2) {
-    (void)message;
     (void)ud2;
-    if (status == WGPURequestAdapterStatus_Success && ud1)
-        *(long*)ud1 = (long)adapter;
+    if (status == WGPURequestAdapterStatus_Success) {
+        if (ud1) *(long*)ud1 = (long)adapter;
+        return;
+    }
+    char why[512];
+    copy_string_view(why, (long)sizeof why, message);
+    fprintf(stderr, "wgpu_main.c: requestAdapter failed (status %d): %s\n", (int)status, why);
 }
 
 static void c_on_device(WGPURequestDeviceStatus status, WGPUDevice device,
     WGPUStringView message, void* ud1, void* ud2) {
-    (void)message;
     (void)ud2;
-    if (status == WGPURequestDeviceStatus_Success && ud1)
-        *(long*)ud1 = (long)device;
+    if (status == WGPURequestDeviceStatus_Success) {
+        if (ud1) *(long*)ud1 = (long)device;
+        return;
+    }
+    char why[512];
+    copy_string_view(why, (long)sizeof why, message);
+    fprintf(stderr, "wgpu_main.c: requestDevice failed (status %d): %s\n", (int)status, why);
 }
 
 static void c_on_buffer_mapped(WGPUMapAsyncStatus status,
@@ -132,6 +145,22 @@ long wgpu_shim_pop_error_scope(WGPUDevice device, char* buf, long cap) {
     return r.type;
 }
 
+// === Labels ===
+//
+// 4.5.3: a consumer's label reaches four shims below as a C string (slots 26, 29, 58 and
+// 80). Its length is scanned for at most MABDA_LABEL_MAX bytes, the cap the Cyrius side
+// puts on every label it measures (WGPU_LABEL_MAX_BYTES; audit 2026-04-19 LOW-4), so a
+// label with no NUL is cut at 4 KiB instead of scanned without end. The cap bounds the
+// scan only: an unterminated label that ends within 4 KiB of unmapped memory still
+// faults. memchr rather than strnlen: ISO C, so a copy built with -std=c11 needs no
+// POSIX feature macro.
+#define MABDA_LABEL_MAX 4096
+static size_t mabda_label_len(const char* label) {
+    if (!label) return 0;
+    const char* nul = (const char*)memchr(label, 0, MABDA_LABEL_MAX);
+    return nul ? (size_t)(nul - label) : (size_t)MABDA_LABEL_MAX;
+}
+
 // === Simplified shims — Cyrius calls these, C handles callback structs ===
 
 // Request adapter: (instance, power_pref, result_ptr) → adapter handle in *result_ptr
@@ -160,12 +189,14 @@ long wgpu_shim_request_device(WGPUAdapter adapter, long* result_ptr) {
     // Cezanne: wgpu-native's WGPUNativeFeature_ShaderF64 (0x0003001D) is what makes
     // f64 SPIR-V usable, and naga's SPIR-V frontend ACCEPTS f64 once it is enabled —
     // so f64 rides the ordinary gpu_shader_module_create_spirv path, NOT passthrough.
-    // v3.2 (F.8a): SpirvShaderPassthrough is a SEPARATE, general raw-SPIR-V escape
-    // hatch (naga-bypass via wgpuDeviceCreateShaderModuleSpirV) — kept for shaders
-    // naga cannot carry / adapters that prefer it; it is NOT the f64 path and is
-    // unsupported on this RADV adapter (wgpuAdapterHasFeature returns 0 there).
+    // v3.2 (F.8a): SpirvShaderPassthrough was a SEPARATE, general raw-SPIR-V escape
+    // hatch (naga-bypass via wgpuDeviceCreateShaderModuleSpirV), NOT the f64 path; the
+    // Cezanne's RADV never offered it, and v4.1.0 dropped its request (see below).
     // All gated by wgpuAdapterHasFeature (requesting a feature the adapter lacks
     // fails device creation); a launcher without these edits simply has no wgpu f64.
+    // 4.5.3: TimestampQuery, so gpu_timestamps_* works on this launcher. Until 4.5.3 it
+    // was never requested: gpu_timestamps_supported answered 0 on every adapter and
+    // gpu_timestamps_new always refused. It lets the device create timestamp query sets.
     WGPUFeatureName feats[8];
     size_t nfeat = 0;
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC))
@@ -177,6 +208,8 @@ long wgpu_shim_request_device(WGPUAdapter adapter, long* result_ptr) {
     if (wgpuAdapterHasFeature(adapter,
             (WGPUFeatureName)WGPUNativeFeature_ShaderF64))
         feats[nfeat++] = (WGPUFeatureName)WGPUNativeFeature_ShaderF64;
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery))
+        feats[nfeat++] = WGPUFeatureName_TimestampQuery;
     // v4.1.0 / wgpu-native v29.0.1.1: WGPUNativeFeature_SpirvShaderPassthrough is
     // GONE from wgpu.h. It was not renamed — its old slot 0x00030017 is left
     // UNASSIGNED (ClearTexture, commented out at 0x00030016 in v29.0.0.0, is now
@@ -207,6 +240,33 @@ long wgpu_shim_request_device(WGPUAdapter adapter, long* result_ptr) {
     return *result_ptr;
 }
 
+// Slot 36 (4.5.3): wgpuAdapterGetInfo returns its four strings (vendor, architecture,
+// device, description) WITH ownership, and freeing them (wgpuAdapterInfoFreeMembers)
+// takes the struct BY VALUE, hence the shim, as for slot 79. It has wgpuAdapterGetInfo's
+// arguments, so the slot and its Cyrius wrapper are unchanged. On success each string is
+// copied (at most 255 bytes) into storage the launcher owns, wgpu's are freed, and the
+// views are pointed at the copies: they stay valid until the next slot-36 call, and the
+// caller must NOT free them. Until 4.5.3 the slot held the raw call, and each call leaked
+// the four strings (audit 2026-07-02 accepted it on the belief that a free needed a new slot).
+#define MABDA_ADAPTER_INFO_STR_CAP 256
+static char g_adapter_info_str[4][MABDA_ADAPTER_INFO_STR_CAP];
+
+long wgpu_shim_adapter_get_info(WGPUAdapter adapter, WGPUAdapterInfo* info) {
+    if (!adapter || !info) return (long)WGPUStatus_Error;
+    WGPUStatus st = wgpuAdapterGetInfo(adapter, info);
+    if (st != WGPUStatus_Success) return (long)st;
+    WGPUStringView* views[4] = { &info->vendor, &info->architecture, &info->device,
+                                 &info->description };
+    for (int k = 0; k < 4; k++)
+        copy_string_view(g_adapter_info_str[k], MABDA_ADAPTER_INFO_STR_CAP, *views[k]);
+    wgpuAdapterInfoFreeMembers(*info);
+    for (int k = 0; k < 4; k++) {
+        views[k]->data = g_adapter_info_str[k];
+        views[k]->length = strlen(g_adapter_info_str[k]);
+    }
+    return (long)st;
+}
+
 // Buffer map sync — bridges async wgpuBufferMapAsync + wgpuDevicePoll into one
 // blocking call. Natural 6-arg C signature, called from Cyrius via fncall6: the
 // old "fncall6 into extern-C misbehaves" belief was a %fs/TLS misdiagnosis, put
@@ -235,7 +295,7 @@ WGPUCommandEncoder wgpu_shim_create_command_encoder(WGPUDevice device, const cha
     WGPUCommandEncoderDescriptor desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     if (label) {
         desc.label.data = label;
-        desc.label.length = strlen(label);
+        desc.label.length = mabda_label_len(label);
     }
     return wgpuDeviceCreateCommandEncoder(device, &desc);
 }
@@ -257,7 +317,7 @@ WGPUCommandBuffer wgpu_shim_command_encoder_finish(WGPUCommandEncoder encoder, c
     WGPUCommandBufferDescriptor desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     if (label) {
         desc.label.data = label;
-        desc.label.length = strlen(label);
+        desc.label.length = mabda_label_len(label);
     }
     if (!g_scope_device) return wgpuCommandEncoderFinish(encoder, &desc);
     wgpuDevicePushErrorScope(g_scope_device, WGPUErrorFilter_Validation);
@@ -368,7 +428,7 @@ long wgpu_shim_surface_get_capabilities(WGPUSurface surface, WGPUAdapter adapter
 //   op:     0 = push group (label), 1 = pop group, 2 = insert marker (label)
 // Returns 0, or -1 for an unknown target/op (nothing is called).
 long wgpu_shim_debug_op(long target, void* encoder, long op, const char* label) {
-    WGPUStringView sv = { label, label ? strlen(label) : 0 };
+    WGPUStringView sv = { label, mabda_label_len(label) };
     if (!encoder) return -1;
     if (target == 0) {
         WGPUCommandEncoder e = (WGPUCommandEncoder)encoder;
@@ -425,7 +485,7 @@ WGPURenderPassEncoder wgpu_shim_command_encoder_begin_render_pass(
     WGPURenderPassDescriptor desc = {0};
     if (args->label) {
         desc.label.data = args->label;
-        desc.label.length = strlen(args->label);
+        desc.label.length = mabda_label_len(args->label);
     }
     desc.colorAttachmentCount = (size_t)args->color_attachment_count;
     desc.colorAttachments = args->color_attachments;
@@ -446,7 +506,7 @@ WGPURenderPassEncoder wgpu_shim_command_encoder_begin_render_pass(
 //   +12: src_origin_x       (u32)
 //   +16: src_origin_y       (u32)
 //   +20: src_origin_z       (u32)
-//   +24: aspect             (u32, WGPUTextureAspect_All = 0)
+//   +24: aspect             (u32, WGPUTextureAspect: All = 1; 0 is Undefined, read as All)
 //   +28: (pad 4)
 //   +32: dst_buffer         (WGPUBuffer)
 //   +40: dst_offset         (u64)
@@ -495,29 +555,31 @@ void wgpu_shim_command_encoder_copy_texture_to_buffer(
     wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &size);
 }
 
-// Queue timestamp period returns a float. Cyrius's fncall1 always reads rax
-// as i64, so we reinterpret the f32 as its i32 bit-pattern (zero-extended).
-// Cyrius can decode with f64_from(f32_to_f64_bits(load_as_f32(bits))) if it
-// ever needs the actual value, but for feature detection just checking that
-// the period is non-zero is sufficient.
+// Slot 43: the queue's timestamp period, in nanoseconds per tick. A float comes back in
+// xmm0 and fncall1 reads rax, so the shim returns the f32's bit pattern zero-extended
+// into a long. Multiply a resolved tick count by it to get nanoseconds: the launcher does
+// not set WGPUInstanceFlag_AutomaticTimestampNormalization, so resolved timestamps are
+// raw ticks, and the period is the adapter's (not 1 on every adapter). 0 for a NULL
+// queue: the period is unknown there, and wgpu-native panics on a NULL handle.
+// 4.5.3: until then this returned 1.0f whatever the queue, on the belief that v29 has
+// no wgpuQueueGetTimestampPeriod; wgpu.h declares it and wgpu-native exports it.
 long wgpu_shim_get_timestamp_period_bits(WGPUQueue queue) {
-    // wgpu-native v29 doesn't expose wgpuQueueGetTimestampPeriod directly on
-    // all backends. Return 1.0f as a safe default when the entry is missing.
-    // The Cyrius wrapper treats a zero return as "feature unavailable".
-    (void)queue;
-    float one = 1.0f;
+    if (!queue) return 0;
+    float period = wgpuQueueGetTimestampPeriod(queue);
     uint32_t bits;
-    memcpy(&bits, &one, 4);
+    memcpy(&bits, &period, 4);
     return (long)bits;
 }
 
 // v3.2 Phase F.8a: create a shader module from pre-compiled SPIR-V words via the
 // passthrough ESCAPE HATCH (wgpuDeviceCreateShaderModuleSpirV) — raw words bypass
 // naga, for SPIR-V naga cannot carry. NOTE (F.8b): this is NOT the f64 path — f64
-// rides ShaderF64 + the ordinary naga SPIR-V path. Requires the SpirvShaderPassthrough
-// device feature (requested in wgpu_shim_request_device above; unsupported on RADV).
-// word_count is the number of 32-bit words. Returns NULL if the feature is absent or
-// the module is rejected; the Cyrius wrapper surfaces that as a 0 handle (fail-loud).
+// rides ShaderF64 + the ordinary naga SPIR-V path. It needs a passthrough device
+// feature, and the pinned wgpu-native v29.0.1.1 has none: SpirvShaderPassthrough was
+// deleted upstream and nothing requests one (see wgpu_shim_request_device above), so
+// no device can use this. The slot stays for index stability; since 4.5.3 the Cyrius
+// wrapper (wgpu_device_create_shader_module_spirv_passthrough) returns 0 without
+// calling it. word_count is the number of 32-bit words.
 WGPUShaderModule wgpu_shim_create_shader_module_spirv(WGPUDevice device,
                                                       const uint32_t* words,
                                                       long word_count) {
@@ -590,7 +652,7 @@ static void build_fn_table(void) {
     // Queue (35)
     fn_table[i++] = (void*)wgpu_shim_queue_submit_one;                // 35 (shim: single cmd buffer; releases it after submit, 4.3.0)
     // Adapter (36-38)
-    fn_table[i++] = (void*)wgpuAdapterGetInfo;                        // 36
+    fn_table[i++] = (void*)wgpu_shim_adapter_get_info;                // 36 (shim: frees wgpu's strings, 4.5.3)
     fn_table[i++] = (void*)wgpuAdapterGetLimits;                      // 37
     fn_table[i++] = (void*)wgpuAdapterHasFeature;                     // 38
     // Extensions (39)
@@ -673,6 +735,14 @@ typedef struct {
 
 static WgpuPreinit preinit;
 
+// 4.5.3: say which pre-init step failed. main hands mabda_main a NULL preinit for any of
+// them, which gpu_context_from_preinit reports as GPU_ERR_ADAPTER_NOT_FOUND; this line
+// (and the request callbacks' own, with wgpu's reason) is the only record of which.
+static int preinit_fail(const char* step) {
+    fprintf(stderr, "wgpu_main.c: GPU pre-init failed: %s\n", step);
+    return 0;
+}
+
 static int preinit_gpu(void) {
     // Force Vulkan on Linux — wgpu-native's default (InstanceBackend_All)
     // tries GLES too, and Mesa's EGL init path crashes on hosts without
@@ -705,17 +775,17 @@ static int preinit_gpu(void) {
     desc.requiredFeatures = k_required_features;
 
     preinit.instance = wgpuCreateInstance(&desc);
-    if (!preinit.instance) return 0;
+    if (!preinit.instance) return preinit_fail("wgpuCreateInstance returned NULL");
 
     long adapter_ptr = 0;
     wgpu_shim_request_adapter(preinit.instance, 2, &adapter_ptr); // HIGH_PERFORMANCE
     preinit.adapter = (WGPUAdapter)adapter_ptr;
-    if (!preinit.adapter) return 0;
+    if (!preinit.adapter) return preinit_fail("the adapter request returned no adapter");
 
     long device_ptr = 0;
     wgpu_shim_request_device(preinit.adapter, &device_ptr);
     preinit.device = (WGPUDevice)device_ptr;
-    if (!preinit.device) return 0;
+    if (!preinit.device) return preinit_fail("the device request returned no device");
 
     preinit.queue = wgpuDeviceGetQueue(preinit.device);
     g_scope_device = preinit.device;

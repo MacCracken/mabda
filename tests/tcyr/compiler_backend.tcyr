@@ -1090,6 +1090,13 @@ fn test_gfx9_flat_review_guards() {
     _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD, 6, 6, 0, 0, 3 << 8);
     var rc = gfx9_emit_program(&m, &isel, 2, &alloc, &abi, &built, 0, 128);
     assert_eq(rc, 0 - CMP_ERR_BINDING_RANGE, "out-of-range binding fails loud");
+    # (d) 4.5.3 (audit #315): binding 256 is out of range too. It was masked to 8 bits (256 & 0xFF
+    # = 0), passed the check, and addressed binding 0's buffer.
+    _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD, 6, 6, 0, 0, 256 << 8);
+    var rd = gfx9_emit_program(&m, &isel, 2, &alloc, &abi, &built, 0, 128);
+    assert_eq(rd, 0 - CMP_ERR_BINDING_RANGE, "binding 256 fails loud (was binding 0)");
+    _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD, 6, 6, 0, 0, 0);
+    assert_eq(gfx9_emit_program(&m, &isel, 2, &alloc, &abi, &built, 0, 128) > 0, 1, "binding 0 encodes");
     return 0;
 }
 
@@ -1818,6 +1825,848 @@ fn test_gfx9_regalloc_dead_load_keeps_register() {
     return 0;
 }
 
+# ================================================================
+# 4.5.3 audit, round 2 — the materialization scratch, unallocated operands, the constant bus
+# ================================================================
+# #348 — the scratch VGPR is one past every allocated VGPR, PAIR-wide. The topmost value here is
+# an f64 pair v[2:3] (named by v2); the scan took reg + 1 = v3, the pair's own high half, so the
+# constant store's `v_mov_b32 v3, 0xCAFE` overwrote the f64 still waiting to be stored.
+fn test_gfx9_emit_scratch_above_f64_pair() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    mir_set_builtin(&m, 9, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # offset -> v1
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # f64 -> v[2:3]
+    mir_set_const(&m, 12, MIR_T_U32, 0xCAFE);                           # the stored constant
+    mir_set_bufvar(&m, 13, 0);                                          # binding 0 (its own id)
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_EXTRACT, 10, 9, 0, 0, MIR_FLAG_C_IMM);           # v1 = LID.x
+    _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD_DWORDX2, 11, 10, 0, 0, 0);           # v[2:3] <- [v1]
+    _gisel_emit(&isel, 2, GISEL_GLOBAL_STORE, 0, 10, 0, 12, 0);                  # [v1] <- 0xCAFE
+    _gisel_emit(&isel, 3, GISEL_GLOBAL_STORE_DWORDX2, 0, 10, 0, 11, 0);          # [v1] <- v[2:3]
+    _gisel_emit(&isel, 4, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 1);
+    store64(&alloc + 11 * 16, 2);
+    var built[256];
+    memset(&built, 0, 256);
+    var scr[8];
+    var endp = gfx9_emit_program_ex(&m, &isel, 5, &alloc, &abi, &built, 0, 256, &scr);
+    assert_eq(endp, 40, "extract(4) + load x2(8) + v_mov lit(8) + store(8) + store x2(8) + endpgm(4)");
+    assert_eq(load32(&built + 0), 0x7E020300, "v_mov v1, v0");
+    assert_eq(load32(&built + 8), 0x02000001, "global_load_dwordx2 v[2:3], v1, s[0:1]");
+    assert_eq(load32(&built + 12), 0x7E0802FF, "v_mov_b32 v4, literal: above the pair (v3 before 4.5.3)");
+    assert_eq(load32(&built + 16), 0x0000CAFE, "the constant");
+    assert_eq(load32(&built + 24), 0x00000401, "global_store_dword data v4, vaddr v1");
+    assert_eq(load32(&built + 32), 0x00000201, "global_store_dwordx2 data v[2:3] (intact), vaddr v1");
+    assert_eq(load64(&scr), 4, "the scratch it wrote is reported (v4), for the RSRC1 grant");
+    assert_eq(gfx9_emit_program(&m, &isel, 5, &alloc, &abi, &built, 0, 256), 40, "the 8-arg form is the same");
+    return 0;
+}
+
+# #350 — every emitter that materializes into the scratch reports it, so gfx9_compile's grant
+# covers it. The RSRC1 bump used to come from _cmp_needs_scratch, which knew v_mul_lo_u32 and the
+# 32-bit store only: a literal ldexp exponent (or v_mul_hi_u32 literal) went unreported.
+fn test_gfx9_emit_scratch_reported() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    mir_set_builtin(&m, 9, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v1
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # v[2:3]
+    _mir_set_val(&m, 12, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # v[4:5]
+    mir_set_const(&m, 13, MIR_T_I32, 0xFFFFFFFF);                       # exponent -1: a literal
+    mir_set_const(&m, 14, MIR_T_I32, 3);                                # exponent 3: inline
+    _mir_set_val(&m, 15, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v6
+    mir_set_const(&m, 16, MIR_T_U32, 100);                              # a literal multiplier
+    mir_set_bufvar(&m, 17, 0);
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 1);
+    store64(&alloc + 11 * 16, 2);
+    store64(&alloc + 12 * 16, 4);
+    store64(&alloc + 15 * 16, 6);
+    var built[256];
+    var scr[8];
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_EXTRACT, 10, 9, 0, 0, MIR_FLAG_C_IMM);
+    _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD_DWORDX2, 11, 10, 0, 0, 0);
+    _gisel_emit(&isel, 2, GISEL_V_LDEXP_F64, 12, 11, 14, 0, 0);               # inline exponent
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "inline: emits");
+    assert_eq(load64(&scr), 0 - 1, "no materialization: nothing reported");
+    _gisel_emit(&isel, 2, GISEL_V_LDEXP_F64, 12, 11, 13, 0, 0);               # literal exponent
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "literal: emits");
+    assert_eq(load64(&scr), 6, "v_ldexp_f64 literal: the scratch (v6, above v[4:5]) is reported");
+    assert_eq(load32(&built + 12), 0x7E0C02FF, "v_mov_b32 v6, literal");
+    assert_eq(load32(&built + 24), 0x00020D02, "v_ldexp_f64 v[4:5], v[2:3], v6");
+    _gisel_emit(&isel, 2, GISEL_V_MUL_HI_U32, 15, 10, 16, 0, 0);              # literal multiplier
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "mul_hi: emits");
+    assert_eq(load64(&scr), 7, "v_mul_hi_u32 literal: the scratch is reported");
+    # A constant 64-bit store would read the scratch's neighbour as its high half: refused.
+    _gisel_emit(&isel, 2, GISEL_GLOBAL_STORE_DWORDX2, 0, 10, 0, 5, MIR_FLAG_C_IMM);
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr),
+      0 - CMP_ERR_FLAT_NONVGPR, "a constant DWORDX2 store fails loud");
+    return 0;
+}
+
+# #412 — an integer compare's result lives in SCC / VCC, never a register: regalloc leaves its
+# reg at -1. A copy of it (a bool phi fed by a compare) used to resolve that -1 through
+# gfx9_sgpr to 255 = the LITERAL code, and encode `v_mov_b32 v_phi, 0` (the value's payload).
+fn test_gfx9_emit_unallocated_operand_refused() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    mir_set_builtin(&m, 9, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # x -> v1
+    mir_set_const(&m, 11, MIR_T_U32, 32);
+    _mir_set_val(&m, 12, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # the compare's result
+    _mir_set_val(&m, 13, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0, 0);  # the bool phi -> v2
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_EXTRACT, 10, 9, 0, 0, MIR_FLAG_C_IMM);
+    _gisel_emit(&isel, 1, GISEL_V_CMP, 0, 11, 10, 0, GFX9_VOPC_V_CMP_GT_U32 << 8);   # dst 0: VCC
+    _gisel_emit(&isel, 2, GISEL_V_MOV, 13, 12, 0, 0, 0);                              # phi <- cmp
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 1);
+    store64(&alloc + 13 * 16, 2);
+    var built[256];
+    memset(&built, 0, 256);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_UNALLOCATED_OPERAND,
+      "a copy of a compare result fails loud");
+    assert_neq(load32(&built + 8), 0x7E0402FF, "no `v_mov_b32 v2, literal` was emitted for it");
+    # The FLAT operand path checks the same thing: a VGPR-filed value with no register.
+    _mir_set_val(&m, 14, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 14 * 8, 1);
+    assert_eq(_cmp_vgpr_operand(&m, &alloc, &isvgpr, 14), 0 - CMP_ERR_UNALLOCATED_OPERAND,
+      "_cmp_vgpr_operand: no register, no VGPR index");
+    assert_eq(_cmp_resolve(&m, &alloc, &isvgpr, 10, 0), 1, "an allocated SGPR-file value still resolves (s1)");
+    return 0;
+}
+
+# #412 — an integer compare's result is in no register (SCC / VCC), so isel does not take it for
+# a VGPR value even when it is divergent: a select copies it, and the copy fails loud at encode.
+fn test_gfx9_isel_compare_result_not_in_vgpr() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 16);
+    mir_set_builtin(&m, 2, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    mir_set_const(&m, 3, MIR_T_U32, 32);
+    mir_emit(&m, MIR_OP_EXTRACT, 4, MIR_T_U32, 2, 0, 0, MIR_FLAG_C_IMM);
+    mir_emit(&m, MIR_OP_ICMP_ULT, 5, MIR_T_U32, 4, 3, 0, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(mir_val_unif(&m, 5), MIR_DIVERGENT, "the compare is divergent");
+    var isel[96];
+    assert_eq(_gisel_in_vgpr(&m, &isel, 0, 5), 0, "a compare's result is in no VGPR (it is VCC)");
+    assert_eq(_gisel_in_vgpr(&m, &isel, 0, 4), 1, "a divergent value with no record yet follows its uniformity");
+    return 0;
+}
+
+# #355 — v_bfi_b32 reads at most ONE SGPR (the GFX9 constant bus; llvm-mc rejects
+# `v_bfi_b32 v0, v1, s2, s3`). The encoder refuses a second one; the same SGPR twice is one read.
+fn test_gfx9_emit_select_constant_bus() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0, 0);  # mask -> v1
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_U32, MIR_UNIFORM, 0, 0);     # s20
+    _mir_set_val(&m, 12, MIR_VK_SSA, MIR_T_U32, MIR_UNIFORM, 0, 0);     # s21
+    _mir_set_val(&m, 13, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # the select -> v2
+    _mir_set_val(&m, 14, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # a VGPR value -> v3
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 1);
+    store64(&alloc + 11 * 16, 20);
+    store64(&alloc + 12 * 16, 21);
+    store64(&alloc + 13 * 16, 2);
+    store64(&alloc + 14 * 16, 3);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_V_MOV, 10, 10, 0, 0, 0);       # define the mask (a VGPR)
+    _gisel_emit(&isel, 1, GISEL_S_ADD_I32, 11, 11, 1, 0, MIR_FLAG_B_IMM);   # s20
+    _gisel_emit(&isel, 2, GISEL_S_ADD_I32, 12, 12, 1, 0, MIR_FLAG_B_IMM);   # s21
+    _gisel_emit(&isel, 3, GISEL_V_MOV, 14, 14, 0, 0, 0);       # v3
+    _gisel_emit(&isel, 4, GISEL_V_SELECT, 13, 10, 11, 12, 0);  # bfi v2, v1, s20, s21: two SGPRs
+    _gisel_emit(&isel, 5, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var built[256];
+    assert_eq(gfx9_emit_program(&m, &isel, 6, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_CONSTANT_BUS,
+      "two different SGPRs in one v_bfi_b32 are refused");
+    _gisel_emit(&isel, 4, GISEL_V_SELECT, 13, 10, 11, 11, 0);  # the same SGPR twice: one bus read
+    assert_eq(gfx9_emit_program(&m, &isel, 6, &alloc, &abi, &built, 0, 256) > 0, 1, "s20 twice encodes");
+    _gisel_emit(&isel, 4, GISEL_V_SELECT, 13, 10, 11, 14, 0);  # one SGPR + one VGPR
+    var endp = gfx9_emit_program(&m, &isel, 6, &alloc, &abi, &built, 0, 256);
+    assert_eq(endp > 0, 1, "an SGPR and a VGPR encode");
+    assert_eq(_cmp_bus_reads(257, 20, 21), 2, "bus reads: two distinct SGPRs");
+    assert_eq(_cmp_bus_reads(106, 257, 20), 2, "VCC counts as a bus read");
+    assert_eq(_cmp_bus_reads(257, 20, 20), 1, "the same SGPR twice is one read");
+    assert_eq(_cmp_bus_reads(257, 128, 300), 0, "inline constants and VGPRs are free");
+    return 0;
+}
+
+# #355 — isel copies the second SGPR of a MIR_OP_SELECT into a VGPR (v_mov) before the v_bfi_b32,
+# and refuses an f64 select whose value is not a VGPR pair (lowering materializes f64 constants).
+fn test_gfx9_isel_select_copies_second_sgpr() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 16);   # synth headroom for the copy
+    mir_set_builtin(&m, 2, MIR_T_U32, MIR_BI_WORKGROUP_ID);
+    mir_set_builtin(&m, 3, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    mir_set_const(&m, 4, MIR_T_U32, 4);
+    mir_set_const(&m, 5, MIR_T_U32, 8);
+    mir_emit(&m, MIR_OP_EXTRACT, 6, MIR_T_U32, 2, 0, 0, MIR_FLAG_C_IMM);   # wgid.x (uniform, SGPR)
+    mir_emit(&m, MIR_OP_IADD, 7, MIR_T_U32, 6, 4, 0, 0);                   # s_add: uniform SGPR
+    mir_emit(&m, MIR_OP_IADD, 8, MIR_T_U32, 6, 5, 0, 0);                   # another SGPR
+    mir_emit(&m, MIR_OP_EXTRACT, 9, MIR_T_U32, 3, 0, 0, MIR_FLAG_C_IMM);   # lid.x (VGPR)
+    mir_emit(&m, MIR_OP_CNDMASK, 10, MIR_T_BOOL, 9, 9, 0, 0);              # a 0/-1 mask (VGPR)
+    mir_emit(&m, MIR_OP_SELECT, 11, MIR_T_U32, 10, 7, 8, 0);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var isel[960];
+    var ni = gfx9_isel(&m, &isel, 960);
+    assert_eq(ni > 0, 1, "the select compiles");
+    var at = 0 - 1;
+    var i = 0;
+    while (i < ni) {
+        if (gisel_op(&isel, i) == GISEL_V_SELECT) { at = i; }
+        i = i + 1;
+    }
+    assert_eq(at > 0, 1, "a V_SELECT is selected");
+    assert_eq(gisel_op(&isel, at - 1), GISEL_V_MOV, "a v_mov copies one SGPR value first");
+    assert_eq(gisel_a(&isel, at - 1), 8, "the second one (the first keeps the bus slot)");
+    assert_eq(gisel_b(&isel, at), 7, "the select keeps %7 (SGPR, the one bus read)");
+    assert_eq(gisel_c(&isel, at), gisel_dst(&isel, at - 1), "and reads the copy for %8");
+    # An f64 select's values are VGPR pairs or nothing.
+    var m2[80];
+    var vals2[1280];
+    var instrs2[512];
+    var ptrs2[512];
+    var blocks2[32];
+    mir_mod_init(&m2, &vals2, 1200, &instrs2, 512, &ptrs2, 128, &blocks2, 32, 30);
+    mir_set_builtin(&m2, 3, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    mir_set_const(&m2, 4, MIR_T_F64, 0x3FF0000000000000);
+    mir_emit(&m2, MIR_OP_EXTRACT, 9, MIR_T_U32, 3, 0, 0, MIR_FLAG_C_IMM);
+    mir_emit(&m2, MIR_OP_CNDMASK, 10, MIR_T_BOOL, 9, 9, 0, 0);
+    mir_emit(&m2, MIR_OP_CVT_F64_I32, 11, MIR_T_F64, 9, 0, 0, 0);
+    mir_emit(&m2, MIR_OP_SELECT, 12, MIR_T_F64, 10, 11, 4, 0);            # an unmaterialized f64 const
+    mir_emit(&m2, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m2);
+    assert_eq(gfx9_isel(&m2, &isel, 960), 0 - GISEL_ERR_UNSUPPORTED_OP, "f64 select of a non-pair fails loud");
+    return 0;
+}
+
+# #349 / #312 — an int <-> float conversion is one VOP1 that reads and writes one register (or
+# one f64 pair), so isel checks both widths as it has for FCONVERT since F.7f.2. An f64-typed
+# CVT_F32 (what OpConvertUToF %double lowered to) wrote the low dword of its pair only; now it
+# fails loud, and the integer side takes either signedness (OpConvertSToF %float %uint is valid).
+fn test_gfx9_isel_cvt_widths() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 2, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_I32, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 4, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 5, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 7, MIR_VK_SSA, MIR_T_F32 | (4 << 8), MIR_DIVERGENT, 0, 0);
+    var isel[96];
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 4, 3, 0, 0, 0), 0, "(f32)i32 selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_V_CVT_F32_I32, "  v_cvt_f32_i32");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 4, 2, 0, 0, 0), 0, "(f32)u32 operand: SToF takes a uint");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 5, 2, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "an f64 result of the 32-bit convert fails loud (its pair's high dword was never written)");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 4, 6, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "a bool operand fails loud");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 7, 2, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "a vector result fails loud");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32, 4, 5, 0, 0, MIR_FLAG_A_IMM), 0,
+      "an immediate operand is a 32-bit integer");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_I32, 2, 4, 0, 0, 0), 0, "(u32)f32 selects: FToS may be uint");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_I32, 2, 5, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "a 32-bit convert of an f64 pair fails loud");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F32_U, 4, 2, 0, 0, 0), 0, "(f32)u32 selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_V_CVT_F32_U32, "  v_cvt_f32_u32");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F64_U32, 5, 2, 0, 0, 0), 0, "(f64)u32 selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_V_CVT_F64_U32, "  v_cvt_f64_u32");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F64_U32, 4, 2, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "(f64)u32 into an f32 fails loud");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_F64_I32, 5, 3, 0, 0, 0), 0, "(f64)i32 selects");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_I32_F64, 3, 5, 0, 0, 0), 0, "(i32)f64 selects");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_CVT_I32_F64, 5, 5, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "(i32)f64 into an f64 pair fails loud");
+    # The emitted (f64)u32 is VOP1 0x16 into the pair's even register (llvm-mc: v_cvt_f64_u32_e32
+    # v[2:3], v1 = 0x7E042D01).
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 2 * 16, 1);
+    store64(&alloc + 5 * 16, 2);
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    _gisel_emit(&isel, 0, GISEL_V_MOV, 2, 2, 0, 0, 0);
+    _gisel_emit(&isel, 1, GISEL_V_CVT_F64_U32, 5, 2, 0, 0, 0);
+    var built[64];
+    assert_eq(gfx9_emit_program(&m, &isel, 2, &alloc, &abi, &built, 0, 64), 8, "two VOP1s");
+    assert_eq(load32(&built + 4), 0x7E042D01, "v_cvt_f64_u32 v[2:3], v1");
+    return 0;
+}
+
+# #351 — every scalar-ALU op writes an SGPR. S_ASHR_I32 was missing from the list, so a uniform
+# arithmetic shift (OpSDiv / OpSRem / OpSMod by a constant) was allocated a VGPR its SOP2 could
+# not write. Table-driven so the next SALU op cannot be missed the same way; and _emit_sop2 now
+# refuses a destination filed as a VGPR instead of writing s[r] for a VGPR index r.
+fn test_gisel_writes_vgpr_salu_table() {
+    assert_eq(gisel_writes_vgpr(GISEL_S_ADD_I32), 0, "s_add_i32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_SUB_I32), 0, "s_sub_i32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_MUL_I32), 0, "s_mul_i32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_LSHL_B32), 0, "s_lshl_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_LSHR_B32), 0, "s_lshr_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_ASHR_I32), 0, "s_ashr_i32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_AND_B32), 0, "s_and_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_OR_B32), 0, "s_or_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_XOR_B32), 0, "s_xor_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_S_CSELECT), 0, "s_cselect_b32 writes an SGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_V_ASHRREV_I32), 1, "v_ashrrev_i32 writes a VGPR");
+    assert_eq(gisel_writes_vgpr(GISEL_V_MOV), 1, "v_mov_b32 writes a VGPR");
+    # _emit_sop2 with its destination filed in the VGPR file: refused, not encoded as s[r].
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_UNIFORM, 0, 0);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 3);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    var isel[96];
+    _gisel_emit(&isel, 0, GISEL_S_ASHR_I32, 10, 3, 31, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    var built[64];
+    assert_eq(_emit_sop2(&m, &isel, 0, &alloc, &isvgpr, &built, 0, GFX9_SOP2_S_ASHR_I32), 4, "an SGPR dst encodes");
+    store64(&isvgpr + 10 * 8, 1);
+    assert_eq(_emit_sop2(&m, &isel, 0, &alloc, &isvgpr, &built, 0, GFX9_SOP2_S_ASHR_I32),
+      0 - CMP_ERR_BAD_SALU_OPERAND, "a SALU op whose result is filed as a VGPR fails loud");
+    return 0;
+}
+
+# #352 — an f32 +0.0 operand is GFX9's inline code 128 (integer 0, the same bits). It resolved to
+# a literal, so v_med3_f32 / v_fma_f32 with a 0.0 operand failed with CMP_ERR_VOP3_LITERAL and
+# v_max_f32(x, 0.0) carried a literal dword. Bytes from llvm-mc gfx90c.
+fn test_gfx9_emit_f32_zero_inline() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0, 0);   # x -> v3
+    mir_set_const(&m, 11, MIR_T_F32, 0);                                # +0.0
+    mir_set_const(&m, 12, MIR_T_F32, 0x3F800000);                       # 1.0
+    mir_set_const(&m, 13, MIR_T_F32, 0x40800000);                       # 4.0
+    _mir_set_val(&m, 14, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0, 0);   # clamp -> v5
+    _mir_set_val(&m, 15, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0, 0);   # fma -> v6
+    _mir_set_val(&m, 16, MIR_VK_SSA, MIR_T_F32, MIR_DIVERGENT, 0, 0);   # max -> v7
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 3);
+    store64(&alloc + 14 * 16, 5);
+    store64(&alloc + 15 * 16, 6);
+    store64(&alloc + 16 * 16, 7);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_V_MOV, 10, 10, 0, 0, 0);            # x is a VGPR value
+    _gisel_emit(&isel, 1, GISEL_V_MED3_F32, 14, 10, 11, 12, 0);      # clamp(x, 0.0, 1.0)
+    _gisel_emit(&isel, 2, GISEL_V_FMA_F32, 15, 14, 13, 11, 0);       # fma(c, 4.0, 0.0)
+    _gisel_emit(&isel, 3, GISEL_V_MAX_F32, 16, 14, 11, 0, 0);        # max(c, 0.0)
+    _gisel_emit(&isel, 4, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var built[256];
+    memset(&built, 0, 256);
+    var endp = gfx9_emit_program(&m, &isel, 5, &alloc, &abi, &built, 0, 256);
+    assert_eq(endp, 28, "mov(4) + med3(8) + fma(8) + max(4: no literal dword) + endpgm(4)");
+    assert_eq(load32(&built + 4), 0xD1D60005, "v_med3_f32 v5 lo");
+    assert_eq(load32(&built + 8), 0x03C90103, "v_med3_f32 v5, v3, 0, 1.0 (src1 = 128)");
+    assert_eq(load32(&built + 12), 0xD1CB0006, "v_fma_f32 v6 lo");
+    assert_eq(load32(&built + 16), 0x0201ED05, "v_fma_f32 v6, v5, 4.0, 0 (src2 = 128)");
+    assert_eq(load32(&built + 20), 0x160E0A80, "v_max_f32_e32 v7, 0, v5");
+    # -0.0 is not inline: in a VOP3 it still fails loud (the lowering copies it into a VGPR).
+    mir_set_const(&m, 11, MIR_T_F32, 0x80000000);
+    assert_eq(gfx9_emit_program(&m, &isel, 5, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_VOP3_LITERAL,
+      "-0.0 in a VOP3 is a literal: refused");
+    return 0;
+}
+
+# #359 — v_cmp_gt_f64 / v_cmp_class_f64 with a src0 that resolves to a LITERAL. _emit_vopc_f64
+# neither appended the literal dword nor refused it: it wrote src0 = 255 and returned pos + 4, so
+# the next instruction's first dword became the literal. Appending it would be wrong too (an f64
+# VOPC reads a 32-bit literal as the double's HIGH half), so it is refused.
+fn test_gfx9_emit_vopc_f64_literal_refused() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # thr -> v[2:3]
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # x -> v[4:5]
+    mir_set_const(&m, 12, MIR_T_U32, 100);                              # a 32-bit literal
+    mir_set_const(&m, 13, MIR_T_U32, 3);                                # inline 3
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 2);
+    store64(&alloc + 11 * 16, 4);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_V_MOV, 10, 10, 0, 0, 0);               # define the pairs (8 B each)
+    _gisel_emit(&isel, 1, GISEL_V_MOV, 11, 11, 0, 0, 0);
+    _gisel_emit(&isel, 2, GISEL_V_CMP_GT_F64, 0, 10, 11, 0, 0);        # thr > x: both pairs
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var built[256];
+    memset(&built, 0, 256);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 24, "a VGPR-pair src0 encodes");
+    assert_eq(load32(&built + 16), 0x7CC80902, "v_cmp_gt_f64_e32 vcc, v[2:3], v[4:5] (llvm-mc)");
+    _gisel_emit(&isel, 2, GISEL_V_CMP_GT_F64, 0, 12, 11, 0, 0);        # 100 > x
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_VOP3_LITERAL,
+      "CMP_GT_F64 with a literal src0 is refused (it wrote src0 = 255 and no literal)");
+    _gisel_emit(&isel, 2, GISEL_V_CMP_CLASS_F64, 0, 12, 11, 0, 0);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_VOP3_LITERAL,
+      "CMP_CLASS_F64 with a literal src0 is refused");
+    _gisel_emit(&isel, 2, GISEL_V_CMP_GT_F64, 0, 13, 11, 0, 0);        # an inline src0 still encodes
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 24, "an inline src0 encodes");
+    assert_eq(load32(&built + 16) & 0x1FF, 131, "  src0 = inline 3");
+    return 0;
+}
+
+# #1035 — a record that writes a register but has none: dst id 0 (a SPIR-V result <id> of 0), or
+# an id regalloc never allocated (redefined as a constant). The emitters read gfx9_reg raw:
+# regalloc's -1 encoded as v255, and the f64 CNDMASK's high half dst + 1 = v0 (LocalInvocationId.x).
+fn test_gfx9_emit_unallocated_dst_refused() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # rr -> v[2:3]
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # xs -> v[4:5]
+    _mir_set_val(&m, 12, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # the select -> v[6:7]
+    mir_set_const(&m, 13, MIR_T_U32, 100);                              # an id redefined as a constant
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 2);
+    store64(&alloc + 11 * 16, 4);
+    store64(&alloc + 12 * 16, 6);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_V_MOV, 10, 10, 0, 0, 0);               # define the pairs (8 B each)
+    _gisel_emit(&isel, 1, GISEL_V_MOV, 11, 11, 0, 0, 0);
+    _gisel_emit(&isel, 2, GISEL_V_CNDMASK_F64, 12, 10, 11, 0, 0);
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var built[256];
+    memset(&built, 0, 256);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 28, "an allocated pair: 2 x cndmask");
+    assert_eq(load32(&built + 16), 0x000C0902, "v_cndmask_b32 v6, v2, v4, vcc");
+    _gisel_emit(&isel, 2, GISEL_V_CNDMASK_F64, 0, 10, 11, 0, 0);       # result <id> 0
+    memset(&built, 0, 256);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_UNALLOCATED_DST,
+      "an f64 CNDMASK with dst 0 is refused");
+    assert_eq(load32(&built + 20), 0, "and wrote nothing (its high half went to v0: 0x00000B03)");
+    _gisel_emit(&isel, 2, GISEL_V_CONST_F64, 13, 0, 0x10000000, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_UNALLOCATED_DST,
+      "an F64_CONST into an id regalloc never allocated (a constant now) is refused");
+    _gisel_emit(&isel, 2, GISEL_V_MUL_F64, 0, 10, 11, 0, 0);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_UNALLOCATED_DST,
+      "a VOP3 with dst 0 is refused (it encoded vdst v255)");
+    _gisel_emit(&isel, 2, GISEL_V_MOV, 0, 10, 0, 0, 0);
+    assert_eq(gfx9_emit_program(&m, &isel, 4, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_UNALLOCATED_DST,
+      "a VOP1 with dst 0 is refused");
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    _gisel_emit(&isel, 0, GISEL_V_MUL_F64, 40, 10, 11, 0, 0);          # an id past cap_ids (30)
+    assert_eq(_cmp_dst_reg(&m, &alloc, &isel, 0), 0 - CMP_ERR_UNALLOCATED_DST, "a dst past cap_ids is refused");
+    _gisel_emit(&isel, 0, GISEL_V_MUL_F64, 12, 10, 11, 0, 0);
+    assert_eq(_cmp_dst_reg(&m, &alloc, &isel, 0), 6, "an allocated dst is its register");
+    return 0;
+}
+
+# #1035 — isel refuses a register-writing MIR op with no result (dst 0). Only the integer-ALU,
+# compare and EXTRACT arms did. The ops with result 0 by design still select: the VCC-only f64
+# compares (the sqrt macro's CMP_GT / CMP_CLASS, OpFOrd*'s F64_CMP), STORE, RET.
+fn test_gfx9_isel_result_less_op_refused() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+    var isel[96];
+    var u = 0 - GISEL_ERR_UNSUPPORTED_OP;
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CNDMASK, 0, 10, 11, 0, 0), u, "F64_CNDMASK dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_FMUL, 0, 10, 11, 0, 0), u, "float ALU dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_VMOV, 0, 10, 0, 0, 0), u, "VMOV dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_LOAD, 0, 10, 0, 0, 0), u, "LOAD dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CONST, 0, 0, 0x3FF00000, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM),
+      u, "F64_CONST dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F32_DIV_SCALE, 0, 10, 10, 11, 0), u, "a macro op dst 0 refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CMP_GT, 0, 10, 11, 0, 0), 0, "F64_CMP_GT (VCC only) selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_V_CMP_GT_F64, "  v_cmp_gt_f64");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CMP_CLASS, 0, 10, 11, 0, 0), 0, "F64_CMP_CLASS selects");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CMP, 0, 10, 11, 0, GFX9_VOPC_V_CMP_LT_F64 << 8), 0,
+      "F64_CMP (OpFOrd*) selects");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_RET, 0, 0, 0, 0, 0), 0, "RET selects");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F64_CNDMASK, 11, 10, 11, 0, 0), 0, "F64_CNDMASK with a dst selects");
+    assert_eq(_gisel_op_has_result(MIR_OP_STORE), 0, "STORE carries no result");
+    assert_eq(_gisel_op_has_result(MIR_OP_LABEL), 0, "LABEL carries no result");
+    assert_eq(_gisel_op_has_result(MIR_OP_BRANCH), 0, "BRANCH carries no result");
+    assert_eq(_gisel_op_has_result(MIR_OP_COND_BRANCH), 0, "COND_BRANCH carries no result");
+    assert_eq(_gisel_op_has_result(MIR_OP_CVT_F64_U32), 1, "a conversion writes its dst");
+    assert_eq(_gisel_op_has_result(9999), 1, "an unknown op is taken to write one (fail-closed)");
+    return 0;
+}
+
+# #362 — control flow is the gfx9_isel driver's alone. _gisel_one's LABEL and BRANCH arms selected
+# a bare record (a path no caller reached, the BRANCH without its label's A_IMM flag); they fail
+# loud now, like COND_BRANCH already did. The driver still selects all three.
+fn test_gfx9_isel_one_refuses_control_flow() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 30);
+    var isel[480];
+    var u = 0 - GISEL_ERR_UNSUPPORTED_OP;
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_LABEL, 0, 5, 0, 0, MIR_FLAG_A_IMM), u, "_gisel_one: LABEL refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_BRANCH, 0, 5, 0, 0, MIR_FLAG_A_IMM), u, "_gisel_one: BRANCH refused");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_COND_BRANCH, 0, 6, 5, 7, 0), u, "_gisel_one: COND_BRANCH refused");
+    # The driver: s_branch L5; L5:; s_endpgm.
+    mir_emit(&m, MIR_OP_BRANCH, 0, MIR_T_VOID, 5, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_LABEL, 0, MIR_T_VOID, 5, 0, 0, MIR_FLAG_A_IMM);
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    assert_eq(gfx9_isel(&m, &isel, 480), 3, "the driver selects branch, label, endpgm");
+    assert_eq(gisel_op(&isel, 0), GISEL_S_BRANCH, "  s_branch");
+    assert_eq(gisel_a(&isel, 0), 5, "  to label 5");
+    assert_eq(gisel_flags(&isel, 0) & MIR_FLAG_A_IMM, MIR_FLAG_A_IMM, "  its label flagged immediate");
+    assert_eq(gisel_op(&isel, 1), GISEL_LABEL, "  the label");
+    assert_eq(gisel_op(&isel, 2), GISEL_S_ENDPGM, "  s_endpgm");
+    return 0;
+}
+
+# #336 — the f32 division macro's denormal window: MIR_OP_F32_DENORM_MODE selects the result-less
+# GISEL_S_SETREG_FP32_DENORM, which encodes `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), v` with
+# v = 3 (keep f32 denormals) for a = 1 and v = 0 (the kernels' flush mode) for a = 0.
+fn test_gfx9_setreg_fp32_denorm() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 30);
+    var isel[96];
+    assert_eq(_gisel_op_has_result(MIR_OP_F32_DENORM_MODE), 0, "F32_DENORM_MODE carries no result");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_F32_DENORM_MODE, 0, 1, 0, 0, MIR_FLAG_A_IMM), 0, "it selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_S_SETREG_FP32_DENORM, "  as GISEL_S_SETREG_FP32_DENORM");
+    assert_eq(gisel_dst(&isel, 0), 0, "  with no dst");
+    assert_eq(gisel_a(&isel, 0), 1, "  a = 1");
+    assert_eq(gisel_flags(&isel, 0), MIR_FLAG_A_IMM, "  an immediate (no register use)");
+    assert_eq(_gisel_one(&m, &isel, 1, MIR_OP_F32_DENORM_MODE, 0, 1, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "a non-immediate switch is refused");
+    # Encode both settings (llvm-mc gfx90c: 0xBA000901 + the literal).
+    var buf[32];
+    assert_eq(_emit_setreg_fp32_denorm(&isel, 0, &buf, 0), 8, "8 bytes: the SOPK and its literal");
+    assert_eq(load32(&buf + 0), 0xBA000901, "  s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2)");
+    assert_eq(load32(&buf + 4), 3, "  , 3: f32 denormals kept");
+    _gisel_emit(&isel, 1, GISEL_S_SETREG_FP32_DENORM, 0, 0, 0, 0, MIR_FLAG_A_IMM);
+    assert_eq(_emit_setreg_fp32_denorm(&isel, 1, &buf, 8), 16, "the restore");
+    assert_eq(load32(&buf + 8), 0xBA000901, "  the same SOPK");
+    assert_eq(load32(&buf + 12), 0, "  , 0: flushed again (FLOAT_MODE 0xC0)");
+    _gisel_emit(&isel, 1, GISEL_S_SETREG_FP32_DENORM, 0, 2, 0, 0, MIR_FLAG_A_IMM);
+    assert_eq(_emit_setreg_fp32_denorm(&isel, 1, &buf, 0), 0 - CMP_ERR_UNSUPPORTED_OPERAND, "a = 2 refused");
+    _gisel_emit(&isel, 1, GISEL_S_SETREG_FP32_DENORM, 0, 1, 0, 0, 0);
+    assert_eq(_emit_setreg_fp32_denorm(&isel, 1, &buf, 0), 0 - CMP_ERR_UNSUPPORTED_OPERAND, "a register a refused");
+    # The kernels' f32 field really is 0: FLOAT_MODE is RSRC1 bits 12-19, f32 FP_DENORM its bits 4-5.
+    assert_eq((GFX9_RSRC1_FLAGS >> 16) & 3, GFX9_FP32_DENORM_FLUSH, "the restore value is the kernels' mode");
+    return 0;
+}
+
+# The index of the first selected record of op `op` in isel[0 .. n), or -1.
+fn _isel_find(isel, n, op): i64 {
+    var i = 0;
+    while (i < n) {
+        if (gisel_op(isel, i) == op) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# #353 — a divergent compare whose second operand is not in a VGPR (here a WorkgroupId-derived
+# SGPR, `lid < wid + 32`) moves it to src0 and flips the predicate, as a constant one always did:
+# v_cmp's vsrc1 must be a VGPR, and it failed at encode with the FLAT code CMP_ERR_FLAT_NONVGPR.
+# The immediate flags swap with the operands; _emit_vopc names a non-VGPR vsrc1 with its own code.
+fn test_gfx9_isel_compare_sgpr_rhs_flips() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 16);
+    mir_set_builtin(&m, 2, MIR_T_U32, MIR_BI_WORKGROUP_ID);
+    mir_set_builtin(&m, 3, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    mir_set_const(&m, 4, MIR_T_U32, 32);
+    mir_emit(&m, MIR_OP_EXTRACT, 6, MIR_T_U32, 2, 0, 0, MIR_FLAG_C_IMM);   # wgid.x (SGPR)
+    mir_emit(&m, MIR_OP_IADD, 7, MIR_T_U32, 6, 4, 0, 0);                   # lim: s_add (SGPR)
+    mir_emit(&m, MIR_OP_EXTRACT, 9, MIR_T_U32, 3, 0, 0, MIR_FLAG_C_IMM);   # lid.x (VGPR)
+    mir_emit(&m, MIR_OP_ICMP_ULT, 10, MIR_T_U32, 9, 7, 0, 0);              # lid < lim
+    mir_emit(&m, MIR_OP_ICMP_UGE, 11, MIR_T_U32, 7, 9, 0, 0);              # lim >= lid: b in a VGPR
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    var isel[960];
+    var ni = gfx9_isel(&m, &isel, 960);
+    var at = _isel_find(&isel, ni, GISEL_V_CMP);
+    assert_eq(at > 0, 1, "the divergent compare selects a v_cmp");
+    assert_eq(gisel_flags(&isel, at) >> 8, GFX9_VOPC_V_CMP_GT_U32, "  flipped: lt -> gt");
+    assert_eq(gisel_a(&isel, at), 7, "  src0 = the SGPR value");
+    assert_eq(gisel_b(&isel, at), 9, "  vsrc1 = lid (the VGPR)");
+    assert_eq(gisel_op(&isel, at + 1), GISEL_V_CMP, "the second compare");
+    assert_eq(gisel_flags(&isel, at + 1) >> 8, GFX9_VOPC_V_CMP_GE_U32, "  b is already a VGPR: not flipped");
+    assert_eq(gisel_a(&isel, at + 1), 7, "  operand order kept");
+    assert_eq(_gisel_swap_ab_imm(MIR_FLAG_A_IMM), MIR_FLAG_B_IMM, "A_IMM swaps to B_IMM");
+    assert_eq(_gisel_swap_ab_imm(MIR_FLAG_B_IMM | MIR_FLAG_C_IMM), MIR_FLAG_A_IMM | MIR_FLAG_C_IMM,
+      "B_IMM swaps to A_IMM; C_IMM stays");
+    # The encoder: a vsrc1 that is not a VGPR is CMP_ERR_NO_VGPR_OPERAND (not the FLAT code).
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 7 * 16, 5);
+    store64(&alloc + 9 * 16, 1);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 9 * 8, 1);
+    var built[64];
+    var rec[96];
+    _gisel_emit(&rec, 0, GISEL_V_CMP, 0, 7, 9, 0, GFX9_VOPC_V_CMP_GT_U32 << 8);
+    assert_eq(_emit_vopc(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 4, "v_cmp_gt_u32 vcc, s5, v1 encodes");
+    assert_eq(load32(&built), 0x7D980205, "  llvm-mc gfx90c: 0x7D980205");
+    _gisel_emit(&rec, 0, GISEL_V_CMP, 0, 9, 7, 0, GFX9_VOPC_V_CMP_LT_U32 << 8);
+    assert_eq(_emit_vopc(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 0 - CMP_ERR_NO_VGPR_OPERAND,
+      "vsrc1 an SGPR: CMP_ERR_NO_VGPR_OPERAND (was the FLAT code)");
+    _gisel_emit(&rec, 0, GISEL_V_CMP, 0, 9, 3, 0, MIR_FLAG_B_IMM | (GFX9_VOPC_V_CMP_LT_U32 << 8));
+    assert_eq(_emit_vopc(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 0 - CMP_ERR_NO_VGPR_OPERAND,
+      "an immediate vsrc1 is refused (it was read as a value id)");
+    return 0;
+}
+
+# #353 / #1019 — a VOP2's vsrc1 must be a VGPR. A reversed shift whose VALUE is a constant or an
+# SGPR (`1u << lid`, `0x80000000u >> lid`, `wid << lid`), and a commutative op with no VGPR
+# operand (FMin(5.0, 3.0)), failed with CMP_ERR_NO_VGPR_OPERAND, and FAbs(-5.0) with the FLAT code;
+# the operand is copied into the materialization scratch first (v3 here, one past v2), which the
+# emitter reports so the RSRC1 grant covers it. Dwords from llvm-mc gfx90c.
+fn test_gfx9_emit_vop2_vsrc1_scratch() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    mir_set_builtin(&m, 9, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v1: lid.x
+    mir_set_const(&m, 13, MIR_T_U32, 1);                                # inline 1
+    mir_set_const(&m, 14, MIR_T_U32, 0x80000000);                       # a literal
+    _mir_set_val(&m, 15, MIR_VK_SSA, MIR_T_U32, MIR_UNIFORM, 0, 0);     # s5: an SGPR value
+    _mir_set_val(&m, 16, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v2: the result
+    mir_set_const(&m, 17, MIR_T_F32, 0x40A00000);                       # 5.0
+    mir_set_const(&m, 18, MIR_T_F32, 0x40400000);                       # 3.0
+    mir_set_const(&m, 19, MIR_T_F32, 0xC0A00000);                       # -5.0
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 1);
+    store64(&alloc + 15 * 16, 5);
+    store64(&alloc + 16 * 16, 2);
+    var built[256];
+    var scr[8];
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_EXTRACT, 10, 9, 0, 0, MIR_FLAG_C_IMM);          # v_mov_b32 v1, v0
+    _gisel_emit(&isel, 1, GISEL_S_ADD_I32, 15, 13, 13, 0, 0);                  # s_add_i32 s5, 1, 1
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    _gisel_emit(&isel, 2, GISEL_V_LSHLREV_B32, 16, 13, 10, 0, 0);              # 1 << lid
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "1 << lid emits");
+    assert_eq(load32(&built + 8), 0x7E060281, "  v_mov_b32 v3, 1 (the scratch)");
+    assert_eq(load32(&built + 12), 0x24040701, "  v_lshlrev_b32 v2, v1, v3");
+    assert_eq(load64(&scr), 3, "  the scratch is reported (RSRC1 covers v3)");
+    _gisel_emit(&isel, 2, GISEL_V_LSHRREV_B32, 16, 14, 10, 0, 0);              # 0x80000000 >> lid
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "a literal >> lid emits");
+    assert_eq(load32(&built + 8), 0x7E0602FF, "  v_mov_b32 v3, literal");
+    assert_eq(load32(&built + 12), 0x80000000, "  0x80000000");
+    assert_eq(load32(&built + 16), 0x20040701, "  v_lshrrev_b32 v2, v1, v3");
+    _gisel_emit(&isel, 2, GISEL_V_LSHLREV_B32, 16, 15, 10, 0, 0);              # wid << lid (an SGPR)
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "an SGPR << lid emits");
+    assert_eq(load32(&built + 8), 0x7E060205, "  v_mov_b32 v3, s5");
+    assert_eq(load32(&built + 12), 0x24040701, "  v_lshlrev_b32 v2, v1, v3");
+    _gisel_emit(&isel, 2, GISEL_V_LSHLREV_B32, 16, 10, 13, 0, 0);              # lid << 1: no copy
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "lid << 1 emits");
+    assert_eq(load64(&scr), 0 - 1, "  with no scratch");
+    _gisel_emit(&isel, 2, GISEL_V_MIN_F32, 16, 17, 18, 0, 0);                  # FMin(5.0, 3.0)
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "FMin(5.0, 3.0) emits");
+    assert_eq(load32(&built + 8), 0x7E0602FF, "  v_mov_b32 v3, literal");
+    assert_eq(load32(&built + 12), 0x40A00000, "  5.0");
+    assert_eq(load32(&built + 16), 0x140406FF, "  v_min_f32 v2, literal, v3");
+    assert_eq(load32(&built + 20), 0x40400000, "  3.0");
+    assert_eq(load64(&scr), 3, "  the scratch is reported");
+    _gisel_emit(&isel, 2, GISEL_V_ABS_F32, 16, 19, 0, 0, 0);                   # FAbs(-5.0)
+    assert_eq(gfx9_emit_program_ex(&m, &isel, 4, &alloc, &abi, &built, 0, 256, &scr) > 0, 1, "FAbs(-5.0) emits");
+    assert_eq(load32(&built + 8), 0x7E0602FF, "  v_mov_b32 v3, literal");
+    assert_eq(load32(&built + 12), 0xC0A00000, "  -5.0");
+    assert_eq(load32(&built + 16), 0x260406FF, "  v_and_b32 v2, 0x7fffffff, v3");
+    assert_eq(load32(&built + 20), 0x7FFFFFFF, "  the mask");
+    return 0;
+}
+
+# #1019 — f64 GLSL Floor selects v_floor_f64 (VOP1 0x1A); it was refused (GISEL_ERR_UNSUPPORTED_OP)
+# where SM75 compiles FRND64.RM. f64 Sqrt / FClamp still have no single op here (the lowering
+# expands them), so a hand-built one stays refused.
+fn test_gfx9_isel_floor_f64() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+    var isel[96];
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_FFLOOR, 11, 10, 0, 0, 0), 0, "f64 Floor selects");
+    assert_eq(gisel_op(&isel, 0), GISEL_V_FLOOR_F64, "  v_floor_f64");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_FCLAMP, 11, 10, 10, 10, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "a hand-built f64 FCLAMP is still refused (lowering makes FMAX + FMIN)");
+    assert_eq(_gisel_one(&m, &isel, 0, MIR_OP_FSQRT, 11, 10, 0, 0, 0), 0 - GISEL_ERR_UNSUPPORTED_OP,
+      "f64 FSQRT is still refused (lowering makes the Newton macro)");
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 6);
+    store64(&alloc + 11 * 16, 4);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 10 * 8, 1);
+    store64(&isvgpr + 11 * 8, 1);
+    _gisel_emit(&isel, 0, GISEL_V_FLOOR_F64, 11, 10, 0, 0, 0);
+    var built[64];
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var scr[16];
+    store64(&scr + CMP_SCRATCH_VGPR, 8);
+    store64(&scr + CMP_SCRATCH_USED, 0 - 1);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 4, "v_floor_f64 encodes");
+    assert_eq(load32(&built), 0x7E083506, "  llvm-mc gfx90c: v_floor_f64_e32 v[4:5], v[6:7] = 0x7E083506");
+    return 0;
+}
+
+# #1018 — a SALU form (s_add, s_cmp) reading a uniform value that lives in a VGPR: the conversion
+# int(float(WorkgroupId.x)) is uniform but the VALU computes it. _emit_sop2 / _emit_sopc refused
+# the VGPR (CMP_ERR_BAD_SALU_OPERAND); isel now copies it into a synth SGPR with
+# v_readfirstlane_b32 first, in the driver and when a stale compare is selected again.
+fn test_gfx9_isel_salu_reads_uniform_vgpr() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 512, &ptrs, 128, &blocks, 32, 16);   # synth headroom
+    mir_set_builtin(&m, 2, MIR_T_U32, MIR_BI_WORKGROUP_ID);
+    mir_set_const(&m, 4, MIR_T_U32, 2);
+    mir_set_const(&m, 5, MIR_T_U32, 6);
+    mir_emit(&m, MIR_OP_EXTRACT, 6, MIR_T_U32, 2, 0, 0, MIR_FLAG_C_IMM);   # wgid.x (SGPR)
+    mir_emit(&m, MIR_OP_CVT_F32, 7, MIR_T_F32, 6, 0, 0, 0);               # uniform, a VGPR
+    mir_emit(&m, MIR_OP_CVT_I32, 8, MIR_T_U32, 7, 0, 0, 0);               # uniform, a VGPR
+    mir_emit(&m, MIR_OP_IADD, 9, MIR_T_U32, 8, 4, 0, 0);                  # s_add over it
+    mir_emit(&m, MIR_OP_ICMP_ULT, 10, MIR_T_U32, 8, 5, 0, 0);             # s_cmp over it
+    mir_emit(&m, MIR_OP_IADD, 11, MIR_T_U32, 8, 8, 0, 0);                 # k + k: one copy
+    mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
+    mir_run_uniformity(&m);
+    assert_eq(mir_val_unif(&m, 8), MIR_UNIFORM, "the conversion is uniform");
+    var isel[960];
+    var ni = gfx9_isel(&m, &isel, 960);
+    assert_eq(ni, 10, "10 records: extract, 2 cvt, 3 x (readfirstlane + SALU op), endpgm");
+    assert_eq(gisel_op(&isel, 3), GISEL_V_READFIRSTLANE, "3: v_readfirstlane_b32");
+    assert_eq(gisel_a(&isel, 3), 8, "  of the conversion's VGPR");
+    assert_eq(gisel_op(&isel, 4), GISEL_S_ADD_I32, "4: s_add_i32");
+    assert_eq(gisel_a(&isel, 4), gisel_dst(&isel, 3), "  reads the SGPR copy");
+    assert_eq(gisel_op(&isel, 5), GISEL_V_READFIRSTLANE, "5: another copy");
+    assert_eq(gisel_op(&isel, 6), GISEL_S_CMP, "6: s_cmp (a uniform compare stays scalar: SCC)");
+    assert_eq(gisel_a(&isel, 6), gisel_dst(&isel, 5), "  reads it");
+    assert_eq(gisel_op(&isel, 7), GISEL_V_READFIRSTLANE, "7: k + k copies k once");
+    assert_eq(gisel_a(&isel, 8), gisel_dst(&isel, 7), "  s_add reads the copy as a");
+    assert_eq(gisel_b(&isel, 8), gisel_dst(&isel, 7), "  and as b");
+    assert_eq(gisel_result_is_vgpr(&m, &isel, 3), 0, "the copy is filed as an SGPR");
+    # A stale compare selected again (_gisel_cond_flag) gets its copy too.
+    var out[480];
+    _gisel_emit(&out, 0, GISEL_V_CVT_I32_F32, 8, 7, 0, 0, 0);
+    assert_eq(_gisel_cond_flag(&m, &out, 1, 10, 10, 0), 3, "the compare re-selected: copy + s_cmp");
+    assert_eq(gisel_op(&out, 1), GISEL_V_READFIRSTLANE, "  v_readfirstlane_b32 first");
+    assert_eq(gisel_op(&out, 2), GISEL_S_CMP, "  then s_cmp, SCC last");
+    assert_eq(gisel_a(&out, 2), gisel_dst(&out, 1), "  reading the copy");
+    # The encoding: v_readfirstlane_b32 s5, v3 (llvm-mc gfx90c 0x7E0A0503).
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 8 * 16, 3);
+    store64(&alloc + 20 * 16, 5);
+    _mir_set_val(&m, 20, MIR_VK_SSA, MIR_T_U32, MIR_UNIFORM, 0 - 1, 0);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 8 * 8, 1);
+    var rec[96];
+    _gisel_emit(&rec, 0, GISEL_V_READFIRSTLANE, 20, 8, 0, 0, 0);
+    var built[64];
+    assert_eq(_emit_readfirstlane(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 4, "v_readfirstlane_b32 encodes");
+    assert_eq(load32(&built), 0x7E0A0503, "  v_readfirstlane_b32 s5, v3");
+    _gisel_emit(&rec, 0, GISEL_V_READFIRSTLANE, 20, 4, 0, 0, 0);
+    assert_eq(_emit_readfirstlane(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 0 - CMP_ERR_NO_VGPR_OPERAND,
+      "a non-VGPR source is a selection bug: refused");
+    _gisel_emit(&rec, 0, GISEL_V_READFIRSTLANE, 20, 8, 0, 0, 0);
+    store64(&isvgpr + 20 * 8, 1);
+    assert_eq(_emit_readfirstlane(&m, &rec, 0, &alloc, &isvgpr, &built, 0), 0 - CMP_ERR_BAD_SALU_OPERAND,
+      "a destination filed as a VGPR is refused");
+    return 0;
+}
+
 fn main(): i64 {
     test_gfx9_isel_op_selection();
     test_gfx9_isel_saxpy();
@@ -1869,5 +2718,23 @@ fn main(): i64 {
     test_gfx9_isel_rejects_unclosed_selection();
     test_gfx9_isel_divergent_if();
     test_gfx9_isel_two_ifs_closing_at_one_label();
+    test_gfx9_emit_scratch_above_f64_pair();
+    test_gfx9_emit_scratch_reported();
+    test_gfx9_emit_unallocated_operand_refused();
+    test_gfx9_isel_compare_result_not_in_vgpr();
+    test_gfx9_emit_select_constant_bus();
+    test_gfx9_isel_select_copies_second_sgpr();
+    test_gisel_writes_vgpr_salu_table();
+    test_gfx9_isel_cvt_widths();
+    test_gfx9_emit_f32_zero_inline();
+    test_gfx9_emit_vopc_f64_literal_refused();
+    test_gfx9_emit_unallocated_dst_refused();
+    test_gfx9_isel_result_less_op_refused();
+    test_gfx9_isel_compare_sgpr_rhs_flips();
+    test_gfx9_emit_vop2_vsrc1_scratch();
+    test_gfx9_isel_floor_f64();
+    test_gfx9_isel_salu_reads_uniform_vgpr();
+    test_gfx9_isel_one_refuses_control_flow();
+    test_gfx9_setreg_fp32_denorm();
     return assert_summary();
 }

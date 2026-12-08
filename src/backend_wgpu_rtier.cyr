@@ -19,6 +19,7 @@ const _WGPU_RS_BG_ENTRIES = 1920;   # 16 x WGPUBindGroupEntry (56)         =  89
 const _WGPU_RS_DESC       = 2816;   # one create descriptor (<= 64 bytes)
 const _WGPU_RS_PL_DESC    = 2880;   # WGPUPipelineLayoutDescriptor (48)
 const _WGPU_RS_BGL_HANDLES  = 2928;   # 8 x WGPUBindGroupLayout
+const _WGPU_RS_BGL_MAX    = 8;      # the group layout handles _WGPU_RS_BGL_HANDLES holds
 const _WGPU_RS_VB_LAYOUTS = 2992;   # 8 x WGPUVertexBufferLayout (40)       =  320
 const _WGPU_RS_VB_ATTRS   = 3312;   # 8 x 16 x WGPUVertexAttribute (32)     = 4096
 const _WGPU_RS_TARGETS    = 7408;   # 8 x WGPUColorTargetState (32)         =  256
@@ -26,7 +27,7 @@ const _WGPU_RS_BLENDS     = 7664;   # 8 x WGPUBlendState (24)               =  1
 const _WGPU_RS_FRAGMENT   = 7856;   # WGPUFragmentState (64)
 const _WGPU_RS_DEPTH      = 7920;   # WGPUDepthStencilState (72)
 const _WGPU_RS_PIPE_DESC  = 7992;   # WGPURenderPipelineDescriptor (168)
-const _WGPU_RS_PASS       = 8160;   # the reused pass record (64)
+const _WGPU_RS_PASS       = 8160;   # the reused pass record (48 + 16: see _WGPU_RS_CPASS)
 # 4.3.1: eight colour attachments (was one) and a depth attachment for the
 # descriptor pass (backend_wgpu_target.cyr), the mip-blit cache, and the compute
 # tier's descriptors (backend_wgpu_ctier.cyr).
@@ -37,9 +38,22 @@ const _WGPU_RS_SAMPLERS   = 8864;   # the bind_for_sample sampler cache: 4 inten
 const _WGPU_RS_DEPTH_ATT  = 8896;   # WGPURenderPassDepthStencilAttachment (48)
 const _WGPU_RS_BLIT       = 8944;   # mip blit: shader module + 5 pipelines (48)
 const _WGPU_RS_CPIPE_DESC = 8992;   # WGPUComputePipelineDescriptor (80)
+# The reused compute pass record (32), then 16 bytes of trailer room at 9104 .. 9120
+# that nothing lives in. A pass ended through a context it was not begun on is
+# offered to its pool, which reads a pooled record's trailer (its queue link at
+# record + 32, its state word at + 40) to refuse it: a field kept in the room would
+# be read as that state word. The render pass slot has the same room (48 + 16).
+# 4.5.3: the compute record ran 8 bytes past the end of the render state
+# (_WGPU_RS_MODULES was 9104, _WGPU_RS_SIZE 9112). A new field goes past
+# _WGPU_RS_MODULES (from 9128, growing _WGPU_RS_SIZE), never into the room.
 const _WGPU_RS_CPASS      = 9072;   # the reused compute pass record (32)
-const _WGPU_RS_MODULES    = 9104;   # the gpu_compute_dispatch pipeline cache (ptr)
-const _WGPU_RS_SIZE       = 9112;
+const _WGPU_RS_CPASS_ROOM = 9104;   # its pool trailer's room (16): keep it empty
+const _WGPU_RS_MODULES    = 9120;   # the gpu_compute_dispatch pipeline cache (ptr)
+# 4.5.3: the newest kind 0 / 1 surface record on the context's WGPUSurface (the one that
+# owns it), and every kind 0 / 1 record that still holds it (backend_wgpu_surface.cyr).
+const _WGPU_RS_SURFACE    = 9128;   # the newest kind 0 / 1 surface record on it (ptr)
+const _WGPU_RS_SURF_LIVE  = 9136;   # 16 x live kind 0 / 1 record (ptr, 0 = free)  =  128
+const _WGPU_RS_SIZE       = 9264;
 
 fn _wgpu_render_state(ctx): i64 {
     var rs = load64(ctx + CTX_OFF_RENDER_STATE);
@@ -65,8 +79,13 @@ fn _backend_wgpu_bind_group_layout_create(ctx, l): i64 {
     if (l == 0) { return 0; }
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
+    # 4.5.3: a builder is raw memory, so a corrupt count is refused with its reason
+    # (a negative one went to wgpu as entryCount, a ~2^64-entry slice).
     var n = gpu_bgl_entry_count(l);
-    if (n > GPU_BGL_MAX_ENTRIES) { return 0; }
+    if (_wgpu_entry_count_bad(n)) {
+        _gpu_err_record(GPU_ERR_PIPELINE, "bind group layout: corrupt entry count", 1);
+        return 0;
+    }
     var out = rs + _WGPU_RS_BGL_ENTRIES;
     for (var i = 0; i < n; i = i + 1) {
         var e = gpu_bgl_entry(l, i);
@@ -115,6 +134,14 @@ fn _backend_wgpu_bind_group_layout_release(ctx, bgl): i64 {
     return 0;
 }
 
+# true when a builder's entry count is outside 0 .. GPU_BGL_MAX_ENTRIES (the
+# entries the render state's scratch holds).
+fn _wgpu_entry_count_bad(n): bool {
+    if (n < 0) { return true; }
+    if (n > GPU_BGL_MAX_ENTRIES) { return true; }
+    return false;
+}
+
 # ================================================================
 # Bind groups
 # ================================================================
@@ -122,13 +149,27 @@ fn _backend_wgpu_bind_group_layout_release(ctx, bgl): i64 {
 # sampler +40, textureView +48. WGPUBindGroupDescriptor (48 B): label +8,
 # layout +24, entryCount +32, entries +40. A mabda wgpu texture / render target
 # keeps its default view at +8.
+#
+# 4.5.3 audit (finding 1007): a buffer entry's range is resolved here against the
+# buffer's size (wgpuBufferGetSize, slot 13) and handed to wgpu explicitly: size 0 ("to
+# the end") is the size less the offset. It went to wgpu as WGPU_WHOLE_SIZE, which
+# wgpu-hal passes to Vulkan as VK_WHOLE_SIZE, a descriptor range over the whole VkBuffer,
+# and wgpu makes that larger than the buffer (one byte more for a VERTEX buffer, and every
+# size rounded up to a multiple of 4): a 256-byte VERTEX | STORAGE buffer bound to the end
+# gave the shader 260 bytes, arrayLength one element more than WebGPU's, its last 4 bytes
+# never initialized. wgpu validates the same resolved size either way. An offset at or
+# past the buffer's end, or a range past it, is refused here (GPU_ERR_BUFFER, recorded),
+# not by wgpu.
 fn _backend_wgpu_bind_group_create(ctx, g): i64 {
     if (ctx == 0) { return 0; }
     if (g == 0) { return 0; }
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
     var n = gpu_bg_entry_count(g);
-    if (n > GPU_BGL_MAX_ENTRIES) { return 0; }
+    if (_wgpu_entry_count_bad(n)) {   # 4.5.3, as for the layout
+        _gpu_err_record(GPU_ERR_PIPELINE, "bind group: corrupt entry count", 1);
+        return 0;
+    }
     var out = rs + _WGPU_RS_BG_ENTRIES;
     for (var i = 0; i < n; i = i + 1) {
         var e = gpu_bg_entry(g, i);
@@ -138,10 +179,20 @@ fn _backend_wgpu_bind_group_create(ctx, g): i64 {
         var kind = load32(e + 4);
         var res = load64(e + 8);
         if (kind == GPU_BG_BUFFER) {
+            var off = load64(e + 16);
             var size = load64(e + 24);
-            if (size == 0) { size = WGPU_WHOLE_SIZE; }
+            var bsz = wgpu_buffer_get_size(res);
+            if (off < 0 || off >= bsz) {
+                _gpu_err_record(GPU_ERR_BUFFER, "bind group: a buffer offset at or past the buffer's end", 1);
+                return 0;
+            }
+            if (size == 0) { size = bsz - off; }   # never WGPU_WHOLE_SIZE (above)
+            if (size < 0 || size > bsz - off) {
+                _gpu_err_record(GPU_ERR_BUFFER, "bind group: a buffer range past the buffer's end", 1);
+                return 0;
+            }
             store64(w + 16, res);
-            store64(w + 24, load64(e + 16));
+            store64(w + 24, off);
             store64(w + 32, size);
         } elif (kind == GPU_BG_TEXTURE) {
             var view = load64(res + 8);
@@ -151,6 +202,14 @@ fn _backend_wgpu_bind_group_create(ctx, g): i64 {
             }
             store64(w + 48, view);
         } elif (kind == GPU_BG_SAMPLER) {
+            # 4.5.3: a gpu_sampler_create intent is a tagged integer, not a
+            # WGPUSampler: wgpu read 0x5A4D00xx as one and faulted. gpu_bg_sampler
+            # refuses one; this repeats it for a builder written directly.
+            if (_gpu_sampler_tagged(res)) {
+                _gpu_err_record(GPU_ERR_PIPELINE,
+                  "bind group: a sampler entry is a gpu_sampler_create intent (use gpu_sampler_object_create)", 1);
+                return 0;
+            }
             store64(w + 40, res);
         } else {
             _gpu_err_record(GPU_ERR_PIPELINE, "bind group: unknown entry kind", 1);
@@ -220,6 +279,12 @@ fn _backend_wgpu_sampler_object_create(ctx, sd): i64 {
 
 fn _backend_wgpu_sampler_object_release(ctx, s): i64 {
     if (s == 0) { return 0; }
+    # 4.5.3: an intent is no object (wgpu released 0x5A4D00xx as a WGPUSampler).
+    if (_gpu_sampler_tagged(s)) {
+        _gpu_err_record(GPU_ERR_OTHER,
+          "sampler release: a gpu_sampler_create intent is not a sampler object (nothing to release)", 1);
+        return GPU_ERR_OTHER;
+    }
     wgpu_sampler_release(s);
     return 0;
 }
@@ -254,6 +319,44 @@ fn _wgpu_stencil_face_default(dst): i64 {
     return 0;
 }
 
+# The WGPUPipelineLayout of the `gc` (1 .. _WGPU_RS_BGL_MAX) group layouts at
+# `groups` (8 bytes each, group order), made in the render state and scoped: 0
+# with the reason recorded when wgpu refuses it (or `gc` is out of range, or a
+# group has no layout). The caller releases it once its pipeline holds it. 4.5.3:
+# the one copy (the render and compute pipeline creates each had theirs). 4.5.3
+# (the audit's 1042): a NULL group layout is refused here as the public creates
+# refuse it, for a caller that skips them; wgpu-native aborts on one.
+fn _wgpu_pipeline_layout_make(ctx, rs, groups, gc): i64 {
+    if (gc < 1) { _gpu_err_record(GPU_ERR_PIPELINE, "pipeline layout: no group layouts", 1); return 0; }
+    if (gc > _WGPU_RS_BGL_MAX) {
+        _gpu_err_record(GPU_ERR_PIPELINE, "pipeline layout: more than 8 group layouts", 1);
+        return 0;
+    }
+    var hs = rs + _WGPU_RS_BGL_HANDLES;
+    for (var g = 0; g < gc; g = g + 1) {
+        var gl = load64(groups + g * 8);
+        if (gl == 0) {
+            _gpu_err_record(GPU_ERR_PIPELINE, "pipeline layout: a group below the highest has no layout", 1);
+            return 0;
+        }
+        store64(hs + g * 8, gl);
+    }
+    var pl = rs + _WGPU_RS_PL_DESC;
+    memset(pl, 0, 48);
+    store64(pl + 24, gc);
+    store64(pl + 32, hs);
+    var device = gpu_ctx_device(ctx);
+    var scoped = _wgpu_scope_open(device);
+    var layout = wgpu_device_create_pipeline_layout(device, pl);
+    if (scoped == 0) {
+        if (_wgpu_scope_close(ctx, device) != 0) {
+            if (layout != 0) { wgpu_pipeline_layout_release(layout); }
+            return 0;
+        }
+    }
+    return layout;
+}
+
 fn _backend_wgpu_render_pipeline_create_desc(ctx, d): i64 {
     if (ctx == 0) { return 0; }
     if (d == 0) { return 0; }
@@ -261,26 +364,20 @@ fn _backend_wgpu_render_pipeline_create_desc(ctx, d): i64 {
     if (rs == 0) { return 0; }
     var device = gpu_ctx_device(ctx);
 
+    # 0. 4.5.3: the counts bound what is copied below into fixed render-state
+    # scratch (8 group layouts, 8 vertex buffers of 16 attributes, 8 colour
+    # targets) and the descriptor's own arrays (4 groups). gpu_pipeline_desc_validate
+    # refuses a corrupt count with this reason; the check is repeated for a caller
+    # that skips it (the mip blit builds its descriptor on the stack). Before, a
+    # count the setters cannot produce wrote past the scratch and the render state.
+    var why = _gpu_pipe_counts_unfit(d);
+    if (why != 0) { _gpu_err_record(GPU_ERR_PIPELINE, why, 1); return 0; }
+
     # 1. An explicit pipeline layout when the descriptor names group layouts.
     var layout = 0;
     var gc = load64(d + 80);
     if (gc > 0) {
-        var hs = rs + _WGPU_RS_BGL_HANDLES;
-        for (var g = 0; g < gc; g = g + 1) {
-            store64(hs + g * 8, load64(d + GPU_PIPE_OFF_GROUPS + g * 8));
-        }
-        var pl = rs + _WGPU_RS_PL_DESC;
-        memset(pl, 0, 48);
-        store64(pl + 24, gc);
-        store64(pl + 32, hs);
-        var scoped_pl = _wgpu_scope_open(device);
-        layout = wgpu_device_create_pipeline_layout(device, pl);
-        if (scoped_pl == 0) {
-            if (_wgpu_scope_close(ctx, device) != 0) {
-                if (layout != 0) { wgpu_pipeline_layout_release(layout); }
-                return 0;
-            }
-        }
+        layout = _wgpu_pipeline_layout_make(ctx, rs, d + GPU_PIPE_OFF_GROUPS, gc);
         if (layout == 0) { return 0; }
     }
 
@@ -381,7 +478,7 @@ fn _backend_wgpu_render_pipeline_create_desc(ctx, d): i64 {
         return 0;
     }
     if (h == 0) { return 0; }
-    var pipe = _wgpu_pipe_rec_new(h, 0);   # 4.5.2: pooled, given back on release
+    var pipe = _wgpu_pipe_rec_new(h, 0, _WGPU_KIND_RENDER);   # 4.5.2: pooled, given back on release
     if (pipe == 0) { wgpu_render_pipeline_release(h); return 0; }
     return pipe;
 }
@@ -391,35 +488,95 @@ fn _backend_wgpu_render_pipeline_create_desc(ctx, d): i64 {
 # ================================================================
 # `pass` is the record _backend_wgpu_render_pass_begin returns: the
 # WGPURenderPassEncoder is at +8. The public calls validated the arguments; the
-# rest is wgpu's (a refusal surfaces at gpu_render_pass_end). A pre-4.3.0
-# launcher has no slots 67-72: those wrappers return GPU_ERR_FFI_SYMBOL.
+# rest is wgpu's (a refusal surfaces at gpu_render_pass_end), but for the vertex and
+# index buffer windows, bounded here (4.5.3, below). A pre-4.3.0 launcher has no
+# slots 67-72: those wrappers return GPU_ERR_FFI_SYMBOL, and the slots record why
+# (4.5.3, _wgpu_draw_rc).
+#
+# 4.5.3 (audit R1-17): every refusal made below records its reason, as the public
+# calls' own do (src/gpu_draw.cyr): a pass that is not open, a compute pass, a
+# compute or released pipeline, and that launcher. They returned the bare code, so
+# gpu_last_error_message() still held an earlier call's reason.
 
+# The pass encoder, or 0: a null pass, or (4.5.3, the reason recorded) a pass that is
+# not open (ended, or never begun: no encoder at +8) or a compute pass, whose encoder
+# at +8 is a WGPUComputePassEncoder (src/backend_wgpu.cyr, _WGPU_KIND_*). Every
+# draw-time call below goes through here, and so does gpu_render_pass_debug_*
+# (src/debug.cyr); the public calls refuse a null pass before they get here.
 fn _wgpu_pass_encoder(pass): i64 {
     if (pass == 0) { return 0; }
-    return load64(pass + 8);
+    if (_wgpu_rpass_refused(pass)) { return 0; }
+    var pe = load64(pass + 8);
+    if (pe == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "render pass call: the pass is not open (ended, or never begun)", 1);
+    }
+    return pe;
+}
+
+# A slot 67-72 wrapper's result: GPU_ERR_FFI_SYMBOL (a launcher that predates 4.3.0;
+# nothing was called) with `why` recorded, any other result as it is.
+fn _wgpu_draw_rc(rc, why): i64 {
+    if (rc == GPU_ERR_FFI_SYMBOL) { _gpu_err_record(GPU_ERR_FFI_SYMBOL, why, 1); }
+    return rc;
 }
 
 fn _backend_wgpu_pass_set_pipeline(ctx, pass, pipe): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
+    if (_wgpu_rpipe_refused(pipe)) { return GPU_ERR_PIPELINE; }   # 4.5.3: a compute pipeline
     var h = load64(pipe);
-    if (h == 0) { return GPU_ERR_PIPELINE; }
+    if (h == 0) {
+        _gpu_err_record(GPU_ERR_PIPELINE, "render pass set_pipeline: the pipeline was released", 1);
+        return GPU_ERR_PIPELINE;
+    }
     wgpu_render_pass_encoder_set_pipeline(pe, h);
     return 0;
+}
+
+# 4.5.3 audit (finding 1006): the window a vertex or index buffer binds is bounded
+# against the buffer's size (wgpuBufferGetSize, slot 13) before wgpu sees it: an offset
+# or a range past the buffer's end is GPU_ERR_BUFFER, its reason recorded. The public
+# calls check the sign and the alignment only, and wgpu refused such a window at
+# gpu_render_pass_end, dropping the frame. An index buffer bound at its end (offset ==
+# its size) is refused too: wgpu takes it as an empty binding and hands Vulkan an
+# offset at the end of a VkBuffer it does not pad, which vkCmdBindIndexBuffer does not
+# allow (what happens is the driver's). Nothing can be drawn from it, and binding
+# nothing instead would leave the previous index buffer bound. A vertex buffer may be
+# bound at its end (an empty binding): wgpu pads every VERTEX buffer. Size 0 stays "to
+# the end" (WGPU_WHOLE_SIZE). Overflow-safe: the offset and size are not negative.
+fn _wgpu_draw_window_fail(msg): i64 {
+    _gpu_err_record(GPU_ERR_BUFFER, msg, 1);
+    return GPU_ERR_BUFFER;
 }
 
 fn _backend_wgpu_pass_set_vertex_buffer(ctx, pass, slot, buf, off, size): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
+    if (buf == 0) { return GPU_ERR_BUFFER; }   # refused by the public call; no size to read
+    var bsz = wgpu_buffer_get_size(buf);
+    if (off < 0 || off > bsz) { return _wgpu_draw_window_fail("set_vertex_buffer: an offset past the buffer's end"); }
+    if (size < 0 || size > bsz - off) {
+        return _wgpu_draw_window_fail("set_vertex_buffer: a range past the buffer's end");
+    }
     var sz = if (size == 0) { WGPU_WHOLE_SIZE } else { size };
-    return wgpu_render_pass_encoder_set_vertex_buffer(pe, slot, buf, off, sz);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_set_vertex_buffer(pe, slot, buf, off, sz),
+      "set_vertex_buffer: the launcher predates 4.3.0 (no slot 67)");
 }
 
 fn _backend_wgpu_pass_set_index_buffer(ctx, pass, buf, fmt, off, size): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
+    if (buf == 0) { return GPU_ERR_BUFFER; }   # refused by the public call; no size to read
+    var bsz = wgpu_buffer_get_size(buf);
+    if (off < 0 || off >= bsz) {
+        return _wgpu_draw_window_fail("set_index_buffer: an offset at or past the buffer's end (nothing to index)");
+    }
+    if (size < 0 || size > bsz - off) {
+        return _wgpu_draw_window_fail("set_index_buffer: a range past the buffer's end");
+    }
     var sz = if (size == 0) { WGPU_WHOLE_SIZE } else { size };
-    return wgpu_render_pass_encoder_set_index_buffer(pe, buf, fmt, off, sz);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_set_index_buffer(pe, buf, fmt, off, sz),
+      "set_index_buffer: the launcher predates 4.3.0 (no slot 68)");
 }
 
 fn _backend_wgpu_pass_set_bind_group(ctx, pass, group, bg, n, offsets): i64 {
@@ -439,7 +596,8 @@ fn _backend_wgpu_pass_draw(ctx, pass, vc, ic, fv, fi): i64 {
 fn _backend_wgpu_pass_draw_indexed(ctx, pass, ic, inst, first_index, base_vertex, first_inst): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
-    return wgpu_render_pass_encoder_draw_indexed(pe, ic, inst, first_index, base_vertex, first_inst);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_draw_indexed(pe, ic, inst, first_index, base_vertex, first_inst),
+      "draw_indexed: the launcher predates 4.3.0 (no slot 69)");
 }
 
 # v64 = six f64 (x, y, w, h, min depth, max depth); the launcher's viewport shim
@@ -448,25 +606,31 @@ fn _backend_wgpu_pass_set_viewport(ctx, pass, v64): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
     var rs = _wgpu_render_state(ctx);
-    if (rs == 0) { return GPU_ERR_OTHER; }
+    if (rs == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "set_viewport: no memory for the context's render state", 1);
+        return GPU_ERR_OTHER;
+    }
     var vp = rs + _WGPU_RS_VIEWPORT;
     for (var i = 0; i < 6; i = i + 1) {
         store32(vp + i * 4, f64_to_f32(load64(v64 + i * 8)));
     }
-    return wgpu_render_pass_encoder_set_viewport(pe, vp);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_set_viewport(pe, vp),
+      "set_viewport: the launcher predates 4.3.0 (no slot 70)");
 }
 
 fn _backend_wgpu_pass_set_scissor(ctx, pass, x, y, w, h): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
-    return wgpu_render_pass_encoder_set_scissor_rect(pe, x, y, w, h);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_set_scissor_rect(pe, x, y, w, h),
+      "set_scissor: the launcher predates 4.3.0 (no slot 71)");
 }
 
 # A mabda Color (four f64 r, g, b, a) is a WGPUColor.
 fn _backend_wgpu_pass_set_blend_constant(ctx, pass, color): i64 {
     var pe = _wgpu_pass_encoder(pass);
     if (pe == 0) { return GPU_ERR_OTHER; }
-    return wgpu_render_pass_encoder_set_blend_constant(pe, color);
+    return _wgpu_draw_rc(wgpu_render_pass_encoder_set_blend_constant(pe, color),
+      "set_blend_constant: the launcher predates 4.3.0 (no slot 72)");
 }
 
 # ================================================================
@@ -476,7 +640,10 @@ fn _backend_wgpu_pass_set_blend_constant(ctx, pass, color): i64 {
 # address bits), and before 4.3.0 every textured draw created a WGPUSampler from
 # it and released it afterwards, bump-allocating its descriptor. There are four
 # intents (point / bilinear x clamp / wrap); each is created once per context and
-# kept in the render state until the context is released.
+# kept in the render state until the context is released. The filter and address
+# bits are taken as 0 / 1 (point / bilinear, clamp / wrap). 4.5.3: the descriptor
+# is sampler.cyr's mapping (_wgpu_sampler_desc_from_intent), filled into the render
+# state; this function kept a second copy of it, and only the unused one was tested.
 fn _wgpu_cached_sampler(ctx, intent): i64 {
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
@@ -485,16 +652,7 @@ fn _wgpu_cached_sampler(ctx, intent): i64 {
     var slot = rs + _WGPU_RS_SAMPLERS + (f + a * 2) * 8;
     var s = load64(slot);
     if (s != 0) { return s; }
-    var d = rs + _WGPU_RS_DESC;
-    _sampler_desc_init(d, 0);
-    var amode = if (a == NATIVE_SAMP_ADDR_WRAP) { WGPU_ADDRESS_MODE_REPEAT } else { WGPU_ADDRESS_MODE_CLAMP_TO_EDGE };
-    store32(d + 24, amode);
-    store32(d + 28, amode);
-    store32(d + 32, amode);
-    var fmode = if (f == NATIVE_SAMP_FILTER_BILINEAR) { WGPU_FILTER_MODE_LINEAR } else { WGPU_FILTER_MODE_NEAREST };
-    store32(d + 36, fmode);
-    store32(d + 40, fmode);
-    store32(d + 44, WGPU_MIPMAP_FILTER_NEAREST);
+    var d = _wgpu_sampler_desc_from_intent(rs + _WGPU_RS_DESC, f, a);
     s = wgpu_device_create_sampler(gpu_ctx_device(ctx), d);
     store64(slot, s);
     return s;

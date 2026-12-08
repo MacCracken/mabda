@@ -1,17 +1,20 @@
 # @internal — SPIR-V module → MIR lowering (Phase N.2b)
 # spirv_lower.cyr — walks a *validated* SPIR-V compute module (via the N.1b
-# parser + tables) and builds MIR (the N.2a data model) for a STRAIGHT-LINE
-# compute function. Plus the gap-closing probe passes the N.1b parser does NOT
+# parser + tables) and builds MIR (the N.2a data model) for its one GLCompute
+# entry function. Plus the gap-closing probe passes the N.1b parser does NOT
 # provide: OpDecorate BuiltIn resolution (the N.2 design + adversarial review
 # flagged this as the highest-risk gap — a mis-resolved builtin silently flips a
 # value's uniformity).
 #
-# N.2b-1 (this cut): the non-memory subset — constants, builtins, the builtin
-# OpLoad alias, OpCompositeExtract, the i32/u32/f32 ALU + conversion ops, and
-# OpReturn; control flow is rejected (LOWER_ERR_CONTROL_FLOW), unmapped ops fail
-# loud (MIR_ERR_UNSUPPORTED_OP). N.2b-2 adds the buffer memory path
-# (OpAccessChain + OpLoad/OpStore of a StorageBuffer + the offset-overflow
-# guard) — those ops currently fail loud, not silently.
+# The accepted subset (_spirv_lower_one_instr, the dispatcher, is the list): constants (scalar,
+# f64, vector composites), the compute builtins, OpAccessChain / OpLoad / OpStore of a bound
+# buffer (N.2b-2; vecN elements since N.10c), OpCompositeConstruct / Extract, the integer and
+# float ALU (OpUDiv / OpUMod / OpSDiv / OpSRem / OpSMod / OpFDiv expand to macros), integer and
+# ordered f64 compares, OpSelect, the conversions, the GLSL.std.450 math it names, and structured
+# control flow: OpSelectionMerge / OpBranch / OpBranchConditional (N.7), OpLoopMerge and OpPhi
+# (4.1.0). Debug information (OpLine / OpNoLine, a NonSemantic.* OpExtInst) lowers to nothing
+# (4.5.3). Anything else fails loud: MIR_ERR_UNSUPPORTED_OP, or the LOWER_ERR_* naming the shape
+# (the open limits: docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md).
 #
 # Returns: 0 (SPIRV_LOWER_OK) on success, or a NEGATIVE error code (mirrors the
 # mir.cyr index-builder convention so a single `r < 0` check propagates).
@@ -39,7 +42,7 @@ const SPIRV_OP_IMUL           = 132;
 const SPIRV_OP_FMUL           = 133;
 const SPIRV_OP_UDIV           = 134;   # N.9 — float-reciprocal macro
 const SPIRV_OP_SDIV           = 135;   # N.9d — sign-magnitude over the udiv core
-const SPIRV_OP_FDIV           = 136;   # F.7f.6b — f64 reciprocal Newton macro (f32 fail-loud)
+const SPIRV_OP_FDIV           = 136;   # the div_scale Newton macro: f64 F.7f.6b, f32 v4.1.0
 const SPIRV_OP_UMOD           = 137;   # N.9c — udiv core, remainder select
 const SPIRV_OP_SREM           = 138;   # N.9d — signed remainder (dividend sign)
 const SPIRV_OP_SMOD           = 139;   # N.9d — floored modulo (divisor sign)
@@ -57,18 +60,20 @@ const SPIRV_OP_FORD_LESSTHANEQUAL  = 188;
 const SPIRV_OP_FORD_GREATERTHANEQUAL = 190;
 const SPIRV_OP_SELECT         = 169;   # F.7f.8 — cond ? x : y (v_bfi_b32 blend)
 const SPIRV_OP_RETURN         = 253;
+# Debug lines (4.5.3, audit #329): they lower to nothing, in a body and among a block's phis.
+const SPIRV_OP_LINE           = 8;
+const SPIRV_OP_NO_LINE        = 317;
 
-# Control-flow ops. N.7: BRANCH/BRANCH_CONDITIONAL/SELECTION_MERGE lower; LOOP_MERGE
-# (back-edges break the forward linear-scan) + PHI (the MVP forbids merge-consumed
-# values) still fail loud.
+# Control-flow ops: OpBranch / OpBranchConditional / OpSelectionMerge since N.7, OpLoopMerge
+# and OpPhi since 4.1.0 (a phi's copies go on its incoming edges: _spirv_emit_phi_moves).
 const SPIRV_OP_LOOP_MERGE        = 246;
 const SPIRV_OP_SELECTION_MERGE   = 247;
 const SPIRV_OP_BRANCH            = 249;
 const SPIRV_OP_BRANCH_CONDITIONAL  = 250;
 const SPIRV_OP_PHI               = 245;
 
-# Integer comparison opcodes (N.7) → MIR_OP_ICMP_*. Unsigned forms (indices are
-# unsigned); the signed variants land when a kernel needs them.
+# Integer comparison opcodes → MIR_OP_ICMP_*: the unsigned forms since N.7, the signed ones
+# since N.8b-4 (IEqual / INotEqual are sign-agnostic).
 const SPIRV_OP_IEQUAL            = 170;
 const SPIRV_OP_INOTEQUAL         = 171;
 const SPIRV_OP_UGREATERTHAN      = 172;
@@ -105,7 +110,8 @@ const SPIRV_SC_UNIFORM      = 2;
 const SPIRV_SC_PUSH_CONSTANT  = 9;
 const SPIRV_SC_STORAGE_BUFFER = 12;
 
-# Lowering error codes (disjoint from spirv_parse 1-11 and mir 20-25).
+# Lowering error codes 26-29 and 33-40 (disjoint from spirv_parse 1-11 and mir 20-25 / 30-32;
+# every stage's band: gpu_shader_error_name, src/compute.cyr).
 const SPIRV_LOWER_OK        = 0;
 const LOWER_ERR_CONTROL_FLOW  = 26;
 const LOWER_ERR_NO_ENTRY    = 27;
@@ -122,8 +128,35 @@ const LOWER_ERR_SELECT_UNIFORM_COND = 34;  # (retired 4.4.0) int-compare cond is
 # v4.4.0 — the scratch-buffer contract: out_bi[] (out_bi_len bytes) holds fewer
 # than id_bound i64 records, so the builtin side-table would be written past it.
 const LOWER_ERR_OUTBI_SHORT = 35;
+# 4.5.3 (audit) — a buffer variable in a DescriptorSet other than 0. The native binding ABI is
+# one flat array (binding k -> USER_DATA s[2k:2k+1] on GFX9, UR(4 + 2k) on SM75) that
+# gpu_compute_dispatch fills from @group(0), so (set 1, binding b) silently aliased (set 0,
+# binding b); wgpu binds group 0 only and refuses such a module at dispatch.
+const LOWER_ERR_DESCRIPTOR_SET = 36;
+# 4.5.3 (audit) — a workgroup size the lowering cannot see: OpExecutionModeId LocalSizeId (its
+# sizes are constant <id>s, SPIR-V 1.2+), or an object decorated BuiltIn WorkgroupSize whose
+# value is not the LocalSize the module also states (it takes precedence over LocalSize). Both
+# compiled as the LocalSize words or 1 x 1 x 1, so the kernel ran 1/N of its invocations.
+const LOWER_ERR_LOCAL_SIZE = 37;
+# 4.5.3 (audit #1017) — an SPV_KHR_float_controls execution mode (DenormPreserve /
+# DenormFlushToZero / RoundingModeRTZ, per width) the lowering target does not honour. They were
+# never read: GFX9 runs every kernel with FLOAT_MODE 0xC0 (f32 denormals FLUSHED, f16 / f64 kept,
+# round to nearest even) and SM75 sets no .FTZ (every denormal kept), so a module that asked for
+# the other got it with no error. _spirv_check_float_controls has the per-target table.
+const LOWER_ERR_FLOAT_CONTROLS = 38;
+# 4.5.3 (audit #316) — a struct member 0 decorated with a non-zero Offset. The access chain puts
+# the runtime array at byte 0 of its block (std430, like the ArrayStride it checks), and the Offset
+# was never read, so GLSL's `layout(offset = 16) float d[];` read and wrote 16 bytes low.
+const LOWER_ERR_MEMBER_OFFSET = 39;
+# 4.5.3 (audit #321) — more than one GLCompute OpEntryPoint (a WGSL file with two @compute
+# functions, say). gpu_compute_dispatch takes no entry name, so native lowered the first and ran
+# it while wgpu refused the same module (no entry point named, several to choose from). A Vertex
+# or Fragment entry beside the one GLCompute entry is not counted.
+const LOWER_ERR_ENTRY_AMBIGUOUS = 40;
 
 const SPIRV_DECO_ARRAY_STRIDE = 6;    # OpDecorate %arrayType ArrayStride <n>
+const SPIRV_OP_MEMBER_DECORATE = 72;  # OpMemberDecorate %struct <member> <decoration> <operands>
+const SPIRV_DECO_OFFSET       = 35;   # OpMemberDecorate %struct <member> Offset <bytes>
 
 # ================================================================
 # Gap-closing pass: OpDecorate BuiltIn → a per-<id> side-table
@@ -188,9 +221,20 @@ fn _spirv_builtin_for_var(out_bi, vid): i64 {
 # the OpVariable instruction offset (word 1 = its pointer result-type).
 fn _spirv_seed_variable(types, deco, m, out_bi, ptr, off, vid, sclass): i64 {
     var idb = spirv_hdr_id_bound(ptr);
-    # `vid` indexes the id_bound-sized deco / out_bi tables — bound it first.
-    if (vid == 0) { return 0; }
-    if (vid >= idb) { return 0; }
+    # `vid` indexes the id_bound-sized deco / out_bi tables — bound it first. 4.5.3 (audit #335):
+    # such a variable was skipped silently; an <id> of 0 or past id_bound is refused like any other.
+    if (vid == 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (vid >= idb) { return 0 - MIR_ERR_ID_OOR; }
+    # 4.5.3 (audit): a buffer in DescriptorSet 1+ is refused (LOWER_ERR_DESCRIPTOR_SET). Absent
+    # (-1) and 0 pass. It is checked where the variable is declared, not where it is used: the
+    # binding counts (gfx9_abi_assign, sm75_binding_count) count every declared buffer.
+    var buffer = 0;
+    if (sclass == SPIRV_SC_STORAGE_BUFFER) { buffer = 1; }
+    if (sclass == SPIRV_SC_UNIFORM) { buffer = 1; }
+    if (sclass == SPIRV_SC_PUSH_CONSTANT) { buffer = 1; }
+    if (buffer == 1) {
+        if (spirv_deco_set(deco, vid) > 0) { return 0 - LOWER_ERR_DESCRIPTOR_SET; }
+    }
     if (sclass == SPIRV_SC_STORAGE_BUFFER) { return mir_set_bufvar(m, vid, spirv_deco_binding(deco, vid)); }
     if (sclass == SPIRV_SC_UNIFORM) { return mir_set_bufvar(m, vid, spirv_deco_binding(deco, vid)); }
     if (sclass == SPIRV_SC_PUSH_CONSTANT) { return mir_set_bufvar(m, vid, spirv_deco_binding(deco, vid)); }
@@ -229,6 +273,9 @@ fn _spirv_lower_seed_globals(ptr, byte_len, types, deco, m, out_bi): i64 {
                     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
                     cval = cval | (spirv_word(ptr, off + 4) << 32);
                 }
+                # 4.5.3 (audit #335): the result <id> lies in 1 .. id_bound - 1 (past it is the synth range).
+                var crid = _spirv_check_label(ptr, spirv_word(ptr, off + 2));
+                if (crid < 0) { return crid; }
                 var cr = mir_set_const(m, spirv_word(ptr, off + 2), cty, cval);
                 if (cr < 0) { return cr; }
             }
@@ -281,6 +328,21 @@ fn _spirv_val_type(m, id): i64 {
     return mir_val_type(m, id);
 }
 
+# A value operand <id> read from the stream of the module at `ptr`: the <id>, or a NEGATIVE error.
+# SPIR-V requires every <id> to lie in 1 .. id_bound - 1, which _spirv_check_label enforces for
+# labels and the dispatcher for result <id>s. ⛔ 4.5.3 (audit #317 / #335): operands were bounded by
+# cap_ids alone. <id> 0 is mir_emit's "no operand", so `OpIAdd %r %x %0` lowered with a missing
+# source (SM75 read RZ and compiled x + 0; GFX9 refused it only at encode), and an <id> at or past
+# id_bound names one of the lowering's own temporaries ([id_bound, cap_ids)), which the op then
+# read with no error. 0 is MIR_ERR_UNSUPPORTED_OP (as load / store / select had it), past id_bound
+# or cap_ids MIR_ERR_ID_OOR. Immediates (an extract's component, a label) are not operands.
+fn _spirv_operand(ptr, m, id): i64 {
+    if (id == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    if (id >= spirv_hdr_id_bound(ptr)) { return 0 - MIR_ERR_ID_OOR; }
+    if (id >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+    return id;
+}
+
 # 1 if both `a` and `b` are compile-time constants (so a binary op over them folds).
 # Bounds-guarded against the untrusted id range (cap_ids = m+64), like the table builders.
 fn _spirv_both_const(m, a, b): i64 {
@@ -301,7 +363,8 @@ fn _spirv_both_const(m, a, b): i64 {
 # If `opid` is an f64 compile-time constant, materialize it into a VGPR pair via MIR_OP_F64_CONST
 # (its 64-bit payload split lo/hi) and return the new value id; else return opid unchanged. VOP3
 # cannot encode a 64-bit literal operand, so an f64 const operand of an arith op must first be in a
-# register pair — unlike f32, whose const operand the emit can inline/literal-materialize (F.7f.9).
+# register pair (F.7f.9). An f32 constant can ride a VOP2 as a literal dword, and a 2-source VOP3
+# through the scratch VGPR, but not the 3-source VOP3s: _spirv_f32_arg below.
 fn _spirv_f64_arg(m, opid): i64 {
     if (opid == 0) { return opid; }
     var cap = load64(m + 64);
@@ -313,10 +376,30 @@ fn _spirv_f64_arg(m, opid): i64 {
       MIR_FLAG_A_IMM | MIR_FLAG_B_IMM);
 }
 
+# 4.5.3 (audit) — the f32 twin for an operand of a 3-source VOP3 (v_div_scale_f32 /
+# v_div_fixup_f32 in the GFX9 division macro, v_fma_f32 for GLSL Fma, v_med3_f32 for FClamp):
+# VOP3 has no literal form and _emit_div_scale / _emit_vop3_3src have no scratch path, so an f32
+# constant that is not one of GFX9's inline floats (+0.0, +-0.5 / 1 / 2 / 4) is copied into a
+# VGPR first (v_mov_b32 takes the literal). Every other operand is returned unchanged, so kernels
+# without such a constant keep their exact code. GFX9 only: SM75 takes the constant as it is.
+# ⛔ x / 255.0, x / 3.0, 255.0 / x, clamp(x, 0.0, 255.0) and fma(a, b, 3.0) failed with
+# CMP_ERR_VOP3_LITERAL before; wgpu takes them.
+fn _spirv_f32_arg(m, opid): i64 {
+    if (opid == 0) { return opid; }
+    var cap = load64(m + 64);
+    if (opid >= cap) { return opid; }
+    if (mir_val_kind(m, opid) != MIR_VK_CONST) { return opid; }
+    if (mir_val_type(m, opid) != MIR_T_F32) { return opid; }
+    if (gfx9_inline_float(mir_val_payload(m, opid)) != GFX9_SRC_LITERAL) { return opid; }
+    return _udiv_op(m, MIR_OP_VMOV, MIR_T_F32, opid, 0, 0, 0);
+}
+
 # Fold a binary ALU op over two constant operands → the 32-bit result value. Integer ops
 # use i64 arithmetic masked to 32 bits (`>>` is logical, correct for SHR); float ops
-# decode the f32 bits to f64, compute, and re-encode (f32_to / f64_* / f32_from). Only
-# called for the ops _spirv_alu_to_mir returns, so the trailing return is unreachable.
+# decode the f32 bits to f64, compute, and re-encode (f32_to / f64_* / f32_from), each
+# operand and the result under the target's f32 denormal rule (_spirv_fold_f32_denorm:
+# GFX9 flushes them, as its FLOAT_MODE does at run time). Only called for the ops
+# _spirv_alu_to_mir returns, so the trailing return is unreachable.
 fn _spirv_const_fold(m, mop, a, b): i64 {
     var va = mir_val_payload(m, a) & 0xFFFFFFFF;
     var vb = mir_val_payload(m, b) & 0xFFFFFFFF;
@@ -328,9 +411,11 @@ fn _spirv_const_fold(m, mop, a, b): i64 {
     if (mop == MIR_OP_XOR) { return va ^ vb; }
     if (mop == MIR_OP_SHL) { return (va << (vb & 31)) & 0xFFFFFFFF; }
     if (mop == MIR_OP_SHR) { return (va >> (vb & 31)) & 0xFFFFFFFF; }
-    if (mop == MIR_OP_FADD) { return f32_from(f64_add(f32_to(va), f32_to(vb))) & 0xFFFFFFFF; }
-    if (mop == MIR_OP_FSUB) { return f32_from(f64_sub(f32_to(va), f32_to(vb))) & 0xFFFFFFFF; }
-    if (mop == MIR_OP_FMUL) { return f32_from(f64_mul(f32_to(va), f32_to(vb))) & 0xFFFFFFFF; }
+    var fa = f32_to(_spirv_fold_f32_denorm(va));
+    var fb = f32_to(_spirv_fold_f32_denorm(vb));
+    if (mop == MIR_OP_FADD) { return _spirv_fold_f32_denorm(f32_from(f64_add(fa, fb)) & 0xFFFFFFFF); }
+    if (mop == MIR_OP_FSUB) { return _spirv_fold_f32_denorm(f32_from(f64_sub(fa, fb)) & 0xFFFFFFFF); }
+    if (mop == MIR_OP_FMUL) { return _spirv_fold_f32_denorm(f32_from(f64_mul(fa, fb)) & 0xFFFFFFFF); }
     return va;
 }
 
@@ -351,7 +436,8 @@ fn _spirv_cmp_to_mir(op): i64 {
 }
 
 # Ordered f64 comparison SPIR-V opcode → the GFX9 f64 VOPC opcode (or 0 if not an f64 ordered cmp).
-# F.7f.8. (Unordered OpFUnord* not wired; tracked in docs/archive/punchlists/3-2-punchlist.md.)
+# F.7f.8. (Unordered OpFUnord* not wired; open, in
+# docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md.)
 fn _spirv_fcmp_to_vopc(op): i64 {
     if (op == SPIRV_OP_FORD_LESSTHAN) { return GFX9_VOPC_V_CMP_LT_F64; }
     if (op == SPIRV_OP_FORD_GREATERTHAN) { return GFX9_VOPC_V_CMP_GT_F64; }
@@ -388,14 +474,16 @@ fn _spirv_lower_select(ptr, off, wc, types, m): i64 {
     if (wc < 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
     if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    if (mir_type_count(rty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # vector select not wired (punchlist)
+    if (mir_type_count(rty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # vector select: an open limit
     var result = spirv_word(ptr, off + 2);
-    var cond = spirv_word(ptr, off + 3);
+    # The condition and both objects are value <id>s (4.5.3, #317 / #335: the mask path read an
+    # object of <id> 0 as an absent operand).
+    var cond = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (cond < 0) { return cond; }
+    var o1 = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));    if (o1 < 0) { return o1; }
+    var o2 = _spirv_operand(ptr, m, spirv_word(ptr, off + 5));    if (o2 < 0) { return o2; }
     # ENFORCE: cond must be a 0/-1 select MASK — an OpFOrd* result (SSA, MIR_T_BOOL). v_bfi_b32 needs
     # exactly 0/0xFFFFFFFF; any other cond (a bool CONSTANT, or an integer-compare bool which lowers to
     # VCC/SCC with no mask register) would silently corrupt the blend. Fail loud instead. (F.7f.8 review.)
-    if (cond == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    if (cond >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
     if (mir_val_kind(m, cond) != MIR_VK_SSA) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     # INTEGER-compare condition (ranga M6, v4.1.0; reworked v4.4.0). An OpFOrd* compare
     # leaves a 0/-1 MASK (MIR_T_BOOL) that v_bfi_b32 blends; an INTEGER compare leaves its
@@ -422,48 +510,52 @@ fn _spirv_lower_select(ptr, off, wc, types, m): i64 {
         if (cdef >= mir_n_instrs(m)) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         if (mir_op_is_icmp(mir_instr_op(m, cdef)) == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         if (mir_instr_result(m, cdef) != cond) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var tx = _spirv_f64_arg(m, spirv_word(ptr, off + 4));  if (tx < 0) { return tx; }
-        var ty = _spirv_f64_arg(m, spirv_word(ptr, off + 5));  if (ty < 0) { return ty; }
-        if (tx == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (ty == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (tx >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
-        if (ty >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+        var tx = _spirv_f64_arg(m, o1);  if (tx < 0) { return tx; }
+        var ty = _spirv_f64_arg(m, o2);  if (ty < 0) { return ty; }
         # a = cond, b = obj1 (TRUE), c = obj2 (FALSE).
         return mir_emit(m, MIR_OP_ISELECT, result, rty, cond, tx, ty, 0);
     }
-    var x = _spirv_f64_arg(m, spirv_word(ptr, off + 4));  if (x < 0) { return x; }   # obj1 (true)
-    var y = _spirv_f64_arg(m, spirv_word(ptr, off + 5));  if (y < 0) { return y; }   # obj2 (false)
+    var x = _spirv_f64_arg(m, o1);  if (x < 0) { return x; }   # obj1 (true)
+    var y = _spirv_f64_arg(m, o2);  if (y < 0) { return y; }   # obj2 (false)
     return mir_emit(m, MIR_OP_SELECT, result, rty, cond, x, y, 0);
 }
 
 # A unary op (conversion): result-type(w1), result(w2), src(w3).
+# 4.5.3 (audit #318): an f64 OpConstant source of the two f64-SOURCE conversions (OpConvertFToS
+# of a double, OpFConvert to f32) goes into a VGPR pair first (_spirv_f64_arg), as at every other
+# f64 operand site: VOP1 has no 64-bit literal, so GFX9 refused `int(2.5lf)` with
+# CMP_ERR_VOP3_LITERAL where SM75 compiled it. The other conversions keep the raw <id>: an f64
+# constant there is invalid SPIR-V, and it still fails loud (gfx9_isel's operand-class check).
 fn _spirv_lower_unary(ptr, off, wc, mop, types, m): i64 {
     if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
     if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    var e = mir_emit(m, mop, spirv_word(ptr, off + 2), rty, spirv_word(ptr, off + 3), 0, 0, 0);
+    var src = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));   # 4.5.3 (#317 / #335)
+    if (src < 0) { return src; }
+    if (mop == MIR_OP_CVT_I32_F64) { src = _spirv_f64_arg(m, src); }
+    if (mop == MIR_OP_FCONVERT) { src = _spirv_f64_arg(m, src); }
+    if (src < 0) { return src; }
+    var e = mir_emit(m, mop, spirv_word(ptr, off + 2), rty, src, 0, 0, 0);
     if (e < 0) { return e; }
     return 0;
 }
 
-# OpLoad: a load of a builtin variable aliases the result to the seeded builtin
-# value (no instruction); a load of a buffer pointer (an OpAccessChain result,
-# kind PTR) emits MIR_OP_LOAD referencing the ptr side-table record (a = off_id
 # OpLoad of a vecN element (N.10c): emit N scalar loads at consecutive `esize`-byte offsets
 # (off_id + j*esize) into N consecutive component synths, then register the result vector. The
 # base byte offset (off_id, a VGPR) already accounts for the array index * element stride; the
 # per-component +j*esize is a synth IADD (j>0). esize = 4 for i32/f32 components, 8 for f64
 # (F.7e review: a hardcoded *4 mis-addressed f64 vec components, which are 8 bytes apart). The
-# components are packed MIR_VK_VECTOR. (HW-tested for f32 vec; f64 vec arrays land with breadth.)
+# components are packed MIR_VK_VECTOR. (HW-verified for f32 vectors, and since F.7f.4 for
+# array<dvec2>: programs/native_spirv_f64_vec_e2e.cyr.)
 fn _spirv_lower_vec_load(m, result, elem, count, off_id, pidx): i64 {
     var base_ty = mir_type_base(elem);
     var esize = if (base_ty == MIR_T_F64) { 8 } else { 4 };
     var base = mir_alloc_synth_id(m);
-    if (base < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (base < 0) { return base; }
     var k = 1;
     while (k < count) {
         var s = mir_alloc_synth_id(m);
-        if (s < 0) { return 0 - MIR_ERR_ID_OOR; }
+        if (s < 0) { return s; }
         k = k + 1;
     }
     if (base + count > 0x10000) { return 0 - MIR_ERR_ID_OOR; }
@@ -473,7 +565,7 @@ fn _spirv_lower_vec_load(m, result, elem, count, off_id, pidx): i64 {
         var coff = off_id;
         if (i > 0) {
             coff = mir_alloc_synth_id(m);
-            if (coff < 0) { return 0 - MIR_ERR_ID_OOR; }
+            if (coff < 0) { return coff; }
             var ea = mir_emit(m, MIR_OP_IADD, coff, MIR_T_U32, off_id, i * esize, 0, MIR_FLAG_B_IMM);
             if (ea < 0) { return ea; }
         }
@@ -497,7 +589,7 @@ fn _spirv_lower_vec_store(m, elem, count, off_id, pidx, value): i64 {
         var coff = off_id;
         if (i > 0) {
             coff = mir_alloc_synth_id(m);
-            if (coff < 0) { return 0 - MIR_ERR_ID_OOR; }
+            if (coff < 0) { return coff; }
             var ea = mir_emit(m, MIR_OP_IADD, coff, MIR_T_U32, off_id, i * esize, 0, MIR_FLAG_B_IMM);
             if (ea < 0) { return ea; }
         }
@@ -510,13 +602,17 @@ fn _spirv_lower_vec_store(m, elem, count, off_id, pidx, value): i64 {
     return 0;
 }
 
-# so the uniformity sweep classifies the load; b = ptr index for N.3).
+# OpLoad: a load of a builtin variable aliases the result to the seeded builtin
+# value (no instruction); a load of a buffer pointer (an OpAccessChain result,
+# kind PTR) emits MIR_OP_LOAD referencing the ptr side-table record (a = off_id
+# so the uniformity sweep classifies the load; b = ptr index for N.3), or, for a
+# vecN element, N of them (_spirv_lower_vec_load above).
 fn _spirv_lower_load(ptr, off, wc, m): i64 {
     if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var src = spirv_word(ptr, off + 3);
-    # `src` indexes vals[] (sized cap_ids) — bound it before mir_val_kind reads it.
-    if (src == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    if (src >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+    # `src` indexes vals[] (sized cap_ids) — bound it before mir_val_kind reads it (and, 4.5.3,
+    # by id_bound: past it is the lowering's synth range).
+    var src = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));
+    if (src < 0) { return src; }
     var k = mir_val_kind(m, src);
     if (k == MIR_VK_BUILTIN) {
         return _mir_set_val(m, spirv_word(ptr, off + 2), MIR_VK_BUILTIN,
@@ -541,14 +637,12 @@ fn _spirv_lower_load(ptr, off, wc, m): i64 {
 # MIR_OP_STORE (no result; a = off_id, b = ptr index, c = value id).
 fn _spirv_lower_store(ptr, off, wc, m): i64 {
     if (wc < 3) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var pid = spirv_word(ptr, off + 1);
-    if (pid == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    if (pid >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+    var pid = _spirv_operand(ptr, m, spirv_word(ptr, off + 1));   # 4.5.3: bounded by id_bound too
+    if (pid < 0) { return pid; }
     if (mir_val_kind(m, pid) != MIR_VK_PTR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var pidx = mir_val_payload(m, pid);
-    var value = spirv_word(ptr, off + 2);
-    if (value == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    if (value >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+    var value = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
+    if (value < 0) { return value; }
     var elem = mir_ptr_elem_type(m, pidx);
     var ecount = mir_type_count(elem);
     if (ecount > 1) { return _spirv_lower_vec_store(m, elem, ecount, mir_ptr_off_id(m, pidx), pidx, value); }
@@ -558,20 +652,25 @@ fn _spirv_lower_store(ptr, off, wc, m): i64 {
     return 0;
 }
 
+# Record the access in the ptr side-table. Both callers pass const_off 0 and dynamic 1: the byte
+# offset is always the VGPR value off_id (a constant index is copied into one), so the record's
+# const_off / dynamic fields are unused. They fit the FLAT immediate offset, an optimization not
+# taken (docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md).
 fn _spirv_finish_ptr(m, rid, binding, elem, off_id, const_off, dynamic): i64 {
     var pr = mir_add_ptr(m, rid, binding, elem, off_id, const_off, dynamic);
     if (pr < 0) { return pr; }
     return 0;
 }
 
-# OpAccessChain, MVP shape: pointer -> struct{ runtimearray<scalar> }, exactly two
+# OpAccessChain, MVP shape: pointer -> struct{ runtimearray<scalar or vecN> }, exactly two
 # indices: result-type(w1, pointer-to-element), result(w2, %ptr), base(w3, %var),
 # member-index(w4, const = 0), array-index(w5, id). Records a (binding, byte-
-# offset) access; byte offset = array_index * element_stride. A constant index
-# folds to const_off (overflow-guarded); a dynamic index emits a synth IMUL whose
-# result is off_id. Deeper nesting / non-zero member / non-pointer result-type all
-# fail loud (deferred; see docs/archive/punchlists/3-2-punchlist.md, N.6). The dynamic-index
-# range vs the array length is an N.6/audit gate (runtime length not statically known here).
+# offset) access; byte offset = array_index * element_stride, in the VGPR off_id: a
+# constant index (overflow-guarded) is copied into one, a dynamic index multiplied
+# into one by a synth IMUL. Deeper nesting / non-zero member / non-pointer result-type all
+# fail loud (open: docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md). The
+# dynamic-index range vs the array length is an N.6/audit gate (runtime length not statically
+# known here).
 fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     var idb = spirv_hdr_id_bound(ptr);
     if (wc != 6) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
@@ -587,14 +686,28 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     if (midx >= idb) { return 0 - MIR_ERR_ID_OOR; }
     if (aidx == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
     if (aidx >= idb) { return 0 - MIR_ERR_ID_OOR; }
+    # ⛔ 4.5.3 (audit #315): the base must be a bound buffer variable (a BUFVAR the seed pass made
+    # from a StorageBuffer / Uniform OpVariable), and its binding comes from that record. Any other
+    # base was accepted, with its binding read from the decoration table for whatever <id> it was:
+    # a Workgroup / Private / Input variable, an access chain, a push-constant block (seeded with no
+    # Binding: -1). An undecorated one failed late as CMP_ERR_BINDING_RANGE; one decorated Binding
+    # 256 passed GFX9's binding check as 256 & 0xFF = 0 and read and wrote the kernel's binding 0.
+    # (cap_ids is checked too: spirv_lower_module takes any MirMod, so id_bound <= cap_ids is the
+    # production frames' promise, not this function's.)
+    if (base >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+    if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    var binding = mir_val_payload(m, base);
+    if (binding < 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }   # no Binding decoration
     if (spirv_type_kind(types, rty) != SPIRV_TYK_POINTER) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
     var elem = _mir_lower_type(types, spirv_type_p1(types, rty), idb);
     if (elem == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
     # Element stride: a scalar element is `esize` bytes (4 for i32/f32, 8 for f64 — F.7e); a vecN
     # element uses the std430 array stride (vec2 → 2*esize, vec3/vec4 → 4*esize; vec3 is padded).
     # N.10c: this is what lets `array<vecN>` be indexed, with OpLoad/OpStore scalarizing the
-    # element into consecutive components. std430 is the SSBO default — a non-default ArrayStride
-    # decoration is not consulted (an MVP layout assumption, like the single-member-struct limit).
+    # element into consecutive components. std430 is the SSBO default, and the layout is assumed
+    # rather than read: the pre-passes refuse what disagrees with it, an ArrayStride other than
+    # this stride (_spirv_check_array_strides) and a member 0 not at byte 0
+    # (_spirv_check_member_offsets, 4.5.3).
     var esize = if (mir_type_base(elem) == MIR_T_F64) { 8 } else { 4 };
     var ecount = mir_type_count(elem);
     var stride = esize;
@@ -604,7 +717,6 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     # MVP: single-member struct, the member index must be the constant 0.
     if (spirv_const_type(consts, midx) == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
     if (spirv_const_value(consts, midx) != 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    var binding = spirv_deco_binding(deco, base);
     # constant array index -> materialize the constant byte offset into a VGPR. The index
     # must be an INTEGER constant (else its bits would be reinterpreted as the index), and
     # the byte offset must not overflow i32. The FLAT load/store emitter requires the per-lane
@@ -621,7 +733,7 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
         var civ = spirv_const_value(consts, aidx);
         if (civ > (0x7FFFFFFF / stride)) { return 0 - MIR_ERR_OVERFLOW; }
         var coff = mir_alloc_synth_id(m);
-        if (coff < 0) { return 0 - MIR_ERR_ID_OOR; }
+        if (coff < 0) { return coff; }
         var em = mir_emit(m, MIR_OP_VMOV, coff, MIR_T_U32, civ * stride, 0, 0, MIR_FLAG_A_IMM);
         if (em < 0) { return em; }
         return _spirv_finish_ptr(m, rid, binding, elem, coff, 0, 1);
@@ -632,13 +744,12 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     # time and so CAN bound the offset. Runtime bounds-checking is out of the compiler's scope
     # (a non-regression: the gid-indexed scalar path has always behaved this way). N.10c review #5.
     var off_id = mir_alloc_synth_id(m);
-    if (off_id < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (off_id < 0) { return off_id; }
     var e = mir_emit(m, MIR_OP_IMUL, off_id, MIR_T_U32, aidx, stride, 0, MIR_FLAG_B_IMM);
     if (e < 0) { return e; }
     return _spirv_finish_ptr(m, rid, binding, elem, off_id, 0, 1);
 }
 
-# Lower one executable body instruction. Returns 0, or a negative error.
 # Expand GlobalInvocationId.comp into the standard compute index identity
 # gid.comp = WorkgroupId.comp * local_size_comp + LocalInvocationId.comp. `result`
 # keeps the original OpCompositeExtract <id> (so downstream access chains still
@@ -648,23 +759,23 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
 # the N.5c-2a EXTRACT file-class rule puts wgid in an SGPR, lid in a VGPR.
 fn _spirv_expand_gid(m, result, ety, comp, lsz_c): i64 {
     var wgid = mir_alloc_synth_id(m);
-    if (wgid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (wgid < 0) { return wgid; }
     var r1 = mir_set_builtin(m, wgid, ety, MIR_BI_WORKGROUP_ID);
     if (r1 < 0) { return r1; }
     var lid = mir_alloc_synth_id(m);
-    if (lid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (lid < 0) { return lid; }
     var r2 = mir_set_builtin(m, lid, ety, MIR_BI_LOCAL_INVOC_ID);
     if (r2 < 0) { return r2; }
     var wcid = mir_alloc_synth_id(m);
-    if (wcid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (wcid < 0) { return wcid; }
     var e1 = mir_emit(m, MIR_OP_EXTRACT, wcid, ety, wgid, 0, comp, MIR_FLAG_C_IMM);
     if (e1 < 0) { return e1; }
     var lcid = mir_alloc_synth_id(m);
-    if (lcid < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (lcid < 0) { return lcid; }
     var e2 = mir_emit(m, MIR_OP_EXTRACT, lcid, ety, lid, 0, comp, MIR_FLAG_C_IMM);
     if (e2 < 0) { return e2; }
     var scaled = mir_alloc_synth_id(m);
-    if (scaled < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (scaled < 0) { return scaled; }
     var e3 = mir_emit(m, MIR_OP_IMUL, scaled, ety, wcid, lsz_c, 0, MIR_FLAG_B_IMM);
     if (e3 < 0) { return e3; }
     return mir_emit(m, MIR_OP_IADD, result, ety, scaled, lcid, 0, 0);
@@ -674,7 +785,7 @@ fn _spirv_expand_gid(m, result, ety, comp, lsz_c): i64 {
 # error. The udiv macro chains these.
 fn _udiv_op(m, op, type, a, b, c, flags): i64 {
     var id = mir_alloc_synth_id(m);
-    if (id < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (id < 0) { return id; }
     var e = mir_emit(m, op, id, type, a, b, c, flags);
     if (e < 0) { return e; }
     return id;
@@ -685,11 +796,14 @@ fn _udiv_op(m, op, type, a, b, c, flags): i64 {
 # work). The two cmp_ge/cndmask correction pairs are emitted contiguously so the implicit
 # VCC survives (nothing between writes VCC; no waitcnt is inserted there). 0x4F7FFFFE is
 # the magic reciprocal scale (biases the estimate down so v_rcp's ≤1-ULP error can't
-# overshoot). b=0 → q saturates to 0xFFFFFFFF (pinned in the HW test).
+# overshoot). D = 0 leaves an N-derived quotient (N + 1 after both corrections, 2 when
+# N = 0): OpUDiv and OpUMod guard it (0xFFFFFFFF, the dividend; the 100 / 0 lane of
+# programs/native_spirv_udiv_e2e.cyr pins the first), the signed ops do not (_spirv_lower_sdiv).
 # The shared u32 division CORE: VMOV N/D into VGPRs, then LLVM's float-reciprocal
 # sequence through correction-1 (the Newton-refined reciprocal, the quotient estimate,
 # remainder, and the first correction). Writes [dc, nc, q2, m2] into out (4 i64 slots) for
-# OpUDiv/OpUMod (and later signed peers) to apply their final correction + zero guard.
+# OpUDiv / OpUMod / OpSDiv / OpSRem / OpSMod to apply their final correction (and, the two
+# unsigned ones, their zero guard).
 fn _udiv_core(m, nn, dd, out): i64 {
     var u = MIR_T_U32;
     var f = MIR_T_F32;
@@ -724,8 +838,10 @@ fn _udiv_core(m, nn, dd, out): i64 {
 fn _spirv_lower_udiv(ptr, off, wc, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var result = spirv_word(ptr, off + 2);
+    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
+    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var co[32];
-    var rc = _udiv_core(m, spirv_word(ptr, off + 3), spirv_word(ptr, off + 4), &co);
+    var rc = _udiv_core(m, na, nb, &co);
     if (rc < 0) { return rc; }
     var dc = load64(&co + 0);
     var q2 = load64(&co + 16);
@@ -746,8 +862,10 @@ fn _spirv_lower_udiv(ptr, off, wc, m): i64 {
 fn _spirv_lower_umod(ptr, off, wc, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var result = spirv_word(ptr, off + 2);
+    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
+    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var co[32];
-    var rc = _udiv_core(m, spirv_word(ptr, off + 3), spirv_word(ptr, off + 4), &co);
+    var rc = _udiv_core(m, na, nb, &co);
     if (rc < 0) { return rc; }
     var dc = load64(&co + 0);
     var nc = load64(&co + 8);
@@ -762,17 +880,9 @@ fn _spirv_lower_umod(ptr, off, wc, m): i64 {
     return 0;
 }
 
-# OpFDiv(result, N, D) → the LLVM gfx900 correctly-rounded f64 division: a scaled-reciprocal
-# Newton macro. GFX9 has no f64 divide and v_rcp_f64 is only an ~f32-precision seed (the F.7f.5
-# finding), so the quotient is refined to full f64 precision: two DIV_SCALE ops normalise the
-# operands (the second writes the scale flag to VCC), v_rcp_f64 seeds 1/D, three FMA Newton
-# steps lift it to ~full precision, then DIV_FMAS (which reads VCC for the 2^±64 fixup) and
-# DIV_FIXUP produce the correctly-rounded result. The chain is emitted contiguously so VCC
-# from the 2nd DIV_SCALE survives to DIV_FMAS (the FMA/MUL between never write VCC).
-# f64-only — f32 FDiv is a parallel (simpler) macro with no consumer yet (wgpu/naga covers
-# the f32 portable path); it fails loud here (tracked: punchlist F.7f, native-f32-div note).
-# v4.1.0 — OpFDiv on f32: the correctly-rounded GFX9 sequence, the exact structural
-# mirror of the f64 macro below (same 11 steps, f32 opcodes). N = dividend, D = divisor.
+# v4.1.0 — OpFDiv on f32: the correctly-rounded GFX9 sequence, the exact structural mirror of
+# the f64 macro (_spirv_lower_fdiv, below: same 11 steps, f32 opcodes), plus since 4.5.3 the
+# two f32-denormal mode switches (13 MIR instructions). N = dividend, D = divisor.
 #
 #   s0  = div_scale(D, D, N)      scaled denominator; its VCC flag is DEAD (overwritten)
 #   rcp = v_rcp_f32(s0)           ~1-ulp seed
@@ -782,17 +892,39 @@ fn _spirv_lower_umod(ptr, off, wc, m): i64 {
 #   e2  = fma(-s0, r2, 1.0)
 #   r3  = fma(r2, e2, r2)
 #   q   = s1 * r3
+#   (f32 denormals on: s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 3)
 #   r   = fma(-s0, q, s1)         residual
 #   qf  = div_fmas(r, r3, q)      applies the 2^+-N post-scale from VCC
+#   (f32 denormals off again: ..., 0 — the kernel's FLOAT_MODE)
 #   res = div_fixup(qf, D, N)     rounding + inf/nan/zero special cases
 #
 # ⚠ VCC ADJACENCY IS LOAD-BEARING, exactly as in the f64 macro. Only the two
 # DIV_SCALEs write VCC, and the second one's flag must still be live when DIV_FMAS
-# reads it — every instruction between them (FMA/MUL) leaves VCC alone. Reordering
-# this chain, or inserting anything that touches VCC, silently produces wrong
+# reads it — every instruction between them (FMA/MUL, the s_setreg) leaves VCC alone.
+# Reordering this chain, or inserting anything that touches VCC, silently produces wrong
 # results for the subnormal/overflow cases the scale exists to handle.
+# ⛔ 4.5.3 (audit #336) — THE DENORMAL WINDOW. Compiled kernels flush f32 denormals (FLOAT_MODE
+# 0xC0), and for a numerator with |N| in about [2^-103, 2^-101) div_scale scales nothing, so the
+# residual r (about |N| * 2^-24) is itself denormal: flushed to 0, div_fmas added no correction
+# and the quotient could be 1 ulp off (N = 0x0C7F10C8, D = 0x3FA6ECE5 gave 0x0C439636, not
+# 0x0C439635; an exact model puts a quarter of the numerators with biased exponent 24 there).
+# LLVM's gfx9 f32 fdiv turns f32 denormals on around its FMA chain for exactly this. Here the
+# window opens after q (s1, q and the reciprocal steps stay in the kernel's mode) and closes
+# AFTER div_fmas, which must read the denormal r unflushed; LLVM closes it before its div_fmas,
+# but its sequence has one more correction step, and with this one that placement is still
+# wrong. div_fixup runs flushed again, so a denormal quotient comes out 0 as before.
+# Two s_setreg of MODE need 2 wait states between them (the GFX9 hazard table); r and div_fmas
+# are those two. s_setreg writes neither SCC nor VCC.
 fn _spirv_lower_fdiv_f32(m, a, b, result): i64 {
     var t = MIR_T_F32;
+    # 4.5.3 (audit): DIV_SCALE and DIV_FIXUP are 3-source VOP3s, so a non-inline constant N or D
+    # goes into a VGPR first (one copy if both are the same constant), ahead of the chain so the
+    # VCC adjacency below is untouched.
+    var na = _spirv_f32_arg(m, a);                                   if (na < 0) { return na; }
+    var nb = na;
+    if (b != a) { nb = _spirv_f32_arg(m, b); }                       if (nb < 0) { return nb; }
+    a = na;
+    b = nb;
     var s0 = _udiv_op(m, MIR_OP_F32_DIV_SCALE, t, b, b, a, 0);       if (s0 < 0) { return s0; }
     var rcp = _udiv_op(m, MIR_OP_F32_RCP, t, s0, 0, 0, 0);           if (rcp < 0) { return rcp; }
     var e1 = _udiv_op(m, MIR_OP_F32_FMA_N0_ONE, t, s0, rcp, 0, 0);   if (e1 < 0) { return e1; }
@@ -801,8 +933,12 @@ fn _spirv_lower_fdiv_f32(m, a, b, result): i64 {
     var e2 = _udiv_op(m, MIR_OP_F32_FMA_N0_ONE, t, s0, rcp2, 0, 0);  if (e2 < 0) { return e2; }
     var rcp3 = _udiv_op(m, MIR_OP_FMA, t, rcp2, e2, rcp2, 0);        if (rcp3 < 0) { return rcp3; }
     var q = _udiv_op(m, MIR_OP_FMUL, t, s1, rcp3, 0, 0);             if (q < 0) { return q; }
+    var dn = mir_emit(m, MIR_OP_F32_DENORM_MODE, 0, MIR_T_VOID, 1, 0, 0, MIR_FLAG_A_IMM);
+    if (dn < 0) { return dn; }
     var r = _udiv_op(m, MIR_OP_F32_FMA_N0, t, s0, q, s1, 0);         if (r < 0) { return r; }
     var qf = _udiv_op(m, MIR_OP_F32_DIV_FMAS, t, r, rcp3, q, 0);     if (qf < 0) { return qf; }
+    var df = mir_emit(m, MIR_OP_F32_DENORM_MODE, 0, MIR_T_VOID, 0, 0, 0, MIR_FLAG_A_IMM);
+    if (df < 0) { return df; }
     var er = mir_emit(m, MIR_OP_F32_DIV_FIXUP, result, t, qf, b, a, 0);
     if (er < 0) { return er; }
     return 0;
@@ -819,6 +955,27 @@ fn spirv_lower_set_target(t): i64 {
     return 0;
 }
 
+# An f32 bit pattern as the lowering target's f32 arithmetic reads or writes it, for
+# _spirv_const_fold (4.5.3, #1017). GFX9 runs every kernel at FLOAT_MODE 0xC0 (gfx9_abi.cyr),
+# which flushes an f32 denormal operand or result to the zero of its sign, so a GFX9 fold does
+# too. Before, it kept the denormal: `1e-20f * 1e-20f` over two constants stored 0x000116C2 where
+# the same multiply of a loaded value stored 0, and a module declaring DenormFlushToZero 32 (which
+# GFX9 honours) got a denormal. SM75 keeps f32 denormals (no .FTZ): the bits are returned as is.
+fn _spirv_fold_f32_denorm(bits): i64 {
+    if (_spirv_lower_target != SPIRV_TARGET_GFX9) { return bits; }
+    if ((bits & 0x7F800000) != 0) { return bits; }   # a normal number, an infinity or a NaN
+    return bits & 0x80000000;
+}
+
+# OpFDiv(result, N, D) → the LLVM gfx900 correctly-rounded f64 division: a scaled-reciprocal
+# Newton macro. GFX9 has no f64 divide and v_rcp_f64 is only an ~f32-precision seed (the F.7f.5
+# finding), so the quotient is refined to full f64 precision: two DIV_SCALE ops normalise the
+# operands (the second writes the scale flag to VCC), v_rcp_f64 seeds 1/D, three FMA Newton
+# steps lift it to ~full precision, then DIV_FMAS (which reads VCC for the 2^±64 fixup) and
+# DIV_FIXUP produce the correctly-rounded result. The chain is emitted contiguously so VCC
+# from the 2nd DIV_SCALE survives to DIV_FMAS (the FMA/MUL between never write VCC).
+# (F.7f.6b shipped it f64-only; f32 joined in v4.1.0, _spirv_lower_fdiv_f32 above. The SM75
+# target takes neither: it gets the portable MIR_OP_FDIV.)
 fn _spirv_lower_fdiv(ptr, off, wc, types, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
@@ -836,8 +993,10 @@ fn _spirv_lower_fdiv(ptr, off, wc, types, m): i64 {
     }
     var f32 = base == MIR_T_F32;
     var result = spirv_word(ptr, off + 2);
-    var a = spirv_word(ptr, off + 3);   # N — dividend (numerator)
-    var b = spirv_word(ptr, off + 4);   # D — divisor (denominator)
+    var a = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));   # N — dividend (numerator)
+    if (a < 0) { return a; }
+    var b = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));   # D — divisor (denominator)
+    if (b < 0) { return b; }
     if (_spirv_lower_target == SPIRV_TARGET_SM75) {
         var ta = MIR_T_F32;
         if (f32 == 0) {
@@ -935,13 +1094,19 @@ fn _signed_prep(m, a, b, out): i64 {
 
 # OpSDiv (135): truncated signed division (toward zero). Sign-magnitude wrapper — run the
 # unsigned quotient on |a|/|b|, then apply the result sign (signA ⊕ signB) via (q^rs)-rs.
-# Div-by-zero / INT_MIN/-1 are UB in SPIR-V (the value is pinned in the HW test).
+# Division by zero and INT_MIN / -1 are undefined in SPIR-V, and unlike OpUDiv / OpUMod there
+# is no zero guard: b = 0 gives ±(|a| + 1) (7 / 0 = 8, -7 / 0 = -8, 0 / 0 = 2, INT_MIN / 0 =
+# INT_MAX) and INT_MIN / -1 wraps to INT_MIN; OpSRem / OpSMod by zero give the dividend. Both
+# back ends share this MIR, so they agree. programs/native_spirv_sdiv_e2e.cyr feeds defined lanes
+# only; nothing pins these values.
 fn _spirv_lower_sdiv(ptr, off, wc, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var result = spirv_word(ptr, off + 2);
     var u = MIR_T_U32;
+    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
+    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var sp[32];
-    var rp = _signed_prep(m, spirv_word(ptr, off + 3), spirv_word(ptr, off + 4), &sp);
+    var rp = _signed_prep(m, na, nb, &sp);
     if (rp < 0) { return rp; }
     var sa = load64(&sp + 0);
     var sb = load64(&sp + 8);
@@ -967,8 +1132,10 @@ fn _spirv_lower_srem(ptr, off, wc, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var result = spirv_word(ptr, off + 2);
     var u = MIR_T_U32;
+    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
+    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var sp[32];
-    var rp = _signed_prep(m, spirv_word(ptr, off + 3), spirv_word(ptr, off + 4), &sp);
+    var rp = _signed_prep(m, na, nb, &sp);
     if (rp < 0) { return rp; }
     var sa = load64(&sp + 0);
     var co[32];
@@ -991,8 +1158,8 @@ fn _spirv_lower_srem(ptr, off, wc, m): i64 {
 fn _spirv_lower_smod(ptr, off, wc, m): i64 {
     if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var result = spirv_word(ptr, off + 2);
-    var aa_id = spirv_word(ptr, off + 3);
-    var bb_id = spirv_word(ptr, off + 4);
+    var aa_id = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (aa_id < 0) { return aa_id; }   # 4.5.3
+    var bb_id = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (bb_id < 0) { return bb_id; }
     var u = MIR_T_U32;
     var bc = _udiv_op(m, MIR_OP_VMOV, u, bb_id, 0, 0, 0);          if (bc < 0) { return bc; }
     var sp[32];
@@ -1012,7 +1179,13 @@ fn _spirv_lower_smod(ptr, off, wc, m): i64 {
     # floored fixup: adj = (signs differ AND sr != 0) ? b : 0 ; smod = sr + adj
     var rs = _udiv_op(m, MIR_OP_XOR, u, sa, sb, 0, 0);            if (rs < 0) { return rs; }
     var zv = _udiv_op(m, MIR_OP_VMOV, u, 0, 0, 0, MIR_FLAG_A_IMM); if (zv < 0) { return zv; }
-    var cd = _udiv_op(m, MIR_OP_ICMP_NE, u, 0, rs, 0, MIR_FLAG_A_IMM);  if (cd < 0) { return cd; }
+    # ⚠ The CNDMASK below reads VCC, so its compare must be a v_cmp. With both operands uniform,
+    # rs is uniform and the compare would select s_cmp (SCC), leaving VCC as c2's: -7 smod 2
+    # gave -1. Copying rs into a VGPR first (VMOV is forced DIVERGENT) keeps it a v_cmp. The
+    # rest of the macro compares VMOV'd or CNDMASK'd values, already per-lane. (4.5.3 audit,
+    # found with the S_ASHR_I32 file fix: a uniform sign mask used to fail loud before here.)
+    var rsv = _udiv_op(m, MIR_OP_VMOV, u, rs, 0, 0, 0);           if (rsv < 0) { return rsv; }
+    var cd = _udiv_op(m, MIR_OP_ICMP_NE, u, 0, rsv, 0, MIR_FLAG_A_IMM);  if (cd < 0) { return cd; }
     var bs = _udiv_op(m, MIR_OP_CNDMASK, u, zv, bc, 0, 0);         if (bs < 0) { return bs; }
     var cr = _udiv_op(m, MIR_OP_ICMP_NE, u, 0, sr, 0, MIR_FLAG_A_IMM);  if (cr < 0) { return cr; }
     var aj = _udiv_op(m, MIR_OP_CNDMASK, u, zv, bs, 0, 0);         if (aj < 0) { return aj; }
@@ -1025,7 +1198,8 @@ fn _spirv_lower_smod(ptr, off, wc, m): i64 {
 # GFX9 has no vector registers, so this emits NO instructions: the result is a MIR_VK_VECTOR
 # packing the operand <id>s, which consumers (extract / component-wise ops / store) read back
 # via mir_vec_comp. MVP: exactly `count` SCALAR operands (a vector operand, or fewer/more than
-# count, fails loud; broader Construct deferred — see docs/archive/punchlists/3-2-punchlist.md, N.10). N.10a.
+# count, fails loud; broader Construct is open — docs/development/issues/
+# 2026-12-07-native-gfx9-compiler-open-limits.md). N.10a.
 fn _spirv_lower_composite_construct(ptr, off, wc, types, m): i64 {
     if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var idb = spirv_hdr_id_bound(ptr);
@@ -1034,17 +1208,19 @@ fn _spirv_lower_composite_construct(ptr, off, wc, types, m): i64 {
     var count = mir_type_count(rty);
     if (count < 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     if (wc - 3 != count) { return 0 - MIR_ERR_UNSUPPORTED_OP; }   # scalar-per-component MVP
-    var cap = load64(m + 64);
+    # 4.5.3 (audit #335): the result <id> too, for the OpConstantComposite the seed pass hands here
+    # (the dispatcher checks a body OpCompositeConstruct's), and each constituent by id_bound.
+    var rr = _spirv_check_label(ptr, spirv_word(ptr, off + 2));
+    if (rr < 0) { return rr; }
     var packed = 0;
     var i = 0;
     while (i < count) {
-        var c = spirv_word(ptr, off + 3 + i);
-        if (c == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (c >= cap) { return 0 - MIR_ERR_ID_OOR; }
+        var c = _spirv_operand(ptr, m, spirv_word(ptr, off + 3 + i));
+        if (c < 0) { return c; }
         if (c >= 0x10000) { return 0 - MIR_ERR_ID_OOR; }          # 16-bit component-pack ceiling (defensive)
         # Components must be scalar CONST/SSA values — the kinds the back end resolves as a
         # VMOV/op source. This rejects a nested vector operand, a raw builtin, a pointer, or
-        # an undefined id (nested/mixed vectors deferred — see docs/archive/punchlists/3-2-punchlist.md, N.10).
+        # an undefined id (nested/mixed vectors are open, with broader Construct above).
         var ck = mir_val_kind(m, c);
         if (ck != MIR_VK_CONST) { if (ck != MIR_VK_SSA) { return 0 - MIR_ERR_UNSUPPORTED_OP; } }
         packed = packed | (c << (i * 16));
@@ -1076,11 +1252,11 @@ fn _spirv_lower_vec_binop(m, mop, rty, rid, aop, bop): i64 {
     }
     # Allocate the `count` component-result synths as a consecutive block (so comp i = base + i).
     var base = mir_alloc_synth_id(m);
-    if (base < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (base < 0) { return base; }
     var k = 1;
     while (k < count) {
         var s = mir_alloc_synth_id(m);
-        if (s < 0) { return 0 - MIR_ERR_ID_OOR; }
+        if (s < 0) { return s; }
         k = k + 1;
     }
     if (base + count > 0x10000) { return 0 - MIR_ERR_ID_OOR; }   # 16-bit component-pack ceiling
@@ -1201,6 +1377,16 @@ fn _spirv_find_label(ptr, byte_len, label_id): i64 {
     return 0 - 1;
 }
 
+# The most phis one block may have (named 4.5.3, audit #328): the copy tables in
+# _spirv_emit_phi_moves hold this many, and every phi of a block lists every parent, so a valid
+# block with more would need more copies on each edge. One phi copies with at most 3 instructions
+# (an f64 constant source's F64_CONST, the parallel copy's temporary, the VMOV), so an edge's
+# copies (at most 3 * 64 = 192) fit the COND_BRANCH count field, MIR_CB_MOVES_MAX (255).
+const LOWER_PHI_EDGE_MAX = 64;
+# The most OpLine / OpNoLine (4.5.3, #329) the phi scan steps over in one block's phi prefix:
+# 2 * LOWER_PHI_EDGE_MAX + 2, an OpLine / OpNoLine pair around every phi and two more.
+const LOWER_PHI_LINES_MAX = 130;
+
 # Emit the phi copies required on the edge `from_label` -> `to_label`.
 #
 # ⭐ THIS IS WHY PHI NEEDS EDGE-AWARE PLACEMENT, and why it was rejected outright
@@ -1209,13 +1395,22 @@ fn _spirv_find_label(ptr, byte_len, label_id): i64 {
 # placed at the header would re-run every iteration and reset the counter. So the
 # copies are emitted here, on the branch, not where the OpPhi is written.
 #
-# No pre-pass table: the target block's phis are found by scanning the stream. That
-# is O(instructions) per branch, paid once at compile time, and it avoids adding
-# another caller-provided scratch buffer to the CC struct (and to all 113 call
-# sites) for a handful of copies.
+# No phi table: the target's OpLabel comes from the label table (inside spirv_lower_module; a
+# stream scan outside it, or past MIR_MAX_CAP_IDS ids), and its phis are read from there, which
+# adds no caller-provided scratch buffer to the CC struct for a handful of copies.
 #
-# SPIR-V guarantees OpPhi instructions come FIRST in their block, so the scan stops
-# at the first non-phi.
+# SPIR-V puts a block's OpPhis FIRST, with only OpLine / OpNoLine allowed among them, so the scan
+# stops at the first instruction that is neither. ⛔ 4.5.3 (audit #329): it stopped at an OpLine
+# too, and every phi after one (`OpLabel; OpLine; OpPhi` is valid SPIR-V) got no copies on any
+# edge; the lines are stepped over now. ⛔ 4.5.3 (audit #333, the rest of 4.4.0 LOW-8): only the
+# MATCHED phis were capped (64), so a crafted block of ~256 maximal OpPhis (65535 words, no pair
+# for this edge) targeted by ~1000 branches cost ~10^10 word reads inside
+# gpu_shader_module_create_spirv. The walk is bounded now, losing no valid module: at most
+# LOWER_PHI_EDGE_MAX phis (every phi of a block lists every parent, so one more phi would be one
+# more copy, refused anyway), and a phi with more pairs than there are <id>s to name distinct
+# parents (2 * id_bound + 1 words) is refused, as are more than LOWER_PHI_LINES_MAX OpLine /
+# OpNoLine among them (an OpLine before each phi and an OpNoLine after it fit). A scan reads at
+# most LOWER_PHI_EDGE_MAX * (2 * id_bound + 1) + LOWER_PHI_LINES_MAX words.
 fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
     var lb = _spirv_find_label(ptr, byte_len, to_label);
     if (lb < 0) { return 0; }
@@ -1224,10 +1419,12 @@ fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
     # same block (a swap: a = phi(.., b), b = phi(.., a)) read the value just written — the
     # probe's swapped pair came back (2, 2) instead of (2, 1). So: collect the pairs, and if any
     # source is one of the results being written, copy every source to a temporary first.
-    var res[512];    # up to 64 phis per edge (result, source, MIR type)
+    var res[512];    # LOWER_PHI_EDGE_MAX (64) phis per edge: result, source, MIR type
     var srcs[512];
     var tys[512];
     var np = 0;
+    var nphi = 0;    # phis walked, matched or not (#333)
+    var nline = 0;   # OpLine / OpNoLine stepped over (#329)
     var idb = spirv_hdr_id_bound(ptr);
     var total = byte_len / 4;
     var off = lb + spirv_op_wordcount(spirv_word(ptr, lb));
@@ -1235,20 +1432,37 @@ fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (spirv_op(w0) != SPIRV_OP_PHI) { off = total; continue; }
+        var pop = spirv_op(w0);
+        var dl = 0;
+        if (pop == SPIRV_OP_LINE) { dl = 1; }
+        if (pop == SPIRV_OP_NO_LINE) { dl = 1; }
+        if (dl == 1) {
+            if (nline >= LOWER_PHI_LINES_MAX) { return 0 - LOWER_ERR_CONTROL_FLOW; }
+            nline = nline + 1;
+            off = off + wc;
+            continue;
+        }
+        if (pop != SPIRV_OP_PHI) { off = total; continue; }
+        if (nphi >= LOWER_PHI_EDGE_MAX) { return 0 - LOWER_ERR_CONTROL_FLOW; }   # one phi too many
+        nphi = nphi + 1;
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var result = spirv_word(ptr, off + 2);
         # The target block's OpPhi may not be lowered yet (a forward branch), so its result
-        # <id> is still unchecked here. Bound it before it indexes vals[]. (audit MED-1)
-        if (result == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (result >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+        # <id> is still unchecked here. Bound it before it indexes vals[]. (audit MED-1; 4.5.3,
+        # #335: by id_bound too, as the source below.)
+        var result = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
+        if (result < 0) { return result; }
+        # More (value, parent) pairs than id_bound - 1 distinct parent labels (#333).
+        if (wc > 2 * idb + 1) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         # (value, parent) pairs start at word 3 and run to the end of the instruction.
         var k = 3;
         while (k + 1 < wc) {
             if (spirv_word(ptr, off + k + 1) == from_label) {
-                if (np >= 64) { return 0 - LOWER_ERR_CONTROL_FLOW; }
+                if (np >= LOWER_PHI_EDGE_MAX) { return 0 - LOWER_ERR_CONTROL_FLOW; }   # the tables' bound
+                # 4.5.3 (#317 / #335): a source <id> of 0 copied "nothing" (SM75: RZ).
+                var psrc = _spirv_operand(ptr, m, spirv_word(ptr, off + k));
+                if (psrc < 0) { return psrc; }
                 store64(&res + np * 8, result);
-                store64(&srcs + np * 8, spirv_word(ptr, off + k));
+                store64(&srcs + np * 8, psrc);
                 # The phi's own result type (word 1): it may not be lowered yet on a forward edge.
                 var pty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb);
                 if (pty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
@@ -1285,7 +1499,7 @@ fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
         }
         if (clash == 1) {
             var tmp = mir_alloc_synth_id(m);
-            if (tmp < 0) { return 0 - MIR_ERR_ID_OOR; }
+            if (tmp < 0) { return tmp; }
             var et = mir_emit(m, MIR_OP_VMOV, tmp, ty, sv, 0, 0, 0);
             if (et < 0) { return et; }
             sv = tmp;
@@ -1329,7 +1543,8 @@ fn _spirv_label_before(ptr, off, l): i64 {
 #     or they would clobber the loop variable the exit path still reads. They are emitted AFTER
 #     the branch, and the branch's flags carry their count (MIR_CB_MOVES_SHIFT) and which target
 #     takes them; gfx9_isel places them after the exit test, before the back-edge s_branch.
-# Two backward targets that both need copies cannot be split this way and fail loud.
+# When BOTH targets are backward, neither may need a copy: the flags name one target only, so
+# such a branch with any copy fails loud (LOWER_ERR_CONTROL_FLOW).
 fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
     # Both targets the same: an unconditional branch, lowered as OpBranch is (its copies first)
     # (4.4.0 audit MEDIUM-1). A both-backward latch `OpBranchConditional %c %H %H` used to get
@@ -1341,6 +1556,7 @@ fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
         if (pe < 0) { return pe; }
         return mir_emit(m, MIR_OP_BRANCH, 0, MIR_T_VOID, tb, 0, 0, MIR_FLAG_A_IMM);
     }
+    # From here on tb != tc (4.5.3, #327: the two `tc != tb` tests below this were always true).
     var bb = _spirv_label_before(ptr, off, tb);
     var bc = _spirv_label_before(ptr, off, tc);
     if (bb == 0) {
@@ -1348,10 +1564,8 @@ fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
         if (pb < 0) { return pb; }
     }
     if (bc == 0) {
-        if (tc != tb) {
-            var pc = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tc, m, types);
-            if (pc < 0) { return pc; }
-        }
+        var pc = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tc, m, types);
+        if (pc < 0) { return pc; }
     }
     var fl = MIR_FLAG_B_IMM | MIR_FLAG_C_IMM;
     var bi = mir_emit(m, MIR_OP_COND_BRANCH, 0, MIR_T_VOID, cond, tb, tc, fl);
@@ -1361,16 +1575,14 @@ fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
     if (bb == 1) { back = tb; which = MIR_CB_MOVES_ON_TRUE; }
     if (bc == 1) {
         if (back != 0) {
-            if (tc != tb) {
-                # Both targets backward: only fine if neither needs a copy.
-                var n0 = mir_n_instrs(m);
-                var pt = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tb, m, types);
-                if (pt < 0) { return pt; }
-                var pf = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tc, m, types);
-                if (pf < 0) { return pf; }
-                if (mir_n_instrs(m) != n0) { return 0 - LOWER_ERR_CONTROL_FLOW; }
-                return bi;
-            }
+            # Both targets backward: only fine if neither needs a copy.
+            var n0 = mir_n_instrs(m);
+            var pt = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tb, m, types);
+            if (pt < 0) { return pt; }
+            var pf = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tc, m, types);
+            if (pf < 0) { return pf; }
+            if (mir_n_instrs(m) != n0) { return 0 - LOWER_ERR_CONTROL_FLOW; }
+            return bi;
         }
         back = tc;
         which = MIR_CB_MOVES_ON_FALSE;
@@ -1381,6 +1593,9 @@ fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
     if (pm < 0) { return pm; }
     var nm = mir_n_instrs(m) - before;
     if (nm == 0) { return bi; }
+    # The count rides in 8 bits under the ON_TRUE / ON_FALSE bits. It cannot pass 3 *
+    # LOWER_PHI_EDGE_MAX = 192 today (one edge's copies, LOWER_PHI_EDGE_MAX above); this check
+    # keeps a larger cap, or a longer per-phi copy, from spilling into the which-target bits.
     if (nm > MIR_CB_MOVES_MAX) { return 0 - LOWER_ERR_CONTROL_FLOW; }
     mir_set_instr_flags(m, bi, fl | which | (nm << MIR_CB_MOVES_SHIFT));
     return bi;
@@ -1400,7 +1615,54 @@ fn _spirv_check_label(ptr, id): i64 {
     return 0;
 }
 
+# Whether `op` is one _spirv_lower_one_instr lowers that carries a result <id> in word 2 (after its
+# result type). That is every op it handles except OpLoopMerge / OpSelectionMerge / OpBranch /
+# OpBranchConditional / OpReturn / OpStore (no result) and OpLabel (its <id> is word 1, checked
+# by _spirv_check_label). Keep it in step with the dispatcher below.
+fn _spirv_op_has_result(op): bool {
+    if (op == SPIRV_OP_PHI) { return true; }
+    if (op == SPIRV_OP_UDIV) { return true; }
+    if (op == SPIRV_OP_FDIV) { return true; }
+    if (op == SPIRV_OP_UMOD) { return true; }
+    if (op == SPIRV_OP_SDIV) { return true; }
+    if (op == SPIRV_OP_SREM) { return true; }
+    if (op == SPIRV_OP_SMOD) { return true; }
+    if (_spirv_cmp_to_mir(op) != 0) { return true; }
+    if (_spirv_fcmp_to_vopc(op) != 0) { return true; }
+    if (op == SPIRV_OP_SELECT) { return true; }
+    if (_spirv_alu_to_mir(op) != 0) { return true; }
+    if (op == SPIRV_OP_EXT_INST) { return true; }
+    if (op == SPIRV_OP_CONVERT_S_TO_F) { return true; }
+    if (op == SPIRV_OP_CONVERT_U_TO_F) { return true; }
+    if (op == SPIRV_OP_CONVERT_F_TO_S) { return true; }
+    if (op == SPIRV_OP_FCONVERT) { return true; }
+    if (op == SPIRV_OP_COMPOSITE_CONSTRUCT) { return true; }
+    if (op == SPIRV_OP_COMPOSITE_EXTRACT) { return true; }
+    if (op == SPIRV_OP_ACCESS_CHAIN) { return true; }
+    if (op == SPIRV_OP_LOAD) { return true; }
+    return false;
+}
+
+# Lower one executable body instruction: this dispatcher's cases are the accepted subset. Returns
+# >= 0 (0, or the index of an instruction it emitted; _spirv_lower_body tests only r < 0) or a
+# NEGATIVE error.
 fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
+    # ⛔ 4.5.3 (audit #1035 / #359): a result <id> lies in 1 .. id_bound - 1, like a label's
+    # (_spirv_check_label). Nothing checked it. 0 is mir_emit's "no result", so a value op with
+    # result <id> 0 was emitted result-less and its record encoded regalloc's -1 (v255; an f64
+    # Sqrt's final CNDMASK also wrote v0, LocalInvocationId.x). An <id> at or past id_bound is in
+    # the lowering's synth range, so it could redefine a temporary: an OpIAdd of two constants
+    # named like the sqrt macro's threshold turned it into a 32-bit constant, and the f64 compare
+    # reading it desynced the instruction stream.
+    if (_spirv_op_has_result(op) == true) {
+        if (wc < 3) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        var rr = _spirv_check_label(ptr, spirv_word(ptr, off + 2));   # the same 1 .. id_bound - 1 rule
+        if (rr < 0) { return rr; }
+    }
+    # 4.5.3 (audit #329): debug lines lower to nothing (they were MIR_ERR_UNSUPPORTED_OP, so a
+    # kernel built with glslang -g, or kept by spirv-opt, failed natively and ran on wgpu).
+    if (op == SPIRV_OP_LINE) { return 0; }
+    if (op == SPIRV_OP_NO_LINE) { return 0; }
     # v4.1.0 — structured loops. OpLoopMerge is a structured HINT naming the merge
     # and continue blocks; the back-end derives layout from the LABELs and the
     # encoder already emits a signed PC-relative simm16, so a backward branch needs
@@ -1457,7 +1719,9 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         var tc = spirv_word(ptr, off + 3);
         var t1 = _spirv_check_label(ptr, tb);  if (t1 < 0) { return t1; }
         var t2 = _spirv_check_label(ptr, tc);  if (t2 < 0) { return t2; }
-        return _spirv_lower_cond_branch(ptr, off, spirv_word(ptr, off + 1), tb, tc, m, types);
+        # 4.5.3 (#335): a condition past id_bound named a lowering temporary (an internal compare).
+        var bcond = _spirv_operand(ptr, m, spirv_word(ptr, off + 1));  if (bcond < 0) { return bcond; }
+        return _spirv_lower_cond_branch(ptr, off, bcond, tb, tc, m, types);
     }
     if (op == SPIRV_OP_RETURN) {
         var er = mir_emit(m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
@@ -1473,22 +1737,27 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     if (op == SPIRV_OP_SDIV) { return _spirv_lower_sdiv(ptr, off, wc, m); }
     if (op == SPIRV_OP_SREM) { return _spirv_lower_srem(ptr, off, wc, m); }
     if (op == SPIRV_OP_SMOD) { return _spirv_lower_smod(ptr, off, wc, m); }
-    # SPIR-V result type is OpTypeBool (not a scalar _mir_lower_type recognizes); the
-    # bool is realized as SCC in isel, so a fixed MIR_T_U32 (0/1) suffices here.
+    # An integer compare's result is typed MIR_T_U32, not by its OpTypeBool result type: that
+    # lowers to MIR_T_BOOL, the marker of the 0/-1 select MASK an OpFOrd* compare leaves in a
+    # register (_spirv_lower_select and gfx9_isel key on it). An integer compare's bool lives in
+    # SCC or VCC, chosen in isel; typing it MIR_T_BOOL would send OpSelect down the mask path.
     var cop = _spirv_cmp_to_mir(op);
     if (cop != 0) {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        return mir_emit(m, cop, spirv_word(ptr, off + 2), MIR_T_U32,
-          spirv_word(ptr, off + 3), spirv_word(ptr, off + 4), 0, 0);
+        var ca = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (ca < 0) { return ca; }   # 4.5.3
+        var cb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (cb < 0) { return cb; }
+        return mir_emit(m, cop, spirv_word(ptr, off + 2), MIR_T_U32, ca, cb, 0, 0);
     }
     # Ordered f64 comparison → an i32 bool (F.7f.8). f64-only (the f64 VOPC opcodes); f32 float
-    # compares are not wired (punchlist). Operand type checked from the first operand's MIR value.
+    # compares are not wired (an open limit, docs/development/issues/
+    # 2026-12-07-native-gfx9-compiler-open-limits.md). Operand type checked from the first operand.
     var fvopc = _spirv_fcmp_to_vopc(op);
     if (fvopc != 0) {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var fa = spirv_word(ptr, off + 3);
+        var fa = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (fa < 0) { return fa; }   # 4.5.3
+        var fb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (fb < 0) { return fb; }
         if (mir_type_base(_spirv_val_type(m, fa)) != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        return _spirv_lower_fcmp(m, fvopc, fa, spirv_word(ptr, off + 4), spirv_word(ptr, off + 2));
+        return _spirv_lower_fcmp(m, fvopc, fa, fb, spirv_word(ptr, off + 2));
     }
     if (op == SPIRV_OP_SELECT) { return _spirv_lower_select(ptr, off, wc, types, m); }
     var mop = _spirv_alu_to_mir(op);
@@ -1496,8 +1765,8 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
         if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        var aop = spirv_word(ptr, off + 3);
-        var bop = spirv_word(ptr, off + 4);
+        var aop = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (aop < 0) { return aop; }   # 4.5.3
+        var bop = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (bop < 0) { return bop; }
         var rid = spirv_word(ptr, off + 2);
         # Component-wise vector arithmetic (N.10b): a vecN result → N scalar ops, one per
         # component pair, reusing the whole scalar back end. Routed before the scalar fold.
@@ -1521,12 +1790,16 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     # GLSL.std.450 math → MIR float ops (uniformity is generic; result is VALU). Unknown
     # ext instructions fail loud (N.8b+).
     if (op == SPIRV_OP_EXT_INST) {
+        # 4.5.3 (audit #329): one of a NonSemantic.* set (DebugScope / DebugLine / DebugValue
+        # ..., NonSemantic.DebugPrintf) lowers to nothing. Tested before the operand count and the
+        # result type: DebugNoScope is 5 words, and every one of them returns void.
+        if (_spirv_ext_inst_is_nonsemantic(ptr, off, wc) == true) { return 0; }
         if (wc < 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var ety = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
         if (ety == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
         var glsl = spirv_word(ptr, off + 4);
         var rid = spirv_word(ptr, off + 2);
-        var x0 = spirv_word(ptr, off + 5);
+        var x0 = _spirv_operand(ptr, m, spirv_word(ptr, off + 5));  if (x0 < 0) { return x0; }   # 4.5.3
         x0 = _spirv_f64_arg(m, x0);  if (x0 < 0) { return x0; }   # f64-const operand → VGPR pair (F.7f.9)
         # Unary: Sqrt, Floor. f64 Sqrt expands to the Newton-Goldschmidt macro (F.7f.7b — GFX9
         # v_sqrt_f64 is only an approximation); f32 keeps the single v_sqrt_f32.
@@ -1551,7 +1824,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         }
         # Binary: FMin, FMax.
         if (wc < 7) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var x1 = spirv_word(ptr, off + 6);
+        var x1 = _spirv_operand(ptr, m, spirv_word(ptr, off + 6));  if (x1 < 0) { return x1; }
         x1 = _spirv_f64_arg(m, x1);  if (x1 < 0) { return x1; }   # f64-const operand → VGPR pair (F.7f.9)
         if (glsl == GLSL_STD450_FMIN) {
             var en = mir_emit(m, MIR_OP_FMIN, rid, ety, x0, x1, 0, 0);
@@ -1566,7 +1839,8 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         # Ldexp(x, k) = x * 2^k. f64 reuses MIR_OP_F64_LDEXP (a=f64 x0, b=i32 exponent x1). The 2^k
         # primitive consumers use for a hand-rolled exp. f32 Ldexp (v_ldexp_f32) is unwired — no
         # native f32 consumer (the f32 path runs on wgpu, per the F.7f arithmetic-only decision); it
-        # fails loud below.
+        # fails loud below (an open limit, listed with the others in docs/development/issues/
+        # 2026-12-07-native-gfx9-compiler-open-limits.md).
         if (glsl == GLSL_STD450_LDEXP) {
             if (mir_type_base(ety) != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
             var ed = mir_emit(m, MIR_OP_F64_LDEXP, rid, ety, x0, x1, 0, 0);
@@ -1575,8 +1849,22 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         }
         # Ternary: Fma (a*b + c).
         if (wc < 8) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var x2 = spirv_word(ptr, off + 7);
+        var x2 = _spirv_operand(ptr, m, spirv_word(ptr, off + 7));  if (x2 < 0) { return x2; }
         x2 = _spirv_f64_arg(m, x2);  if (x2 < 0) { return x2; }   # f64-const operand → VGPR pair (F.7f.9)
+        # 4.5.3 (audit #413): GFX9 selects an f32 Fma / FClamp as v_fma_f32 / v_med3_f32, 3-source
+        # VOP3s with no literal form, so a non-inline f32 constant operand goes into a VGPR first
+        # (_spirv_f32_arg). clamp(x, 0.0, 255.0) and fma(a, b, 3.0) failed with
+        # CMP_ERR_VOP3_LITERAL. SM75 encodes the constant itself and keeps its exact MIR.
+        var tern = 0;
+        if (glsl == GLSL_STD450_FMA) { tern = 1; }
+        if (glsl == GLSL_STD450_FCLAMP) { tern = 1; }
+        if (tern == 1) {
+            if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
+                x0 = _spirv_f32_arg(m, x0);  if (x0 < 0) { return x0; }
+                x1 = _spirv_f32_arg(m, x1);  if (x1 < 0) { return x1; }
+                x2 = _spirv_f32_arg(m, x2);  if (x2 < 0) { return x2; }
+            }
+        }
         if (glsl == GLSL_STD450_FMA) {
             var em = mir_emit(m, MIR_OP_FMA, rid, ety, x0, x1, x2, 0);
             if (em < 0) { return em; }
@@ -1584,6 +1872,17 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         }
         # FClamp(x, lo, hi) = median(x, lo, hi) when lo <= hi → a single v_med3_f32.
         if (glsl == GLSL_STD450_FCLAMP) {
+            # 4.5.3 (audit #1019): GFX9 has no v_med3_f64, so an f64 clamp is GLSL.std.450's own
+            # min(max(x, lo), hi): v_max_f64, then v_min_f64 (the pair SM75 selects for FCLAMP).
+            # It was refused (GISEL_ERR_UNSUPPORTED_OP) where SM75 compiled it. SM75 keeps FCLAMP.
+            if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
+                if (mir_type_base(ety) == MIR_T_F64) {
+                    var cx = _udiv_op(m, MIR_OP_FMAX, ety, x0, x1, 0, 0);  if (cx < 0) { return cx; }
+                    var cn = mir_emit(m, MIR_OP_FMIN, rid, ety, cx, x2, 0, 0);
+                    if (cn < 0) { return cn; }
+                    return 0;
+                }
+            }
             var ec = mir_emit(m, MIR_OP_FCLAMP, rid, ety, x0, x1, x2, 0);
             if (ec < 0) { return ec; }
             return 0;
@@ -1598,9 +1897,21 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var srt = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
         if (mir_type_base(srt) == MIR_T_F64) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F64_I32, types, m); }
+        if (mir_type_base(srt) != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # 4.5.3: a bool / int result
         return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F32, types, m);
     }
-    if (op == SPIRV_OP_CONVERT_U_TO_F) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F32, types, m); }
+    # OpConvertUToF is UNSIGNED, and picks its op by the result type as SToF does. ⛔ 4.5.3 (audit):
+    # it lowered to the signed CVT_F32 for every result type, so a u32 >= 2^31 converted negative
+    # on both native back ends (wgpu is right) and an f64 result kept a stale high dword on GFX9.
+    # CVT_F32_U is the udiv macro's unsigned convert (v_cvt_f32_u32; I2F.U32 on SM75). It is forced
+    # DIVERGENT (a VALU-only primitive), the safe direction: its result is a VGPR either way.
+    if (op == SPIRV_OP_CONVERT_U_TO_F) {
+        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        var urt = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
+        if (mir_type_base(urt) == MIR_T_F64) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F64_U32, types, m); }
+        if (mir_type_base(urt) != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F32_U, types, m);
+    }
     if (op == SPIRV_OP_CONVERT_F_TO_S) {
         if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         if (mir_type_base(_spirv_val_type(m, spirv_word(ptr, off + 3))) == MIR_T_F64) {
@@ -1614,33 +1925,32 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var ety = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
         if (ety == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        var composite = spirv_word(ptr, off + 3);
+        # The composite is a value <id> (4.5.3, #317 / #335: 0 emitted an EXTRACT of nothing); the
+        # component index is a literal.
+        var composite = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));
+        if (composite < 0) { return composite; }
         var comp = spirv_word(ptr, off + 4);
         # GlobalInvocationId.comp is not a hardware register — expand it to
         # wgid.comp * local_size_comp + lid.comp (lsz holds the 3 LocalSize dims).
-        if (composite != 0) {
-            if (composite < load64(m + 64)) {
-                if (mir_val_kind(m, composite) == MIR_VK_BUILTIN) {
-                    # Every supported builtin (LocalInvocationId / WorkgroupId /
-                    # GlobalInvocationId) is a vec3 → comp ∈ {0,1,2}. A larger (malformed)
-                    # component would OOB-read the 3-entry lsz here, or (for lid/wgid falling
-                    # through to the legacy EXTRACT below) make the back end read a register
-                    # past the builtin's 3 ABI slots — bound it for ALL builtins. (N.10a review.)
-                    if (comp > 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-                    if (mir_val_payload(m, composite) == MIR_BI_GLOBAL_INVOC_ID) {
-                        return _spirv_expand_gid(m, spirv_word(ptr, off + 2), ety, comp, load64(lsz + comp * 8));
-                    }
-                }
-                # vecN component extract → VMOV from the packed component <id> (a CONST/SSA
-                # value the back end resolves). A scalarized vec carries no EXTRACT op. N.10a.
-                if (mir_is_vector(m, composite) == 1) {
-                    if (comp >= mir_type_count(mir_val_type(m, composite))) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-                    var ev = mir_emit(m, MIR_OP_VMOV, spirv_word(ptr, off + 2), ety,
-                      mir_vec_comp(m, composite, comp), 0, 0, 0);
-                    if (ev < 0) { return ev; }
-                    return 0;
-                }
+        if (mir_val_kind(m, composite) == MIR_VK_BUILTIN) {
+            # Every supported builtin (LocalInvocationId / WorkgroupId /
+            # GlobalInvocationId) is a vec3 → comp ∈ {0,1,2}. A larger (malformed)
+            # component would OOB-read the 3-entry lsz here, or (for lid/wgid falling
+            # through to the legacy EXTRACT below) make the back end read a register
+            # past the builtin's 3 ABI slots — bound it for ALL builtins. (N.10a review.)
+            if (comp > 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            if (mir_val_payload(m, composite) == MIR_BI_GLOBAL_INVOC_ID) {
+                return _spirv_expand_gid(m, spirv_word(ptr, off + 2), ety, comp, load64(lsz + comp * 8));
             }
+        }
+        # vecN component extract → VMOV from the packed component <id> (a CONST/SSA
+        # value the back end resolves). A scalarized vec carries no EXTRACT op. N.10a.
+        if (mir_is_vector(m, composite) == 1) {
+            if (comp >= mir_type_count(mir_val_type(m, composite))) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            var ev = mir_emit(m, MIR_OP_VMOV, spirv_word(ptr, off + 2), ety,
+              mir_vec_comp(m, composite, comp), 0, 0, 0);
+            if (ev < 0) { return ev; }
+            return 0;
         }
         var e2 = mir_emit(m, MIR_OP_EXTRACT, spirv_word(ptr, off + 2), ety, composite, 0, comp, MIR_FLAG_C_IMM);
         if (e2 < 0) { return e2; }
@@ -1734,6 +2044,173 @@ fn _spirv_check_array_strides(ptr, byte_len, types, idb): i64 {
     return 0;
 }
 
+# 4.5.3 (audit #316) — the access chain also assumes the runtime array is member 0 at byte 0 of its
+# block: the byte offset is index * stride, with no member term. The sibling of the ArrayStride
+# check above: an `OpMemberDecorate %S 0 Offset N` with N != 0 (GLSL `layout(offset = 16)`, an
+# HLSL packoffset) fails loud (LOWER_ERR_MEMBER_OFFSET) instead of addressing N bytes low, which
+# wgpu does not do. Module-wide, like the stride scan: an unused block with such a member is
+# refused too. Other members' offsets are never addressed (the chain refuses a non-zero member).
+fn _spirv_check_member_offsets(ptr, byte_len): i64 {
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0; }   # malformed: spirv_validate_stream refuses it first
+        if (off + wc > total) { return 0; }
+        if (spirv_op(w0) == SPIRV_OP_MEMBER_DECORATE) {
+            if (wc >= 5) {
+                if (spirv_word(ptr, off + 2) == 0) {
+                    if (spirv_word(ptr, off + 3) == SPIRV_DECO_OFFSET) {
+                        if (spirv_word(ptr, off + 4) != 0) { return 0 - LOWER_ERR_MEMBER_OFFSET; }
+                    }
+                }
+            }
+        }
+        off = off + wc;
+    }
+    return 0;
+}
+
+# 4.5.3 (audit) — the two other ways a module can state its workgroup size. The lowering scales
+# GlobalInvocationId by the LocalSize words (spirv_find_local_size) and both native creates
+# program the same words into the dispatch, so a size stated any other way compiled as those
+# words or 1 x 1 x 1, and the kernel ran a fraction of its invocations with no error.
+const SPIRV_OP_EXECUTION_MODE_ID    = 331;   # OpExecutionModeId <entry> <mode> <id>...
+const SPIRV_EXEC_MODE_LOCAL_SIZE_ID = 38;    # LocalSizeId %x %y %z (constant <id>s, SPIR-V 1.2+)
+const SPIRV_BI_WORKGROUP_SIZE       = 25;    # BuiltIn WorkgroupSize (overrides LocalSize)
+
+# 1 if <id> `wid` is an OpConstantComposite of three OpConstants equal to lsz[0..2].
+fn _spirv_wgsize_is_lsz(ptr, byte_len, consts, idb, wid, lsz): bool {
+    if (wid <= 0) { return false; }
+    if (wid >= idb) { return false; }
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return false; }
+        if (off + wc > total) { return false; }
+        if (spirv_op(w0) == SPIRV_OP_CONSTANT_COMPOSITE) {
+            if (wc == 6) {
+                if (spirv_word(ptr, off + 2) == wid) {
+                    var j = 0;
+                    while (j < 3) {
+                        var cid = spirv_word(ptr, off + 3 + j);
+                        if (cid <= 0) { return false; }
+                        if (cid >= idb) { return false; }
+                        if (spirv_const_type(consts, cid) == 0) { return false; }   # not an OpConstant
+                        if (spirv_const_value(consts, cid) != load64(lsz + j * 8)) { return false; }
+                        j = j + 1;
+                    }
+                    return true;
+                }
+            }
+        }
+        off = off + wc;
+    }
+    return false;
+}
+
+# Refuse (LOWER_ERR_LOCAL_SIZE) a workgroup size the LocalSize words do not carry:
+#   - OpExecutionModeId %entry LocalSizeId %x %y %z (constant <id>s; never read before 4.5.3);
+#   - an object decorated BuiltIn WorkgroupSize (it takes precedence over LocalSize) unless it is
+#     an OpConstantComposite of OpConstants equal to the LocalSize — what glslang emits for every
+#     compute shader. glslang's local_size_x_id form (an OpSpecConstantComposite beside a
+#     LocalSize 1 1 1) is refused: there are no specialization constants here.
+fn _spirv_check_workgroup_size(ptr, byte_len, consts, entry, lsz): i64 {
+    var idb = spirv_hdr_id_bound(ptr);
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0; }   # malformed: spirv_validate_stream refuses it first
+        if (off + wc > total) { return 0; }
+        var op = spirv_op(w0);
+        if (op == SPIRV_OP_EXECUTION_MODE_ID) {
+            if (wc >= 3) {
+                if (spirv_word(ptr, off + 1) == entry) {
+                    if (spirv_word(ptr, off + 2) == SPIRV_EXEC_MODE_LOCAL_SIZE_ID) { return 0 - LOWER_ERR_LOCAL_SIZE; }
+                }
+            }
+        }
+        if (op == SPIRV_OP_DECORATE) {
+            if (wc >= 4) {
+                if (spirv_word(ptr, off + 2) == SPIRV_DECO_BUILTIN) {
+                    if (spirv_word(ptr, off + 3) == SPIRV_BI_WORKGROUP_SIZE) {
+                        var wid = spirv_word(ptr, off + 1);
+                        if (_spirv_wgsize_is_lsz(ptr, byte_len, consts, idb, wid, lsz) == false) {
+                            return 0 - LOWER_ERR_LOCAL_SIZE;
+                        }
+                    }
+                }
+            }
+        }
+        off = off + wc;
+    }
+    return 0;
+}
+
+# 4.5.3 (audit #1017) — the SPV_KHR_float_controls execution modes (core in SPIR-V 1.4):
+# `OpExecutionMode %entry <mode> <width>`, each governing the floats `width` bits wide.
+const SPIRV_EXEC_MODE_DENORM_PRESERVE     = 4459;
+const SPIRV_EXEC_MODE_DENORM_FLUSH_TO_ZERO = 4460;
+const SPIRV_EXEC_MODE_SIGNED_ZERO_INF_NAN = 4461;   # SignedZeroInfNanPreserve
+const SPIRV_EXEC_MODE_ROUNDING_RTE        = 4462;
+const SPIRV_EXEC_MODE_ROUNDING_RTZ        = 4463;
+
+# Whether lowering target `target` honours float-controls `mode` for `width`-bit floats:
+#   GFX9  FLOAT_MODE 0xC0 in every RSRC1 (gfx9_abi.cyr): f32 denormals FLUSHED (in and out), f16
+#         and f64 denormals kept, round to nearest even.
+#   SM75  no .FTZ bit on any op (sm75_encode.cyr): every denormal kept, round to nearest even.
+# The constant folder follows the same rule per target (_spirv_fold_f32_denorm), so a folded op
+# keeps or flushes exactly as its runtime form would.
+# So DenormPreserve 32 fails on GFX9 only, DenormFlushToZero holds for 32 on GFX9 only, and
+# RoundingModeRTZ nowhere. SignedZeroInfNanPreserve and RoundingModeRTE hold on both: nothing
+# folds on the assumption that a value is not a NaN, an infinity or a signed zero
+# (_spirv_const_fold computes the IEEE result; a GFX9 flush keeps the sign), and every op rounds
+# to nearest even. Any other mode is not a float control and is left to its own reader.
+fn _spirv_float_mode_is_honoured(mode, width, target): bool {
+    if (mode == SPIRV_EXEC_MODE_DENORM_PRESERVE) {
+        if (target == SPIRV_TARGET_GFX9) { return width != 32; }
+        return true;
+    }
+    if (mode == SPIRV_EXEC_MODE_DENORM_FLUSH_TO_ZERO) {
+        if (target == SPIRV_TARGET_GFX9) { return width == 32; }
+        return false;
+    }
+    if (mode == SPIRV_EXEC_MODE_ROUNDING_RTZ) { return false; }
+    return true;
+}
+
+# Refuse (LOWER_ERR_FLOAT_CONTROLS) an execution mode of `entry` that the lowering target does
+# not honour (_spirv_float_mode_is_honoured). Before 4.5.3 no float control was read, so the same
+# module got flushed f32 denormals on AMD and kept ones on NVIDIA whatever it asked for.
+fn _spirv_check_float_controls(ptr, byte_len, entry): i64 {
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0; }   # malformed: spirv_validate_stream refuses it first
+        if (off + wc > total) { return 0; }
+        if (spirv_op(w0) == SPIRV_OP_EXECUTION_MODE) {
+            if (wc >= 4) {
+                if (spirv_word(ptr, off + 1) == entry) {
+                    var mode = spirv_word(ptr, off + 2);
+                    var width = spirv_word(ptr, off + 3);
+                    if (_spirv_float_mode_is_honoured(mode, width, _spirv_lower_target) == false) {
+                        return 0 - LOWER_ERR_FLOAT_CONTROLS;
+                    }
+                }
+            }
+        }
+        off = off + wc;
+    }
+    return 0;
+}
+
 # Find the result <id> of the `OpExtInstImport "GLSL.std.450"` (the only ext set the back end
 # implements). The name rides as a packed null-terminated literal string: "GLSL.std.450\0" is
 # exactly four words. Returns the import <id>, or 0 if no such import is present. (N.11)
@@ -1766,52 +2243,136 @@ fn _spirv_find_glsl_ext_set(ptr, byte_len): i64 {
     return 0;
 }
 
+# 4.5.3 (audit #329) — whether the OpExtInstImport at word `off` (wc words) names a NonSemantic.*
+# set (SPV_KHR_non_semantic_info: NonSemantic.Shader.DebugInfo.100, NonSemantic.DebugPrintf, ...),
+# whose instructions a consumer may ignore. The name is a packed literal from word 2: "NonS" "eman"
+# "tic." and at least one more word (the rest of the name and its nul).
+fn _spirv_import_is_nonsemantic(ptr, off, wc): bool {
+    if (wc < 6) { return false; }
+    if (spirv_word(ptr, off + 2) != 0x536E6F4E) { return false; }   # "NonS"
+    if (spirv_word(ptr, off + 3) != 0x6E616D65) { return false; }   # "eman"
+    if (spirv_word(ptr, off + 4) != 0x2E636974) { return false; }   # "tic."
+    return true;
+}
+
+# The most NonSemantic.* imports a module may have (4.5.3, #329): _spirv_check_ext_sets keeps their
+# <id>s in a stack table of this many. A module with more is refused (LOWER_ERR_EXT_SET).
+const LOWER_NS_SETS_MAX = 8;
+
 # The OpExtInst handler only implements GLSL.std.450 numbers. Drop the MVP "the only imported
 # set is GLSL.std.450" assumption: every OpExtInst must reference the actual GLSL.std.450
-# import <id>. A reference to any other ext set — or an OpExtInst with no GLSL.std.450 import at
-# all (glsl == 0, so set != glsl) — fails loud rather than mis-decoding another set's numbers. (N.11)
+# import <id>, or (4.5.3, audit #329) a NonSemantic.* import's, whose instructions are debug
+# information the body skips (_spirv_ext_inst_is_nonsemantic). A reference to any other ext set,
+# or to the GLSL.std.450 set in a module that does not import it, fails loud rather than
+# mis-decoding another set's numbers. (N.11)
 fn _spirv_check_ext_sets(ptr, byte_len): i64 {
     var glsl = _spirv_find_glsl_ext_set(ptr, byte_len);
+    var ns[64];      # LOWER_NS_SETS_MAX import <id>s
+    var nns = 0;
     var total = byte_len / 4;
     var off = SPIRV_HEADER_WORDS;
     while (off < total) {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
-        if (spirv_op(w0) == SPIRV_OP_EXT_INST) {
-            if (wc >= 4) {
-                # No GLSL.std.450 import at all → reject ANY OpExtInst (covers a malformed
-                # set==0, which would otherwise pass the `!= glsl` test when glsl is also 0).
-                if (glsl == 0) { return 0 - LOWER_ERR_EXT_SET; }
-                if (spirv_word(ptr, off + 3) != glsl) { return 0 - LOWER_ERR_EXT_SET; }
+        if (wc == 0) { off = total; } else {
+            if (spirv_op(w0) == SPIRV_OP_EXT_INST_IMPORT) {
+                if (_spirv_import_is_nonsemantic(ptr, off, wc) == true) {
+                    var nid = spirv_word(ptr, off + 1);
+                    if (nid > 0) {
+                        if (nns >= LOWER_NS_SETS_MAX) { return 0 - LOWER_ERR_EXT_SET; }
+                        store64(&ns + nns * 8, nid);
+                        nns = nns + 1;
+                    }
+                }
             }
+            off = off + wc;
         }
-        off = off + wc;
+    }
+    off = SPIRV_HEADER_WORDS;
+    while (off < total) {
+        var w1 = spirv_word(ptr, off);
+        var wc1 = spirv_op_wordcount(w1);
+        if (wc1 == 0) { off = total; } else {
+            if (spirv_op(w1) == SPIRV_OP_EXT_INST) {
+                if (wc1 >= 4) {
+                    var es = spirv_word(ptr, off + 3);
+                    var ok = 0;
+                    # glsl == 0: no GLSL.std.450 import, so no OpExtInst names it (a malformed
+                    # set 0 included: no import's <id> is 0, and a NonSemantic one of 0 is not kept).
+                    if (glsl != 0) { if (es == glsl) { ok = 1; } }
+                    var j = 0;
+                    while (j < nns) {
+                        if (load64(&ns + j * 8) == es) { ok = 1; }
+                        j = j + 1;
+                    }
+                    if (ok == 0) { return 0 - LOWER_ERR_EXT_SET; }
+                }
+            }
+            off = off + wc1;
+        }
     }
     return 0;
+}
+
+# 4.5.3 (audit #329) — the module whose OpExtInst sets _spirv_check_ext_sets accepted, and its
+# GLSL.std.450 import <id> (0: none). Every other set an OpExtInst of that module names is a
+# NonSemantic.* one. Set by _spirv_lower_module_run once the check passes, cleared when
+# spirv_lower_module returns (as the label table is), so outside a lowering nothing is skipped.
+var _lower_ext_ptr = 0;
+var _lower_ext_glsl = 0;
+
+# Whether the OpExtInst at word `off` (wc words) of the module being lowered is a NonSemantic.*
+# instruction: debug information, which lowers to nothing. Needs the set and the instruction
+# number (wc >= 5: DebugNoScope is exactly that).
+fn _spirv_ext_inst_is_nonsemantic(ptr, off, wc): bool {
+    if (wc < 5) { return false; }
+    if (_lower_ext_ptr == 0) { return false; }
+    if (_lower_ext_ptr != ptr) { return false; }
+    if (spirv_word(ptr, off + 3) == _lower_ext_glsl) { return false; }
+    return true;
 }
 
 # ================================================================
 # Top-level driver
 # ================================================================
-# Lower a validated SPIR-V compute module into MIR. `m` is an initialized MirMod;
+# Lower a SPIR-V compute module into MIR. `m` is an initialized MirMod;
 # `types`/`consts`/`deco` are N.1b tables; `out_bi` is a caller-provided builtin
 # side-table of `out_bi_len` bytes (>= id_bound i64s, else -LOWER_ERR_OUTBI_SHORT).
 # Returns SPIRV_LOWER_OK or a negative error.
-# The label table (LOW-2 above) lives for exactly this call.
+# The label table (LOW-2 above) and the ext-set record (_lower_ext_ptr, 4.5.3) live for exactly
+# this call.
+# 4.5.3 (audit #319): the stream is validated first, and a malformed one is refused with
+# -CMP_ERR_VALIDATE, the code both compile drivers give it. The walks below assume a validated
+# stream: five of them advance by the word count alone, so an instruction of word count 0 looped
+# forever (a hang, not an error), and the test suites call this entry without validating.
 fn spirv_lower_module(ptr, byte_len, types, consts, deco, m, out_bi, out_bi_len): i64 {
+    if (spirv_validate_stream(ptr, byte_len) != 0) { return 0 - CMP_ERR_VALIDATE; }
     _spirv_build_label_table(ptr, byte_len);
+    _lower_ext_ptr = 0;
     var r = _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi_len);
     _lower_lab_ptr = 0;
+    _lower_ext_ptr = 0;
     return r;
 }
 
 fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi_len): i64 {
     var entry = spirv_find_entry_point(ptr, byte_len);
     if (entry == 0 - 1) { return 0 - LOWER_ERR_NO_ENTRY; }
+    # One kernel per module (4.5.3, #321): `entry` is the first GLCompute entry point, so a second
+    # one would be dropped without a word.
+    if (spirv_count_entry_points(ptr, byte_len, SPIRV_EXEC_MODEL_GLCOMPUTE) > 1) {
+        return 0 - LOWER_ERR_ENTRY_AMBIGUOUS;
+    }
     var as_chk = _spirv_check_array_strides(ptr, byte_len, types, spirv_hdr_id_bound(ptr));
     if (as_chk < 0) { return as_chk; }
+    var mo_chk = _spirv_check_member_offsets(ptr, byte_len);   # 4.5.3 (#316)
+    if (mo_chk < 0) { return mo_chk; }
     var es_chk = _spirv_check_ext_sets(ptr, byte_len);
     if (es_chk < 0) { return es_chk; }
+    # Every OpExtInst names the GLSL.std.450 import or a NonSemantic.* one now; the body skips the
+    # second kind (4.5.3, #329).
+    _lower_ext_glsl = _spirv_find_glsl_ext_set(ptr, byte_len);
+    _lower_ext_ptr = ptr;
     # Reset the per-module lowering cursors BEFORE any lowering runs, so a stale
     # block label or length from a previous compile cannot leak into this one.
     _lower_cur_label = 0;
@@ -1823,12 +2384,17 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     var sr = _spirv_lower_seed_globals(ptr, byte_len, types, deco, m, out_bi);
     if (sr < 0) { return sr; }
     # LocalSize dims (default 1,1,1 if absent) — the GlobalInvocationId expansion
-    # scales WorkgroupId by these.
+    # scales WorkgroupId by these. Their range is each create's (_native_local_size_fits on
+    # GFX9, the NVIDIA block limits on SM75); a size stated another way is refused here (4.5.3).
     var lsz[24];
     store64(&lsz + 0, 1);
     store64(&lsz + 8, 1);
     store64(&lsz + 16, 1);
     spirv_find_local_size(ptr, byte_len, entry, &lsz);
+    var wg_chk = _spirv_check_workgroup_size(ptr, byte_len, consts, entry, &lsz);
+    if (wg_chk < 0) { return wg_chk; }
+    var fc_chk = _spirv_check_float_controls(ptr, byte_len, entry);   # 4.5.3: honour or refuse
+    if (fc_chk < 0) { return fc_chk; }
     var br = _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry, &lsz);
     if (br < 0) { return br; }
     mir_finalize_block0(m);

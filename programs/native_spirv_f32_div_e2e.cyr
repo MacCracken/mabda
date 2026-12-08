@@ -7,7 +7,8 @@
 # wgpu/naga covered it and no native consumer existed. ranga M6 is that consumer,
 # and its filing names OpFDiv "the most commonly needed missing op". v4.1.0 lowers
 # f32 through the same correctly-rounded GFX9 sequence as f64 (div_scale / rcp /
-# two Newton refinements / div_fmas / div_fixup — 11 MIR instructions).
+# two Newton refinements / div_fmas / div_fixup — 11 MIR instructions; 13 since 4.5.3, with the
+# f32 denormal window around the residual step, phase 4).
 #
 # ⚠ Deliberately NOT `mul(N, rcp(D))`. v_rcp_f32 is a ~1-ulp APPROXIMATION, so the
 # cheap form is not IEEE division. This test exists to prove the difference: the
@@ -19,9 +20,23 @@
 # precision), a value whose quotient is NOT representable (1/3 — the ulp probe),
 # division by 1, a subnormal-producing pair, +-0, and inf/nan propagation.
 #
-# Exit: 0 = correct; 2 = compile; 3/5 = setup; 9 = dispatch; 11 = mismatch.
+# 4.5.3 (audit) — two more phases, from tests/tcyr/spirv_audit_kernels.cyr:
+#   2. division by a CONSTANT, both ways (o = a / K, p = K / a) for K = 255.0, 3.0 and 0.1 (#354).
+#      DIV_SCALE / DIV_FIXUP are 3-source VOP3s with no literal form; these did not compile before
+#      4.5.3 (CMP_ERR_VOP3_LITERAL), now K is copied into a VGPR first. Bit-exact, 8 lanes each.
+#   3. float(u) of u32 values at and past 2^31 (#349 / #312): OpConvertUToF lowered to the SIGNED
+#      v_cvt_f32_i32, so 0x80000000 came back -2^31 and 0xFFFFFFFF -1.0. Bit-exact.
+#   4. tiny numerators (#336): 1024 lanes of a / b with |a| near 2^-102, where the macro's residual
+#      is an f32 denormal that FLOAT_MODE 0xC0 flushed (1 ulp off: lane 0, 0x0C7F10C8 / 0x3FA6ECE5,
+#      came out 0x0C439636, not ...635). The macro now keeps f32 denormals for the residual FMA and
+#      v_div_fmas_f32 (s_setreg). Expected on 4.5.3: "phase 4: tiny numerators -> 1024/1024 lanes
+#      bit-exact"; an exact model of the old code puts about 80 of the 1024 lanes 1 ulp off.
+#
+# Exit: 0 = correct; 2 = compile; 3/5 = setup; 9 = dispatch; 11 = mismatch; 12 = phase 2;
+# 13 = phase 3; 14 = phase 4.
 
 include "src/lib.cyr"
+include "tests/tcyr/spirv_audit_kernels.cyr"
 
 fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
 fn print_i64(n): i64 {
@@ -116,6 +131,165 @@ fn build_f32_div_kernel(buf): i64 {
     return o;
 }
 
+# Phases 2 and 3: `nb` (<= 3) fresh 4 KiB GTT buffers, seeded 0xBAADF00D, mapped at vbase + k * 2
+# MiB, recorded in maps / handles / vas and the gpu_compute_dispatch binding record bp. Returns 0,
+# or 5 if a BO or map failed.
+fn mk_bufs(fd, nb, vbase, handles, maps, vas, bp): i64 {
+    store64(bp + 0, nb);
+    var k = 0;
+    while (k < nb) {
+        var bo[16];
+        if (native_bo_create_gtt(fd, 4096, &bo) != 0) { return 5; }
+        var h = load64(&bo + 0);
+        var mp = load64(&bo + 8);
+        var j = 0;
+        while (j < 1024) { store32(mp + j * 4, 0xBAADF00D); j = j + 1; }
+        var va = vbase + k * 0x200000;
+        if (native_gem_va_map(fd, h, va, 4096, _NATIVE_PERM_DATA) != 0) { return 5; }
+        store64(handles + k * 8, h);
+        store64(maps + k * 8, mp);
+        store64(vas + k * 8, va);
+        store64(bp + 8 + k * 16, h);
+        store64(bp + 16 + k * 16, va);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn free_bufs(fd, nb, handles, maps, vas): i64 {
+    var k = 0;
+    while (k < nb) {
+        native_gem_va_unmap(fd, load64(handles + k * 8), load64(vas + k * 8), 4096);
+        native_bo_release_gtt(fd, load64(handles + k * 8), load64(maps + k * 8), 4096);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Compile `n` bytes of SPIR-V, run it once over `nb` buffers whose first is seeded from `src`
+# (8 u32 words), and compare buffer `out_k`'s first 8 words to `want`. Returns the number of
+# wrong lanes, or a negative exit code.
+fn run_case(ctx, fd, spv, n, nb, src, out_k, want, label): i64 {
+    var shmod = gpu_shader_module_create_spirv(ctx, spv, n);
+    if (shmod == 0) {
+        print_cstr("FAIL: create ("); print_cstr(label); print_cstr("), reason: ");
+        print_cstr(gpu_shader_error_name(gpu_last_shader_error())); print_cstr("\n");
+        return 0 - 2;
+    }
+    var hs[24]; var ms[24]; var vs[24]; var bp[56];
+    if (mk_bufs(fd, nb, 0xFFFF800100800000, &hs, &ms, &vs, &bp) != 0) { return 0 - 5; }
+    var im = load64(&ms + 0);
+    var i = 0;
+    while (i < 8) { store32(im + i * 4, load32(src + i * 4)); i = i + 1; }
+    var rc = gpu_compute_dispatch(ctx, shmod, 1, 1, 1, &bp);
+    var bad = 0;
+    if (rc != 0) { print_cstr("FAIL: dispatch rc="); print_i64(rc); print_cstr("\n"); bad = 0 - 9; }
+    var om = load64(&ms + out_k * 8);
+    i = 0;
+    while (bad >= 0) {
+        if (i >= 8) { break; }
+        var got = load32(om + i * 4);
+        if (got != load32(want + i * 4)) {
+            print_cstr("    "); print_cstr(label); print_cstr(" lane "); print_i64(i);
+            print_cstr(": 0x"); print_hex(got); print_cstr(" want 0x"); print_hex(load32(want + i * 4));
+            print_cstr("\n");
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    free_bufs(fd, nb, &hs, &ms, &vs);
+    gpu_shader_module_release(ctx, shmod);
+    return bad;
+}
+
+fn put8(b, w0, w1, w2, w3, w4, w5, w6, w7): i64 {
+    store32(b + 0, w0); store32(b + 4, w1); store32(b + 8, w2); store32(b + 12, w3);
+    store32(b + 16, w4); store32(b + 20, w5); store32(b + 24, w6); store32(b + 28, w7);
+    return 0;
+}
+
+# Phase 2: a / K and K / a for one K (its f32 bits), against the IEEE quotients (Python's
+# correctly rounded f64 division narrowed to f32: innocuous double rounding, 53 >= 2 * 24 + 2).
+fn phase_div_const(ctx, fd, k, av, wo, wp): i64 {
+    var spv[800];
+    var n = _spv_build_f32_div_const(&spv);
+    var kw = _spv_find_word(&spv, n, 0x437F0000);
+    if (kw < 0) { return 0 - 2; }
+    store32(&spv + kw * 4, k);
+    var b1 = run_case(ctx, fd, &spv, n, 3, av, 1, wo, "a / K");
+    if (b1 < 0) { return b1; }
+    var b2 = run_case(ctx, fd, &spv, n, 3, av, 2, wp, "K / a");
+    if (b2 < 0) { return b2; }
+    return b1 + b2;
+}
+
+# One xorshift64 step (`>>` is logical on i64, as the generator needs).
+fn xs64(x): i64 {
+    var y = x ^ (x << 13);
+    y = y ^ (y >> 7);
+    return y ^ (y << 17);
+}
+
+# Phase 4 (4.5.3 #336): tiny numerators, 1024 lanes (128 workgroups of 8), o = a / b. For |a| in
+# about [2^-103, 2^-101) div_scale scales nothing and the residual r = a - b * q is an f32
+# DENORMAL. The kernels flush f32 denormals, so before 4.5.3 v_fma_f32 flushed r to 0,
+# v_div_fmas_f32 added no correction, and the quotient could be 1 ulp off. a: biased exponent
+# 23..26 by lane (23 is div_scale's own tiny-numerator scaling, 26 just past the band), random
+# mantissa and sign; b: random normal in [2^-27, 2^18), so every quotient is normal. Lane 0 is
+# the audit's case, 0x0C7F10C8 / 0x3FA6ECE5 = 0x0C439635 (the flushing code gave ...636). The
+# wants are computed here: the f64 quotient narrowed to f32 (round to nearest even; the double
+# rounding is innocuous, 53 >= 2 * 24 + 2). Returns the number of wrong lanes, or a negative exit.
+fn phase_tiny_numerators(ctx, fd): i64 {
+    var spv[1024];
+    var n = build_f32_div_kernel(&spv);
+    var shmod = gpu_shader_module_create_spirv(ctx, &spv, n);
+    if (shmod == 0) {
+        print_cstr("FAIL: create (tiny numerators), reason: ");
+        print_cstr(gpu_shader_error_name(gpu_last_shader_error())); print_cstr("\n");
+        return 0 - 2;
+    }
+    var hs[24]; var ms[24]; var vs[24]; var bp[56];
+    if (mk_bufs(fd, 3, 0xFFFF800100800000, &hs, &ms, &vs, &bp) != 0) { return 0 - 5; }
+    var am = load64(&ms + 0);
+    var bm = load64(&ms + 8);
+    var om = load64(&ms + 16);
+    var x = 0x2545F4914F6CDD1D;
+    var i = 0;
+    while (i < 1024) {
+        x = xs64(x);
+        var a = ((x >> 63) << 31) | ((23 + (i & 3)) << 23) | (x & 0x7FFFFF);
+        x = xs64(x);
+        var b = (((x >> 62) & 1) << 31) | ((100 + (x >> 32) % 45) << 23) | (x & 0x7FFFFF);
+        if (i == 0) { a = 0x0C7F10C8; b = 0x3FA6ECE5; }
+        store32(am + i * 4, a);
+        store32(bm + i * 4, b);
+        i = i + 1;
+    }
+    var rc = gpu_compute_dispatch(ctx, shmod, 128, 1, 1, &bp);
+    var bad = 0;
+    if (rc != 0) { print_cstr("FAIL: dispatch rc="); print_i64(rc); print_cstr("\n"); bad = 0 - 9; }
+    i = 0;
+    while (bad >= 0) {
+        if (i >= 1024) { break; }
+        var av = load32(am + i * 4);
+        var bv = load32(bm + i * 4);
+        var want = f32_from(f64_div(f32_to(av), f32_to(bv))) & 0xFFFFFFFF;
+        var got = load32(om + i * 4);
+        if (got != want) {
+            if (bad < 8) {
+                print_cstr("    lane "); print_i64(i); print_cstr(": 0x"); print_hex(av);
+                print_cstr(" / 0x"); print_hex(bv); print_cstr(" = 0x"); print_hex(got);
+                print_cstr(" want 0x"); print_hex(want); print_cstr("\n");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    free_bufs(fd, 3, &hs, &ms, &vs);
+    gpu_shader_module_release(ctx, shmod);
+    return bad;
+}
+
 fn main(): i64 {
     alloc_init();
     print_cstr("mabda native SPIR-V f32 OpFDiv e2e (v4.1.0) on Cezanne\n");
@@ -208,10 +382,61 @@ fn main(): i64 {
     native_bo_release_gtt(fd, a_handle, a_map, 4096);
     native_bo_release_gtt(fd, b_handle, b_map, 4096);
     native_bo_release_gtt(fd, o_handle, o_map, 4096);
-    gpu_context_release(ctx);
 
-    if (ok == 0) { print_cstr("FAIL: f32 division not bit-exact\n"); return 11; }
-    print_cstr("OK — f32 OpFDiv BIT-EXACT on Cezanne over the edge matrix\n");
+    if (ok == 0) { gpu_context_release(ctx); print_cstr("FAIL: f32 division not bit-exact\n"); return 11; }
+    print_cstr("phase 1 OK — a / b bit-exact over the edge matrix\n\n");
+
+    # Phase 2 (4.5.3 #354): a / K and K / a for a constant K. a = 1, 2, 3, 255, 0.1, -7.5, 1e10,
+    # 123.456; the wants are the IEEE f32 quotients.
+    var ca[32];
+    put8(&ca, 0x3F800000, 0x40000000, 0x40400000, 0x437F0000, 0x3DCCCCCD, 0xC0F00000, 0x501502F9, 0x42F6E979);
+    var wo[32];
+    var wp[32];
+    put8(&wo, 0x3B808081, 0x3C008081, 0x3C40C0C1, 0x3F800000, 0x39CD9A67, 0xBCF0F0F1, 0x4C159892, 0x3EF7E15A);
+    put8(&wp, 0x437F0000, 0x42FF0000, 0x42AA0000, 0x3F800000, 0x451F6000, 0xC2080000, 0x32DB0B18, 0x4004315E);
+    var bad2 = phase_div_const(ctx, fd, 0x437F0000, &ca, &wo, &wp);
+    if (bad2 >= 0) {
+        print_cstr("phase 2: K = 255.0 -> "); print_i64(16 - bad2); print_cstr("/16 lanes bit-exact\n");
+        put8(&wo, 0x3EAAAAAB, 0x3F2AAAAB, 0x3F800000, 0x42AA0000, 0x3D088889, 0xC0200000, 0x4F46AEA1, 0x42249BA6);
+        put8(&wp, 0x40400000, 0x3FC00000, 0x3F800000, 0x3C40C0C1, 0x41F00000, 0xBECCCCCD, 0x2FA4ED3F, 0x3CC7111F);
+        var b3 = phase_div_const(ctx, fd, 0x40400000, &ca, &wo, &wp);
+        if (b3 < 0) { bad2 = b3; } else {
+            print_cstr("phase 2: K = 3.0   -> "); print_i64(16 - b3); print_cstr("/16 lanes bit-exact\n");
+            bad2 = bad2 + b3;
+        }
+    }
+    if (bad2 >= 0) {
+        put8(&wo, 0x41200000, 0x41A00000, 0x41F00000, 0x451F6000, 0x3F800000, 0xC2960000, 0x51BA43B7, 0x449A51EB);
+        put8(&wp, 0x3DCCCCCD, 0x3D4CCCCD, 0x3D088889, 0x39CD9A67, 0x3F800000, 0xBC5A740E, 0x2D2FEBFF, 0x3A545687);
+        var b4 = phase_div_const(ctx, fd, 0x3DCCCCCD, &ca, &wo, &wp);
+        if (b4 < 0) { bad2 = b4; } else {
+            print_cstr("phase 2: K = 0.1   -> "); print_i64(16 - b4); print_cstr("/16 lanes bit-exact\n");
+            bad2 = bad2 + b4;
+        }
+    }
+    if (bad2 < 0) { gpu_context_release(ctx); return 0 - bad2; }
+    if (bad2 > 0) { gpu_context_release(ctx); print_cstr("\nFAIL: division by a constant not bit-exact\n"); return 12; }
+
+    # Phase 3 (4.5.3 #349 / #312): float(u) is unsigned.
+    var ua[32];
+    put8(&ua, 0, 1, 0x7FFFFFFF, 0x80000000, 0xC0000000, 0xFFFFFFFF, 0x89ABCDEF, 12345);
+    var uw[32];
+    put8(&uw, 0x00000000, 0x3F800000, 0x4F000000, 0x4F000000, 0x4F400000, 0x4F800000, 0x4F09ABCE, 0x4640E400);
+    var uspv[800];
+    var un = _spv_build_utof_f32(&uspv);
+    var bad3 = run_case(ctx, fd, &uspv, un, 2, &ua, 1, &uw, "float(u)");
+    if (bad3 < 0) { gpu_context_release(ctx); return 0 - bad3; }
+    print_cstr("phase 3: float(u) -> "); print_i64(8 - bad3); print_cstr("/8 lanes bit-exact\n");
+    if (bad3 > 0) { gpu_context_release(ctx); print_cstr("\nFAIL: OpConvertUToF is not unsigned\n"); return 13; }
+
+    # Phase 4 (4.5.3 #336): numerators whose residual is an f32 denormal.
+    var bad4 = phase_tiny_numerators(ctx, fd);
+    gpu_context_release(ctx);
+    if (bad4 < 0) { return 0 - bad4; }
+    print_cstr("phase 4: tiny numerators -> "); print_i64(1024 - bad4); print_cstr("/1024 lanes bit-exact\n");
+    if (bad4 > 0) { print_cstr("\nFAIL: f32 division of a tiny numerator is not correctly rounded\n"); return 14; }
+    print_cstr("\nOK — f32 OpFDiv BIT-EXACT on Cezanne over the edge matrix (+ constant K, unsigned UToF, ");
+    print_cstr("tiny numerators: 4.5.3)\n");
     return 0;
 }
 

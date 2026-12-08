@@ -9,7 +9,7 @@
 # instruction-selection / register-allocation stages emit bytes through a
 # stage that is already proven correct.
 #
-# THE ORACLE (tests/tcyr/compiler.tcyr): every encoder is regression-tested
+# THE ORACLE (tests/tcyr/compiler_encode.tcyr): every encoder is regression-tested
 # to reproduce, byte-for-byte, the exact dwords the hand-authored shaders in
 # backend_native_shaders.cyr already pin (each of which is itself
 # llvm-mc-round-tripped on gfx90c per
@@ -27,8 +27,8 @@
 # encoders, so this module is now their dependency.
 #
 # SCOPE (matches the proposal's compute-only compiler boundary): this lifts
-# the formats the compute compiler emits — VOP1, VOP2, VOP3a, SOP2, SOPP,
-# SMEM, FLAT(global). EXP (graphics color/pos export) and MIMG (image
+# the formats the compute compiler emits — VOP1, VOP2, VOPC, VOP3a, VOP3b, SOP1,
+# SOP2, SOPC, SOPK, SOPP, SMEM, FLAT(global). EXP (graphics color/pos export) and MIMG (image
 # load/sample) are NOT lifted here: the proposal scopes the compiler
 # "compute-only, no graphics shaders, no texture sampling", so their
 # encoders land with a future graphics/texture compiler phase, not N.0.
@@ -39,11 +39,15 @@
 # ================================================================
 # GFX9 VOP source operands share a 9-bit encoding:
 #   0..101    SGPR 0..101
-#   124..127  m0 / exec / etc. (special; not emitted here)
-#   128       inline constant 0
+#   102..107  FLAT_SCRATCH, XNACK_MASK, VCC (lo / hi each); VCC_LO 106 is emitted (GFX9_REG_VCC_LO)
+#   108..123  TTMP0..15 (trap handler; never emitted)
+#   124       M0 (never emitted)
+#   126..127  EXEC lo / hi; EXEC_LO 126 is emitted by the saved-EXEC ops (GFX9_REG_EXEC_LO)
+#   128       inline constant 0 (also f32 / f64 +0.0: the same all-zero bits)
 #   129..192  inline constants 1..64
 #   193..208  inline constants -1..-16
 #   240..247  inline f32 0.5/-0.5/1.0/-1.0/2.0/-2.0/4.0/-4.0
+#   248       inline 1/(2*pi) (GFX8+; the compiler does not emit it)
 #   255       a 32-bit literal follows in the next dword
 #   256..511  VGPR 0..255  (256 + index)
 const GFX9_SRC_LITERAL = 255;            # src0 = 255 → literal dword follows
@@ -67,7 +71,9 @@ fn gfx9_sgpr(n): i64 {
 
 # An integer inline-constant as a 9-bit VOP src operand.
 # Returns GFX9_SRC_LITERAL (255) when k is outside the inline range
-# [-16, 64] — the caller then emits k as a trailing literal dword.
+# [-16, 64] — the caller then emits k as a trailing literal dword. A MIR constant or immediate
+# carries -1..-16 zero-extended (0xFFFFFFFF..0xFFFFFFF0), which lands on the literal path: correct,
+# one dword longer (docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md).
 fn gfx9_inline_int(k): i64 {
     if (k >= 0) {
         if (k <= 64) { return 128 + k; }
@@ -79,10 +85,16 @@ fn gfx9_inline_int(k): i64 {
 }
 
 # An f32 inline-constant as a 9-bit VOP src operand. GFX9 has dedicated operand codes for
-# a fixed set of float constants (no literal dword): ±0.5/±1.0/±2.0/±4.0 → 240..247.
-# `bits` is the f32 bit pattern (zero-extended). Returns GFX9_SRC_LITERAL for any other
-# value — the caller then emits it as a trailing literal dword (VOP2) or fails loud (VOP3).
+# a fixed set of float constants (no literal dword): ±0.5/±1.0/±2.0/±4.0 → 240..247, and
+# +0.0 is the integer-0 code 128 (the same bits; llvm-mc gfx90c: `v_med3_f32 v5, v3, 0.0, 1.0`
+# puts 0x80 in src1). -0.0 (0x80000000) has no inline code. `bits` is the f32 bit pattern
+# (zero-extended). Returns GFX9_SRC_LITERAL for any other value — the caller then emits it as a
+# trailing literal dword (VOP1 / VOP2 / SOP2), or the lowering copied it into a VGPR (VOP3).
+# ⛔ 4.5.3 (audit): +0.0 was missing (since N.8b-3 moved f32 constants off gfx9_inline_int), so
+# a 0.0 operand cost a literal dword in every VOP2, and clamp(x, 0.0, 1.0) / fma(a, b, 0.0)
+# failed with CMP_ERR_VOP3_LITERAL.
 fn gfx9_inline_float(bits): i64 {
+    if (bits == 0) { return 128; }            # +0.0 (exactly: -0.0 stays a literal)
     if (bits == 0x3F000000) { return 240; }   # 0.5
     if (bits == 0xBF000000) { return 241; }   # -0.5
     if (bits == 0x3F800000) { return 242; }   # 1.0
@@ -122,6 +134,12 @@ const GFX9_VOP1_V_RCP_F64   = 0x25;   # 1/x approx (f64 seed; refine with v_fma_
 # v3.2 F.7f.7 — f64 reciprocal-sqrt seed (VOP1). Like v_rcp_f64, an ~f32-precision APPROXIMATION
 # usable ONLY as the seed of the FSqrt Newton-Goldschmidt macro. llvm-mc gfx900-verified.
 const GFX9_VOP1_V_RSQ_F64   = 0x26;   # 1/sqrt(x) approx (f64 seed)
+# 4.5.3 (audit #1019) — f64 GLSL.std.450 Floor. Exact (a rounding op, not an approximation; CI+).
+# llvm-mc gfx90c: `v_floor_f64_e32 v[0:1], v[2:3]` = 0x7E003502.
+const GFX9_VOP1_V_FLOOR_F64 = 0x1A;
+# 4.5.3 (audit #1018) — copy a wave-uniform VGPR value into an SGPR for a SALU reader. The VDST
+# field names the SGPR. llvm-mc gfx90c: `v_readfirstlane_b32 s5, v3` = 0x7E0A0503.
+const GFX9_VOP1_V_READFIRSTLANE_B32 = 0x02;
 
 # VOP2 (single-dword) — bits 30-25 opcode. (llvm-mc gfx900-verified, N.5a.)
 const GFX9_VOP2_V_CNDMASK_B32 = 0x00;   # d = vcc ? vsrc1 : src0 (VCC implicit) — N.9 udiv
@@ -162,8 +180,8 @@ const GFX9_VOPC_V_CMP_GT_F64  = 0x64;
 const GFX9_VOPC_V_CMP_CLASS_F64 = 0x12;
 # v3.2 F.7f.8 — the ORDERED f64 compares (false if either operand is NaN) for OpFOrd* → bool. The
 # set is contiguous 0x61..0x66; reuse the VOPC encoder + _emit_vopc (the f64 pair names its low reg).
-# llvm-mc gfx900-verified. (The unordered OpFUnord* compares are the separate 0x69.. set, not wired;
-# tracked in docs/archive/punchlists/3-2-punchlist.md under the F.7f.8 follow-ups.)
+# llvm-mc gfx900-verified. (The unordered OpFUnord* compares are the separate 0x69.. set, not wired:
+# docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md.)
 const GFX9_VOPC_V_CMP_LT_F64  = 0x61;   # ordered <
 const GFX9_VOPC_V_CMP_EQ_F64  = 0x62;   # ordered ==
 const GFX9_VOPC_V_CMP_LE_F64  = 0x63;   # ordered <=
@@ -184,8 +202,8 @@ const GFX9_VOP3_V_MED3_F32  = 0x1D6;   # GLSL.std.450 FClamp = median-of-3; llvm
 const GFX9_VOP3_V_BFI_B32   = 0x1CA;   # llvm-mc gfx900-verified
 # v3.2 F.7b — f64 ALU (VOP3, 64-bit VGPR pairs; src/dst name the EVEN reg of each pair).
 # All llvm-mc gfx900-verified. GFX9 has no V_SUB_F64 (use V_ADD_F64 + a negate src-mod) and
-# no V_ABS_F64 (sign-bit clear / abs src-mod); FDiv/FSqrt are multi-instruction macros — those
-# land with their isel/lowering logic in the F.7 breadth bites, not here.
+# no V_ABS_F64 (sign-bit clear / abs src-mod); FDiv/FSqrt are multi-instruction macros, built
+# in spirv_lower.cyr (F.7f.6b / F.7f.7) from the single opcodes below, not one opcode here.
 const GFX9_VOP3_V_ADD_F64   = 0x280;   # f64 a + b
 const GFX9_VOP3_V_MUL_F64   = 0x281;   # f64 a * b
 const GFX9_VOP3_V_MIN_F64   = 0x282;   # GLSL.std.450 FMin (f64)
@@ -267,6 +285,17 @@ const GFX9_SOPC_S_CMP_LE_I32  = 0x05;
 const GFX9_REG_EXEC_LO = 126;   # EXEC pair s[126:127]; the 64-bit ops name EXEC_LO
 const GFX9_REG_VCC_LO  = 106;   # VCC pair s[106:107]; v_cmp writes it, s_and_saveexec reads it
 
+# SOPK (single-dword) — bits 27-23 opcode. 4.5.3 (audit #336): s_setreg_imm32_b32 writes the
+# literal dword that follows it into the hardware-register field its simm16 names. The f32
+# division macro uses it to keep f32 denormals for its residual step (the kernels run with them
+# flushed). llvm-mc gfx90c: `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 3` = 0xBA000901, 0x3.
+const GFX9_SOPK_S_SETREG_IMM32_B32 = 0x14;
+# hwreg(HW_REG_MODE, 4, 2) = id 1 | offset 4 << 6 | (size 2 - 1) << 11: MODE bits 4-5, FP_DENORM
+# for f32 (bit 4 inputs, bit 5 results; bits 6-7 are f64 / f16's).
+const GFX9_HWREG_MODE_FP32_DENORM = 0x0901;
+const GFX9_FP32_DENORM_KEEP  = 3;   # f32 denormals kept, in and out (IEEE)
+const GFX9_FP32_DENORM_FLUSH = 0;   # flushed, in and out: the kernels' FLOAT_MODE 0xC0 (gfx9_abi.cyr)
+
 # SMEM (two-dword) — bits 25-18 opcode.
 const GFX9_SMEM_S_LOAD_DWORD = 0x00;
 const GFX9_SMEM_S_LOAD_DWORDX2 = 0x01;
@@ -347,6 +376,16 @@ fn gfx9_enc_sop2(op, sdst, ssrc0, ssrc1): i64 {
 # s_mov_b32 s8,s6 = 0xBE880006.
 fn gfx9_enc_sop1(op, sdst, ssrc0): i64 {
     return 0xBE800000 | ((sdst & 0x7F) << 16) | ((op & 0xFF) << 8) | (ssrc0 & 0xFF);
+}
+
+# ================================================================
+# SOPK — scalar op with a 16-bit immediate.  0xB0000000 | op<<23 | sdst<<16 | simm16
+# ================================================================
+# Marker bits 31-28 = 0b1011. Reproduces s_movk_i32 s5, 0x1234 = 0xB0051234 and
+# s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), <imm> = 0xBA000901 (+ the <imm> literal dword,
+# which the caller emits; this opcode's sdst field is unused, 0).
+fn gfx9_enc_sopk(op, sdst, simm16): i64 {
+    return 0xB0000000 | ((op & 0x1F) << 23) | ((sdst & 0x7F) << 16) | (simm16 & 0xFFFF);
 }
 
 # ================================================================

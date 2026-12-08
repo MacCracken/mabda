@@ -19,8 +19,8 @@
 #   var pipe = gpu_render_pipeline_create_desc(ctx, d);   # 0 on failure, reason recorded
 #   gpu_pipeline_desc_free(d);                             # 4.5.2: once no more are made from it
 #
-# Defaults: TriangleList, no culling, counter-clockwise front faces, no vertex
-# buffers, no colour targets, no depth, 1 sample. With no
+# Defaults: TriangleList, no culling, counter-clockwise front faces, no strip index
+# format, no vertex buffers, no colour targets, no depth, 1 sample. With no
 # gpu_pipeline_desc_bind_group_layout call the layout is automatic (derived from
 # the WGSL); a pipeline that binds groups made by gpu_bind_group_create needs its
 # layouts given explicitly. Release with gpu_render_pipeline_release.
@@ -41,7 +41,7 @@
 #   +104 depth write (0/1)   +112 depth compare (GPU_COMPARE_*)
 #   +120 depth bias (i32)    +128 bias slope scale (f32 bits) +136 bias clamp (f32 bits)
 #   +144 sample count        +152 alpha to coverage (0/1)
-#   +160 strip index format (0 = none)            +168 reserved
+#   +160 strip index format (GPU_INDEX_*, 0 = none)  +168 reserved
 #   +176 vertex buffers: GPU_PIPE_MAX_VERTEX_BUFFERS x GPU_PIPE_VB_SIZE (408):
 #        +0 stride  +8 step mode  +16 attribute count
 #        +24 attributes: GPU_PIPE_MAX_ATTRIBUTES x 24: +0 format +8 offset +16 location
@@ -88,8 +88,8 @@ fn gpu_pipeline_desc_new(vs_module, vs_entry): i64 {
 
 # 4.5.2 (soorat's L41): give a descriptor back once its pipelines are created (a
 # pipeline does not need it; before, each stayed allocated, 4,112 bytes). 0, or
-# GPU_ERR_OTHER (recorded) for one freed already or not made by
-# gpu_pipeline_desc_new. A null descriptor is ignored.
+# GPU_ERR_OTHER (recorded) for one freed already or made by another gpu_*_new. A
+# null descriptor is ignored. Give it nothing else: the check reads past the pointer.
 fn gpu_pipeline_desc_free(d): i64 {
     if (d == 0) { return 0; }
     if (_recpool_give(_gpu_pipe_desc_pool, d) == 0) {
@@ -152,7 +152,9 @@ fn _gpu_pipe_attr_total(d): i64 {
 }
 
 # Add an attribute (GPU_VERTEX_* format, byte offset, shader @location) to vertex
-# buffer `buffer`.
+# buffer `buffer`. As in WebGPU, the offset is a multiple of min(4, the format's
+# size), and the attribute ends inside the buffer's stride (inside 2048, WebGPU's
+# maxVertexBufferArrayStride, for a stride-0 buffer).
 fn gpu_pipeline_desc_vertex_attribute(d, buffer, format, offset, location): i64 {
     if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
     if (buffer < 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: no such vertex buffer"); }
@@ -160,22 +162,34 @@ fn gpu_pipeline_desc_vertex_attribute(d, buffer, format, offset, location): i64 
     var size = gpu_vertex_format_size(format);
     if (size == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: unknown vertex format"); }
     if (offset < 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: negative attribute offset"); }
-    if ((offset & 3) != 0) {
-        return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: attribute offset not a multiple of 4");
+    # 4.5.3: 2-aligned is enough for the 2-byte (8x2) formats, as wgpu checks; this asked
+    # 4 of every format. size is 2, 4, 8, 12 or 16 here, so `align` is never 0.
+    var align = if (size < 4) { size } else { 4 };
+    if ((offset % align) != 0) {
+        return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: attribute offset not a multiple of min(4, its size)");
     }
     if (location < 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: negative shader location"); }
     if (location >= GPU_PIPE_MAX_LOCATION) {
         return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: shader location above 15");
     }
+    # Redundant while GPU_PIPE_MAX_LOCATION <= GPU_PIPE_MAX_ATTRIBUTES (16 distinct
+    # locations bound the count as well) but kept: it is what keeps a buffer's 16
+    # attribute slots from overflowing if locations grow. render_tier.tcyr pins it by
+    # its reason, since the location check below refuses a 17th with the same code.
     if (_gpu_pipe_attr_total(d) >= GPU_PIPE_MAX_ATTRIBUTES) {
         return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: more than 16 vertex attributes");
     }
     var vb = d + GPU_PIPE_OFF_VB + buffer * GPU_PIPE_VB_SIZE;
     var stride = load64(vb);
-    if (stride > 0) {
-        if (offset + size > stride) {
-            return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: attribute runs past the vertex stride");
+    # 4.5.3: a stride-0 buffer's attributes are bounded too (they were not), and the test
+    # is offset > limit - size, which cannot wrap (limit <= 2048, size <= 16) as
+    # offset + size did for an offset near 2^63.
+    var limit = if (stride > 0) { stride } else { GPU_PIPE_MAX_STRIDE };
+    if (offset > limit - size) {
+        if (stride == 0) {
+            return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: attribute runs past 2048 (stride 0)");
         }
+        return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: attribute runs past the vertex stride");
     }
     var nb = load64(d + 64);
     for (var b = 0; b < nb; b = b + 1) {
@@ -196,8 +210,18 @@ fn gpu_pipeline_desc_vertex_attribute(d, buffer, format, offset, location): i64 
     return 0;
 }
 
+# A preset's next attribute on buffer `b`, unless an earlier one was refused (`rc`).
+fn _gpu_pipe_preset_attr(d, b, rc, format, offset, location): i64 {
+    if (rc != 0) { return rc; }
+    return gpu_pipeline_desc_vertex_attribute(d, b, format, offset, location);
+}
+
 # Add one vertex buffer laid out as a fixed vertex type (GPU_VERTEX_LAYOUT_*,
-# src/gpu_types.cyr), stepping per vertex.
+# src/gpu_types.cyr), stepping per vertex. All or nothing (4.5.3): when one of its
+# attributes is refused (its @location is taken by a buffer added earlier, or the
+# 16-attribute total is reached), the buffer is taken off again and that refusal is
+# returned, its reason recorded. Before, every refusal but the last attribute's was
+# dropped: the call returned 0 with attributes missing.
 fn gpu_pipeline_desc_vertex_preset(d, preset): i64 {
     if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
     var stride = 0;
@@ -210,22 +234,29 @@ fn gpu_pipeline_desc_vertex_preset(d, preset): i64 {
     var rc = gpu_pipeline_desc_vertex_buffer(d, stride, GPU_STEP_VERTEX);
     if (rc != 0) { return rc; }
     if (preset == GPU_VERTEX_LAYOUT_2D) {
-        gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X2, 0, 0);
-        gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X2, 8, 1);
-        return gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X4, 16, 2);
+        rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X2, 0, 0);
+        rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X2, 8, 1);
+        rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X4, 16, 2);
+    } else {
+        if (preset == GPU_VERTEX_LAYOUT_LINE) {
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X3, 0, 0);
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X4, 12, 1);
+        } else {
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X3, 0, 0);
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X3, 12, 1);
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X2, 24, 2);
+            rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X4, 32, 3);
+            if (preset == GPU_VERTEX_LAYOUT_SKINNED_3D) {
+                rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X4, 48, 4);
+                rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_UINT32X4, 64, 5);
+                rc = _gpu_pipe_preset_attr(d, b, rc, GPU_VERTEX_FLOAT32X4, 80, 6);
+            }
+        }
     }
-    if (preset == GPU_VERTEX_LAYOUT_LINE) {
-        gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X3, 0, 0);
-        return gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X4, 12, 1);
-    }
-    gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X3, 0, 0);
-    gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X3, 12, 1);
-    gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X2, 24, 2);
-    rc = gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X4, 32, 3);
-    if (preset == GPU_VERTEX_LAYOUT_3D) { return rc; }
-    gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X4, 48, 4);
-    gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_UINT32X4, 64, 5);
-    return gpu_pipeline_desc_vertex_attribute(d, b, GPU_VERTEX_FLOAT32X4, 80, 6);
+    # Every walk of the buffers stops at the count, and gpu_pipeline_desc_vertex_buffer
+    # clears a record before reusing it, so lowering the count removes the buffer whole.
+    if (rc != 0) { store64(d + 64, b); }
+    return rc;
 }
 
 # Topology (GPU_TOPOLOGY_*), cull mode (GPU_CULL_*), front face (GPU_FRONT_*).
@@ -242,6 +273,25 @@ fn gpu_pipeline_desc_primitive(d, topology, cull, front_face): i64 {
     store64(d + 32, topology);
     store64(d + 40, cull);
     store64(d + 48, front_face);
+    return 0;
+}
+
+# 4.5.3: a strip pipeline's index format, GPU_INDEX_UINT16 or GPU_INDEX_UINT32 (0, the
+# default, for none). wgpu refuses an indexed draw (gpu_render_pass_draw_indexed) on a
+# LINE_STRIP / TRIANGLE_STRIP pipeline unless this is the bound index buffer's format;
+# an all-ones index (0xFFFF / 0xFFFFFFFF) then restarts the strip. A non-zero format
+# needs a strip topology (gpu_pipeline_desc_validate checks, so either call may come
+# first).
+fn gpu_pipeline_desc_strip_index_format(d, format): i64 {
+    if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
+    if (format != 0) {
+        if (format != GPU_INDEX_UINT16) {
+            if (format != GPU_INDEX_UINT32) {
+                return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: bad strip index format");
+            }
+        }
+    }
+    store64(d + 160, format);
     return 0;
 }
 
@@ -390,11 +440,53 @@ fn gpu_pipeline_desc_multisample(d, count, alpha_to_coverage): i64 {
     return 0;
 }
 
+# Why the descriptor's counts are out of range, or 0: the group, vertex buffer,
+# attribute and colour target counts (each 0 .. its GPU_PIPE_MAX_*, at most 16
+# attributes in all), the bounds of the descriptor's own arrays and of the scratch a
+# backend copies them into. The setters never produce one out of range; a
+# descriptor is raw memory, so one written directly is caught here. 4.5.3:
+# gpu_pipeline_desc_validate and the wgpu create (src/backend_wgpu_rtier.cyr) both
+# check through this; before, neither did, and a count past the scratch was copied
+# past it (the pass and compute descriptors already refused a corrupt count).
+fn _gpu_pipe_counts_unfit(d): i64 {
+    var gc = load64(d + 80);
+    if (gc < 0) { return "pipeline desc: corrupt group count"; }
+    if (gc > GPU_PIPE_MAX_GROUPS) { return "pipeline desc: corrupt group count"; }
+    var nb = load64(d + 64);
+    if (nb < 0) { return "pipeline desc: corrupt vertex buffer count"; }
+    if (nb > GPU_PIPE_MAX_VERTEX_BUFFERS) { return "pipeline desc: corrupt vertex buffer count"; }
+    var total = 0;
+    for (var b = 0; b < nb; b = b + 1) {
+        var na = load64(d + GPU_PIPE_OFF_VB + b * GPU_PIPE_VB_SIZE + 16);
+        if (na < 0) { return "pipeline desc: corrupt attribute count"; }
+        if (na > GPU_PIPE_MAX_ATTRIBUTES) { return "pipeline desc: corrupt attribute count"; }
+        total = total + na;
+    }
+    if (total > GPU_PIPE_MAX_ATTRIBUTES) { return "pipeline desc: more than 16 vertex attributes"; }
+    var nt = load64(d + 72);
+    if (nt < 0) { return "pipeline desc: corrupt colour target count"; }
+    if (nt > GPU_PIPE_MAX_TARGETS) { return "pipeline desc: corrupt colour target count"; }
+    return 0;
+}
+
 # Checks that need the whole descriptor. 0 or the GPU_ERR_* (reason recorded).
 fn gpu_pipeline_desc_validate(d): i64 {
     if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
     if (load64(d) == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null vertex module"); }
     if (load64(d + 8) == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null vertex entry point"); }
+    var why = _gpu_pipe_counts_unfit(d);   # 4.5.3: first, so the loops below stay in the record
+    if (why != 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, why); }
+    # 4.5.3: the strip index format is 0 or one of the two index formats (the record
+    # is raw memory; gpu_pipeline_desc_strip_index_format sets no other value). Its
+    # topology is checked last.
+    var sif = load64(d + 160);
+    if (sif != 0) {
+        if (sif != GPU_INDEX_UINT16) {
+            if (sif != GPU_INDEX_UINT32) {
+                return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: corrupt strip index format");
+            }
+        }
+    }
     var gc = load64(d + 80);
     for (var g = 0; g < gc; g = g + 1) {
         if (load64(d + GPU_PIPE_OFF_GROUPS + g * 8) == 0) {
@@ -410,6 +502,14 @@ fn gpu_pipeline_desc_validate(d): i64 {
     if (load64(d + 16) == 0) {
         if (load64(d + 72) != 0) {
             return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: colour targets without a fragment stage");
+        }
+    }
+    if (load64(d + 160) != 0) {
+        var topology = load64(d + 32);
+        if (topology != GPU_TOPOLOGY_LINE_STRIP) {
+            if (topology != GPU_TOPOLOGY_TRIANGLE_STRIP) {
+                return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: a strip index format without a strip topology");
+            }
         }
     }
     return 0;

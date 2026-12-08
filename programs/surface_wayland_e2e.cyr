@@ -2,7 +2,9 @@
 #
 # A Wayland client in Cyrius (src/wlclient.cyr, the [lib.wlclient] support bundle since 4.5.1;
 # before it, this program carried the client), reached through the process's own libc dlopen /
-# dlsym: libwayland-client opens an xdg_toplevel window, then mabda:
+# dlsym: libwayland-client opens an xdg_toplevel window, then:
+#   - (4.5.3) 60 wlc_pump calls with nothing presented return without waiting (the pump reads
+#     the socket itself now), the window still open; every pump of the run is checked; then mabda:
 #   - makes a WGPUSurface from the wl_display + wl_surface (launcher slot 78);
 #   - reads its capabilities (slot 79): BGRA8 or BGRA8 sRGB listed, FIFO listed;
 #   - configures BGRA8 (sRGB when listed) with GPU_PRESENT_AUTO_NO_VSYNC;
@@ -10,20 +12,24 @@
 #     the first frame back (BGRA bytes) when the surface allows COPY_SRC;
 #   - resolves a 4x MSAA target into a frame (gpu_pass_desc_color_resolve);
 #   - resizes, acquires at the new size;
-#   - reconfigures GPU_PRESENT_AUTO_VSYNC and presents 5 frames;
-#   - releases the surface;
+#   - (4.5.3) reconfigures GPU_PRESENT_AUTO_VSYNC with a frame of the first record out: the
+#     new record supersedes it, dropping that frame before wgpu configures; the superseded
+#     record is refused and released, the WGPUSurface kept; 5 frames on the new record;
+#   - releases the surface (its owner, the new record, releases the WGPUSurface);
 #   - (4.5.1, soorat's L39 / L40) two more windows, each with a surface of its own
 #     (gpu_surface_wayland_new) on this one context beside the context's surface on the first
 #     window; each configured with the first alpha mode its surface lists, the second in
 #     RGB10A2 when its surface lists it (its first frame read back as packed 10-bit blue); 60
 #     frames to all three; the two released and the context's surface still presenting; a
-#     never-configured surface released and a new one configured on the same wl_surface;
+#     never-configured surface released and a new one configured on the same wl_surface,
+#     its frame taken through the generic gpu_surface_acquire and presented (4.5.3);
 #   - (4.4.0) the OLDER path's leak check: a new WGPUSurface through
 #     gpu_surface_configure_wgpu (RGBA8, FIFO), 300 warm-up frames, then the resident set
 #     across 1800 gpu_surface_acquire + gpu_surface_present frames (which now release the frame
 #     texture), then across 1800 raw get_current_texture + present frames that release
 #     nothing (the control: what the old leak looks like here). Skipped, by name, when the
-#     surface does not list RGBA8. These ~65 s of frames are never drawn into, so the window
+#     surface does not list RGBA8, once the older path refused that surface (4.5.3:
+#     GPU_ERR_FORMAT_UNSUPPORTED; it aborted). These ~65 s of frames are never drawn into, so the window
 #     shows UNDEFINED contents (stale memory: flicker, garbage, leftover colour) by design; the
 #     check is the resident set, not the picture.
 # Needs a Wayland compositor (WAYLAND_DISPLAY): without one it prints SKIP and exits 0.
@@ -91,7 +97,32 @@ fn _open_window(): i64 {
     return 1;
 }
 
-fn _pump(): i64 { return wlc_pump(); }
+# 4.5.3 (the audit's 66): wlc_pump reads the connection itself now (prepare_read / poll with no
+# wait / read_events or cancel_read) beside the Vulkan WSI's reads; a -1 from it (the connection
+# failed) fails the run.
+var _pump_failed = 0;
+fn _pump(): i64 {
+    var r = wlc_pump();
+    if (r < 0) {
+        if (_pump_failed == 0) { _fail(wlc_reason()); }
+        _pump_failed = 1;
+    }
+    return r;
+}
+
+# 4.5.3 (the audit's 66): a loop that pumps without presenting, as a viewer waiting for close
+# does. Before, nothing read the socket then; now each pump polls it without waiting.
+fn _check_pump_alone(): i64 {
+    var t0 = clock_now_ns();
+    for (var i = 0; i < 60; i = i + 1) {
+        if (_pump() != 0) { return _fail("wlc_pump without presenting"); }
+    }
+    var dt = clock_now_ns() - t0;
+    if (dt > 1000000000) { return _fail("wlc_pump waited: 60 pumps without presenting took over a second"); }
+    if (wlc_window_closed(_win) != 0) { return _fail("the window reads closed after the pumps"); }
+    _pass("wlc_pump x60 without presenting: the socket read without waiting, the connection up (4.5.3)");
+    return 0;
+}
 
 # ---------------------------------------------------------------------------
 # mabda's surface
@@ -193,9 +224,20 @@ fn _check_surface(ctx): i64 {
     if (gpu_surface_present(ctx, s) != 0) { return _fail("present after resize"); }
     _pass("gpu_surface_resize to half size; a frame at the new size presented");
     _pump();
+    # 4.5.3 (the audit's 49 / 50): a reconfigure while a frame of s is out. The new record
+    # supersedes s: s's frame is dropped before wgpu configures (wgpu-native aborts on a
+    # configure with a frame out), and releasing s, the natural cleanup, keeps the WGPUSurface
+    # (before 4.5.3 that release freed it under sv: a use after free on sv's next frame).
+    var fo = gpu_surface_acquire_target(ctx, s);
+    if (fo == 0) { return _fail("acquire before the reconfigure"); }
     var sv = gpu_surface_configure(ctx, w, h, fmt, GPU_PRESENT_AUTO_VSYNC);
-    if (sv == 0) { return _fail("reconfigure AUTO_VSYNC"); }
+    if (sv == 0) { return _fail("reconfigure AUTO_VSYNC with a frame of the first record out"); }
     _info_int("    AUTO_VSYNC resolved to: ", gpu_surface_resolve_present_mode(caps, GPU_PRESENT_AUTO_VSYNC));
+    if (gpu_surface_acquire_target(ctx, s) != 0) { return _fail("the superseded record still acquires"); }
+    gpu_surface_release(ctx, s);
+    if (gpu_ctx_wgpu_surface_handle(ctx) == 0) { return _fail("releasing the superseded record released the surface"); }
+    _pass("a reconfigure mid-frame supersedes the first record; its release keeps the WGPUSurface");
+    gpu_error_clear();
     for (var j = 0; j < 5; j = j + 1) {
         var f4 = gpu_surface_acquire_target(ctx, sv);
         if (f4 == 0) { return _fail("acquire (vsync)"); }
@@ -203,9 +245,10 @@ fn _check_surface(ctx): i64 {
         if (gpu_surface_present(ctx, sv) != 0) { return _fail("present (vsync)"); }
         _pump();
     }
-    _pass("AUTO_VSYNC: 5 frames presented");
+    _pass("AUTO_VSYNC: 5 frames presented on the new record, after the superseded one's release");
     gpu_surface_release(ctx, sv);
-    _pass("gpu_surface_release");
+    if (gpu_ctx_wgpu_surface_handle(ctx) != 0) { return _fail("the owner's release kept the WGPUSurface"); }
+    _pass("gpu_surface_release: the owner releases the WGPUSurface");
     return 0;
 }
 
@@ -313,12 +356,16 @@ fn _check_windows(ctx): i64 {
     if (gpu_surface_configure_of(ctx, se, 320, 240, fmt_b, GPU_PRESENT_AUTO_NO_VSYNC, GPU_ALPHA_AUTO) != 0) {
         return _fail("configure_of on the new surface");
     }
+    # 4.5.3 (the audit's 51): the generic gpu_surface_acquire on a window surface of its own
+    # takes the frame record's texture (it went to the older path, where present never saw it)
+    if (gpu_surface_acquire(ctx, se) == 0) { return _fail("gpu_surface_acquire on a window surface"); }
     var f6 = gpu_surface_acquire_target(ctx, se);
     if (f6 == 0) { return _fail("acquire on the new surface"); }
     _frame_pass(ctx, f6, F64_1, F64_0, F64_1);
-    if (gpu_surface_present(ctx, se) != 0) { return _fail("present on the new surface"); }
+    if (gpu_surface_present(ctx, se) != 0) { return _fail("present after gpu_surface_acquire (window surface)"); }
     gpu_surface_release(ctx, se);
     _pass("a never-configured window surface released, and a new one configured on the same wl_surface");
+    _pass("gpu_surface_acquire + gpu_surface_present on a window surface of its own (4.5.3)");
     gpu_surface_release(ctx, s0);
     wlc_window_destroy(wb);
     wlc_window_destroy(wc);
@@ -360,6 +407,15 @@ fn _check_legacy_rss(ctx): i64 {
     var caps = gpu_surface_caps_new();
     if (gpu_surface_capabilities(ctx, caps) != 0) { return _fail("older path: capabilities"); }
     if (gpu_surface_caps_has_format(caps, MABDA_TEXFMT_RGBA8) == 0) {
+        # 4.5.3 (the audit's 54 / 63): the older path checks its fixed RGBA8 first; this call
+        # aborted the process inside wgpu-native before
+        gpu_error_clear();
+        if (gpu_surface_configure_wgpu(ctx, handle, 640, 480) != 0) {
+            return _fail("older path: configured although the surface does not list RGBA8");
+        }
+        if (gpu_last_error() != GPU_ERR_FORMAT_UNSUPPORTED) { return _fail("older path: the refusal's reason"); }
+        if (gpu_ctx_wgpu_surface_handle(ctx) != handle) { return _fail("older path: the refusal moved the handle"); }
+        _pass("older path: a surface without RGBA8 refused (GPU_ERR_FORMAT_UNSUPPORTED), the process alive");
         _e2e_line(1, "SKIP: ", "older path's leak check: the surface does not list RGBA8 (that path's fixed format)");
         wgpu_surface_release(handle);
         gpu_ctx_set_wgpu_surface_handle(ctx, 0);
@@ -428,9 +484,12 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     var wr = _open_window();
     if (wr < 0) { return 1; }
     if (wr == 0) { return 0; }
+    if (_check_pump_alone() != 0) { return 1; }
     if (_check_surface(ctx) != 0) { return 1; }
     if (_check_windows(ctx) != 0) { return 1; }
     if (_check_legacy_rss(ctx) != 0) { return 1; }
+    if (_pump_failed != 0) { return 1; }
+    _pass("wlc_pump: every pump of the run read the connection without a failure (4.5.3)");
     wlc_window_destroy(_win);
     wlc_disconnect();
     _e2e_summary();

@@ -19,8 +19,21 @@ const DEPTH_DEFAULT_FORMAT             = 0x30;
 # WGPUTextureDescriptor offsets byte-for-byte: size@+36 NOT +40) and
 # calls `wgpu_device_create_texture` (slot 45 — not create_buffer, which
 # was the latent TODO-marked bug before v2.4.4).  #skip-lint
-# Returns DepthTexture struct pointer (40 bytes), or 0 on failure.
+# Returns DepthTexture struct pointer (40 bytes), or 0 on failure. 4.5.3: the texture
+# and view creates are error-scoped, so one wgpu refuses (a format that is not a depth
+# format, say) returns 0 with wgpu's reason in gpu_last_error_message(); wgpu hands back
+# a handle even for a refused create, and that came back as a DepthTexture that looked
+# valid. The scope is mabda's own (no ctx). The texture has one sample.
 fn depth_texture_new(device, width, height, format): i64 {
+    return _depth_texture_new_samples(device, width, height, format, 1);
+}
+
+# depth_texture_new with `samples` samples per texel (4.5.3): rtb_build attaches a depth
+# texture with its target's sample count, because WebGPU requires every attachment of a
+# render pass to have the same one (rtb_build validated the count). Usage is
+# RENDER_ATTACHMENT | TEXTURE_BINDING at every count, as the 4.3.1 render tier's
+# multisampled depth targets have (_backend_wgpu_render_target_create).
+fn _depth_texture_new_samples(device, width, height, format, samples): i64 {
     if (width < 1)  { width = 1; }
     if (height < 1) { height = 1; }
     if (width > MABDA_MAX_TEXTURE_DIM_2D)  { return 0; }
@@ -29,14 +42,20 @@ fn depth_texture_new(device, width, height, format): i64 {
     var usage = WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT | WGPU_TEXTURE_USAGE_TEXTURE_BINDING;
     var desc = wgpu_texture_descriptor("depth_texture", usage,
       WGPU_TEXTURE_DIMENSION_2D, width, height, format);
-    var texture = wgpu_device_create_texture(device, desc);
-    if (texture == 0) { return 0; }
+    store32(desc + 56, samples);   # sampleCount (wgpu_texture_descriptor bakes in 1)
     # Default 2D view that matches the texture's format.
     var view_desc = wgpu_texture_view_descriptor(0, format,
       WGPU_TEXTURE_VIEW_DIMENSION_2D);
-    var view = wgpu_texture_create_view(texture, view_desc);
-    if (view == 0) {
-        wgpu_texture_release(texture);
+    var scoped = _wgpu_scope_open(device);
+    var texture = wgpu_device_create_texture(device, desc);
+    var view = 0;
+    if (texture != 0) { view = wgpu_texture_create_view(texture, view_desc); }
+    var failed = 0;
+    if (_wgpu_scope_end(0, scoped, device) != 0) { failed = 1; }
+    if (view == 0) { failed = 1; }
+    if (failed == 1) {
+        if (view != 0) { wgpu_texture_view_release(view); }
+        if (texture != 0) { wgpu_texture_release(texture); }
         return 0;
     }
     var dt = alloc(40);
@@ -48,7 +67,6 @@ fn depth_texture_new(device, width, height, format): i64 {
     return dt;
 }
 
-# Create with default format (Depth32Float)
 # Release a depth texture's view and texture, then zero the struct (4.1.4). Null-safe, and
 # a second call makes no release call.
 fn depth_texture_release(dt): i64 {
@@ -61,6 +79,7 @@ fn depth_texture_release(dt): i64 {
     return 0;
 }
 
+# Create with default format (Depth32Float)
 fn depth_texture_new_default(device, width, height): i64 {
     return depth_texture_new(device, width, height, DEPTH_DEFAULT_FORMAT);
 }
@@ -75,8 +94,10 @@ fn depth_texture_height(dt): i64 { return load64(dt + 32); }
 # WGPU_COMPARE_LESS (WGPUCompareFunction) is declared once, with the rest of
 # the enum, in src/sampler.cyr; this file declared it a second time until 4.2.0.
 
-# Build a depth/stencil state (for render pipeline integration)
-# WGPUDepthStencilState layout (68 bytes):
+# Build a depth/stencil state (for render pipeline integration) at `dst`, a buffer of
+# at least WGPU_DEPTH_STENCIL_STATE_SIZE bytes: the call writes all of them.
+# WGPUDepthStencilState layout (72 bytes, the v29 sizeof; the header said 68 until
+# 4.5.3, the offset of its last field, and a buffer sized from it was overrun by 4):
 #   +0:  nextInChain (8)
 #   +8:  format (u32)
 #   +12: depthWriteEnabled (u32 OptionalBool)
@@ -88,8 +109,9 @@ fn depth_texture_height(dt): i64 { return load64(dt + 32); }
 #   +60: depthBias (i32)
 #   +64: depthBiasSlopeScale (f32)
 #   +68: depthBiasClamp (f32)
+const WGPU_DEPTH_STENCIL_STATE_SIZE = 72;
 fn depth_stencil_state(dst, format): i64 {
-    memset(dst, 0, 72);
+    memset(dst, 0, WGPU_DEPTH_STENCIL_STATE_SIZE);
     store32(dst + 8, format);
     # 4.3.1: depthWriteEnabled is a WGPUOptionalBool in v29 — False 0, True 1,
     # Undefined 2. This wrote 2 ("true") until 4.3.1: Undefined, which wgpu rejects

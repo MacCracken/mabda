@@ -6,17 +6,30 @@
 # (binding 0 = a[64] seeded a[i] = i, binding 1 = o[64] seeded 0xDEADBEEF, one 64-lane block).
 # Each kernel's NVIDIA expectation is generated (cfk_nv_refuse / cfk_nv_want, from the
 # `; nv-want:` / `; nv-refuse:` lines in tests/spirv/control_flow/): every kernel compiles and
-# produces all 64 lanes exactly, except
-#   - oob_label: refused by lowering with MIR_ERR_ID_OOR, as on AMD;
-#   - loop_phi_f64: refused with SM75_ERR_UNSUPPORTED_OP (f64 is not selected for NVIDIA yet,
-#     the design note's §7).
+# produces all 64 lanes exactly, except oob_label, which lowering refuses with MIR_ERR_ID_OOR, as
+# on AMD. loop_phi_f64 runs: f64 is selected on SM75 since 4.4.0 (it was refused with
+# SM75_ERR_UNSUPPORTED_OP before; the design note's §7).
 # Where NVIDIA differs from AMD it runs instead of refusing: refuse_return_in_loop (EXIT retires
 # only the threads that run it) and if_nest9 (no saved-EXEC pairs, so no nesting limit).
+#
+# Then the NVIDIA probes (tests/tcyr/spirv_nv_probes.cyr, same buffers; 4.5.3 audit): SM75
+# paths the corpus does not reach, each lane-checked against nvp_want —
+#   if_f64_cmp: a branch on an f64 compare's 0/-1 mask (ISETP.NE on its register);
+#     o[i] = 111 for i < 32, 222 for the rest;
+#   loop_phi_f64_const_latch: an F64_CONST among a conditional latch's back-edge copies;
+#     o[i] = 6 where (i & 3) < 2, 7 where (i & 3) >= 2;
+#   sdiv_neg / srem_neg / smod_neg / slt_if: the signed paths on n = 16 - i (16 .. -47): n sdiv -3,
+#     n srem 5, n smod -3 (as u32 bits), and 111 where n <s 0 else 222;
+#   shift_const_oob: shifts by the constants 1000 and 333, taken mod 32 as on AMD (before 4.5.3 an
+#     immediate amount ran in SHF's clamp mode and gave 0): o[i] = (i << 8) + (i << 3) = 264 * i;
+#   sqrt_f32: GLSL Sqrt on f32 (MUFU.SQRT, which nothing ran before): o[i] = (int)(sqrt(i * i) +
+#     0.5) = i.
 #
 # Exit: 0 = every expectation met; 3 = context; 5 = buffers; 11 = any kernel wrong.
 
 include "src/lib.cyr"
 include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/spirv_nv_probes.cyr"
 
 fn out(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
 fn outn(n): i64 {
@@ -25,6 +38,65 @@ fn outn(n): i64 {
     var len = fmt_int_buf(n, &buf);
     syscall(1, 1, &buf, len);
     return 0;
+}
+
+# Compile one kernel (spv, n bytes) and either check its refusal (`expect` != 0) or run it and
+# check all 64 lanes against want[64]. Returns 0 = ran exactly, 1 = refused as expected, 2 = failed.
+fn run_kernel(ctx, ap, op, bp, spv, n, expect, want): i64 {
+    _gpu_set_last_shader_err(0);
+    var m = gpu_shader_module_create_spirv(ctx, spv, n);
+    var got = gpu_last_shader_error();
+    if (expect != 0) {
+        if (m != 0) {
+            out("FAIL — compiled, expected "); out(gpu_shader_error_name(expect)); out("\n");
+            gpu_shader_module_release(ctx, m);
+            return 2;
+        }
+        if (got == expect) {
+            out("refused as expected — "); out(gpu_shader_error_name(got)); out("\n");
+            return 1;
+        }
+        out("FAIL — refused with "); out(gpu_shader_error_name(got));
+        out(", expected "); out(gpu_shader_error_name(expect)); out("\n");
+        return 2;
+    }
+    if (m == 0) {
+        out("FAIL — create_spirv returned 0: "); out(gpu_shader_error_name(got)); out("\n");
+        return 2;
+    }
+    var i = 0;
+    while (i < 64) {
+        store32(ap + i * 4, i);
+        store32(op + i * 4, 0xDEADBEEF);
+        i = i + 1;
+    }
+    var rc = gpu_compute_dispatch(ctx, m, 1, 1, 1, bp);
+    if (rc != 0) {
+        out("FAIL — dispatch rc="); outn(rc); out("\n");
+        gpu_shader_module_release(ctx, m);
+        return 2;
+    }
+    var bad = 0;
+    i = 0;
+    while (i < 64) {
+        var g = load32(op + i * 4);
+        var w = load32(want + i * 4);
+        if (g != w) {
+            if (bad < 3) { out("o["); outn(i); out("]="); outn(g); out(" want "); outn(w); out(" "); }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    var res = 0;
+    if (bad == 0) {
+        out("64/64 lanes (regs "); outn(load64(m + NV_SHMOD_REGCOUNT));
+        out(", block "); outn(load64(m + NV_SHMOD_LOCALX)); out(")\n");
+    } else {
+        out("FAIL — "); outn(bad); out(" lanes wrong\n");
+        res = 2;
+    }
+    gpu_shader_module_release(ctx, m);
+    return res;
 }
 
 fn main(): i64 {
@@ -49,84 +121,49 @@ fn main(): i64 {
     store64(&bp + 24, load64(o + NV_BUF_HANDLE));
     store64(&bp + 32, load64(o + NV_BUF_VA));
 
-    var spv[1680];       # CFK_MAX_BYTES
+    var spv[1680];       # CFK_MAX_BYTES (>= NVP_MAX_BYTES)
     var want[256];
     var ran = 0;
     var refused = 0;
     var fail = 0;
     var k = 0;
     while (k < CFK_COUNT) {
-        var name = cfk_name(k);
         var n = cfk_build(k, &spv);
-        out("  "); out(name); out(": ");
+        out("  "); out(cfk_name(k)); out(": ");
         var expect = cfk_nv_refuse(k);
-        _gpu_set_last_shader_err(0);
-        var m = gpu_shader_module_create_spirv(ctx, &spv, n);
-        var got = gpu_last_shader_error();
-        if (expect != 0) {
-            if (m != 0) {
-                out("FAIL — compiled, expected "); out(gpu_shader_error_name(expect)); out("\n");
-                gpu_shader_module_release(ctx, m);
-                fail = fail + 1;
-            } else {
-                if (got == expect) {
-                    out("refused as expected — "); out(gpu_shader_error_name(got)); out("\n");
-                    refused = refused + 1;
-                } else {
-                    out("FAIL — refused with "); out(gpu_shader_error_name(got));
-                    out(", expected "); out(gpu_shader_error_name(expect)); out("\n");
-                    fail = fail + 1;
-                }
-            }
-        } else {
-            if (m == 0) {
-                out("FAIL — create_spirv returned 0: "); out(gpu_shader_error_name(got)); out("\n");
-                fail = fail + 1;
-            } else {
-                var i = 0;
-                while (i < 64) {
-                    store32(ap + i * 4, i);
-                    store32(op + i * 4, 0xDEADBEEF);
-                    i = i + 1;
-                }
-                var rc = gpu_compute_dispatch(ctx, m, 1, 1, 1, &bp);
-                if (rc != 0) {
-                    out("FAIL — dispatch rc="); outn(rc); out("\n");
-                    fail = fail + 1;
-                } else {
-                    cfk_nv_want(k, &want);
-                    var bad = 0;
-                    i = 0;
-                    while (i < 64) {
-                        var g = load32(op + i * 4);
-                        var w = load32(&want + i * 4);
-                        if (g != w) {
-                            if (bad < 3) { out("o["); outn(i); out("]="); outn(g); out(" want "); outn(w); out(" "); }
-                            bad = bad + 1;
-                        }
-                        i = i + 1;
-                    }
-                    if (bad == 0) {
-                        out("64/64 lanes (regs "); outn(load64(m + NV_SHMOD_REGCOUNT));
-                        out(", block "); outn(load64(m + NV_SHMOD_LOCALX)); out(")\n");
-                        ran = ran + 1;
-                    } else {
-                        out("FAIL — "); outn(bad); out(" lanes wrong\n");
-                        fail = fail + 1;
-                    }
-                }
-                gpu_shader_module_release(ctx, m);
-            }
-        }
+        if (expect == 0) { cfk_nv_want(k, &want); }
+        var r = run_kernel(ctx, ap, op, &bp, &spv, n, expect, &want);
+        if (r == 0) { ran = ran + 1; }
+        if (r == 1) { refused = refused + 1; }
+        if (r == 2) { fail = fail + 1; }
+        k = k + 1;
+    }
+    k = 0;
+    # The probes' bodies name ids of the generated cf heads: a renumbered head is reported here,
+    # not as wrong lanes (nvp_build refuses it; the CPU suite sm75_compile.tcyr fails on it too).
+    var drift = nvp_head_drift(&spv);
+    if (drift != 0) {
+        out("  probes: FAIL — the cf heads no longer define the ids they name (nvp_head_drift fact ");
+        outn(drift); out(")\n");
+        fail = fail + NVP_COUNT;
+        k = NVP_COUNT;
+    }
+    while (k < NVP_COUNT) {
+        var np = nvp_build(k, &spv);
+        out("  probe "); out(nvp_name(k)); out(": ");
+        nvp_want(k, &want);
+        var rp = run_kernel(ctx, ap, op, &bp, &spv, np, 0, &want);
+        if (rp == 0) { ran = ran + 1; }
+        if (rp == 2) { fail = fail + 1; }
         k = k + 1;
     }
     gpu_buffer_release(ctx, a);
     gpu_buffer_release(ctx, o);
     gpu_context_release(ctx);
     out("NVIDIA SPIR-V: "); outn(ran); out(" ran exactly, "); outn(refused); out(" refused as expected, ");
-    outn(fail); out(" failed (of "); outn(CFK_COUNT); out(")\n");
+    outn(fail); out(" failed (of "); outn(CFK_COUNT + NVP_COUNT); out(")\n");
     if (fail != 0) { return 11; }
-    out("OK — every control-flow kernel ran right on the TU116\n");
+    out("OK — every control-flow kernel and probe ran right on the TU116\n");
     return 0;
 }
 

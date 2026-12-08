@@ -2,24 +2,25 @@
 # backend_wgpu.cyr — fills the Backend interface (src/backend.cyr)
 # with thin wrappers around the existing wgpu FFI + descriptors.
 #
-# Step 2 scope: land the wrapper fns + a backend_wgpu_new() builder
-# that produces a complete Backend (all 10 fnptr slots set, kind =
-# BACKEND_KIND_WGPU). The wrappers are not yet driven (docs/development/
-# roadmap.md) by the public API in buffer.cyr / compute.cyr / etc. —
-# that's Step 3's refactor.
-# Until then this module is reachable only through backend_wgpu_new()
-# and the layout/completeness tests in tests/tcyr.
+# backend_wgpu_new() (the builder, at the end) fills every Backend slot but
+# buffer_map (a wgpu buffer is not persistently mapped): the slots in this
+# file, the render tier (backend_wgpu_rtier.cyr), the targets
+# (backend_wgpu_target.cyr), the compute tier and gpu_compute_dispatch
+# (backend_wgpu_ctier.cyr, since 4.3.1) and the surfaces
+# (backend_wgpu_surface.cyr). gpu_context_from_preinit (src/context.cyr)
+# attaches one to every wgpu context, and the public API (buffer.cyr,
+# compute.cyr, texture.cyr, ...) dispatches through it.
 #
-# Slot signatures (from docs/archive/proposals/v3-backend-interface.md):
-#   ctx_create_from_preinit (preinit_ptr)             -> ctx
+# v0 slot signatures (from docs/archive/proposals/v3-backend-interface.md):
+#   ctx_create_from_preinit (preinit_ptr)             -> 0 (a stub, see below)
 #   ctx_release             (ctx)                     -> 0
 #   buffer_create           (ctx, size, usage)        -> buf
 #   buffer_write            (ctx, buf, off, ptr, n)   -> 0|err
 #   buffer_read             (ctx, buf, off, ptr, n)   -> 0|err
 #   buffer_release          (ctx, buf)                -> 0
-#   shader_module_create    (ctx, bytes_ptr, n)       -> shmod
+#   shader_module_create    (ctx, bytes_ptr, n, kind) -> shmod
 #   shader_module_release   (ctx, shmod)              -> 0
-#   compute_dispatch        (ctx, shmod, x, y, z, bp) -> 0|err  (STUB in Step 2)
+#   compute_dispatch        (ctx, shmod, x, y, z, bp) -> 0|err  (backend_wgpu_ctier.cyr)
 #   device_wait_idle        (ctx)                     -> 0
 #
 # Note: Cyrius reserves `mod` as an operator-position keyword, so the
@@ -29,47 +30,43 @@
 # ================================================================
 # Context
 # ================================================================
-# Slot signature: "raw ctx pointer or 0 on failure". This wrapper
-# does the wgpu-specific bookkeeping (validate preinit fields,
-# allocate the 40-byte GpuContext, copy instance/adapter/device/
-# queue from the C launcher's preinit struct). It does NOT call
-# the public gpu_context_from_preinit — that fn now allocates a
-# backend and dispatches *into* this slot, so calling it back would
-# recurse forever. The +32 backend slot in the ctx struct is left
-# zero; the public caller fills it after the slot returns.
+# Slot 0 (ctx_create_from_preinit) is a stub, as on native AMD and NVIDIA:
+# a wgpu context is built by gpu_context_from_preinit (src/context.cyr),
+# which applies the v4.0.1 AMD vendor guard (a warning, or a refusal under
+# -D MABDA_AMD_WGPU_STRICT), reports a missing handle as
+# GPU_ERR_ADAPTER_NOT_FOUND / GPU_ERR_DEVICE_REQUEST, then attaches
+# backend_wgpu_new() at +32. Nothing dispatches slot 0. 4.5.3 audit: its
+# body was a second builder without that guard (and its comment had the
+# call graph backwards); it returns 0 now, so a caller that does dispatch it
+# gets no context rather than one past the guard.
 
 fn _backend_wgpu_ctx_create_from_preinit(preinit_ptr): i64 {
-    if (preinit_ptr == 0) { return 0; }
-    var instance = load64(preinit_ptr);
-    var adapter  = load64(preinit_ptr + 8);
-    var device   = load64(preinit_ptr + 16);
-    var queue    = load64(preinit_ptr + 24);
-    if (instance == 0) { return 0; }
-    if (adapter == 0)  { return 0; }
-    if (device == 0)   { return 0; }
-    var ctx = alloc(GPU_CONTEXT_SIZE);
-    memset(ctx, 0, GPU_CONTEXT_SIZE);
-    store64(ctx,      instance);
-    store64(ctx + 8,  adapter);
-    store64(ctx + 16, device);
-    store64(ctx + 24, queue);
-    return ctx;
+    return 0;
 }
 
 # Slot signature: "release ctx, return 0". Releases the wgpu
 # handles directly (does NOT call public gpu_context_release —
 # that fn now dispatches *into* this slot). The backend ptr at
 # +32 is owned by the caller; this wrapper does not touch it.
-
+#
+# 4.5.3 audit: the instance, adapter, device and queue (+0..+24) are zeroed after the
+# releases, so a second gpu_context_release is a no-op. It released each handle again:
+# the launcher holds no reference of its own, so that was a use after free inside
+# wgpu-native. The backend (+32) stays: gpu_context_release dispatches through it.
 fn _backend_wgpu_ctx_release(ctx): i64 {
     if (ctx == 0) { return 0; }
     var device = load64(ctx + 16);
     var adapter = load64(ctx + 8);
     var instance = load64(ctx);
     _wgpu_render_state_release(ctx);   # 4.3.0: the cached textured-draw samplers
+    _wgpu_layer_buffers_release(ctx);  # 4.5.3: the layered draw's layer buffers
     if (device != 0)   { wgpu_device_release(device); }
     if (adapter != 0)  { wgpu_adapter_release(adapter); }
     if (instance != 0) { wgpu_instance_release(instance); }
+    store64(ctx, 0);
+    store64(ctx + 8, 0);
+    store64(ctx + 16, 0);
+    store64(ctx + 24, 0);
     return 0;
 }
 
@@ -85,6 +82,16 @@ fn _backend_wgpu_ctx_release(ctx): i64 {
 #
 # With a pre-4.3.0 launcher (no slots 73/74) open fails and close returns 0, so
 # the old behaviour applies unchanged.
+#
+# 4.5.3 audit (finding 1005): a scope catches the errors wgpu reports, not a panic.
+# wgpu-native's extern "C" entry points abort the process when a panic unwinds into
+# them, so a panic inside naga, its shader compiler (it parses a module at
+# wgpuDeviceCreateShaderModule and translates it for the driver when a pipeline is
+# created), ends the process whatever mabda scopes. The screens before a shader create
+# (src/wgpu_descriptors.cyr) refuse the panic mabda can see coming (WGSL that is not
+# valid UTF-8); the others need naga's own type checking. A consumer that takes shader
+# source from outside should validate it out of process with the same naga first, or
+# run it in a process it can afford to lose.
 
 fn _wgpu_scope_open(device): i64 {
     return wgpu_device_push_error_scope(device, WGPU_ERROR_FILTER_VALIDATION);
@@ -92,16 +99,30 @@ fn _wgpu_scope_open(device): i64 {
 
 # Close the scope _wgpu_scope_open opened. Returns 0, or the GPU_ERR_* code the
 # scope caught (recorded, with the API's message). `ctx` (0 allowed) is told, so a
-# consumer scope open on it reports the error too (src/error_scope.cyr).
+# consumer scope open on it reports the error too (src/error_scope.cyr). 4.5.3 (audit
+# finding 1011): here, in the scope pop and in the take below, a Validation error that
+# is wgpu's lost-device or out-of-memory message is GPU_ERR_DEVICE_LOST /
+# GPU_ERR_OUT_OF_MEMORY (_gpu_err_from_wgpu, src/error.cyr).
 fn _wgpu_scope_close(ctx, device): i64 {
     var scratch = _gpu_err_scratch_buf();
     var t = wgpu_device_pop_error_scope(device, scratch, GPU_ERROR_MESSAGE_CAP);
     if (t == WGPU_POP_SCOPE_NO_SLOT) { return 0; }
-    var code = _gpu_err_from_wgpu_type(t);
+    var code = _gpu_err_from_wgpu(t, scratch);
     if (code == 0) { return 0; }
     _gpu_err_record(code, scratch, 1);
     if (ctx != 0) { _gpu_scope_note_pending(ctx, code); }
     return code;
+}
+
+# 4.5.3: close the scope only when _wgpu_scope_open opened one (`scoped`, its result,
+# is 0), so no path pops a scope it never pushed. Returns what _wgpu_scope_close does:
+# 0, or the GPU_ERR_* the scope caught. The v2 builders (compute_pipeline_new,
+# rtb_build, depth_texture_new, the shader cache, growable_buffer_new / _update, the
+# v2 texture creates) close their scopes through this; the backend slots' creates (the
+# buffer create among them) make the same `scoped == 0` check inline, passing their ctx.
+fn _wgpu_scope_end(ctx, scoped, device): i64 {
+    if (scoped != 0) { return 0; }
+    return _wgpu_scope_close(ctx, device);
 }
 
 # Backend slots (BACKEND_SLOT_ERROR_*). The public dispatchers in
@@ -116,7 +137,7 @@ fn _backend_wgpu_error_scope_pop(ctx): i64 {
     var scratch = _gpu_err_scratch_buf();
     var t = wgpu_device_pop_error_scope(gpu_ctx_device(ctx), scratch, GPU_ERROR_MESSAGE_CAP);
     if (t == WGPU_POP_SCOPE_NO_SLOT) { return GPU_ERR_FFI_SYMBOL; }
-    var code = _gpu_err_from_wgpu_type(t);
+    var code = _gpu_err_from_wgpu(t, scratch);
     if (code != 0) { _gpu_err_record(code, scratch, 1); }
     return code;
 }
@@ -127,9 +148,29 @@ fn _backend_wgpu_error_take(ctx): i64 {
     var cnt[8];
     store64(&cnt, 0);
     var t = wgpu_take_uncaptured_error(scratch, GPU_ERROR_MESSAGE_CAP, &cnt);
-    var code = _gpu_err_from_wgpu_type(t);
+    var code = _gpu_err_from_wgpu(t, scratch);
     if (code != 0) { _gpu_err_record(code, scratch, load64(&cnt)); }
     return code;
+}
+
+# Finish `encoder`, submit its command buffer and release the encoder. 0, or the
+# error the launcher recorded for a command buffer it refused (GPU_ERR_VALIDATION
+# when it recorded none), noted on any consumer scope open on `ctx`. 4.5.3: the one
+# copy of this tail (the render pass end, the compute pass close, the texture copy,
+# the mip blit and the buffer copy each had their own, and the buffer copy's had
+# drifted: see _backend_wgpu_buffer_copy).
+fn _wgpu_finish_submit(ctx, encoder): i64 {
+    var rc = 0;
+    var cmd = wgpu_command_encoder_finish(encoder, 0);
+    if (cmd != 0) {
+        wgpu_queue_submit_one(gpu_ctx_queue(ctx), cmd);
+    } else {
+        rc = _backend_wgpu_error_take(ctx);
+        if (rc == 0) { rc = GPU_ERR_VALIDATION; }
+        _gpu_scope_note_pending(ctx, rc);
+    }
+    wgpu_command_encoder_release(encoder);
+    return rc;
 }
 
 # ================================================================
@@ -140,30 +181,54 @@ fn _backend_wgpu_error_take(ctx): i64 {
 # Step 3 may revise the slot to take a label if profiling / debug
 # tooling needs one.
 
+# v3.2 X.6 (audit 2026-06-15 MED-3): every buffer gpu_buffer_create makes is a
+# gpu_buffer_copy operand and a gpu_buffer_write target, matching native's LINEAR
+# BOs (which ignore usage): COPY_SRC | COPY_DST are OR'd into its usage.
+# 4.5.3 audit: the MAP_READ / MAP_WRITE bits are dropped. WebGPU forbids MAP_READ
+# with anything but COPY_DST and MAP_WRITE with anything but COPY_SRC, so a mappable
+# buffer used to get only the compatible flag: gpu_buffer_write into a MAP_WRITE
+# buffer returned 0 while wgpu dropped the write, a MAP_READ buffer was no copy
+# source, and MAP_* with any other usage was refused at create. Nothing maps a
+# gpu_buffer_create buffer on wgpu (no BACKEND_SLOT_BUFFER_MAP filler; mabda's
+# readbacks stage their own MAP_READ buffers), so the bits are accepted, as on
+# native, and have no effect.
+#
+# 4.5.3 audit: refused before wgpu with 0, as native refuses them: a null ctx, a
+# size <= 0 (wgpu's u64 size would read a negative one as huge) and a usage bit
+# WebGPU does not define (0x400 and up; wgpu-native panics on 0x1000+, an abort no
+# scope catches). The last two record why (gpu_last_error_message). The create is
+# error-scoped like every other wgpu create: a buffer wgpu refuses (over
+# maxBufferSize, 256 MiB under the launcher's default limits) is released and the
+# call returns 0, with wgpu's reason in the GPU error record. Before, it returned a
+# non-zero invalid buffer whose writes reported success. An out-of-memory error is
+# not a Validation error: it still leaves an invalid buffer, reported by
+# gpu_error_take (src/error_scope.cyr).
 fn _backend_wgpu_buffer_create(ctx, size, usage): i64 {
-    var device = gpu_ctx_device(ctx);
-    # v3.2 X.6 (audit 2026-06-15 MED-3): ensure every mabda-created buffer
-    # can serve as a gpu_buffer_copy operand, matching native's permissive
-    # LINEAR BOs (which ignore usage). WebGPU forbids MAP_READ|COPY_SRC and
-    # MAP_WRITE|COPY_DST, so for mappable buffers add only the compatible
-    # COPY flag; otherwise add both. Removes the prior cross-backend
-    # asymmetry where a STORAGE-only buffer copied fine on native but
-    # failed wgpu validation.
-    var u = usage;
-    if ((u & WGPU_BUFFER_USAGE_MAP_READ) != 0) {
-        u = u | WGPU_BUFFER_USAGE_COPY_DST;
-    } else {
-        if ((u & WGPU_BUFFER_USAGE_MAP_WRITE) != 0) {
-            u = u | WGPU_BUFFER_USAGE_COPY_SRC;
-        } else {
-            u = u | WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
-        }
+    if (ctx == 0) { return 0; }
+    if (size <= 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "buffer create: the size must be positive", 1);
+        return 0;
     }
+    if ((usage & (0 - 0x400)) != 0) {   # past QUERY_RESOLVE (0x200); a negative usage too
+        _gpu_err_record(GPU_ERR_BUFFER, "buffer create: a usage bit WebGPU does not define", 1);
+        return 0;
+    }
+    var device = gpu_ctx_device(ctx);
+    var u = usage - (usage & (WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_MAP_WRITE));
+    u = u | WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
     # 4.5.2 (soorat's L41): on the stack. wgpu copies the descriptor; the bump-allocated
     # one leaked 48 bytes a buffer.
     var desc[48];
     wgpu_buffer_descriptor_fill(&desc, 0, u, size, 0);
-    return wgpu_device_create_buffer(device, &desc);
+    var scoped = _wgpu_scope_open(device);
+    var b = wgpu_device_create_buffer(device, &desc);
+    if (scoped == 0) {
+        if (_wgpu_scope_close(ctx, device) != 0) {
+            if (b != 0) { wgpu_buffer_release(b); }
+            return 0;
+        }
+    }
+    return b;
 }
 
 # 4.3.0 audit: validated before the call. Before, nothing was checked: a write
@@ -171,15 +236,19 @@ fn _backend_wgpu_buffer_create(ctx, size, usage): i64 {
 # null buffer or source) still returned 0, and the rejection surfaced only as an
 # uncaptured error (an abort before 4.3.0's error channel). The native backends
 # already bounds-check their writes and take any byte size; WebGPU's queue write
-# needs 4-byte alignment, which this path enforces.
+# needs 4-byte alignment, which this path enforces. 4.5.3 (audit finding 472): that
+# refusal records its reason, since the same write passes on native: code tried on the
+# AMD box failed here with no message.
 fn _backend_wgpu_buffer_write(ctx, buf, off, ptr, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (buf == 0) { return GPU_ERR_BUFFER; }
     if (ptr == 0) { return GPU_ERR_BUFFER; }
     if (n <= 0)   { return GPU_ERR_BUFFER; }
     if (off < 0)  { return GPU_ERR_BUFFER; }
-    if ((off & 3) != 0) { return GPU_ERR_BUFFER; }
-    if ((n & 3) != 0)   { return GPU_ERR_BUFFER; }
+    if ((off & 3) != 0 || (n & 3) != 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_buffer_write: on wgpu, off and n must be multiples of 4", 1);
+        return GPU_ERR_BUFFER;
+    }
     var size = wgpu_buffer_get_size(buf);
     if (off > size) { return GPU_ERR_BUFFER; }
     if (n > size - off) { return GPU_ERR_BUFFER; }   # off + n > size, overflow-safe
@@ -210,7 +279,10 @@ fn _backend_wgpu_buffer_read(ctx, buf, off, ptr, n): i64 {
     if (ptr == 0)                   { return GPU_ERR_BUFFER; }
     var src_size = wgpu_buffer_get_size(buf);
     if (off < 0)                    { return GPU_ERR_BUFFER; }
-    if (off + n > src_size)         { return GPU_ERR_BUFFER; }
+    # 4.5.3 audit: off + n > src_size, overflow-safe (as the write checks it). The sum
+    # wrapped for an offset near 2^63, and a copy from there reached wgpu.
+    if (off > src_size)             { return GPU_ERR_BUFFER; }
+    if (n > src_size - off)         { return GPU_ERR_BUFFER; }
     var start = off & (0 - 4);
     var end = (off + n + 3) & (0 - 4);
     if (end > src_size) { return GPU_ERR_BUFFER; }   # a buffer whose size is not a word multiple
@@ -258,6 +330,7 @@ fn _backend_wgpu_buffer_read(ctx, buf, off, ptr, n): i64 {
 
 fn _backend_wgpu_buffer_release(ctx, buf): i64 {
     if (ctx == 0) { return 0; }
+    if (buf == 0) { return 0; }   # 4.5.3: wgpuBufferRelease(NULL) panics (a process abort)
     wgpu_buffer_release(buf);
     return 0;
 }
@@ -270,10 +343,18 @@ fn _backend_wgpu_buffer_release(ctx, buf): i64 {
 # has a single queue, so it's accepted (non-null) but otherwise unused;
 # the device queue is read from ctx. copy_buffer_to_buffer requires the
 # source carry COPY_SRC usage and the dest COPY_DST — _backend_wgpu_buffer_create
-# OR's both into every mabda-created buffer's usage, so any buffer from
-# gpu_buffer_create is a valid operand. Bounds the copy by each buffer's
+# OR's both into every buffer it makes (MAP_* ones too, since 4.5.3), so any buffer
+# from gpu_buffer_create is a valid operand. Bounds the copy by each buffer's
 # allocated size; the public dispatchers enforce the 4-byte-multiple size.
-# Returns 0|GPU_ERR_*.
+# Returns 0|GPU_ERR_*. 4.5.3: through _wgpu_finish_submit. Before, the encoder was
+# never released (one WGPUCommandEncoder leaked a copy: the submit shim releases
+# only the command buffer), a copy the launcher refused returned 0 with its error
+# left pending, and a null encoder went to the copy. The 4.3.1 readback fix
+# (_backend_wgpu_buffer_read) had not reached this copy of the tail. A buffer
+# copied onto itself (both offsets are 0) is left as it is: 0 without reaching
+# wgpu, which refuses a same-buffer copy, as native returns 0 for it. (It returned
+# 0 before too, its refusal left pending; through the shared tail it would have
+# been GPU_ERR_VALIDATION.)
 fn _backend_wgpu_buffer_copy(ctx, queue, src_buf, dst_buf, bytes): i64 {
     if (ctx == 0)     { return GPU_ERR_OTHER; }
     if (queue == 0)   { return GPU_ERR_OTHER; }
@@ -284,93 +365,96 @@ fn _backend_wgpu_buffer_copy(ctx, queue, src_buf, dst_buf, bytes): i64 {
     var dst_size = wgpu_buffer_get_size(dst_buf);
     if (bytes > src_size) { return GPU_ERR_BUFFER; }
     if (bytes > dst_size) { return GPU_ERR_BUFFER; }
+    if (src_buf == dst_buf) { return 0; }
     var device = gpu_ctx_device(ctx);
-    var dqueue = gpu_ctx_queue(ctx);
     var encoder = wgpu_device_create_command_encoder(device, 0);
+    if (encoder == 0) { return GPU_ERR_OTHER; }
     wgpu_command_encoder_copy_buffer_to_buffer(encoder, src_buf, 0, dst_buf, 0, bytes);
-    var cmd_buf = wgpu_command_encoder_finish(encoder, 0);
-    wgpu_queue_submit_one(dqueue, cmd_buf);
+    var rc = _wgpu_finish_submit(ctx, encoder);
+    if (rc != 0) { return rc; }
     wgpu_device_poll(device, 1);
     return 0;
-}
-
-# v3.1 [M.4(wgpu)]: mabda-internal WGSL 2×2 box-filter downsample compute
-# shader — the wgpu analog of native_gfx9_shader_downsample_2x2. Binding 0
-# is a sampled view of mip level n (read via textureLoad, no sampler);
-# binding 1 is a write storage view of level n+1. One invocation per dst
-# texel (@workgroup_size(8,8); the generate slot dispatches
-# ceil(w/8)×ceil(h/8) and the in-shader bounds check covers the remainder).
-# Assembled from <120-char pieces (Cyrius has no literal concatenation and
-# the line-length lint caps at 120) into a caller-owned buffer — no global
-# literal, no per-call leak. WGSL is whitespace-flexible so the single
-# logical line is fine. Consumed by the wgpu generate slot (M.6);
-# byte-polymorphic create reads it as WGSL UTF-8.
-fn _wgsl_append(dst, off, piece): i64 {
-    var n = _wgpu_strnlen(piece, WGPU_SHADER_SOURCE_MAX_BYTES);
-    memcpy(dst + off, piece, n);
-    return off + n;
-}
-
-# Write the NUL-terminated downsample WGSL into `dst` (caller allocates
-# >= 640 bytes). Returns the byte length (excluding the NUL).
-fn mabda_wgsl_downsample_2x2(dst): i64 {
-    var o = 0;
-    o = _wgsl_append(dst, o, "@group(0) @binding(0) var src: texture_2d<f32>; ");
-    o = _wgsl_append(dst, o, "@group(0) @binding(1) ");
-    o = _wgsl_append(dst, o, "var dst: texture_storage_2d<rgba8unorm, write>; ");
-    o = _wgsl_append(dst, o, "@compute @workgroup_size(8, 8) ");
-    o = _wgsl_append(dst, o, "fn main(@builtin(global_invocation_id) gid: vec3<u32>) { ");
-    o = _wgsl_append(dst, o, "let d = textureDimensions(dst); ");
-    o = _wgsl_append(dst, o, "if (gid.x >= d.x || gid.y >= d.y) { return; } ");
-    o = _wgsl_append(dst, o, "let s = vec2<u32>(gid.x * 2u, gid.y * 2u); ");
-    o = _wgsl_append(dst, o, "let c = (textureLoad(src, s, 0) ");
-    o = _wgsl_append(dst, o, "+ textureLoad(src, s + vec2<u32>(1u, 0u), 0) ");
-    o = _wgsl_append(dst, o, "+ textureLoad(src, s + vec2<u32>(0u, 1u), 0) ");
-    o = _wgsl_append(dst, o, "+ textureLoad(src, s + vec2<u32>(1u, 1u), 0)) * 0.25; ");
-    o = _wgsl_append(dst, o, "textureStore(dst, gid.xy, c); }");
-    store8(dst + o, 0);
-    return o;
 }
 
 # ================================================================
 # Shader module
 # ================================================================
-# v0 slot takes (bytes_ptr, n). For wgpu, bytes are WGSL UTF-8.
-# We don't enforce null-termination — wgpu_string_view bounds
-# strlen() at WGPU_LABEL_MAX_BYTES (4 KB) so non-terminated input
-# fails gracefully rather than walking off mapped memory. Real
-# WGSL programs can exceed that 4 KB though; this is a Step-3-era
-# follow-up (see docs/development/roadmap.md) to pass an explicit
-# length to wgpu_string_view_len.
+# v0 slot takes (bytes_ptr, n); `kind` since v3.2 (below). For wgpu, bytes are
+# WGSL UTF-8 or SPIR-V. Null-termination is not required: the WGSL source is
+# an explicit-length StringView of the n bytes (audit 2026-06-14 MED-4; it was
+# a NUL scan capped at the 4 KB label limit).
 
 # v3.2 Phase S — `kind` carries the source format (the slot widened to fncall4).
 # WGSL: build a StringView source from the n bytes. SPIRV: validate the binary
-# (`_spirv_validate` — magic/align/bound) then build a WGPUShaderSourceSPIRV with
-# codeSize = n/4 WORDS. A failed validation or an unknown kind returns 0 (the
+# (magic/align/bound; since 4.5.3 the whole stream, below) then build a WGPUShaderSourceSPIRV
+# with codeSize = n/4 WORDS. A failed validation or an unknown kind returns 0 (the
 # fail-loud null; e.g. SPIR-V against an instance lacking the feature also nulls
 # at the create call). `n` is the BYTE length for both.
+#
+# 4.5.3 audit: every 0 return sets gpu_last_shader_error, as native's creates do. The
+# refusals before wgpu left it as it was, so after a successful create a malformed
+# SPIR-V binary read as "no error". The codes are native's for the same input:
+# SHMOD_ERR_NULL_CTX / _NULL_WORDS, SHMOD_ERR_TOO_SHORT for n <= 0 or a binary under
+# the 20-byte header, CMP_ERR_VALIDATE for any other binary spirv_validate_stream refuses
+# (native's compiler runs the same check first), SHMOD_ERR_SRC_KIND for a kind wgpu
+# does not take. A module wgpu does not return is SHMOD_ERR_VALIDATION, scoped or not;
+# with no scoped error to report, the GPU error record says so.
+#
+# 4.5.3 audit (findings 1001 / 1002): the source is screened before wgpu sees it
+# (src/wgpu_descriptors.cyr, "Shader source screens"): WGSL that is not valid UTF-8, or
+# whose names, lists, switches, module-scope variables or composite types naga's SPIR-V
+# writer would mis-encode, and SPIR-V whose whole stream fails spirv_validate_stream
+# (CMP_ERR_VALIDATE, as native's compiler; only the header was checked before) or whose
+# names, variables or types the writer would mis-encode. A screened-out module is 0 with
+# SHMOD_ERR_VALIDATION, its reason recorded (GPU_ERR_VALIDATION) and noted on a consumer
+# scope open on `ctx`, as a module wgpu refuses would be. So is a malformed SPIR-V binary
+# (_spirv_malformed_refuse), with SHMOD_ERR_TOO_SHORT / CMP_ERR_VALIDATE: a stream fault
+# reached wgpu, which reported it to that scope, until the screen walked the whole stream.
 fn _backend_wgpu_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_NULL_CTX);
     if (ctx == 0)       { return 0; }
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_NULL_WORDS);
     if (bytes_ptr == 0) { return 0; }
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_TOO_SHORT);
     if (n <= 0)         { return 0; }
     var device = gpu_ctx_device(ctx);
     # 4.5.2 (soorat's L41): the source and the descriptor are on the stack (wgpu reads
     # them during the call); bump-allocated, they leaked 56 bytes a module.
     var src[32];
+    var screened = 0;   # 4.5.3: the screen's SHADER_SCREEN_* reason, or 0
     if (kind == SHADER_SRC_SPIRV) {
-        if (_spirv_validate(bytes_ptr, n) != 0) { return 0; }   # reject malformed
+        var vrc = _spirv_screen(bytes_ptr, n);     # the header, the stream, then the screen
+        if (vrc >= SHADER_SCREEN_UTF8) {
+            screened = vrc;
+        } else {
+            if (vrc != 0) {   # malformed: TOO_SHORT under the header, else CMP_ERR_VALIDATE
+                _spirv_malformed_refuse(vrc);
+                _gpu_scope_note_pending(ctx, GPU_ERR_VALIDATION);
+                return 0;
+            }
+        }
         wgpu_shader_source_spirv_fill(&src, bytes_ptr, n / 4);  # codeSize in WORDS
     } else {
-        if (kind != SHADER_SRC_WGSL) { return 0; }   # native GFX9 isn't a wgpu input
+        if (kind != SHADER_SRC_WGSL) {   # native GFX9 isn't a wgpu input
+            _gpu_set_last_shader_err(0 - SHMOD_ERR_SRC_KIND);
+            return 0;
+        }
         # Audit 2026-06-14 [MED-4]: thread the explicit, validated length n
         # through instead of a 4 KiB-capped NUL scan. wgpu reads exactly
         # StringView.length bytes.
+        screened = _wgsl_screen(bytes_ptr, n);
         wgpu_shader_source_wgsl_len_fill(&src, bytes_ptr, n);
+    }
+    if (screened != 0) {
+        _shader_screen_refuse(screened);
+        _gpu_scope_note_pending(ctx, GPU_ERR_VALIDATION);
+        return 0;
     }
     var desc[24];
     wgpu_shader_module_descriptor_fill(&desc, 0, &src);
-    # v4.3.0: scoped, so an invalid module returns 0 (and naga's reason, through
-    # gpu_last_error_message) instead of aborting the process.
+    # v4.3.0: scoped, so a module wgpu reports invalid returns 0 (and naga's reason,
+    # through gpu_last_error_message). A panic inside naga still aborts the process: the
+    # scope catches reported errors only (the error channel's header, above).
     var scoped = _wgpu_scope_open(device);
     var m = wgpu_device_create_shader_module(device, &desc);
     if (scoped == 0) {
@@ -380,12 +464,18 @@ fn _backend_wgpu_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
             return 0;
         }
     }
-    if (m != 0) { _gpu_set_last_shader_err(0); }
+    if (m == 0) {
+        _gpu_err_record(GPU_ERR_SHADER, "shader module: wgpu returned no module, with no error reported", 1);
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+        return 0;
+    }
+    _gpu_set_last_shader_err(0);
     return m;
 }
 
 fn _backend_wgpu_shader_module_release(ctx, shmod): i64 {
     if (ctx == 0) { return 0; }
+    if (shmod == 0) { return 0; }   # 4.5.3: wgpuShaderModuleRelease(NULL) panics (an abort)
     _wgpu_dispatch_forget(ctx, shmod);   # 4.3.1: its cached dispatch pipeline
     wgpu_shader_module_release(shmod);
     return 0;
@@ -434,7 +524,8 @@ fn _wgpu_tex_usage_of(t): i64   { return load32(t + 72); }
 
 # 4.5.2 (soorat's L41): records come from a pool (src/resource.cyr) and a released
 # texture, target or view goes back to it. A surface frame's record belongs to its
-# surface record, which reuses it every frame, and is never given back.
+# surface record, which reuses it every frame and gives it back at gpu_surface_release;
+# a texture release refuses it (4.5.3).
 var _wgpu_tex_pool = 0;
 # The pools of the records a render / compute pass begun while the context's own
 # pass record is busy takes (src/backend_wgpu_target.cyr, _ctier.cyr; 4.5.2).
@@ -461,9 +552,9 @@ fn _wgpu_tex_new(handle, view, fmt, w, h, mips, layers, samples, kind, usage, vd
 
 # The usage a texture of `fmt` is created with. Every uncompressed colour texture
 # can also be rendered into (an attachment view of one face or level, and the mip
-# blit); a depth texture is never a copy destination (WebGPU forbids depth32float
-# as one: depth is written by rendering); a compressed texture is sampled and
-# copied only.
+# blit for the formats it takes: _wgpu_blit_index); a depth texture is never a
+# copy destination (WebGPU forbids depth32float as one: depth is written by
+# rendering); a compressed texture is sampled and copied only.
 fn _wgpu_tex_usage(fmt): i64 {
     var u = WGPU_TEXTURE_USAGE_COPY_SRC | WGPU_TEXTURE_USAGE_TEXTURE_BINDING;
     if (mabda_texfmt_is_compressed(fmt) == 1) { return u | WGPU_TEXTURE_USAGE_COPY_DST; }
@@ -537,6 +628,10 @@ fn _wgpu_tex_make(ctx, out, usage, w, h, layers, wfmt, mips, samples, vdim): i64
 # 2D_ARRAY) or, with vdim CUBE, a cube. `extra_usage` adds usage bits (the RGBA8
 # mipped path keeps STORAGE_BINDING). Caps-gated for the compressed families: an
 # adapter without the family returns 0 before the FFI (wgpu would refuse it).
+# 4.5.3 (audit R1-22): a format id with no wgpu format, and a compressed family the
+# adapter lacks, record GPU_ERR_FORMAT_UNSUPPORTED with the reason, as native's
+# creates record theirs; both returned a bare 0, gpu_last_error_message() an earlier
+# call's reason.
 fn _wgpu_tex_create(ctx, w, h, fmt, mips, layers, vdim, extra_usage): i64 {
     if (ctx == 0) { return 0; }
     if (w <= 0) { return 0; }
@@ -547,11 +642,18 @@ fn _wgpu_tex_create(ctx, w, h, fmt, mips, layers, vdim, extra_usage): i64 {
     if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return 0; }
     if (mips > mip_level_count(w, h)) { return 0; }
     var wfmt = mabda_texfmt_to_wgpu(fmt);
-    if (wfmt == 0) { return 0; }
+    if (wfmt == 0) {
+        _wgpu_tex_fail(GPU_ERR_FORMAT_UNSUPPORTED, "texture: no wgpu format for this format id");
+        return 0;
+    }
     var fam = mabda_texfmt_compression_family(fmt);
     if (fam != 0) {
         var mask = gpu_caps_detect_texture_compression(gpu_ctx_adapter(ctx));
-        if ((mask & fam) == 0) { return 0; }
+        if ((mask & fam) == 0) {
+            _wgpu_tex_fail(GPU_ERR_FORMAT_UNSUPPORTED,
+              "texture: the adapter does not sample this compression family (gpu_caps_detect_texture_compression)");
+            return 0;
+        }
     }
     var usage = _wgpu_tex_usage(fmt) | extra_usage;
     var hv[16];
@@ -573,8 +675,10 @@ fn _backend_wgpu_texture_create_2d_rgba8(ctx, width, height): i64 {
       WGPU_TEXTURE_VIEW_DIMENSION_2D, 0);
 }
 
-# v3.1 [M.6]: a mipped RGBA8 texture; STORAGE_BINDING kept from the compute
-# downsample design. The default view spans the whole chain.
+# v3.1 [M.6]: a mipped RGBA8 texture. STORAGE_BINDING stays in its usage (from the
+# 3.1 compute-downsample design; mip generation has been a render blit since 4.3.1),
+# so a consumer can still write its levels from compute. The default view spans
+# the whole chain.
 fn _backend_wgpu_texture_create_2d_rgba8_mipped(ctx, width, height, mip_count): i64 {
     return _wgpu_tex_create(ctx, width, height, MABDA_TEXFMT_RGBA8, mip_count, 1,
       WGPU_TEXTURE_VIEW_DIMENSION_2D, WGPU_TEXTURE_USAGE_STORAGE_BINDING);
@@ -616,10 +720,17 @@ fn _backend_wgpu_texture_create_2d_sampleable(ctx, width, height, fmt): i64 {
 # v3.2 TS.5 (minimal) — bind a sampleable texture into a render pass (wgpu).
 # Stashes the bound texture + sampler intent on the pass struct (bound_tex
 # @+24, bound_sampler @+32); the draw builds and sets the bind group. 0|GPU_ERR_*.
+# 4.5.3: a compute pass is refused (_wgpu_rpass_refused): its record is 32 bytes,
+# so +32 and +40 were written past it (on the context's own record, over the
+# dispatch cache pointer and past the render state). So is a pass that is not
+# open (_wgpu_bind_pass_refused): an ended compute pass has no kind left to refuse,
+# and a nested one's record is back in its pool, which keeps the queue link and
+# state word at +32 / +40.
 fn _backend_wgpu_texture_bind_for_sample(ctx, pass, tex, sampler): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (tex == 0)  { return GPU_ERR_TEXTURE; }
+    if (_wgpu_bind_pass_refused(pass)) { return GPU_ERR_OTHER; }
     store64(pass + 24, tex);
     store64(pass + 32, sampler);
     store64(pass + 40, 0 - 1);   # no layer -> 2-entry bind group (re-bind resets)
@@ -630,12 +741,17 @@ fn _backend_wgpu_texture_bind_for_sample(ctx, pass, tex, sampler): i64 {
 # cube face) the next draw samples. Stashes the layer on the pass (+40); the draw
 # builds a 3-entry bind group with a uniform buffer carrying the layer, which the
 # consumer's `texture_2d_array`/`texture_cube` WGSL reads as the sample
-# array_index. (The native path uses the +56 descriptor tail instead.)
+# array_index. (Native AMD records the layer on its pass as well; the draw writes it
+# at +56 of its own descriptor block, 4.5.3.)
+# 4.5.3 audit: a layer at or past MABDA_MAX_TEXTURE_ARRAY_LAYERS (256), which no
+# texture has, is refused, as is a record that is not a render pass's (above).
 fn _backend_wgpu_texture_bind_for_sample_layer(ctx, pass, tex, sampler, layer): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (tex == 0)  { return GPU_ERR_TEXTURE; }
     if (layer < 0) { return GPU_ERR_TEXTURE; }
+    if (layer >= MABDA_MAX_TEXTURE_ARRAY_LAYERS) { return GPU_ERR_TEXTURE; }
+    if (_wgpu_bind_pass_refused(pass)) { return GPU_ERR_OTHER; }   # 4.5.3, as above
     store64(pass + 24, tex);
     store64(pass + 32, sampler);
     store64(pass + 40, layer);
@@ -651,6 +767,15 @@ fn _wgpu_tex_fail(code, msg): i64 {
 # and layer. Block-aware: RGBA8, the render formats and the compressed formats
 # share it (bytesPerRow / rowsPerImage from the block geometry). WebGPU's
 # writeTexture has no 256-byte row alignment rule, so rows are tight.
+#
+# 4.5.3 audit: the copy extent is the level in whole blocks (wgpu's physical size), as
+# bytesPerRow and rowsPerImage already were. wgpu refuses a compressed copy whose
+# extent is not a block multiple, and the logical size was sent: a level under one
+# block (a full chain's 2 x 2 and 1 x 1) or one off the block grid (level 1 of a
+# 100 x 100) was dropped while this returned 0, the refusal only in the uncaptured-
+# error record, so a DDS / KTX2 chain loaded with those levels zero. Uncompressed
+# blocks are 1 x 1: their extent is unchanged. A record with no texture (a surface
+# frame once presented) is refused before wgpu, which would dereference the NULL.
 fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (tex == 0) { return GPU_ERR_OTHER; }
@@ -674,9 +799,14 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     var expected = mabda_texfmt_data_size(fmt, lw, lh);
     if (expected == 0) { return GPU_ERR_TEXTURE; }
     if (n != expected) { return GPU_ERR_BUFFER; }
-    var bpr = mabda_texfmt_blocks_for_dim(lw, mabda_texfmt_block_width(fmt))
-    * mabda_texfmt_block_bytes(fmt);
-    var rows = mabda_texfmt_blocks_for_dim(lh, mabda_texfmt_block_height(fmt));
+    if (load64(tex) == 0) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: no texture (a surface frame already presented?)");
+    }
+    var bw = mabda_texfmt_block_width(fmt);
+    var bh = mabda_texfmt_block_height(fmt);
+    var cols = mabda_texfmt_blocks_for_dim(lw, bw);
+    var rows = mabda_texfmt_blocks_for_dim(lh, bh);
+    var bpr = cols * mabda_texfmt_block_bytes(fmt);
     # WGPUTexelCopyTextureInfo (32 B): texture +0, mipLevel +8, origin +12
     # (x, y, z = the array layer), aspect +24. WGPUTexelCopyBufferLayout (16 B):
     # offset +0, bytesPerRow +8, rowsPerImage +12. WGPUExtent3D (12 B).
@@ -691,8 +821,8 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     store32(&lay + 8, bpr);
     store32(&lay + 12, rows);
     var ext[16];
-    store32(&ext, lw);
-    store32(&ext + 4, lh);
+    store32(&ext, cols * bw);
+    store32(&ext + 4, rows * bh);
     store32(&ext + 8, 1);
     wgpu_queue_write_texture(gpu_ctx_queue(ctx), &info, src, n, &lay, &ext);
     return 0;
@@ -719,17 +849,23 @@ fn _backend_wgpu_texture_write_layer_level(ctx, tex, layer, level, src, n): i64 
 # reads its resolve texture; a multisampled depth target cannot be read (WebGPU
 # copies no multisampled texture to a buffer). Block-compressed readback is the
 # one format class this does not take (rows of blocks need their own un-pad).
+# 4.5.3 (audit R1-16): every refusal records its reason with the code (the codes
+# are unchanged). Most were bare, so gpu_render_target_read and gpu_texture_read,
+# which share this, left gpu_last_error_message() holding an older error.
 fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (tex == 0) { return GPU_ERR_OTHER; }
-    if (dst == 0) { return GPU_ERR_BUFFER; }
-    if (n <= 0)   { return GPU_ERR_BUFFER; }
-    if (layer < 0) { return GPU_ERR_TEXTURE; }
-    if (level < 0) { return GPU_ERR_TEXTURE; }
+    if (ctx == 0) { return _wgpu_tex_fail(GPU_ERR_OTHER, "texture read: null ctx"); }
+    if (tex == 0) { return _wgpu_tex_fail(GPU_ERR_OTHER, "texture read: null texture"); }
+    if (dst == 0) { return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture read: null destination"); }
+    if (n <= 0)   { return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture read: n must be positive"); }
+    if (layer < 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: a negative layer"); }
+    if (level < 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: a negative level"); }
     var fmt = _wgpu_tex_fmt(tex);
     # Audit 2026-06-15: block-compressed readback needs 256-padded block rows;
     # a wgpu consumer copies blocks back itself (programs/compressed_texture_e2e.cyr).
-    if (mabda_texfmt_is_compressed(fmt) == 1) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (mabda_texfmt_is_compressed(fmt) == 1) {
+        return _wgpu_tex_fail(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture read: block-compressed textures are not read back (copy the blocks out yourself)");
+    }
     if (_wgpu_tex_samples(tex) > 1) {
         if (load64(tex + 48) == 0) {
             return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: a multisampled depth target cannot be read back");
@@ -738,14 +874,27 @@ fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
     if ((_wgpu_tex_usage_of(tex) & WGPU_TEXTURE_USAGE_COPY_SRC) == 0) {
         return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: this texture is not a copy source (a surface frame?)");
     }
-    if (level >= _wgpu_tex_mips(tex)) { return GPU_ERR_TEXTURE; }
-    if (layer >= _wgpu_tex_layers(tex)) { return GPU_ERR_TEXTURE; }
+    if (level >= _wgpu_tex_mips(tex)) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: the level is past the texture's mip levels");
+    }
+    if (layer >= _wgpu_tex_layers(tex)) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: the layer is past the texture's layers");
+    }
     var bpp = mabda_texfmt_block_bytes(fmt);
-    if (bpp == 0) { return GPU_ERR_TEXTURE; }
+    if (bpp == 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: the texture's format has no texel size"); }
     var width  = mip_level_dim(_wgpu_tex_width(tex), level);
     var height = mip_level_dim(_wgpu_tex_height(tex), level);
     var row = width * bpp;
-    if (n != row * height) { return GPU_ERR_BUFFER; }
+    if (n != row * height) {
+        return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture read: n must be the level's width x height x bytes per texel");
+    }
+    # 4.5.3 audit: a surface frame keeps its size and usage (COPY_SRC when the surface
+    # offers it) after gpu_surface_present, a resize or a reconfigure drops its texture,
+    # so a read of it reached the copy shim with a NULL texture, which wgpu-native
+    # dereferences (an abort). Refused here, before the staging buffer.
+    if (load64(tex) == 0) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture read: no texture (a surface frame already presented?)");
+    }
     var device = gpu_ctx_device(ctx);
     var queue  = gpu_ctx_queue(ctx);
     var aspect = WGPU_TEXTURE_ASPECT_ALL;
@@ -768,7 +917,7 @@ fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
     store64(&sd + 24, WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_COPY_DST);
     store64(&sd + 32, staging_size);
     var staging = wgpu_device_create_buffer(device, &sd);
-    if (staging == 0) { return GPU_ERR_BUFFER; }
+    if (staging == 0) { return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture read: no staging buffer"); }
 
     # WgpuCopyTexToBufArgs (72 B, deps/wgpu_main.c): texture +0, mip +8, origin
     # +12/+16/+20, aspect +24, buffer +32, offset +40, bytesPerRow +48,
@@ -787,16 +936,21 @@ fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
     store32(&cargs + 64, 1);
 
     var encoder = wgpu_device_create_command_encoder(device, 0);
-    if (encoder == 0) { wgpu_buffer_release(staging); return GPU_ERR_OTHER; }
+    if (encoder == 0) {
+        wgpu_buffer_release(staging);
+        return _wgpu_tex_fail(GPU_ERR_OTHER, "texture read: no command encoder");
+    }
     wgpu_command_encoder_copy_texture_to_buffer(encoder, &cargs);
     var cmd_buf = wgpu_command_encoder_finish(encoder, 0);
     wgpu_command_encoder_release(encoder);   # 4.3.0: was never released
     if (cmd_buf == 0) {
         # The launcher refused an invalid command buffer (its error is in the
-        # uncaptured-error record); nothing was copied.
+        # uncaptured-error record, which the take records); nothing was copied.
         wgpu_buffer_release(staging);
         var rc = _backend_wgpu_error_take(ctx);
-        if (rc == 0) { rc = GPU_ERR_READBACK_MAP; }
+        if (rc == 0) {
+            rc = _wgpu_tex_fail(GPU_ERR_READBACK_MAP, "texture read: the copy's command buffer was refused");
+        }
         return rc;
     }
     wgpu_queue_submit_one(queue, cmd_buf);
@@ -805,13 +959,13 @@ fn _wgpu_tex_read_sub(ctx, tex, layer, level, dst, n): i64 {
       WGPU_MAP_MODE_READ, 0, staging_size);
     if (status != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) {
         wgpu_buffer_release(staging);
-        return GPU_ERR_READBACK_MAP;
+        return _wgpu_tex_fail(GPU_ERR_READBACK_MAP, "texture read: mapping the staging buffer failed");
     }
     var mapped = wgpu_buffer_get_const_mapped_range(staging, 0, staging_size);
     if (mapped == 0) {
         wgpu_buffer_unmap(staging);
         wgpu_buffer_release(staging);
-        return GPU_ERR_READBACK_MAP;
+        return _wgpu_tex_fail(GPU_ERR_READBACK_MAP, "texture read: the staging buffer has no mapped range");
     }
     if (padded_row == row) {
         gpu_copy_bytes(dst, mapped, n);
@@ -829,14 +983,21 @@ fn _backend_wgpu_texture_read(ctx, tex, dst, n): i64 {
     return _wgpu_tex_read_sub(ctx, tex, 0, 0, dst, n);
 }
 
-# Release any record: its views always; its textures when it owns them (a
-# TEXTURE or TARGET — a VIEW's texture is its parent's, a SURFACE frame's is
-# released by gpu_surface_present). Zeroes the handles, so a second release and a
-# use after release see 0. 4.5.2: a texture, target or view record then goes back
+# Release a record: its views always; its textures when it owns them (a TEXTURE or
+# TARGET — a VIEW's texture is its parent's). Zeroes the handles, so a second release
+# and a use after release see 0. 4.5.2: a texture, target or view record then goes back
 # to the pool, which keeps it zeroed through its quarantine (src/resource.cyr).
+# 4.5.3: a SURFACE frame is refused (GPU_ERR_TEXTURE, recorded): it is its surface's,
+# which drops it at gpu_surface_present / _resize / _release. Released here, it lost its
+# view and its texture reference unreleased, so wgpu kept the frame acquired: the surface
+# never presented again, and its next acquire or configure aborted inside wgpu-native.
 fn _wgpu_tex_release(t): i64 {
     if (t == 0) { return 0; }
     var kind = _wgpu_tex_kind(t);
+    if (kind == WGPU_TEX_KIND_SURFACE) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE,
+          "texture release: a surface frame is its surface's (gpu_surface_present / _release drop it)");
+    }
     var view  = load64(t +  8);
     var mview = load64(t + 56);
     if (view != 0)  { wgpu_texture_view_release(view); }
@@ -854,7 +1015,7 @@ fn _wgpu_tex_release(t): i64 {
     store64(t + 56, 0);
     store32(t + 24, 0);
     store32(t + 28, 0);
-    if (kind != WGPU_TEX_KIND_SURFACE) { _recpool_give(_wgpu_tex_pool, t); }
+    _recpool_give(_wgpu_tex_pool, t);
     return 0;
 }
 
@@ -889,9 +1050,16 @@ fn _backend_wgpu_device_wait_idle(ctx): i64 {
 # load64 at +0/+8/+16/+24, so the slot can pass the raw pointer
 # straight through.
 #
-# Pipeline struct (16 bytes) — opaque to slot caller:
-#   +0:  handle  (WGPURenderPipeline)
-#   +8:  reserved
+# Pipeline record (24 bytes; one pool for render and compute pipelines,
+# _wgpu_pipe_rec_new) — opaque to slot caller:
+#   +0:  handle  (WGPURenderPipeline, or a compute pipeline's WGPUComputePipeline)
+#   +8:  by kind: a compute pipeline's explicit WGPUPipelineLayout (0: derived); a
+#        render pipeline's group-0 WGPUBindGroupLayout, 0 until a textured legacy draw
+#        fetches it (4.5.3). Either is released with the record.
+#   +16: kind    (_WGPU_KIND_RENDER / _WGPU_KIND_COMPUTE, 4.5.3)
+# What +8 holds depends on the kind, so every release and set / draw call checks
+# the kind (_wgpu_rpipe_refused, _wgpu_cpipe_refused) before it reads +0 or +8:
+# one kind's +8 is never released as the other's.
 #
 # Render targets are WGPU_TEX_SIZE texture records of kind TARGET (above); their
 # create / release slots, the render pass begin (a one-attachment descriptor) and
@@ -900,8 +1068,60 @@ fn _backend_wgpu_device_wait_idle(ctx): i64 {
 # Pass record (48 bytes) — opaque to slot caller:
 #   +0:  encoder (WGPUCommandEncoder)
 #   +8:  pass    (WGPURenderPassEncoder)
-#   +16: back-reference (the first attachment; it outlives the pass)
+#   +16: kind    (_WGPU_KIND_RENDER while the pass is open, 4.5.3; the
+#        back-reference to the first attachment kept here before was never read)
 #   +24: bind_for_sample texture  +32: its sampler intent  +40: sample layer
+# A compute pass record (src/backend_wgpu_ctier.cyr) keeps its encoders at +0 / +8
+# too, and its kind (_WGPU_KIND_COMPUTE) at +16.
+#
+# 4.5.3: the records carry their kind. Render and compute pipelines came from one
+# pool with nothing to tell them apart, and both pass kinds keep their pass encoder
+# at +8, so a record of the other kind reached wgpu-native as the wrong type (a
+# WGPUComputePipeline released or set as a WGPURenderPipeline, a compute pass
+# encoder ended as a render one: undefined behaviour inside wgpu-native, usually an
+# abort), and a compute pass given to a bind_texture call was written past its 32
+# bytes. A record of the other kind is now refused before any wgpu call, with the
+# reason recorded, and left as it was. A record with no kind passes as before: a
+# pre-3.0 render_pipeline_create_simple / compute_pipeline_new record (its +16 is 0
+# or a pointer, never a tag), or a caller's own record; a release releases its
+# handles but never offers it to the pipeline pool (_wgpu_pipe_rec_free). An ended
+# pass has no kind (its end clears it): the binds refuse it by its encoder
+# (_wgpu_bind_pass_refused), and the other pass calls find no encoder at +8, so they
+# call no wgpu function and write nothing past +16 (an end zeroes +0 .. +16 again).
+const _WGPU_KIND_RENDER  = 0x52444E52;   # "RNDR"
+const _WGPU_KIND_COMPUTE = 0x54504D43;   # "CMPT"
+
+fn _wgpu_rec_kind(r): i64 { return load64(r + 16); }
+
+# true (the reason recorded) when `pass`, given to a render pass call, is a compute
+# pass.
+fn _wgpu_rpass_refused(pass): bool {
+    if (_wgpu_rec_kind(pass) != _WGPU_KIND_COMPUTE) { return false; }
+    _gpu_err_record(GPU_ERR_OTHER, "render pass call: a compute pass (gpu_compute_pass_begin's) was given", 1);
+    return true;
+}
+
+# true (the reason recorded) when a bind_texture call may not write into `pass`: a
+# compute pass (above), or a pass that is not open, with no pass encoder at +8
+# (ended, or never begun). An ended pass has nothing to bind into, and its record
+# may be back in its pool, where a 32-byte compute record keeps its queue link and
+# state word at +32 / +40, the words the bind writes: a sampler in the link made a
+# later take of the pool follow it (4.5.3).
+fn _wgpu_bind_pass_refused(pass): bool {
+    if (_wgpu_rpass_refused(pass)) { return true; }
+    if (load64(pass + 8) != 0) { return false; }
+    _gpu_err_record(GPU_ERR_OTHER, "render pass bind_texture: the pass is not open (ended, or never begun)", 1);
+    return true;
+}
+
+# true (the reason recorded) when `pipe`, given to a render pass or a render
+# pipeline call, is a compute pipeline.
+fn _wgpu_rpipe_refused(pipe): bool {
+    if (_wgpu_rec_kind(pipe) != _WGPU_KIND_COMPUTE) { return false; }
+    _gpu_err_record(GPU_ERR_PIPELINE,
+      "render pipeline call: a compute pipeline was given (gpu_compute_pass_set_pipeline / _release)", 1);
+    return true;
+}
 
 fn _backend_wgpu_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {
     if (ctx == 0) { return 0; }
@@ -946,26 +1166,37 @@ fn _backend_wgpu_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {
         }
     }
     if (handle == 0) { return 0; }
-    var pipe = _wgpu_pipe_rec_new(handle, 0);
+    var pipe = _wgpu_pipe_rec_new(handle, 0, _WGPU_KIND_RENDER);
     if (pipe == 0) { wgpu_render_pipeline_release(handle); }
     return pipe;
 }
 
-# 4.5.2 (soorat's L41): a pipeline record (16 B: the wgpu pipeline +0; a compute
-# pipeline's layout +8) comes from a pool and goes back to it on release, instead of
-# staying allocated. 0 on allocation failure.
+# 4.5.2 (soorat's L41): a pipeline record (the wgpu pipeline +0; a compute
+# pipeline's layout +8, a render pipeline's cached group-0 layout +8; 4.5.3: its kind
+# +16, 24 B) comes from a pool and goes back to it on release, instead of staying
+# allocated. 0 on allocation failure.
 var _wgpu_pipe_pool = 0;
-fn _wgpu_pipe_rec_new(handle, layout): i64 {
-    if (_wgpu_pipe_pool == 0) { _wgpu_pipe_pool = _recpool_new(16); }
+const _WGPU_PIPE_REC_SIZE = 24;
+fn _wgpu_pipe_rec_new(handle, layout, kind): i64 {
+    if (_wgpu_pipe_pool == 0) { _wgpu_pipe_pool = _recpool_new(_WGPU_PIPE_REC_SIZE); }
     var p = _recpool_take(_wgpu_pipe_pool);
     if (p == 0) { return 0; }
     store64(p, handle);
     store64(p + 8, layout);
+    store64(p + 16, kind);
     return p;
 }
 
-# Give a released record back (a record the pool did not issue is left alone).
+# Give a released record back (a record the pool did not issue is left alone). 4.5.3
+# (round-1 leftover R1-18): only a record with a kind tag at +16 is offered. The pool's
+# check reads its state word at +32, 8 to 16 bytes past a 24-byte record with no kind: a
+# pre-3.0 render_pipeline_create_simple or compute_pipeline_new record, or a caller's own.
 fn _wgpu_pipe_rec_free(p): i64 {
+    if (p == 0) { return 0; }
+    var k = _wgpu_rec_kind(p);
+    if (k != _WGPU_KIND_RENDER) {
+        if (k != _WGPU_KIND_COMPUTE) { return 0; }
+    }
     _recpool_give(_wgpu_pipe_pool, p);
     return 0;
 }
@@ -973,17 +1204,112 @@ fn _wgpu_pipe_rec_free(p): i64 {
 fn _backend_wgpu_render_pipeline_release(ctx, pipe): i64 {
     if (ctx == 0) { return 0; }
     if (pipe == 0) { return 0; }
+    if (_wgpu_rpipe_refused(pipe)) { return GPU_ERR_PIPELINE; }   # 4.5.3: a compute pipeline
     var handle = load64(pipe + 0);
+    var bgl = load64(pipe + 8);
+    if (bgl != 0) { wgpu_bind_group_layout_release(bgl); }   # 4.5.3: the draw's cached layout
     if (handle != 0) { wgpu_render_pipeline_release(handle); }
     store64(pipe + 0, 0);
+    store64(pipe + 8, 0);
     _wgpu_pipe_rec_free(pipe);
     return 0;
 }
 
+# 4.5.3 audit (finding 110): the layered textured draw's layer buffers. A draw after
+# gpu_render_pass_bind_texture_layer binds a 16-byte UNIFORM buffer holding the layer
+# at @group(0) @binding(2) (offset 0, size 16). Every such draw created one, queue-wrote
+# it and released it. Now a context keeps one buffer per layer, made and written on
+# that layer's first draw and released with the context (_backend_wgpu_ctx_release):
+# its 16 bytes never change, so each later draw binds it as it is. The buffers live in
+# a node keyed by the context's render state, on the list _wgpu_layer_nodes (one node a
+# context that drew a layer; the list never shrinks). Node (2064 bytes):
+#   +0:  the render state (the key)   +8: the next node
+#   +16: MABDA_MAX_TEXTURE_ARRAY_LAYERS (256) x WGPUBuffer, 0 until that layer is drawn
+# The binds refuse a layer >= MABDA_MAX_TEXTURE_ARRAY_LAYERS, and so does the lookup.
+const _WGPU_LAYER_NODE_HDR = 16;
+var _wgpu_layer_nodes = 0;
+
+# The node of render state `rs`, or 0; made (zeroed, at the list's head) when `make`
+# is 1 and there is none. 0 on allocation failure.
+fn _wgpu_layer_node(rs, make): i64 {
+    var n = _wgpu_layer_nodes;
+    while (n != 0) {
+        if (load64(n) == rs) { return n; }
+        n = load64(n + 8);
+    }
+    if (make != 1) { return 0; }
+    var size = _WGPU_LAYER_NODE_HDR + MABDA_MAX_TEXTURE_ARRAY_LAYERS * 8;
+    n = alloc(size);
+    if (n == 0) { return 0; }
+    memset(n, 0, size);
+    store64(n, rs);
+    store64(n + 8, _wgpu_layer_nodes);
+    _wgpu_layer_nodes = n;
+    return n;
+}
+
+# The context's buffer for `layer` (`rs` is its render state), made and written on
+# first use. 0 for a layer out of range or when wgpu returns no buffer.
+fn _wgpu_layer_buffer(ctx, rs, layer): i64 {
+    if (layer < 0) { return 0; }
+    if (layer >= MABDA_MAX_TEXTURE_ARRAY_LAYERS) { return 0; }
+    var node = _wgpu_layer_node(rs, 1);
+    if (node == 0) { return 0; }
+    var slot = node + _WGPU_LAYER_NODE_HDR + layer * 8;
+    var b = load64(slot);
+    if (b != 0) { return b; }
+    # WGPUBufferDescriptor (48 B): label +8, usage +24, size +32, mapped +40.
+    var udesc = rs + _WGPU_RS_DESC;
+    memset(udesc, 0, 48);
+    wgpu_string_view(udesc + 8, "mabda-layer");
+    store64(udesc + 24, WGPU_BUFFER_USAGE_UNIFORM | WGPU_BUFFER_USAGE_COPY_DST);
+    store64(udesc + 32, 16);
+    b = wgpu_device_create_buffer(gpu_ctx_device(ctx), udesc);
+    if (b == 0) { return 0; }
+    var ldata[16];
+    memset(&ldata, 0, 16);
+    store32(&ldata, layer);
+    wgpu_queue_write_buffer(gpu_ctx_queue(ctx), b, 0, &ldata, 16);
+    store64(slot, b);
+    return b;
+}
+
+# Release the context's layer buffers and zero their slots (from the context release,
+# before the device goes). A context that drew no layer has no node: nothing to do.
+fn _wgpu_layer_buffers_release(ctx): i64 {
+    var rs = load64(ctx + CTX_OFF_RENDER_STATE);
+    if (rs == 0) { return 0; }
+    var node = _wgpu_layer_node(rs, 0);
+    if (node == 0) { return 0; }
+    for (var i = 0; i < MABDA_MAX_TEXTURE_ARRAY_LAYERS; i = i + 1) {
+        var slot = node + _WGPU_LAYER_NODE_HDR + i * 8;
+        if (load64(slot) != 0) { wgpu_buffer_release(load64(slot)); }
+        store64(slot, 0);
+    }
+    return 0;
+}
+
+# 4.5.3 audit: refused before anything is encoded: a compute pass or pipeline (their
+# kind tags) and a vertex or instance count outside u32.
+# wgpuRenderPassEncoderDraw takes u32 counts: -1 went through as 0xFFFFFFFF and a count
+# past it was truncated, and the legacy pipeline has no vertex buffer for wgpu to bound
+# either against, so a sign slip became a draw of ~4 billion vertices (a multi-second
+# job that can trip the kernel's job timeout). Native refuses vc <= 0; 0 stays wgpu's
+# no-op draw here, as in gpu_render_pass_draw_vertices. The textured draw's group-0
+# layout is fetched once per pipeline and kept in its record (+8, released with it);
+# every textured draw fetched and released one. A layered draw binds the context's
+# buffer for its layer (_wgpu_layer_buffer), made once; every one made, wrote and
+# released a buffer.
 fn _backend_wgpu_render_pass_draw(ctx, pass, pipe, vc, ic): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (pipe == 0) { return GPU_ERR_OTHER; }
+    if (_wgpu_rpass_refused(pass)) { return GPU_ERR_OTHER; }       # 4.5.3: a compute pass
+    if (_wgpu_rpipe_refused(pipe)) { return GPU_ERR_PIPELINE; }    # 4.5.3: a compute pipeline
+    if (vc < 0)          { return GPU_ERR_OTHER; }
+    if (ic < 0)          { return GPU_ERR_OTHER; }
+    if (vc > 0xFFFFFFFF) { return GPU_ERR_OTHER; }
+    if (ic > 0xFFFFFFFF) { return GPU_ERR_OTHER; }
     var pass_enc = load64(pass + 8);
     var pipe_handle = load64(pipe + 0);
     if (pass_enc == 0)    { return GPU_ERR_OTHER; }
@@ -1006,102 +1332,76 @@ fn _backend_wgpu_render_pass_draw(ctx, pass, pipe, vc, ic): i64 {
         # sampler.
         var sampler = _wgpu_cached_sampler(ctx, load64(pass + 32));
         if (sampler == 0) { return GPU_ERR_OTHER; }
-        var bgl = wgpu_render_pipeline_get_bind_group_layout(pipe_handle, 0);
-        if (bgl == 0) { return GPU_ERR_OTHER; }
-        # v3.4.1 AA.3c — if a draw-time layer was bound (+40 >= 0), stage a 16-byte
-        # uniform buffer holding it + build a 3-entry group (tex@0,sampler@1,layer@2);
+        var bgl = load64(pipe + 8);   # 4.5.3: cached in the pipeline record
+        if (bgl == 0) {
+            bgl = wgpu_render_pipeline_get_bind_group_layout(pipe_handle, 0);
+            if (bgl == 0) { return GPU_ERR_OTHER; }
+            store64(pipe + 8, bgl);
+        }
+        # v3.4.1 AA.3c — if a draw-time layer was bound (+40 >= 0), bind a 16-byte
+        # uniform buffer holding it in a 3-entry group (tex@0,sampler@1,layer@2);
         # the consumer's array/cube WGSL reads the uniform as the sample array_index.
+        # 4.5.3: the context's buffer for that layer (_wgpu_layer_buffer), made once.
         var layer = load64(pass + 40);
         var ubuf = 0;
         var nent = 2;
         if (layer >= 0) {
-            # WGPUBufferDescriptor (48 B): label +8, usage +24, size +32, mapped +40.
-            var udesc = rs + _WGPU_RS_DESC;
-            memset(udesc, 0, 48);
-            wgpu_string_view(udesc + 8, "mabda-layer");
-            store64(udesc + 24, WGPU_BUFFER_USAGE_UNIFORM | WGPU_BUFFER_USAGE_COPY_DST);
-            store64(udesc + 32, 16);
-            ubuf = wgpu_device_create_buffer(device, udesc);
-            if (ubuf == 0) {
-                wgpu_bind_group_layout_release(bgl);
-                return GPU_ERR_OTHER;
-            }
-            var ldata[16];
-            memset(&ldata, 0, 16);
-            store32(&ldata, layer);
-            wgpu_queue_write_buffer(gpu_ctx_queue(ctx), ubuf, 0, &ldata, 16);
+            ubuf = _wgpu_layer_buffer(ctx, rs, layer);
+            if (ubuf == 0) { return GPU_ERR_OTHER; }
             nent = 3;
         }
-        # WGPUBindGroupEntry (56 B): binding +8, buffer +16, offset +24, size +32,
-        # sampler +40, textureView +48. WGPUBindGroupDescriptor (48 B): layout +24,
-        # entryCount +32, entries +40.
-        var ents = rs + _WGPU_RS_BG_ENTRIES;
-        memset(ents, 0, 168);
-        store32(ents + 8, 0);
-        store64(ents + 48, view);
-        store32(ents + 56 + 8, 1);
-        store64(ents + 56 + 40, sampler);
-        if (nent == 3) {
-            store32(ents + 112 + 8, 2);
-            store64(ents + 112 + 16, ubuf);
-            store64(ents + 112 + 32, 16);
-        }
-        var bgdesc = rs + _WGPU_RS_DESC;
-        memset(bgdesc, 0, 48);
-        store64(bgdesc + 24, bgl);
-        store64(bgdesc + 32, nent);
-        store64(bgdesc + 40, ents);
+        # The group's WGPUBindGroupEntry records (tex@0, sampler@1, layer@2) and its
+        # descriptor, in the render state. 4.5.3: written by the fill the public
+        # wgpu_texture_*bind_group_descriptor builders share (bind_group.cyr).
+        var bgdesc = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, view,
+          sampler, nent, ubuf, 16);
         var bg = wgpu_device_create_bind_group(device, bgdesc);
         if (bg == 0) {
-            if (ubuf != 0) { wgpu_buffer_release(ubuf); }
-            wgpu_bind_group_layout_release(bgl);
             return GPU_ERR_OTHER;
         }
         wgpu_render_pass_encoder_set_bind_group(pass_enc, 0, bg, 0, 0);
         # Audit 2026-06-15 HIGH — release our refs now: wgpu-native retains its
         # own refs to the recorded bind group (and the group AddRef'd the
         # view + sampler + uniform buffer), so dropping ours here avoids a per-draw
-        # handle leak. The bind group keeps the layer buffer alive until submit.
-        # The cached sampler is NOT released here (the context owns it).
+        # handle leak. The cached sampler is NOT released here (the context owns it),
+        # nor the group-0 layout (the pipeline record owns it, 4.5.3), nor the layer
+        # buffer (the context owns it, 4.5.3).
         wgpu_bind_group_release(bg);
-        wgpu_bind_group_layout_release(bgl);
-        if (ubuf != 0) { wgpu_buffer_release(ubuf); }
     }
     wgpu_render_pass_encoder_draw(pass_enc, vc, ic, 0, 0);
     return 0;
 }
 
+# 4.5.3 audit: a record that is not a render pass's is refused (GPU_ERR_OTHER) and left
+# as it is: a compute pass's encoder went to the render-pass end and release.
 fn _backend_wgpu_render_pass_end(ctx, pass): i64 {
     if (ctx == 0) { return 0; }
     if (pass == 0) { return 0; }
+    # 4.5.3: a compute pass is refused, untouched (it was ended as a render pass
+    # encoder, and its record given to the render pass pool read past its end).
+    if (_wgpu_rpass_refused(pass)) { return GPU_ERR_OTHER; }
+    var kind     = _wgpu_rec_kind(pass);
     var encoder  = load64(pass +  0);
     var pass_enc = load64(pass +  8);
     if (pass_enc != 0) { wgpu_render_pass_encoder_end(pass_enc); }
+    # v4.3.0: when the launcher refused the frame's command buffer (an encoding
+    # error: a draw without its bind groups, a bad copy, ...) and recorded why, that
+    # goes into the GPU error record and is returned (_wgpu_finish_submit), instead
+    # of the pre-4.3.0 abort at submit.
     var rc = 0;
-    if (encoder != 0) {
-        var queue = gpu_ctx_queue(ctx);
-        var cmd_buf = wgpu_command_encoder_finish(encoder, 0);
-        if (cmd_buf != 0) {
-            wgpu_queue_submit_one(queue, cmd_buf);
-        } else {
-            # v4.3.0: the launcher refused the frame's command buffer (an encoding
-            # error: a draw without its bind groups, a bad copy, ...) and recorded
-            # why. Take that into the GPU error record and report it, instead of
-            # the pre-4.3.0 abort at submit.
-            rc = _backend_wgpu_error_take(ctx);
-            if (rc == 0) { rc = GPU_ERR_VALIDATION; }
-            _gpu_scope_note_pending(ctx, rc);
-        }
-        wgpu_command_encoder_release(encoder);
-    }
+    if (encoder != 0) { rc = _wgpu_finish_submit(ctx, encoder); }
     if (pass_enc != 0) { wgpu_render_pass_encoder_release(pass_enc); }
     store64(pass +  0, 0);
     store64(pass +  8, 0);
     store64(pass + 16, 0);
     # 4.5.2: a second open pass's record goes back to its pool; the context's own
-    # record (in the render state) stays.
+    # record (in the render state) stays. 4.5.3: only a pass this backend began
+    # (its kind still set) is offered to the pool; an ended or a caller's record is
+    # not, so the pool never reads past a record that is not its own.
     var rs = load64(ctx + CTX_OFF_RENDER_STATE);
-    if (pass != rs + _WGPU_RS_PASS) { _recpool_give(_wgpu_pass_pool, pass); }
+    if (kind == _WGPU_KIND_RENDER) {
+        if (pass != rs + _WGPU_RS_PASS) { _recpool_give(_wgpu_pass_pool, pass); }
+    }
     return rc;
 }
 
@@ -1116,6 +1416,16 @@ fn _backend_wgpu_render_pass_end(ctx, pass): i64 {
 # Caller can keep using `surface_state_*` directly if they prefer
 # (v2 path stays in tree); the v3 slot path adds backend
 # abstraction for consumers writing portable code.
+# 4.5.3: the record owns the context's WGPUSurface (backend_wgpu_surface.cyr's header):
+# the live record on the same WGPUSurface is superseded, whichever record owned the
+# context's surface in between, its unpresented frame dropped before wgpu configures (a
+# configure with a frame out aborts in wgpu-native). A 17th WGPUSurface with a live record
+# on the context is refused (recorded), as is a render state there is no memory for.
+# 4.5.3 (the audit's 54 / 63): the fixed configuration (RGBA8Unorm, FIFO, AUTO alpha) is
+# checked against the surface's capabilities first, as gpu_surface_configure's is: wgpu-native
+# aborts on a format, present mode or alpha mode the surface lacks. Its size is capped by the
+# dispatcher and by surface_state_new. A launcher without slot 79 (older than 4.3.0) cannot
+# read the capabilities; there the surface is configured unchecked, as before.
 fn _backend_wgpu_surface_configure(ctx, width, height): i64 {
     if (ctx == 0)         { return 0; }
     if (width <= 0)       { return 0; }
@@ -1124,9 +1434,26 @@ fn _backend_wgpu_surface_configure(ctx, width, height): i64 {
     if (wgpu_surface == 0) { return 0; }   # consumer didn't pre-stash
     var device = gpu_ctx_device(ctx);
     if (device == 0)       { return 0; }
-    return surface_state_new(wgpu_surface, device,
+    if (_wgpu_has_slot(79) == 1) {
+        var pm = 0;
+        var usage = 0;
+        var rc = _wgpu_surface_check(ctx, wgpu_surface, MABDA_TEXFMT_RGBA8, GPU_PRESENT_FIFO, GPU_ALPHA_AUTO,
+          &pm, &usage);
+        if (rc != 0) { return 0; }   # the reason recorded
+    }
+    var rs = _wgpu_render_state(ctx);
+    if (rs == 0) {   # 4.5.3: the reason recorded, as gpu_surface_configure records it
+        _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the context's render state");
+        return 0;
+    }
+    if (_wgpu_surface_live_room(rs, wgpu_surface) != 0) { return 0; }   # the reason recorded
+    _wgpu_surface_live_drop_frames(rs, wgpu_surface);
+    var ss = surface_state_new(wgpu_surface, device,
       WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
       width, height, PRESENT_VSYNC);
+    if (ss == 0) { return 0; }
+    _wgpu_surface_own(rs, ss, wgpu_surface);
+    return ss;
 }
 
 # `surface_state_acquire` returns a Result<texture_handle>; the slot
@@ -1135,10 +1462,15 @@ fn _backend_wgpu_surface_configure(ctx, width, height): i64 {
 fn _backend_wgpu_surface_acquire(ctx, surface): i64 {
     if (ctx == 0)     { return 0; }
     if (surface == 0) { return 0; }
+    # 4.5.3: a released record (the pool zeroed it: it reads kind 0) or a superseded one
+    # has no WGPUSurface; the older path below would hand wgpu-native a NULL one (an abort).
+    if (_wgpu_surface_gone(surface) != 0) { return 0; }
     # 4.4.0: on a gpu_surface_configure surface the frame record owns the texture (present
     # releases it), so the texture handle comes from there rather than a second acquire that
-    # nothing would release.
-    if (load64(surface + 56) == 1) {
+    # nothing would release. 4.5.3: a gpu_surface_wayland_new surface (kind 2) too. It went
+    # to the older path, which asked wgpu for a frame of an unconfigured surface (an abort)
+    # or parked a configured one's frame at +80, where its present never looks.
+    if (load64(surface + 56) >= 1) {   # kinds 1 and 2
         var f = _backend_wgpu_surface_acquire_target(ctx, surface);
         if (f == 0) { return 0; }
         return load64(f);
@@ -1168,15 +1500,11 @@ fn _backend_wgpu_surface_present(ctx, surface): i64 {
 fn _backend_wgpu_surface_release(ctx, surface): i64 {
     if (ctx == 0)     { return 0; }
     if (surface == 0) { return 0; }
-    # Drop an unpresented frame first, on either kind: the early return below skips
+    # Drop an unpresented frame first, on any kind: the early return below skips
     # surface_state_release, which is where an older-path record drops its frame
-    # (4.4.0 audit LOW-1).
+    # (4.4.0 audit LOW-1). _wgpu_surface_drop_frame drops both kinds of frame (4.5.3).
     var kind = load64(surface + 56);
-    if (kind >= 1) {
-        _wgpu_surface_drop_frame(surface);
-    } else {
-        _surface_state_drop_frame(surface);
-    }
+    _wgpu_surface_drop_frame(surface);
     # 4.5.1: a gpu_surface_wayland_new surface (kind 2) owns its WGPUSurface and
     # releases it; the context's surface is not its business.
     # 4.5.2 (soorat's L41): a kind 1 or 2 record and its frame record go back to their
@@ -1187,18 +1515,30 @@ fn _backend_wgpu_surface_release(ctx, surface): i64 {
         _wgpu_surface_record_free(surface);
         return rc2;
     }
-    # 4.3.1: two gpu_surface_configure records (a reconfigure) share one
-    # WGPUSurface; it is released once, while it is still the context's surface.
-    if (load64(surface) != gpu_ctx_wgpu_surface_handle(ctx)) {
+    # 4.5.3: the context's WGPUSurface is released by its owner, the newest record made on
+    # it (backend_wgpu_surface.cyr), while it is still the context's. Before, any record
+    # whose handle equalled the context's released it (4.3.1): the first of two records
+    # released freed it under the other, and a stale record whose handle a new surface
+    # happened to reuse freed the new one. Another record releases nothing. Either way the
+    # record leaves the context's list of live records (the audit's 90).
+    _wgpu_surface_unlist(ctx, surface);
+    var owner = _wgpu_surface_owner(ctx);
+    if (surface != owner) {
         store64(surface, 0);
+        store64(surface + 96, 0);
         _wgpu_surface_record_free(surface);
         return 0;
     }
-    var rc = surface_state_release(surface);
-    # 4.5.1: the context's handle is cleared here, where it is released, and not by
-    # gpu_surface_release for every surface (that cleared the context's surface when
-    # a window surface of its own was released).
-    gpu_ctx_set_wgpu_surface_handle(ctx, 0);
+    store64(load64(ctx + CTX_OFF_RENDER_STATE) + _WGPU_RS_SURFACE, 0);
+    var rc = 0;
+    if (load64(surface) == gpu_ctx_wgpu_surface_handle(ctx)) {
+        rc = surface_state_release(surface);
+        # 4.5.1: the context's handle is cleared here, where it is released, and not by
+        # gpu_surface_release for every surface (that cleared the context's surface when
+        # a window surface of its own was released).
+        gpu_ctx_set_wgpu_surface_handle(ctx, 0);
+    }
+    store64(surface, 0);
     _wgpu_surface_record_free(surface);
     return rc;
 }
@@ -1212,8 +1552,8 @@ fn _backend_wgpu_surface_release(ctx, surface): i64 {
 # NO real cross-queue overlap, and ordering is the WebGPU submit-order
 # guarantee rather than timeline syncobjs. Consumers that need genuine
 # GFX/COMPUTE concurrency use the native AMD backend (Q.3). This is the
-# documented wgpu limitation, mirroring how wgpu compute_dispatch is a
-# stub today — see docs/archive/proposals/v3.1-multiqueue.md § "wgpu backend".
+# documented wgpu limitation — see docs/archive/proposals/v3.1-multiqueue.md
+# § "wgpu backend".
 
 # Acquire the logical queue for `kind`. Idempotent: caches one Queue
 # per kind on the ctx and returns the cached pointer on re-get. The
@@ -1301,7 +1641,8 @@ const WGPU_NATIVE_FEATURE_SHADER_F64             = 0x0003001D;   # v29.0.0.0 and
 # free for upstream to reuse, and a "yes" from it would route a caller into the passthrough
 # creator, which faults on a device without the feature (4.1.3 verification;
 # tests/tcyr/backend.tcyr test_wgpu_spirv_passthrough_gate_never_probes_retired_id). Restore a
-# probe only against a feature symbol that exists in the pinned wgpu.h.
+# probe only against a feature symbol that exists in the pinned wgpu.h. Since 4.5.3 the creator's
+# wrapper answers 0 without calling slot 66 as well (src/wgpu_ffi.cyr): restore both together.
 fn gpu_wgpu_spirv_passthrough_supported(device): i64 {
     if (device == 0) { return 0; }
     return 0;
@@ -1405,8 +1746,14 @@ fn gpu_caps_wgpu_shader_f64(device): i64 {
     return gpu_wgpu_shader_f64_supported(device);
 }
 
+# `adapter` must be a WGPUAdapter: gpu_ctx_adapter of a wgpu context (ctx+8 holds
+# something else on a native one; on NVIDIA, its channel id). 4.5.3 audit: 0 when no
+# launcher table is installed, as in every native program, where slot 38 was read
+# off a null table (address 304): gpu_ctx_supports_format sent a native NVIDIA
+# context here, and a compressed DDS / KTX2 load crashed the process.
 fn gpu_caps_detect_texture_compression(adapter): i64 {
     if (adapter == 0) { return 0; }
+    if (_wgpu_has_slot(38) == 0) { return 0; }
     var mask = 0;
     if (wgpu_adapter_has_feature(adapter, WGPU_FEATURE_TEXTURE_COMPRESSION_BC) != 0) {
         mask = mask | MABDA_TEXCOMP_BC;
@@ -1423,11 +1770,11 @@ fn gpu_caps_detect_texture_compression(adapter): i64 {
 # ================================================================
 # Builder
 # ================================================================
-# Allocates a Backend, fills all 21 fnptr slots with the wrapper
-# functions above, and sets kind = BACKEND_KIND_WGPU. Caller owns
-# the returned pointer; pair with backend release once that exists
-# (none required today — the bump allocator reclaims at process
-# end; persistent allocators are a Step 4 / Phase B.4 follow-up (see docs/development/roadmap.md)).
+# Allocates a Backend and sets kind = BACKEND_KIND_WGPU. It fills every slot but
+# buffer_map: the ones here with the wrappers above, then the render tier, target,
+# compute-tier and surface slots through _backend_wgpu_fill_rtier / _fill_target /
+# _fill_ctier / _fill_surface. The caller owns the returned pointer, which lives
+# for the process (the bump allocator; a Backend has no release).
 
 fn backend_wgpu_new(): i64 {
     var b = backend_new();
@@ -1453,9 +1800,7 @@ fn backend_wgpu_new(): i64 {
       &_backend_wgpu_device_wait_idle);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8,
       &_backend_wgpu_texture_create_2d_rgba8);
-    # v3.2 T.6 — format-parameterized create. The backend_is_complete walk
-    # over the texfmt range activates in T.7 once backend_native_new fills
-    # it too (the M.6b "activate when both fill" pattern).
+    # v3.2 T.6 — format-parameterized create (native fills it too since T.7).
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT,
       &_backend_wgpu_texture_create_2d_fmt);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8_MIPPED,
@@ -1493,7 +1838,7 @@ fn backend_wgpu_new(): i64 {
       &_backend_wgpu_render_pass_draw);
     backend_set_slot(b, BACKEND_SLOT_RENDER_PASS_END,
       &_backend_wgpu_render_pass_end);
-    # v3 surface slots (Step 7.6 stubs; 7.7 fills with real impls).
+    # v3 surface slots (Step 7.6; real implementations since 7.7).
     backend_set_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE,
       &_backend_wgpu_surface_configure);
     backend_set_slot(b, BACKEND_SLOT_SURFACE_ACQUIRE,
@@ -1504,22 +1849,17 @@ fn backend_wgpu_new(): i64 {
       &_backend_wgpu_surface_release);
     # v3.1 queue slots (Q.2) — logical queues alias the single
     # WGPUQueue; barrier is a submit-order no-op, wait_idle a device
-    # poll. The backend_is_complete walk over this range activates in
-    # Q.3 once backend_native_new fills it too (matches the M.6b
-    # "activate when both backends fill" pattern).
+    # poll.
     backend_set_slot(b, BACKEND_SLOT_QUEUE_GET,
       &_backend_wgpu_queue_get);
     backend_set_slot(b, BACKEND_SLOT_QUEUE_BARRIER,
       &_backend_wgpu_queue_barrier);
     backend_set_slot(b, BACKEND_SLOT_QUEUE_WAIT_IDLE,
       &_backend_wgpu_queue_wait_idle);
-    # v3.2 X.6 — buffer-copy (copy_buffer_to_buffer). Both backends now
-    # fill the buffer_copy slot (native X.5), so the backend_is_complete
-    # walk over the range activates this step ("activate when both fill").
+    # v3.2 X.6 — buffer-copy (copy_buffer_to_buffer; native X.5).
     backend_set_slot(b, BACKEND_SLOT_BUFFER_COPY,
       &_backend_wgpu_buffer_copy);
-    # v3.2 TS.5 — sampleable-texture slots. Both backends fill these now
-    # (native TS.5a), so the backend_is_complete walk over 264..280 activates.
+    # v3.2 TS.5 — sampleable-texture slots (native TS.5a).
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE,
       &_backend_wgpu_texture_create_2d_sampleable);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE,
@@ -1548,7 +1888,9 @@ fn backend_wgpu_new(): i64 {
 # BACKEND_SLOT_DEVICE_LIMITS (4.5.2, soorat's L28): the limits the device was given
 # (launcher slot 83, wgpuDeviceGetLimits) into `caps`'s limit fields. 0, or a
 # GPU_ERR_* with the reason recorded: GPU_ERR_FFI_SYMBOL on a launcher without
-# slot 83, GPU_ERR_OTHER when wgpu reports a failure.
+# slot 83, GPU_ERR_OTHER when wgpu reports a failure or the context has no device.
+# A null ctx or caps returns GPU_ERR_OTHER unrecorded (gpu_caps_from_device refuses
+# both before it dispatches here).
 fn _backend_wgpu_device_limits(ctx, caps): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (caps == 0) { return GPU_ERR_OTHER; }

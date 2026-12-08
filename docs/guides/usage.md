@@ -26,16 +26,22 @@ include "lib/mabda.cyr"
 
 ### Backend selection
 
-mabda has three backends behind one public API, chosen at **compile
-time** via `MABDA_BACKEND_KIND` (default `BACKEND_KIND_WGPU`, in
-`src/backend.cyr`):
+mabda has three backends behind one public API. The context constructor
+your program calls picks the backend, and every later call on that
+context routes through it:
 
-- **wgpu-native** (cross-vendor default) — object-mode + C launcher path
-  (below).
-- **native AMD** (amdgpu DRM / GFX9) — `-D MABDA_BACKEND_KIND=…AMD`;
-  enter via `gpu_context_new_native()`.
-- **native NVIDIA** (nouveau DRM / SM75) — `-D MABDA_BACKEND_KIND=…NVIDIA`;
-  enter via `gpu_context_new_native_nvidia()`.
+- **wgpu-native** (cross-vendor default) — `gpu_context_from_preinit(preinit_ptr)`,
+  on the object-mode + C launcher path (below).
+- **native AMD** (amdgpu DRM / GFX9) — `gpu_context_new_native()`.
+- **native NVIDIA** (nouveau DRM / SM75) — `gpu_context_new_native_nvidia()`.
+
+No build flag picks the backend. `MABDA_BACKEND_KIND` (`src/backend.cyr`,
+default `BACKEND_KIND_WGPU`) is a runtime variable, and only
+`gpu_context_from_preinit` reads it: with a native value that call ignores
+the preinit and returns the matching native constructor's context. A `-D` define
+cannot set it, because cyrius `-D` defines an `#ifdef` flag, never a
+variable's value. Until 4.5.3 this guide named a `-D` form that left the
+variable at `BACKEND_KIND_WGPU`.
 
 **AMD-on-wgpu is deprecated as of v4.0.1.** By default an AMD GPU
 reaching the wgpu path warns and is allowed; build with
@@ -51,15 +57,23 @@ builds a function table, and calls `mabda_main(fn_table, preinit)`:
 
 ```cyrius
 object;
+include "lib/thread_local.cyr"   # the launcher calls thread_local_use_foreign_tls()
 include "lib/mabda.cyr"
 
 fn mabda_main(fn_table_ptr, preinit_ptr) {
-    # _cyrius_init() + alloc_init() already ran inside the launcher
+    # _cyrius_init(), alloc_init() and thread_local_use_foreign_tls() already ran
+    # inside the launcher
     wgpu_ffi_init_table(fn_table_ptr);   # wgpu path only — wires the fn-table
     # ... your GPU code ...
     return 0;
 }
 ```
+
+Keep the `thread_local` include (and `thread_local` in your `[deps].stdlib`): the
+launcher's `main()` calls `thread_local_use_foreign_tls()`, which only that module
+defines and nothing on the Cyrius side calls, so without it the object compiles and
+the link fails with an undefined reference. `docs/stdlib-integration.md` has the full
+include list and manifest.
 
 ## GPU Context
 
@@ -77,10 +91,28 @@ var device = gpu_ctx_device(ctx);
 var queue = gpu_ctx_queue(ctx);
 ```
 
+Every context made from one preinit shares the launcher's instance, adapter
+and device. wgpu gives them no reference of their own, so `gpu_context_release`
+releases those handles only with the last such context. After that the handles
+are spent: a later `gpu_context_from_preinit` on a preinit that names them fails
+with `GPU_ERR_ADAPTER_NOT_FOUND`. mabda reads the preinit only during the call and
+never writes to it, so it need not outlive the call. A preinit with no queue is
+refused with `GPU_ERR_DEVICE_REQUEST`.
+
+Release what a context made (buffers, textures, pipelines, surfaces) before the
+context itself. Releasing a context a second time releases nothing (4.5.3, every
+backend). A released wgpu context keeps no backend, so any later call on it does
+nothing: it returns an error code or 0, and a release through it releases nothing.
+
 On the native backends there is no C launcher / fn-table — construct the
 context directly (`gpu_context_new_native()` for AMD,
 `gpu_context_new_native_nvidia()` for NVIDIA), both returning the same
-Ok/Err tagged result as `gpu_context_from_preinit`.
+Ok/Err tagged result as `gpu_context_from_preinit`. They open
+`DRM_RENDER_NODE_PATH` (`/dev/dri/renderD128`) and, since 4.5.3, check that its
+driver is `amdgpu` / `nouveau` before any driver ioctl. Another driver's node
+fails with `GPU_ERR_ADAPTER_NOT_FOUND`. On a machine whose renderD128 belongs to
+another GPU, set `DRM_RENDER_NODE_PATH` to the right node (`/dev/dri/renderD129`,
+...) before creating the context.
 
 ## Buffers
 
@@ -111,16 +143,46 @@ if (result != 0) {
 }
 ```
 
+The source buffer needs `COPY_SRC` usage. `create_storage_buffer` sets it;
+`create_uniform_buffer`, `create_vertex_buffer`, `create_index_buffer` and
+`create_dispatch_indirect_buffer` do not. When wgpu refuses the copy,
+`read_buffer` returns 0 and `gpu_last_error_message()` says why. Before 4.5.3
+it returned a block of zeros.
+
 ### GrowableBuffer
 
 ```cyrius
 var usage = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST;
 var gb = growable_buffer_new(device, 1024, usage);
+if (gb == 0) {
+    # Refused: gpu_last_error_message() says why
+}
 var grew = growable_buffer_update(gb, device, queue, data, new_size);
 if (grew == 1) {
     # Buffer was reallocated — rebind bind groups
 }
+if (grew < 0) {
+    # Refused: nothing was written; gpu_last_error_message() says why
+}
 ```
+
+`growable_buffer_new` returns 0, with the reason recorded, for a capacity <= 0, a
+usage with a bit past `WGPU_BUFFER_USAGE_QUERY_RESOLVE` (0x200), or a buffer wgpu
+refuses (past `maxBufferSize`). Before 4.5.3 it returned a record holding the
+refused buffer's invalid handle, and an undefined usage bit aborted the process
+inside wgpu-native. A 0 record is safe to pass on: `growable_buffer_update(0, ...)`
+returns -1 and writes nothing, and the accessors return 0.
+
+A grow doubles the capacity, but the doubling stops at 256 MiB (WebGPU's default
+`maxBufferSize`); a larger `new_size` is asked for as it is. When wgpu refuses the
+new buffer, `growable_buffer_update` returns -1, keeps the old buffer (its capacity
+and generation too) and writes nothing. Before 4.5.3 it released the old buffer
+first and swapped in the invalid one.
+
+A negative `new_size`, or a null `data` with a `new_size` past 0, returns -1 with
+`GPU_ERR_BUFFER` recorded before anything is created or written. Before 4.5.3 a
+negative size reached `wgpuQueueWriteBuffer` as a huge u64, and a null `data` made
+wgpu-native copy the write from address 0.
 
 ## Compute Pipelines
 
@@ -128,6 +190,11 @@ if (grew == 1) {
 var wgsl = "@group(0) @binding(0) var<storage, read_write> data: array<f32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {\n  data[id.x] = data[id.x] * 2.0;\n}";
 
 var cp = compute_pipeline_new(device, wgsl, "main", 1);
+if (cp == 0) {
+    # refused: gpu_last_error_message() says why, and for a WGSL error
+    # gpu_shader_error_name(gpu_last_shader_error()) too
+    return 1;
+}
 # Create bind group, then dispatch. compute_dispatch takes a pointer to
 # 12 bytes holding three packed u32 workgroup counts (x@+0, y@+4, z@+8).
 var dims[12];
@@ -136,6 +203,12 @@ store32(&dims + 4, 1);                       # y
 store32(&dims + 8, 1);                       # z
 compute_dispatch(device, queue, cp, bind_group, &dims);
 ```
+
+`compute_pipeline_new` returns 0 when wgpu refuses the shader module or the
+pipeline (a WGSL error, a missing entry point, a binding its fixed layout
+contradicts) and for a `storage_count` outside 1..8 (WebGPU's default
+`maxStorageBuffersPerShaderStage`). Before 4.5.3 a refused pipeline came back
+as a handle that did nothing on every dispatch.
 
 ## Vertex Types
 
@@ -168,12 +241,19 @@ var lum = color_luminance(custom);
 # Write as f32 for GPU buffers (16 bytes)
 var cbuf[16];
 color_write_f32(red, &cbuf);
+
+# The constructors (color_new, color_rgb, color_from_rgba8, color_from_hex,
+# color_lerp) bump-allocate 32 bytes that are never freed. A colour that changes
+# every frame lives in one Color you keep, filled in place (4.5.3):
+var clear[32];
+color_lerp_write(COLOR_BLACK(), COLOR_WHITE(), t, &clear);   # t: an f64, 0.0 .. 1.0
+# (or color_set_r / _g / _b / _a on it); &clear is a Color like any other
 ```
 
 ## Blend Modes
 
 ```cyrius
-var bs = blend_state_new(BLEND_ALPHA_BLEND);
+var bs = blend_state_new(BLEND_ALPHA_BLEND);   # 0 for an unknown preset (4.5.3)
 # Also: BLEND_OPAQUE, BLEND_PREMULTIPLIED_ALPHA, BLEND_ADDITIVE, BLEND_MULTIPLY
 ```
 
@@ -197,6 +277,30 @@ var fps = profiler_fps(prof);
 var worst = profiler_worst_frame_ms(prof);
 ```
 
+## Debug Groups
+
+Debug groups and markers show up in GPU profilers (RenderDoc, RGP, PIX). On a
+pass from the render or compute tier, pass the context and the pass:
+
+```cyrius
+var pass = gpu_render_pass_begin_desc(ctx, pd);
+gpu_render_pass_debug_push(ctx, pass, "shadow");
+# ... draws ...
+gpu_render_pass_debug_marker(ctx, pass, "after the casters");
+gpu_render_pass_debug_pop(ctx, pass);    # pop in the pass that pushed
+gpu_render_pass_end(ctx, pass);
+```
+
+`gpu_compute_pass_debug_push` / `_pop` / `_marker` do the same for a
+`gpu_compute_pass_begin` pass. These calls are new in 4.5.3. A group left open
+makes wgpu refuse the pass at its end (`GPU_ERR_VALIDATION`). On native AMD and
+NVIDIA they do nothing and return 0.
+
+`debug_push` / `debug_pop` / `debug_marker` and `debug_render_*` /
+`debug_compute_*` take a raw wgpu encoder instead: a `WGPUCommandEncoder`, or the
+`WGPURenderPassEncoder` that `rpb_pass_begin` returns. Never give them a tier
+pass. A tier pass is a mabda record, and wgpu-native would read it as an encoder.
+
 ## Error Handling
 
 Mabda uses the stdlib `Result` (Ok/Err) from `result.cyr`.
@@ -219,6 +323,9 @@ var ctx = res;                      # Ok payload: the context handle
 ```
 
 `gpu_result_unwrap` takes both halves too — `gpu_result_unwrap(res_tag, res)`.
+On an Err it prints the error and ends the whole process with status 1. Before
+4.5.3 it ended only the calling thread, so a process with other threads (every
+wgpu host) hung instead of exiting.
 
 Recoverable errors (retry or reconfigure):
 
@@ -227,6 +334,17 @@ if (gpu_err_is_recoverable(code) == 1) {
     # Surface timeout/outdated — retry
 }
 ```
+
+On the native backends a present that returns `GPU_ERR_SURFACE_TIMEOUT` can be
+retried as it is (4.5.3). The timeout is the wait for a page flip the kernel
+has accepted, and the kernel completes that flip all the same: front and back
+are already swapped, and the frame goes on screen when the flip lands. A present
+before the next acquire issues no second flip of that frame. It waits for the
+flip and returns 0 once it has landed. `gpu_surface_acquire` waits for such a
+flip too. While the flip is still in flight it returns 0 with
+`GPU_ERR_SURFACE_TIMEOUT` recorded (`gpu_last_error()`), so acquire again.
+NVIDIA's block-linear scanout hands out its staging buffer without waiting, and
+its present waits instead.
 
 ## Workgroup Math
 
@@ -242,7 +360,10 @@ workgroups_2d(&wg, width, height, 8, 8);
 var gx = load64(&wg);
 var gy = load64(&wg + 8);
 
-# Validate against device limits (optional — not called internally;
-# consumers are expected to check before driving large dispatches).
+# Validate against device limits: 0, or GPU_ERR_WORKGROUP_LIMIT when a count is
+# past max_per_dim. It checks the upper bound only (a 0 count passes, a no-op
+# dispatch in WebGPU). The dispatchers (compute_dispatch, gpu_compute_dispatch,
+# gpu_compute_pass_dispatch and the native slots) call it with
+# MABDA_MAX_DISPATCH_DIM (65535) and refuse a count <= 0 themselves.
 var err = validate_dispatch(gx, gy, 1, max_per_dim);
 ```

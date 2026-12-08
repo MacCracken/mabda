@@ -8,42 +8,57 @@
 # compute.cyr, etc., which (post-refactor) dispatch through
 # ctx->backend->slot via fncallN.
 #
-# Anchor: this layout hosts what programs/native_compute_store.cyr
+# Anchor: the v0 block hosts what programs/native_compute_store.cyr
 # proved end-to-end on AMD Cezanne 2026-04-28 — every operation that
-# flow exercised gets a slot. Texture / render pipeline / surface slots
-# are deferred (docs/archive/proposals/v3-backend-interface.md) until each has a
-# working native e2e program; adding them with stub
-# `return GPU_ERR_NOT_IMPLEMENTED` bodies is explicitly out of scope.   #skip-lint
+# flow exercised gets a slot. Each later block (textures, render,
+# surfaces, mipmaps, queues, the render tier, ...) is appended after
+# the kind value, so no existing offset moves.
 #
-# Backend struct layout (176 bytes — 21 fnptr slots + 1 kind value):
+# Backend struct layout (BACKEND_SIZE = 672 bytes): 84 words at 0..664,
+# contiguous — 83 fnptr slots and the kind value at +80. The blocks
+# below give each slot's signature; the BACKEND_SLOT_* constants are
+# the offsets, and tests/tcyr/backend.tcyr pins every one.
 #
 # v0 (Step 1, 88 bytes):
-#   +0:  ctx_create_from_preinit  fnptr (preinit_ptr)            -> ctx
+#   +0:  ctx_create_from_preinit  fnptr (preinit_ptr)            -> 0 (every backend's is a stub)
 #   +8:  ctx_release              fnptr (ctx)                    -> 0
 #   +16: buffer_create            fnptr (ctx, size, usage)       -> buf
 #   +24: buffer_write             fnptr (ctx, buf, off, ptr, n)  -> 0|err
 #   +32: buffer_read              fnptr (ctx, buf, off, ptr, n)  -> 0|err
-#   +40: buffer_release           fnptr (ctx, buf)               -> 0
-#   +48: shader_module_create     fnptr (ctx, bytes_ptr, n)      -> mod
-#   +56: shader_module_release    fnptr (ctx, mod)               -> 0
+#   +40: buffer_release           fnptr (ctx, buf)               -> 0|err
+#   +48: shader_module_create     fnptr (ctx, bytes_ptr, n, kind) -> mod  (kind: v3.2 Phase S)
+#   +56: shader_module_release    fnptr (ctx, mod)               -> 0|err
 #   +64: compute_dispatch         fnptr (ctx, mod, x, y, z, bp)  -> 0|err
-#   +72: device_wait_idle         fnptr (ctx)                    -> 0
+#   +72: device_wait_idle         fnptr (ctx)                    -> 0|err
 #   +80: kind                     u64   value: BACKEND_KIND_*
 #
 # v1 texture slots (Step 5.4, +32 bytes):
 #   +88:  texture_create_2d_rgba8 fnptr (ctx, w, h)              -> tex_ptr
 #   +96:  texture_write           fnptr (ctx, tex, src, n)       -> 0|err
 #   +104: texture_read            fnptr (ctx, tex, dst, n)       -> 0|err
-#   +112: texture_release         fnptr (ctx, tex)               -> 0
+#   +112: texture_release         fnptr (ctx, tex)               -> 0|err
 #
 # v2 render slots (Step 6.8a, +56 bytes):
 #   +120: render_target_create_2d_rgba8  fnptr (ctx, w, h)                 -> rt_ptr
-#   +128: render_target_release          fnptr (ctx, rt)                   -> 0
+#   +128: render_target_release          fnptr (ctx, rt)                   -> 0|err
 #   +136: render_pipeline_create         fnptr (ctx, vs_mod, fs_mod, fmt)  -> pipe
-#   +144: render_pipeline_release        fnptr (ctx, pipe)                 -> 0
+#   +144: render_pipeline_release        fnptr (ctx, pipe)                 -> 0|err
 #   +152: render_pass_begin              fnptr (ctx, rt, clear_color_ptr)  -> pass
 #   +160: render_pass_draw               fnptr (ctx, pass, pipe, vc, ic)   -> 0|err
-#   +168: render_pass_end                fnptr (ctx, pass)                 -> 0
+#   +168: render_pass_end                fnptr (ctx, pass)                 -> 0|err
+#
+# The releases and render_pass_end return 0 or the error of a handle they refuse,
+# which they leave as it was. wgpu (4.5.3): a surface frame (texture_release,
+# render_target_release: GPU_ERR_TEXTURE; its surface drops it), a compute pipeline
+# (render_pipeline_release: GPU_ERR_PIPELINE) and a compute pass (render_pass_end:
+# GPU_ERR_OTHER). wgpu's render_pass_end also returns the launcher's refusal of the
+# frame's command buffer (GPU_ERR_VALIDATION by default, 4.3.0; GPU_ERR_DEVICE_LOST
+# once the device is lost, 4.5.3). Native AMD's texture_release and
+# render_target_release refuse a render-graph view (GPU_ERR_OTHER, 4.5.0) and return a
+# failed wait for its GPU work (4.5.3). Native AMD's render_pass_end also returns the
+# failure of a clear still pending at the end, one no draw applied (4.5.3): queued GPU
+# work that did not retire, or an attachment its check refuses, the reason recorded;
+# the pass ends either way.
 #
 # clear_color_ptr is a 32-byte block of 4 f64 RGBA (mabda Color
 # shape) — WGPUColor in webgpu.h v29 is {double r,g,b,a;}, not a
@@ -61,7 +76,7 @@
 # Cyrius-fn-to-Cyrius-fn fncall through a struct slot is the
 # fundamental shape this interface relies on. The v2.x codebase
 # only uses fncallN against extern-C function pointers (wgpu_ffi.cyr).
-# tests/tcyr/mabda.tcyr::test_backend_fncall_through_slot_smoke
+# tests/tcyr/backend.tcyr::test_backend_fncall_through_slot_smoke
 # proves the shape works in Cyrius-to-Cyrius before any backend
 # implementation depends on it. If that test ever fails, the entire
 # backend abstraction is unviable — bail out to a different design.
@@ -84,27 +99,26 @@ enum BackendKind {
 # v3.2 Phase S — shader-source kind, the explicit tag the shader-create slot
 # now carries across the byte-polymorphic boundary (the bytes' meaning is no
 # longer purely a function of the bound backend, since wgpu accepts both WGSL
-# and SPIR-V). GFX9 is reserved up front for when Phase N gives native a real
-# ISA-vs-SPIR-V choice.
+# and SPIR-V). GFX9 is what gpu_shader_module_create forwards on native AMD, whose
+# slot refuses it (SHMOD_ERR_SRC_KIND): Phase N chose SPIR-V, compiled in-tree
+# (gpu_shader_module_create_spirv). compute.cyr lists what each backend takes.
 enum ShaderSourceKind {
     SHADER_SRC_WGSL  = 0;   # UTF-8 text (default; today's wgpu path)
-    SHADER_SRC_SPIRV = 1;   # u32-word binary, magic 0x07230203 (wgpu, Phase S)
-    SHADER_SRC_GFX9  = 2;   # pre-compiled GFX9 ISA (native AMD)
+    SHADER_SRC_SPIRV = 1;   # u32-word binary, magic 0x07230203 (wgpu Phase S; native AMD 3.2.7, NVIDIA 4.4.0)
+    SHADER_SRC_GFX9  = 2;   # pre-compiled GFX9 ISA (refused by the native AMD slot; no public path takes it)
     SHADER_SRC_SASS  = 3;   # pre-compiled SM75 SASS (native NVIDIA, Phase N5)
 }
 
 # ================================================================
-# Backend selector (v3 Step 4e, ADR 006) — compile-time choice
+# Backend selector (v3 Step 4e, ADR 006) — a runtime var
 # ================================================================
-# Default: BACKEND_KIND_WGPU. Consumers that want the native AMD
-# path edit this constant to BACKEND_KIND_AMD before building, then
-# rebuild. gpu_context_from_preinit() in src/context.cyr reads this
-# and routes to gpu_context_new_native() when set to AMD. Explicit
-# entry points (gpu_context_new_native) are also available for
-# programs that need to opt in regardless of the global default.
-#
-# v3.1+ may promote this to a `cyrius.cyml` flag if consumer CI
-# matrices need per-build switching without editing the source.
+# Default: BACKEND_KIND_WGPU. Only gpu_context_from_preinit() in
+# src/context.cyr reads it: a program that assigns BACKEND_KIND_AMD (or
+# BACKEND_KIND_NVIDIA) before that call gets gpu_context_new_native()'s
+# (or gpu_context_new_native_nvidia()'s) context, the preinit ignored.
+# No build flag sets it: a cyrius -D defines an #ifdef flag, never a
+# value. The explicit constructors need no selector at all. Until 4.5.3
+# this block called it a compile-time constant to edit before building.
 # Proposal: docs/archive/proposals/v3-backend-interface.md.
 var MABDA_BACKEND_KIND = BACKEND_KIND_WGPU;
 
@@ -157,16 +171,33 @@ const BACKEND_SLOT_RENDER_PASS_END             = 168;
 #   surface_configure (ctx, width, height) → surface_ptr
 #       wgpu : wraps wgpu_surface_configure on the consumer's
 #              window surface.
-#       native: opens card+render fds, runs native_kms_init +
-#              native_kms_modeset_first_connected + allocates
-#              two NativeKmsFb's for double-buffering.
+#       native: on the card fd the dispatcher stashed and the
+#              context's render fd, runs native_kms_init +
+#              native_kms_modeset_first_connected (FB A, kept in
+#              the NativeKmsScanout) + allocates FB B (a NativeKmsFb)
+#              for double-buffering.
 #   surface_acquire (ctx, surface) → fb_ptr
-#       wgpu : wgpu_surface_get_current_texture_view.
-#       native: returns the back-buffer NativeKmsFb (the one
-#              NOT currently scanning).
+#       wgpu : the frame's WGPUTexture handle (wgpuSurfaceGetCurrentTexture;
+#              the surface keeps it: present releases it). Not a view
+#              (4.5.3: this said wgpu_surface_get_current_texture_view).
+#       native AMD: the back frame's record (the FB NOT currently
+#              scanning): a NativeKmsFb (FB B) or the NativeKmsScanout
+#              (FB A), alternating frame by frame, so read it through
+#              native_surface_frame_addr / _pitch (4.5.3).
+#       NVIDIA: the back frame's NV_SFB_* record (NV_SFB_MAPPED); the
+#              staging buffer's (NV_SURFACE_STAGE) when block-linear.
+#       native AMD and NVIDIA linear (4.5.3): first wait for a flip an
+#              earlier present queued but did not see land; 0 (reason
+#              recorded) while it has not landed. NVIDIA block-linear
+#              hands out the staging buffer at once (present waits).
 #   surface_present (ctx, surface) → 0|err
-#       wgpu : wgpu_surface_present (queue submit + swap).
-#       native: native_kms_present, then swap which FB is back.
+#       wgpu : wgpuSurfacePresent (launcher slot 56), then the frame's texture released;
+#              no queue submit (a pass submits its own when it ends).
+#       native: page-flip the back FB, swap which FB is back once the
+#              kernel accepts the flip, then wait for it (4.5.3; a flip
+#              whose wait failed stays pending for the next call, and
+#              its frame queued: a present before the next acquire
+#              flips nothing new, 0 once that flip landed).
 #   surface_release (ctx, surface) → 0
 #       Cleanup. Releases backend-owned resources; consumer-owned
 #       window/fd lifecycle is the consumer's call (master-fd
@@ -174,18 +205,16 @@ const BACKEND_SLOT_RENDER_PASS_END             = 168;
 #       Step 7.7 to settle, since the logind story affects who
 #       owns the master fd).
 #
-# All slot signatures stay within fncall ceiling (3 args max for
-# the interface, which is comfortably within fncall6 limits).
+# Each slot takes at most 3 arguments (no ceiling forces that: fncallN
+# takes N <= 8; 4.5.3, this said 3 was the fncall ceiling).
 const BACKEND_SLOT_SURFACE_CONFIGURE     = 176;
 const BACKEND_SLOT_SURFACE_ACQUIRE       = 184;
 const BACKEND_SLOT_SURFACE_PRESENT       = 192;
 const BACKEND_SLOT_SURFACE_RELEASE       = 200;
 
 # v3.1 mipmap fnptr block (M.2): create a mipped texture + generate the
-# chain. Append-after-KIND policy holds — offsets 0..200 unchanged. The
-# fillers and the backend_is_complete walk over this range land in M.6
-# (deferred per the 6.8a / 7.5 pattern, see docs/archive/punchlists/3-2-punchlist.md:
-# layout in tree now, completeness check when there's a real impl to check).
+# chain. Append-after-KIND policy holds — offsets 0..200 unchanged. Both
+# backends fill it (M.6) and backend_is_complete walks it (M.6b).
 const BACKEND_SLOT_TEXTURE_CREATE_2D_RGBA8_MIPPED = 208;
 const BACKEND_SLOT_TEXTURE_GENERATE_MIPMAPS     = 216;
 
@@ -202,11 +231,9 @@ const BACKEND_SLOT_TEXTURE_GENERATE_MIPMAPS     = 216;
 #       native: cross-ring timeline WAIT-in / SIGNAL-out (Q.4).
 #   queue_wait_idle (ctx, queue)              -> 0|err
 #       wgpu : device poll. native: syncobj wait on the queue's point.
-# All within the fncall ceiling (3 args max). Public surface lives in
-# src/queue.cyr; the backend_is_complete() walk over this range is
-# deferred to Q.2 (see docs/archive/punchlists/3-2-punchlist.md) when the wgpu
-# fillers land — mirrors the 6.8(a) / 7.5 / M.2 pattern so we don't
-# falsely report every backend incomplete while the slots are still zero.
+# Each takes at most 3 arguments. Public surface lives in
+# src/queue.cyr. Both backends fill the range (wgpu Q.2, native Q.3) and
+# backend_is_complete walks it (Q.3b).
 const BACKEND_SLOT_QUEUE_GET             = 224;
 const BACKEND_SLOT_QUEUE_BARRIER         = 232;
 const BACKEND_SLOT_QUEUE_WAIT_IDLE       = 240;
@@ -215,9 +242,7 @@ const BACKEND_SLOT_QUEUE_WAIT_IDLE       = 240;
 # Appended after the queue range; offsets 0..240 unchanged. Slot
 # signature (filled in T.6 wgpu / T.7 native):
 #   texture_create_2d_fmt (ctx, w, h, fmt) -> tex_ptr | 0
-# The backend_is_complete walk over this range activates in T.7 once both
-# backends fill it (the M.6b / Q.3b "activate when both fill" pattern) —
-# adding it now would falsely report native incomplete between T.6 and T.7.
+# Both backends fill it and backend_is_complete walks it (T.7).
 const BACKEND_SLOT_TEXTURE_CREATE_2D_FMT = 248;
 
 # v3.2 buffer-copy block (X.5) — SDMA buffer→buffer transfer. Appended
@@ -229,10 +254,8 @@ const BACKEND_SLOT_TEXTURE_CREATE_2D_FMT = 248;
 #              arg ignored — wgpu has one queue).
 #       native: native_transfer_copy_timeline on the queue's DMA ring,
 #              then wait_idle (synchronous copy).
-# 5 args → fncall5, within the ceiling. The backend_is_complete walk
-# over this range activates in X.6 once both backends fill it (the
-# M.6b / Q.3b / T.7 "activate when both fill" pattern) — adding it now
-# would falsely report wgpu incomplete between X.5 and X.6.
+# 5 args (fncall5). Both backends fill it and
+# backend_is_complete walks it (X.6).
 const BACKEND_SLOT_BUFFER_COPY           = 256;
 
 # v3.2 sampleable-texture block (TS.3) — native texture SAMPLING. Appended
@@ -242,20 +265,18 @@ const BACKEND_SLOT_BUFFER_COPY           = 256;
 #       wgpu : a TEXTURE_BINDING view; native: tiled-or-linear BO + a
 #              T#/S# descriptor BO stashed on the (grown) NativeTexture.
 #   texture_bind_for_sample (ctx, pass, tex, sampler) -> 0|err
-#       wgpu : builds the bind group (view + WGPUSampler) on the pass;
-#              native: stashes the tex's T#/S# VA on the pass struct so the
+#       wgpu : records tex + sampler on the pass; the draw builds the bind group;
+#              native: records them on the pass (4.5.3: the draw builds its T#/S# block) so the
 #              next render_pass_draw emits the PS USER_DATA SET_SH_REG.
-# 4 args max -> within the fncall ceiling. The backend_is_complete walk over
-# this range activates in TS.5 once both backends fill it (the M.6b / Q.3b /
-# T.7 "activate when both fill" pattern) — adding it now would falsely report
-# both backends incomplete between TS.3 and TS.5.
+# Each takes at most 4 arguments. Both backends fill the range and
+# backend_is_complete walks it (TS.5).
 const BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE = 264;
 const BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE    = 272;
 
 # v3.3 AL.1 — per-mip-level texture upload (asset loading places each mip
 # level's bytes separately; whole-texture write can't). Appended at the end
-# (the 88..120 texture range is full); not in the completeness walk yet
-# (the "layout in tree, activate when both backends fill" pattern).
+# (the 88..120 texture range is full). wgpu and native AMD fill it and the
+# rest of 280..328 below, which backend_is_complete walks (since 4.5.3).
 const BACKEND_SLOT_TEXTURE_WRITE_LEVEL        = 280;
 
 # v3.3 AL.2 — mipped create for ANY format (the RGBA8-only mipped slot at 208
@@ -287,13 +308,15 @@ const BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER = 320;
 # come back synchronously from each call, so a scope never catches anything and
 # there is nothing to take; the public dispatchers treat a 0 slot as exactly that.
 #
-# Pipeline descriptor + draw-time calls, 352..480 (public: src/render_tier.cyr):
+# Pipeline descriptor + draw-time calls, 352..480 (public: src/gpu_bind.cyr, gpu_pipeline.cyr,
+# gpu_draw.cyr):
 #   bind_group_layout_create  (ctx, desc)                        -> bgl | 0
 #   bind_group_layout_release (ctx, bgl)                         -> 0
 #   bind_group_create         (ctx, desc)                        -> bg | 0
 #   bind_group_release        (ctx, bg)                          -> 0
 #   sampler_object_create     (ctx, desc)                        -> sampler | 0
-#   sampler_object_release    (ctx, sampler)                     -> 0
+#   sampler_object_release    (ctx, sampler)                     -> 0 | err
+#       wgpu (4.5.3): GPU_ERR_OTHER for a gpu_sampler_create intent (no object)
 #   render_pipeline_create_desc (ctx, desc)                      -> pipe | 0
 #   pass_set_pipeline         (ctx, pass, pipe)                  -> 0 | err
 #   pass_set_vertex_buffer    (ctx, pass, slot, buf, off, size)  -> 0 | err
@@ -305,9 +328,9 @@ const BACKEND_SLOT_TEXTURE_BIND_FOR_SAMPLE_LAYER = 320;
 #   pass_set_scissor          (ctx, pass, x, y, w, h)            -> 0 | err
 #   pass_set_blend_constant   (ctx, pass, color)                 -> 0 | err
 # A pipeline from render_pipeline_create_desc is released through the existing
-# BACKEND_SLOT_RENDER_PIPELINE_RELEASE. Like every block since 6.8(a), the
-# backend_is_complete walk over these ranges activates only once every backend
-# fills them; a 0 slot reaches the consumer as GPU_ERR_NOT_IMPLEMENTED.  #skip-lint
+# BACKEND_SLOT_RENDER_PIPELINE_RELEASE. backend_is_complete does not walk these
+# ranges: the native backends fill only some of them, and a 0 slot reaches the
+# consumer as GPU_ERR_NOT_IMPLEMENTED.  #skip-lint
 const BACKEND_SLOT_ERROR_SCOPE_PUSH          = 328;
 const BACKEND_SLOT_ERROR_SCOPE_POP           = 336;
 const BACKEND_SLOT_ERROR_TAKE                = 344;
@@ -340,12 +363,12 @@ const BACKEND_SLOT_BUFFER_MAP                = 480;
 #   render_target_create   (ctx, w, h, fmt, samples)  -> rt | 0
 #   render_pass_begin_desc (ctx, pass_desc)           -> pass | 0
 #   texture_view_create    (ctx, tex, view_desc)      -> view | 0   (MB3)
-#   texture_view_release   (ctx, view)                -> 0          (MB3)
+#   texture_view_release   (ctx, view)                -> 0 | err    (MB3; wgpu: GPU_ERR_TEXTURE for a non-view)
 #   texture_copy           (ctx, copy_desc)           -> 0 | err    (MB3)
 #   render_target_read     (ctx, rt, dst, n)          -> 0 | err    (MB3)
 # MB4 compute, 536..592 (public: src/gpu_compute_tier.cyr):
 #   compute_pipeline_create_desc (ctx, desc)          -> pipe | 0
-#   compute_pipeline_release (ctx, pipe)              -> 0
+#   compute_pipeline_release (ctx, pipe)              -> 0 | err    (wgpu: GPU_ERR_PIPELINE for a render one, 4.5.3)
 #   compute_pass_begin     (ctx)                      -> cpass | 0
 #   compute_pass_set_pipeline (ctx, cpass, pipe)      -> 0 | err
 #   compute_pass_set_bind_group (ctx, cpass, g, bg, n, offsets) -> 0 | err
@@ -409,71 +432,52 @@ const BACKEND_TEXTURE_SLOTS_END          = 120;
 const BACKEND_RENDER_SLOTS_BEGIN         = 120;
 const BACKEND_RENDER_SLOTS_END           = 176;
 
-# v3 surface fnptr block: 176..208. Fourth range. Per the same pattern,
-# the surface range walk is deferred (see docs/development/roadmap.md)
-# until Step 7.6 lands the wgpu/native fillers — adding the range walk
-# now would falsely report all backends incomplete. Mirrors the 6.8(a)
-# approach: layout in tree, completeness check follows when there's a
-# real impl to check.
+# v3 surface fnptr block: 176..208. Fourth range, walked by
+# backend_is_complete() since Step 7.6 filled it on both backends.
 const BACKEND_SURFACE_SLOTS_BEGIN        = 176;
 const BACKEND_SURFACE_SLOTS_END          = 208;
 
-# v3.1 mipmap fnptr block: 208..224. Fifth range. backend_is_complete()'s
-# walk over it is deferred to M.6 (see docs/archive/punchlists/3-2-punchlist.md)
-# when the wgpu/native fillers land — adding the walk now would falsely
-# report every backend incomplete, since the slots are still zero. Same
-# as the 6.8(a) / 7.5 pattern.
+# v3.1 mipmap fnptr block: 208..224. Fifth range, walked since M.6b.
 const BACKEND_MIPMAP_SLOTS_BEGIN         = 208;
 const BACKEND_MIPMAP_SLOTS_END           = 224;
 
-# v3.1 queue fnptr block: 224..248. Sixth range. backend_is_complete()'s
-# walk over it is deferred to Q.2 (see docs/archive/punchlists/3-2-punchlist.md)
-# when the wgpu/native fillers land — adding the walk now would falsely
-# report every backend incomplete, since the slots are still zero. Same
-# as the 6.8(a) / 7.5 / M.2 pattern.
+# v3.1 queue fnptr block: 224..248. Sixth range, walked since Q.3b.
 const BACKEND_QUEUE_SLOTS_BEGIN          = 224;
 const BACKEND_QUEUE_SLOTS_END            = 248;
 
-# v3.2 texfmt fnptr block: 248..256. Seventh range. backend_is_complete()'s
-# walk over it is deferred to T.7 (see docs/archive/punchlists/3-2-punchlist.md) when
-# the native filler lands alongside T.6's wgpu filler — same "activate when
-# both backends fill" pattern.
+# v3.2 texfmt fnptr block: 248..256. Seventh range, walked since T.7.
 const BACKEND_TEXFMT_SLOTS_BEGIN         = 248;
 const BACKEND_TEXFMT_SLOTS_END           = 256;
 
-# v3.2 buffer-copy fnptr block: 256..264. Eighth range. backend_is_complete()'s
-# walk over it is deferred to X.6 (see docs/archive/punchlists/3-2-punchlist.md) when
-# the wgpu filler lands alongside X.5's native filler — same "activate when
-# both backends fill" pattern as T.7.
+# v3.2 buffer-copy fnptr block: 256..264. Eighth range, walked since X.6.
 const BACKEND_BUFFERCOPY_SLOTS_BEGIN     = 256;
 const BACKEND_BUFFERCOPY_SLOTS_END       = 264;
 
-# v3.2 sampleable fnptr block: 264..280. Ninth range. backend_is_complete()'s
-# walk over it is deferred to TS.5 (see docs/archive/punchlists/3-2-punchlist.md) when
-# both backends fill create_sampleable + bind_for_sample — same "activate when
-# both fill" pattern as T.7 / X.6.
+# v3.2 sampleable fnptr block: 264..280. Ninth range, walked since TS.5.
 const BACKEND_SAMPLE_SLOTS_BEGIN         = 264;
 const BACKEND_SAMPLE_SLOTS_END           = 280;
 
-# v3.3 AL.1 per-mip upload block: 280..288. Layout in tree; the
-# backend_is_complete walk activates when both backends fill it (AL.1c/d).
+# v3.3 AL.1 per-mip upload block: 280..288. wgpu and native AMD fill it and
+# the three blocks after it; backend_is_complete walks 280..328 as one range
+# (4.5.3: both backends have filled it since 3.4.1, but the walk stopped at 280).
 const BACKEND_WRITELEVEL_SLOTS_BEGIN     = 280;
 const BACKEND_WRITELEVEL_SLOTS_END       = 288;
 
-# v3.3 AL.2 fmt-mipped create block: 288..296. Layout in tree.
+# v3.3 AL.2 fmt-mipped create block: 288..296.
 const BACKEND_FMTMIPPED_SLOTS_BEGIN      = 288;
 const BACKEND_FMTMIPPED_SLOTS_END        = 296;
 
-# v3.4 AA.0 array/cube + write-layer block: 296..320. Layout in tree.
+# v3.4 AA.0 array/cube + write-layer block: 296..320.
 const BACKEND_ARRAYCUBE_SLOTS_BEGIN      = 296;
 const BACKEND_ARRAYCUBE_SLOTS_END        = 320;
 
-# v3.4 AA.2 array-aware bind block: 320..328. Layout in tree.
+# v3.4 AA.2 array-aware bind block: 320..328.
 const BACKEND_BINDLAYER_SLOTS_BEGIN      = 320;
 const BACKEND_BINDLAYER_SLOTS_END        = 328;
 
 # v4.3.0 render tier: the error block 328..352 and the descriptor/draw block
-# 352..480. Layout in tree; see the slot comments above.
+# 352..480 (see the slot comments above). From here on backend_is_complete walks
+# only texture_info (656): the native backends fill these blocks in part.
 const BACKEND_ERROR_SLOTS_BEGIN          = 328;
 const BACKEND_ERROR_SLOTS_END            = 352;
 const BACKEND_RTIER_SLOTS_BEGIN          = 352;
@@ -509,10 +513,9 @@ fn backend_new(): i64 {
 # ================================================================
 # Slot setters / getters
 # ================================================================
-# Generic slot access. Specialized wrapper calls — e.g.
-# backend_compute_dispatch(b, ctx, mod, x, y, z, bp) — will land in
-# subsequent steps once the wgpu and native backend implementations
-# go in. Step 1 only needs the raw shape.
+# Generic slot access. The public dispatchers (buffer.cyr, compute.cyr,
+# texture.cyr, ...) read a slot with backend_get_slot and call it through
+# fncallN; there are no per-slot wrapper functions here.
 
 fn backend_set_slot(b, off, fnptr): i64 {
     store64(b + off, fnptr);
@@ -531,17 +534,23 @@ fn backend_set_kind(b, kind): i64 {
     return 0;
 }
 
+# BACKEND_KIND_NULL for a null backend, as backend_get_slot answers 0 (4.5.3 audit: it
+# read address 80, so gpu_ctx_supports_format faulted on a context never wired).
 fn backend_kind(b): i64 {
+    if (b == 0) { return BACKEND_KIND_NULL; }
     return load64(b + BACKEND_SLOT_KIND);
 }
 
 # ================================================================
 # Completeness check
 # ================================================================
-# Returns 1 if every fnptr slot is non-zero. Does NOT check the
-# kind value — kind == BACKEND_KIND_NULL is a separate condition
-# that callers can check independently. Used by backend builders
-# to assert post-conditions during context init.
+# true if every slot wgpu and native AMD both fill is non-zero: the
+# fnptr ranges 0..80 and 88..328 and texture_info (656). The other
+# slots from 328 up are not walked (every backend fills them in part:
+# wgpu leaves buffer_map empty, the native backends leave more), nor
+# is the kind value at +80 (kind == BACKEND_KIND_NULL is a separate
+# condition callers check on their own). Native NVIDIA fills nothing
+# in 208..328 and reads incomplete. Only the layout tests call it.
 
 fn backend_is_complete(b): bool {
     var off = 0;
@@ -554,23 +563,15 @@ fn backend_is_complete(b): bool {
         if (load64(b + off2) == 0) { return false; }
         off2 = off2 + 8;
     }
-    # v2 render slots — Step 6.8b extended the walk now that
-    # backend_wgpu_new fills the render range. backend_native_new
-    # gets the same treatment in Step 6.8c (gated on 6.2 + 6.5 + 6.6).
-    # Until then native callers will see is_complete = 0 and any
-    # caller that asserts completeness on a native backend without
-    # 6.8c needs to know it's pre-v2 territory.
+    # v2 render slots — walked since Step 6.8b (wgpu); native AMD has
+    # filled them since Step 6.8c.
     var off3 = BACKEND_RENDER_SLOTS_BEGIN;
     while (off3 < BACKEND_RENDER_SLOTS_END) {
         if (load64(b + off3) == 0) { return false; }
         off3 = off3 + 8;
     }
-    # v3 surface slots (Step 7.6) — both wgpu and native fill these
-    # with stub fns initially; real implementations land in 7.7
-    # alongside the public API design. The walk treats stubs as
-    # filled (any non-null fnptr counts), so adding them here keeps
-    # both backends "complete" while leaving the runtime behavior
-    # of surface_* deliberately unimplemented.
+    # v3 surface slots (Step 7.6) — both wgpu and native fill these (real
+    # implementations since Step 7.7). Any non-null fnptr counts as filled.
     var off4 = BACKEND_SURFACE_SLOTS_BEGIN;
     while (off4 < BACKEND_SURFACE_SLOTS_END) {
         if (load64(b + off4) == 0) { return false; }
@@ -583,37 +584,45 @@ fn backend_is_complete(b): bool {
         if (load64(b + off5) == 0) { return false; }
         off5 = off5 + 8;
     }
-    # v3.1 queue slots (Q.3b) — both backends now fill the queue range
-    # (wgpu: single-queue aliasing + submit-order barrier; native:
-    # distinct HW rings + persistent timeline syncobjs), so the walk
-    # over it is activated. wgpu fills all three; native fills all three.
+    # v3.1 queue slots (Q.3b) — both backends fill all three (wgpu:
+    # single-queue aliasing + submit-order barrier; native: distinct HW
+    # rings + persistent timeline syncobjs).
     var off6 = BACKEND_QUEUE_SLOTS_BEGIN;
     while (off6 < BACKEND_QUEUE_SLOTS_END) {
         if (load64(b + off6) == 0) { return false; }
         off6 = off6 + 8;
     }
     # v3.2 texfmt slot (T.7) — both backends fill the format-parameterized
-    # create now (wgpu T.6, native T.7), so the walk over this range is
-    # active.
+    # create (wgpu T.6, native T.7).
     var off7 = BACKEND_TEXFMT_SLOTS_BEGIN;
     while (off7 < BACKEND_TEXFMT_SLOTS_END) {
         if (load64(b + off7) == 0) { return false; }
         off7 = off7 + 8;
     }
     # v3.2 buffer-copy slot (X.6) — both backends fill the SDMA/copy slot
-    # now (native X.5, wgpu X.6), so the walk over this range is active.
+    # (native X.5, wgpu X.6).
     var off8 = BACKEND_BUFFERCOPY_SLOTS_BEGIN;
     while (off8 < BACKEND_BUFFERCOPY_SLOTS_END) {
         if (load64(b + off8) == 0) { return false; }
         off8 = off8 + 8;
     }
     # v3.2 sampleable-texture slots (TS.5) — both backends fill create_sampleable
-    # + bind_for_sample now (native TS.5a, wgpu TS.5b), so the walk is active.
+    # + bind_for_sample (native TS.5a, wgpu TS.5b).
     var off9 = BACKEND_SAMPLE_SLOTS_BEGIN;
     while (off9 < BACKEND_SAMPLE_SLOTS_END) {
         if (load64(b + off9) == 0) { return false; }
         off9 = off9 + 8;
     }
+    # v3.3 / v3.4 slots, 280..328: per-level upload (AL.1), the fmt-mipped create
+    # (AL.2), arrays, cubes and per-layer upload (AA.0), the layer-select bind (AA.2).
+    # wgpu and native AMD both fill all six; 4.5.3 (audit) added them to the walk.
+    var off10 = BACKEND_WRITELEVEL_SLOTS_BEGIN;
+    while (off10 < BACKEND_BINDLAYER_SLOTS_END) {
+        if (load64(b + off10) == 0) { return false; }
+        off10 = off10 + 8;
+    }
+    # v4.5.2 texture_info (656): every backend fills it (4.5.3 added it to the walk).
+    if (load64(b + BACKEND_SLOT_TEXTURE_INFO) == 0) { return false; }
     return true;
 }
 

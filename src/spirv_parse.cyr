@@ -1,5 +1,5 @@
 # @internal — SPIR-V word-stream parser (Phase N.1, the compiler's front end)
-# spirv_parse.cyr — header validation + instruction iterator + module probes
+# spirv_parse.cyr — header validation + instruction iterator + module probes + lookup tables
 #
 # Stage N.1 of the in-tree SPIR-V → GFX9 compute compiler
 # (docs/archive/proposals/v3.2-spirv-gfx9-native-lowering.md). A compiler ingests
@@ -13,13 +13,12 @@
 # followed by instructions, each led by a word whose low 16 bits are the opcode
 # and whose high 16 bits are the word count (INCLUDING the leading word).
 #
-# N.1a (this file's first cut) provides: header accessors, the
-# (opcode, wordcount) decode, a whole-stream validator (the rejection gate),
-# instruction counting, and entry-point / LocalSize probes. The type /
-# constant / decoration LOOKUP TABLES (the SSA model N.2 lowers from) land at
-# N.1b. Reuses MABDA_SPIRV_MAGIC + `_spirv_validate` (the Phase S header check
-# in wgpu_descriptors.cyr) — this module is included after it. Pure byte
-# walking: no syscalls, no allocation.
+# It provides header accessors, the (opcode, wordcount) decode, a whole-stream
+# validator (the rejection gate), instruction counting and the entry-point /
+# LocalSize / f64 probes (N.1a, F.3), and the type / constant / decoration
+# LOOKUP TABLES the lowering reads (N.1b, below). Reuses MABDA_SPIRV_MAGIC +
+# `_spirv_validate` (the Phase S header check in wgpu_descriptors.cyr) — this
+# module is included after it. Pure byte walking: no syscalls, no allocation.
 
 # ================================================================
 # SPIR-V opcodes (the subset N.1 references; SPIR-V spec §3.37)
@@ -37,7 +36,7 @@ const SPIRV_EXEC_MODEL_GLCOMPUTE = 5;
 const SPIRV_EXEC_MODE_LOCAL_SIZE = 17;
 
 # OpCapability operand for double-precision floats (SPIR-V spec, Capability). A module that
-# computes in f64 declares `OpCapability Float64`; v3.2 F.3 keys the f64 shader gate on it.
+# computes in f64 declares `OpCapability Float64`; spirv_uses_f64 looks for it (v3.2 F.3).
 const SPIRV_CAPABILITY_FLOAT64 = 10;
 
 # The header is 5 words (20 bytes); instructions begin at word index 5.
@@ -127,19 +126,20 @@ fn spirv_count_instructions(ptr, byte_len): i64 {
     return n;
 }
 
-# The GLCompute entry point's target <id>, or -1 if there is no OpEntryPoint
-# with the GLCompute execution model. Layout (SPIR-V spec OpEntryPoint):
-#   word0 | ExecutionModel (word1) | entry <id> (word2) | name... | iface...
-# The wc >= 3 guard keeps the word1/word2 reads inside the instruction even if a
-# (validated-but-odd) stream carries a short OpEntryPoint.
 # v3.2 F.3 — does this module compute in f64? Scans for `OpCapability Float64` — the
 # spec-MANDATED marker for f64 (SPIR-V §2.4: a module using the Float64 type MUST declare it),
-# so detecting the capability is the correct conformant-input signal. (A non-conformant module
-# that uses 64-bit OpTypeFloat WITHOUT the capability would slip this gate, but is then caught
-# downstream by _mir_lower_type rejecting the 64-bit float type — defense in depth.) Runs on
-# untrusted bytes (the shader-create f64 gate, BEFORE full validation), so it bounds the stream,
-# breaks on a zero word-count, and stops before a truncated instruction's operands. 1 if f64.
+# so detecting the capability is the correct conformant-input signal. It was the native
+# create's f64 gate, which refused such a module up front while the back end could not compile
+# it. F.7 completed that back end and set MABDA_NATIVE_F64 to 1 (backend_native.cyr), so the gate
+# no longer scans, and _mir_lower_type lowers a 64-bit OpTypeFloat (MIR_T_F64) whether or not the
+# capability is declared: a standalone probe now. It runs on untrusted bytes, BEFORE full
+# validation, so it bounds the stream, breaks on a zero word-count, and stops before a truncated
+# instruction's operands. 1 if f64.
+# 4.5.3 audit: a null pointer is 0 (no f64) before any read. The native AMD create ran this gate
+# before its own null check, so gpu_shader_module_create_spirv(ctx, 0, n >= 24) read address 20;
+# it checks the pointer and length first now (SHMOD_ERR_NULL_WORDS / _TOO_SHORT).
 fn spirv_uses_f64(ptr, byte_len): i64 {
+    if (ptr == 0) { return 0; }
     var total = byte_len / 4;
     var off = SPIRV_HEADER_WORDS;
     while (off < total) {
@@ -160,6 +160,13 @@ fn spirv_uses_f64(ptr, byte_len): i64 {
     return 0;
 }
 
+# The GLCompute entry point's target <id>, or -1 if there is no OpEntryPoint
+# with the GLCompute execution model. Layout (SPIR-V spec OpEntryPoint):
+#   word0 | ExecutionModel (word1) | entry <id> (word2) | name... | iface...
+# The wc >= 3 guard keeps the word1/word2 reads inside the instruction even if a
+# (validated-but-odd) stream carries a short OpEntryPoint. With several GLCompute entry
+# points this is the FIRST; the lowering refuses such a module (spirv_count_entry_points,
+# LOWER_ERR_ENTRY_AMBIGUOUS), so the native compilers never pick one silently.
 fn spirv_find_entry_point(ptr, byte_len): i64 {
     var total = byte_len / 4;
     var off = SPIRV_HEADER_WORDS;
@@ -178,6 +185,34 @@ fn spirv_find_entry_point(ptr, byte_len): i64 {
         off = off + wc;
     }
     return 0 - 1;
+}
+
+# How many OpEntryPoint instructions declare execution model `model` (word 1, e.g.
+# SPIRV_EXEC_MODEL_GLCOMPUTE). Guarded like spirv_find_entry_point (a zero word count or a
+# truncated instruction ends the walk) and a null pointer counts 0, so it is safe on an
+# unvalidated stream.
+# 4.5.3 (audit #321): gpu_compute_dispatch names no entry point, and the native compilers lowered
+# the first GLCompute one and dropped the rest without a word, where wgpu refuses the ambiguity.
+# _spirv_lower_module_run now refuses a module with more than one (LOWER_ERR_ENTRY_AMBIGUOUS).
+# Only `model` is counted: one GLCompute entry beside a Vertex or Fragment one is not ambiguous.
+fn spirv_count_entry_points(ptr, byte_len, model): i64 {
+    if (ptr == 0) { return 0; }
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    var n = 0;
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return n; }
+        if (off + wc > total) { return n; }
+        if (spirv_op(w0) == SPIRV_OP_ENTRY_POINT) {
+            if (wc >= 3) {
+                if (spirv_word(ptr, off + 1) == model) { n = n + 1; }
+            }
+        }
+        off = off + wc;
+    }
+    return n;
 }
 
 # Find the LocalSize execution mode for `entry_id`: writes x/y/z (3 × i64) to
@@ -217,7 +252,9 @@ fn spirv_find_local_size(ptr, byte_len, entry_id, out_xyz): i64 {
 # dense and < id_bound, so direct indexing beats a hashmap AND keeps callers/
 # tests stack-based — no bump-allocator pressure). The build fns ASSUME a
 # validated stream (call spirv_validate_stream first); they self-initialize
-# their buffer and bail (-1) if a zero-word-count instruction slips through.
+# their buffer and bail (-1) if a zero-word-count instruction slips through, or
+# (4.5.3, audit #337) one whose words run past byte_len: its operands were read
+# from the bytes after the stream (a truncated last OpDecorate recorded them).
 
 # Type-defining opcodes — the result <id> is word 1 for all of them.
 const SPIRV_OP_TYPE_VOID        = 19;
@@ -225,6 +262,7 @@ const SPIRV_OP_TYPE_BOOL        = 20;
 const SPIRV_OP_TYPE_INT         = 21;
 const SPIRV_OP_TYPE_FLOAT       = 22;
 const SPIRV_OP_TYPE_VECTOR      = 23;
+const SPIRV_OP_TYPE_MATRIX      = 24;   # 4.5.3: the wgpu screen's type count (no table kind)
 const SPIRV_OP_TYPE_ARRAY       = 28;
 const SPIRV_OP_TYPE_RUNTIME_ARRAY = 29;
 const SPIRV_OP_TYPE_STRUCT      = 30;
@@ -287,7 +325,7 @@ fn _spirv_set_type(out, id, kind, p0, p1, cap): i64 {
 }
 
 # Build the type table: out[id] = (kind, p0, p1) for every OpType* in the
-# stream. Returns 0, -1 on a malformed (zero-wc) instruction, or
+# stream. Returns 0, -1 on a malformed (zero-wc or truncated) instruction, or
 # -SPIRV_ERR_ID_CAP if id_bound exceeds the records `out_len` holds. Per-op
 # `wc` guards keep operand reads inside the instruction (a compiler ingests
 # untrusted input). `a` = word 2, `b` = word 3 (read only when wc allows).
@@ -303,6 +341,7 @@ fn spirv_build_type_table(ptr, byte_len, out, out_len): i64 {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0 - 1; }
+        if (off + wc > total) { return 0 - 1; }   # truncated: its operands lie past the stream
         var op = spirv_op(w0);
         if (wc >= 2) {
             var id = spirv_word(ptr, off + 1);
@@ -361,6 +400,7 @@ fn spirv_build_const_table(ptr, byte_len, out, out_len): i64 {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0 - 1; }
+        if (off + wc > total) { return 0 - 1; }
         if (spirv_op(w0) == SPIRV_OP_CONSTANT) {
             if (wc >= 4) {
                 var rid = spirv_word(ptr, off + 2);
@@ -399,6 +439,7 @@ fn spirv_build_decoration_table(ptr, byte_len, out, out_len): i64 {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0 - 1; }
+        if (off + wc > total) { return 0 - 1; }
         if (spirv_op(w0) == SPIRV_OP_DECORATE) {
             if (wc >= 4) {
                 var tid = spirv_word(ptr, off + 1);
@@ -417,3 +458,74 @@ fn spirv_build_decoration_table(ptr, byte_len, out, out_len): i64 {
 
 fn spirv_deco_binding(out, id): i64 { return load64(out + id * SPIRV_DECO_REC + 0); }
 fn spirv_deco_set(out, id): i64 { return load64(out + id * SPIRV_DECO_REC + 8); }
+
+# ================================================================
+# The wgpu create's SPIR-V screen (4.5.3 audit, finding 1001)
+# ================================================================
+# The SPIR-V half of the screen in src/wgpu_descriptors.cyr (_wgsl_screen, which says
+# why: naga 29's SPIR-V writer wraps the word count of an instruction past 65,535
+# words). naga re-writes a SPIR-V input, so what it emits can outgrow the input: it may
+# lengthen a name to make it unique, for SPIR-V 1.4 output OpEntryPoint lists every
+# global the entry point uses, where a SPIR-V 1.0 input lists only its inputs and outputs,
+# and it joins OpAccessChains that each fit (one on the result of another) into one.
+const SPIRV_OP_NAME        = 5;
+const SPIRV_OP_MEMBER_NAME = 6;
+const SPIRV_SC_FUNCTION    = 7;   # StorageClass Function: an OpVariable inside a function
+
+# The byte length of the NUL-terminated literal string in words [from, end) of the stream
+# at ptr (the bytes before its NUL), or -1 when no NUL is inside those words.
+fn _spirv_literal_len(ptr, from, end): i64 {
+    var b = from * 4;
+    var e = end * 4;
+    var i = b;
+    while (i < e) {
+        if (load8(ptr + i) == 0) { return i - b; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 0 when the SPIR-V binary passes the screen, else why not: a spirv_validate_stream code
+# (1-11, the stream is malformed), SHADER_SCREEN_NAME (an OpEntryPoint / OpName /
+# OpMemberName name with no NUL inside its instruction), SHADER_SCREEN_IDENT (such a name
+# past WGPU_LABEL_MAX_BYTES), SHADER_SCREEN_GLOBALS (more than MABDA_SHADER_MAX_GLOBALS
+# OpVariables outside a function) or SHADER_SCREEN_TYPES (more than MABDA_SHADER_MAX_TYPES
+# OpTypeVector / Matrix / Array / RuntimeArray / Struct: the depth an access chain needs).
+fn _spirv_screen(ptr, byte_len): i64 {
+    var v = spirv_validate_stream(ptr, byte_len);
+    if (v != 0) { return v; }
+    var total = byte_len / 4;
+    var off = SPIRV_HEADER_WORDS;
+    var globals = 0;
+    var types = 0;   # composite type declarations
+    while (off < total) {
+        var w0 = spirv_word(ptr, off);
+        var op = spirv_op(w0);
+        var wc = spirv_op_wordcount(w0);
+        var at = 0;   # the word its name starts at
+        if (op == SPIRV_OP_ENTRY_POINT) { at = 3; }
+        if (op == SPIRV_OP_NAME)        { at = 2; }
+        if (op == SPIRV_OP_MEMBER_NAME) { at = 3; }
+        if (at != 0) {
+            var len = _spirv_literal_len(ptr, off + at, off + wc);
+            if (len < 0) { return SHADER_SCREEN_NAME; }
+            if (len > WGPU_LABEL_MAX_BYTES) { return SHADER_SCREEN_IDENT; }
+        }
+        if (op == SPIRV_OP_VARIABLE) {
+            if (wc >= 4) {
+                if (spirv_word(ptr, off + 3) != SPIRV_SC_FUNCTION) {
+                    globals = globals + 1;
+                    if (globals > MABDA_SHADER_MAX_GLOBALS) { return SHADER_SCREEN_GLOBALS; }
+                }
+            }
+        }
+        if (op == SPIRV_OP_TYPE_VECTOR)        { types = types + 1; }
+        if (op == SPIRV_OP_TYPE_MATRIX)        { types = types + 1; }
+        if (op == SPIRV_OP_TYPE_ARRAY)         { types = types + 1; }
+        if (op == SPIRV_OP_TYPE_RUNTIME_ARRAY) { types = types + 1; }
+        if (op == SPIRV_OP_TYPE_STRUCT)        { types = types + 1; }
+        if (types > MABDA_SHADER_MAX_TYPES) { return SHADER_SCREEN_TYPES; }
+        off = off + wc;
+    }
+    return 0;
+}

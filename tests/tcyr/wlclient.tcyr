@@ -112,6 +112,156 @@ fn test_elf_lookup_on_the_vdso() {
     return 0;
 }
 
+# 4.5.3 (the audit's 1023): one /proc/self/maps line is parsed within its length. The start of
+# a file mapped at offset 0 whose path ends in the suffix, or in the suffix and " (deleted)"
+# (a libc replaced on disk while loaded), else 0. A cut line is 0 even where the bytes after
+# its length would complete a libc line, so nothing past the length is read.
+fn test_maps_line() {
+    var sfx = "/libc.so.6";
+    var l = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1234567                    /usr/lib/libc.so.6";
+    assert_eq(_wlc_maps_line(l, strlen(l), sfx), 0x7f3b3a024000, "libc at offset 0: its start");
+    var d = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1234567       /usr/lib/libc.so.6 (deleted)";
+    assert_eq(_wlc_maps_line(d, strlen(d), sfx), 0x7f3b3a024000, "replaced on disk (deleted): its start");
+    var dx = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1234567       /usr/lib/libm.so.6 (deleted)";
+    assert_eq(_wlc_maps_line(dx, strlen(dx), sfx), 0, "another library deleted: 0");
+    var o = "7f3b3a04c000-7f3b3a1c1000 r-xp 00028000 103:02 1234567                    /usr/lib/libc.so.6";
+    assert_eq(_wlc_maps_line(o, strlen(o), sfx), 0, "a later segment (offset 28000): 0");
+    var x = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1234567                    /usr/lib/libc.so.6.1";
+    assert_eq(_wlc_maps_line(x, strlen(x), sfx), 0, "a path that only contains the suffix: 0");
+    var a = "7ffd1c5e1000-7ffd1c602000 rw-p 00000000 00:00 0";
+    assert_eq(_wlc_maps_line(a, strlen(a), sfx), 0, "an anonymous mapping: 0");
+    var v = "7ffd1c7f2000-7ffd1c7f4000 r-xp 00000000 00:00 0                          [vdso]";
+    assert_eq(_wlc_maps_line(v, strlen(v), "[vdso]"), 0x7ffd1c7f2000, "[vdso]: its start");
+    var cut = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1 /usr/lib/libc.so.6";
+    assert_eq(_wlc_maps_line(cut, strlen(cut), sfx), 0x7f3b3a024000, "control: the whole line, its start");
+    assert_eq(_wlc_maps_line(cut, 10, sfx), 0, "cut inside the start: 0");
+    assert_eq(_wlc_maps_line(cut, 26, sfx), 0, "cut after the range: 0");
+    assert_eq(_wlc_maps_line(cut, 31, sfx), 0, "cut after the perms: 0");
+    assert_eq(_wlc_maps_line(cut, 39, sfx), 0, "cut after the offset: 0");
+    assert_eq(_wlc_maps_line(cut, 57, sfx), 0, "cut inside the path: 0");
+    assert_eq(_wlc_maps_line("7f3b3a0240", 10, sfx), 0, "cut, a NUL after it: 0");
+    assert_eq(_wlc_maps_line(cut, 0, sfx), 0, "an empty line: 0");
+    # Each cut flush against an inaccessible page: a read at or past the length faults (the
+    # suite then dies without its summary).
+    var pg = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);   # mmap two pages, read-write, anonymous
+    assert(pg > 0, "two pages mapped");
+    if (pg <= 0) { return 0; }
+    assert_eq(syscall(10, pg + 4096, 4096, 0), 0, "the second made PROT_NONE");
+    var cuts[64];
+    store64(&cuts, 10);
+    store64(&cuts + 8, 25);
+    store64(&cuts + 16, 26);
+    store64(&cuts + 24, 31);
+    store64(&cuts + 32, 35);
+    store64(&cuts + 40, 39);
+    store64(&cuts + 48, 57);
+    store64(&cuts + 56, 66);
+    var nz = 0;
+    for (var c = 0; c < 8; c = c + 1) {
+        var cl = load64(&cuts + c * 8);
+        memcpy(pg + 4096 - cl, cut, cl);
+        if (_wlc_maps_line(pg + 4096 - cl, cl, sfx) != 0) { nz = nz + 1; }
+    }
+    assert_eq(nz, 0, "8 cuts at a page's end: each 0, and no read past it");
+    memcpy(pg + 4096 - strlen(cut), cut, strlen(cut));
+    assert_eq(_wlc_maps_line(pg + 4096 - strlen(cut), strlen(cut), sfx), 0x7f3b3a024000,
+      "the whole line at a page's end: its start");
+    syscall(11, pg, 8192);
+    return 0;
+}
+
+# Writes the n bytes at s to fd: 0, or -1.
+fn _wl_put(fd, s, n): i64 {
+    var w = 0;
+    while (w < n) {
+        var r = syscall(1, fd, s + w, n - w);
+        if (r <= 0) { return 0 - 1; }
+        w = w + r;
+    }
+    return 0;
+}
+
+# A memfd (MFD_CLOEXEC) holding the C string s, rewound: the fd.
+fn _wl_memfd(s): i64 {
+    var fd = syscall(319, "wlc-maps", 1);
+    if (fd < 0) { return fd; }
+    _wl_put(fd, s, strlen(s));
+    syscall(8, fd, 0, 0);
+    return fd;
+}
+
+# 4.5.3 (the audit's 1023): the reader streams the whole file through its 8 KiB buffer. A
+# memfd stands in for /proc/self/maps: 300 KiB of other mappings before libc's (the scan read
+# 256 KiB and stopped there), lines cut across reads, and one line longer than the buffer,
+# skipped whole (its tail, a libc line of its own, is not taken).
+fn test_maps_scan() {
+    var sfx = "/libc.so.6";
+    var fd = syscall(319, "wlc-maps", 1);   # memfd_create, MFD_CLOEXEC
+    assert(fd >= 0, "a memfd stands in for /proc/self/maps");
+    if (fd < 0) { return 0; }
+    var other = "7e0000000000-7e0000001000 r--p 00000000 103:02 42                       /usr/lib/libfoo.so\n";
+    var on = strlen(other);
+    var total = 0;
+    var bad = 0;
+    while (total < 307200) {
+        if (_wl_put(fd, other, on) != 0) { bad = bad + 1; }
+        total = total + on;
+    }
+    # 8192 bytes of one line, then a libc line's text before its newline
+    var head = "1000-2000 r--p 00000000 00:00 0 /";
+    var tail = "7f3b3a0b0000-7f3b3a0b1000 r--p 00000000 103:02 1 /usr/lib/libc.so.6\n";
+    var hn = strlen(head);
+    var big = alloc(8192 + 128);
+    memcpy(big, head, hn);
+    memset(big + hn, 0x61, 8192 - hn);
+    memcpy(big + 8192, tail, strlen(tail));
+    if (_wl_put(fd, big, 8192 + strlen(tail)) != 0) { bad = bad + 1; }
+    var libc = "7f3b3a024000-7f3b3a04c000 r--p 00000000 103:02 1234567         /usr/lib/libc.so.6\n";
+    var seg = "7f3b3a04c000-7f3b3a1c1000 r-xp 00028000 103:02 1234567         /usr/lib/libc.so.6\n";
+    if (_wl_put(fd, libc, strlen(libc)) != 0) { bad = bad + 1; }
+    if (_wl_put(fd, seg, strlen(seg)) != 0) { bad = bad + 1; }
+    assert_eq(bad, 0, "the maps text written");
+    syscall(8, fd, 0, 0);
+    assert_eq(_wlc_maps_scan(fd, sfx), 0x7f3b3a024000, "libc's line past 300 KiB found, not the over-long line's tail");
+    syscall(8, fd, 0, 0);
+    assert_eq(_wlc_maps_scan(fd, "/libz.so.1"), 0, "a library not in the file: 0");
+    syscall(3, fd);
+    var last = _wl_memfd("7f00-7f01 rw-p 00000000 00:00 0\n7f3b3a024000-7f3b3a04c000 r--p 0 1:2 3 /lib/libc.so.6");
+    assert_eq(_wlc_maps_scan(last, sfx), 0x7f3b3a024000, "a last line with no newline is read");
+    syscall(3, last);
+    var empty = _wl_memfd("");
+    assert_eq(_wlc_maps_scan(empty, sfx), 0, "an empty file: 0");
+    syscall(3, empty);
+    assert_eq(_wlc_maps_scan(0 - 1, sfx), 0, "a bad fd: 0");
+    return 0;
+}
+
+# 4.5.3 (the audit's 408): the registry listener wlc_connect binds by. It takes wl_compositor
+# and xdg_wm_base by exact name, keeping the low 32 bits of the u32 name and version
+# (libwayland passes them in 64-bit registers).
+fn test_registry_listener() {
+    _wlc_comp_name = 0;
+    _wlc_comp_ver = 0;
+    _wlc_wm_name = 0;
+    _wlc_on_global(0, 0, 0x100000007, "wl_compositor", 0x100000005);
+    assert_eq(_wlc_comp_name, 7, "wl_compositor: the low 32 bits of its name");
+    assert_eq(_wlc_comp_ver, 5, "and of its version");
+    assert_eq(_wlc_wm_name, 0, "not xdg_wm_base");
+    _wlc_on_global(0, 0, 0x200000009, "xdg_wm_base", 3);
+    assert_eq(_wlc_wm_name, 9, "xdg_wm_base: the low 32 bits of its name");
+    _wlc_on_global(0, 0, 11, "wl_compositor_x", 1);
+    _wlc_on_global(0, 0, 12, "wl_composito", 1);
+    _wlc_on_global(0, 0, 13, "xdg_wm_base_v2", 1);
+    _wlc_on_global(0, 0, 14, "wl_shm", 1);
+    assert(_wlc_comp_name == 7 && _wlc_comp_ver == 5, "a longer or shorter name is not wl_compositor");
+    assert_eq(_wlc_wm_name, 9, "nor xdg_wm_base");
+    assert_eq(_wlc_on_global_remove(0, 0, 7), 0, "a removed global: 0");
+    _wlc_comp_name = 0;
+    _wlc_comp_ver = 0;
+    _wlc_wm_name = 0;
+    return 0;
+}
+
 fn test_listeners_and_requests() {
     _fm_log = alloc(256);
     _fm_n = 0;
@@ -146,6 +296,7 @@ fn test_listeners_and_requests() {
     store64(&win, 0xD0);
     store64(&win + 8, 0xD1);
     store64(&win + 16, 0xD2);
+    assert_eq(wlc_window_surface(&win), 0xD0, "its wl_surface (+0)");
     assert_eq(wlc_window_destroy(&win), 0, "destroyed");
     assert_eq(_fm_n, 3, "three destroy requests");
     assert(_fm(0, 0) == 0xD2 && _fm(1, 0) == 0xD1 && _fm(2, 0) == 0xD0, "toplevel, xdg_surface, wl_surface");
@@ -169,6 +320,360 @@ fn test_unconnected() {
     assert_eq(wlc_pump(), 0, "pump unconnected: 0");
     assert_eq(wlc_disconnect(), 0, "disconnect unconnected: 0");
     assert_eq(WLC_WINDOW_SIZE, 72, "the window record is 72 bytes");
+    # 4.5.3 (the audit's 58 / 65): wlc_window_new's 0 goes straight into the accessors in the
+    # header's sketch; they read address 0, 32 and 48
+    assert_eq(wlc_window_surface(0), 0, "no window: no wl_surface");
+    assert_eq(wlc_window_closed(0), 1, "no window reads closed, so a loop over it ends");
+    var w = 7;
+    var h = 7;
+    assert_eq(wlc_window_size(0, &w, &h), 0, "no window: 0");
+    assert(w == 0 && h == 0, "no window: 0 x 0");
+    var win[72];
+    memset(&win, 0, 72);
+    store64(&win + 64, 48);
+    assert_eq(wlc_window_size(&win, 0, &h), 0, "a null out pointer is skipped");
+    assert_eq(h, 48, "the other filled");
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# 4.5.3: a fake libwayland-client for the connect, window and pump paths. Proxies come from
+# the _fw_* table below (0: that constructor failed), listeners, roundtrips, destroys, reads and
+# dispatches are counted, and a call's failure is a C int -1 as it arrives in rax: 0xFFFFFFFF.
+# ---------------------------------------------------------------------------
+var _fw_reg = 0;
+var _fw_comp = 0;
+var _fw_wm = 0;
+var _fw_surf = 0;
+var _fw_xs = 0;
+var _fw_top = 0;
+var _fw_rt = 0;            # what wl_display_roundtrip returns (0: it delivers the events below)
+var _fw_rt_n = 0;
+var _fw_listen_n = 0;
+var _fw_listen_null = 0;   # add_listener calls given a NULL proxy
+var _fw_xs_data = 0;       # the data the xdg_surface listener was added with (the window)
+var _fw_title_n = 0;
+var _fw_title = 0;         # set_title's argument
+var _fw_dn = 0;            # requests sent with the destroy flag, and their proxies (8 at most)
+var _fw_dl = 0;
+var _fw_destroyed = 0;     # wl_proxy_destroy calls
+var _fw_disconnects = 0;
+var _fw_disp_n = 0;
+var _fw_disp_ret = 0;
+var _fw_prep_n = 0;
+var _fw_prep_fail = 0;     # prepare_read refuses this many more times (events queued)
+var _fw_fd = 0;
+var _fw_read_n = 0;
+var _fw_read_ret = 0;
+var _fw_cancel_n = 0;
+var _fw_calls = 0;         # every request marshalled
+
+fn _fw_marshal(proxy, opcode, iface, version, flags, args): i64 {
+    _fw_calls = _fw_calls + 1;
+    if (flags == 1) {
+        if (_fw_dn < 8) { store64(_fw_dl + _fw_dn * 8, proxy); }
+        _fw_dn = _fw_dn + 1;
+        return 0;
+    }
+    if (iface == 0) {
+        if (proxy == _fw_top) {
+            if (opcode == 2) {
+                _fw_title_n = _fw_title_n + 1;
+                _fw_title = load64(args);
+            }
+        }
+        return 0;
+    }
+    if (iface == _wlc_registry_interface) { return _fw_reg; }
+    if (iface == _wlc_compositor_interface) { return _fw_comp; }
+    if (iface == _wlc_wm_base_iface) { return _fw_wm; }
+    if (iface == _wlc_surface_interface) { return _fw_surf; }
+    if (iface == _wlc_xdg_surface_iface) { return _fw_xs; }
+    if (iface == _wlc_toplevel_iface) { return _fw_top; }
+    return 0;
+}
+fn _fw_add_listener(proxy, listener, data): i64 {
+    _fw_listen_n = _fw_listen_n + 1;
+    if (proxy == 0) { _fw_listen_null = _fw_listen_null + 1; }
+    if (proxy != 0) {
+        if (proxy == _fw_xs) { _fw_xs_data = data; }
+    }
+    return 0;
+}
+fn _fw_get_version(p): i64 { return 1; }
+fn _fw_roundtrip(d): i64 {
+    _fw_rt_n = _fw_rt_n + 1;
+    if (_fw_rt != 0) { return _fw_rt; }
+    _wlc_on_global(0, _wlc_registry, 7, "wl_compositor", 5);
+    _wlc_on_global(0, _wlc_registry, 9, "xdg_wm_base", 2);
+    if (_fw_xs_data != 0) { _wlc_on_xs_configure(_fw_xs_data, _fw_xs, 1); }
+    return 0;
+}
+fn _fw_destroy(p): i64 { _fw_destroyed = _fw_destroyed + 1; return 0; }
+fn _fw_disconnect(d): i64 { _fw_disconnects = _fw_disconnects + 1; return 0; }
+fn _fw_flush(d): i64 { return 0; }
+fn _fw_dispatch(d): i64 { _fw_disp_n = _fw_disp_n + 1; return _fw_disp_ret; }
+fn _fw_prepare(d): i64 {
+    _fw_prep_n = _fw_prep_n + 1;
+    if (_fw_prep_fail > 0) {
+        _fw_prep_fail = _fw_prep_fail - 1;
+        return 0xFFFFFFFF;
+    }
+    return 0;
+}
+fn _fw_get_fd(d): i64 { return _fw_fd; }
+fn _fw_read(d): i64 { _fw_read_n = _fw_read_n + 1; return _fw_read_ret; }
+fn _fw_cancel(d): i64 { _fw_cancel_n = _fw_cancel_n + 1; return 0; }
+
+# A fresh fake connection: every constructor succeeds, every call answers 0.
+fn _fw_setup(): i64 {
+    if (_fw_dl == 0) { _fw_dl = alloc(64); }
+    _fw_reg = 0x30;
+    _fw_comp = 0x40;
+    _fw_wm = 0x50;
+    _fw_surf = 0x60;
+    _fw_xs = 0x70;
+    _fw_top = 0x80;
+    _fw_rt = 0;
+    _fw_rt_n = 0;
+    _fw_listen_n = 0;
+    _fw_listen_null = 0;
+    _fw_xs_data = 0;
+    _fw_title_n = 0;
+    _fw_title = 0;
+    _fw_dn = 0;
+    _fw_destroyed = 0;
+    _fw_disconnects = 0;
+    _fw_disp_n = 0;
+    _fw_disp_ret = 0;
+    _fw_prep_n = 0;
+    _fw_prep_fail = 0;
+    _fw_read_n = 0;
+    _fw_read_ret = 0;
+    _fw_cancel_n = 0;
+    _fw_calls = 0;
+    _wlc_surface_interface = 0x5E;
+    _wlc_build_xdg();
+    _wlc_registry_interface = 0x5A0;
+    _wlc_compositor_interface = 0x5A1;
+    _wlc_proxy_marshal_array_flags = &_fw_marshal;
+    _wlc_proxy_add_listener = &_fw_add_listener;
+    _wlc_proxy_get_version = &_fw_get_version;
+    _wlc_display_roundtrip = &_fw_roundtrip;
+    _wlc_proxy_destroy = &_fw_destroy;
+    _wlc_display_disconnect = &_fw_disconnect;
+    _wlc_display_flush = &_fw_flush;
+    _wlc_display_dispatch_pending = &_fw_dispatch;
+    _wlc_display = 0xD15;
+    return 0;
+}
+
+# Back to unconnected (test_unconnected's wlc_connect returns 1 early on a display left set).
+fn _fw_teardown(): i64 {
+    _wlc_display = 0;
+    _wlc_registry = 0;
+    _wlc_compositor = 0;
+    _wlc_wm = 0;
+    _wlc_dead = 0;
+    _wlc_registry_interface = 0;
+    _wlc_compositor_interface = 0;
+    _wlc_proxy_marshal_array_flags = 0;
+    _wlc_proxy_add_listener = 0;
+    _wlc_proxy_get_version = 0;
+    _wlc_display_roundtrip = 0;
+    _wlc_proxy_destroy = 0;
+    _wlc_display_disconnect = 0;
+    _wlc_display_flush = 0;
+    _wlc_display_dispatch_pending = 0;
+    _wlc_display_prepare_read = 0;
+    _wlc_display_get_fd = 0;
+    _wlc_display_read_events = 0;
+    _wlc_display_cancel_read = 0;
+    return 0;
+}
+
+# 4.5.3 (the audit's 72): wlc_connect's second half checks each proxy before a listener or a
+# request goes to it, and names a failed roundtrip as the connection's failure; each refusal
+# disconnects, destroying what was made.
+fn test_connect_checks() {
+    _fw_setup();
+    _fw_reg = 0;
+    assert_eq(_wlc_bind_globals(), 0 - 1, "no registry proxy: -1");
+    assert(memeq(wlc_reason(), "wlclient: wl_display.get_registry failed", 41) == 1, "the reason");
+    assert_eq(_fw_listen_null, 0, "no listener added to a NULL proxy");
+    assert_eq(_fw_rt_n, 0, "no roundtrip");
+    assert_eq(wlc_display(), 0, "disconnected");
+    assert_eq(_fw_disconnects, 1, "wl_display_disconnect called");
+    _fw_setup();
+    _fw_rt = 0xFFFFFFFF;   # roundtrip's -1, a C int in eax
+    assert_eq(_wlc_bind_globals(), 0 - 1, "a failed roundtrip: -1");
+    assert(memeq(wlc_reason(), "wlclient: the connection to the compositor failed", 49) == 1,
+      "named as the connection's failure, not a missing global");
+    assert_eq(_fw_destroyed, 1, "the registry destroyed");
+    assert_eq(wlc_display(), 0, "disconnected");
+    _fw_setup();
+    _fw_comp = 0;
+    assert_eq(_wlc_bind_globals(), 0 - 1, "no wl_compositor proxy: -1");
+    assert(memeq(wlc_reason(), "wlclient: binding wl_compositor failed", 39) == 1, "the reason");
+    assert_eq(_fw_destroyed, 1, "the registry destroyed");
+    _fw_setup();
+    _fw_wm = 0;
+    assert_eq(_wlc_bind_globals(), 0 - 1, "no xdg_wm_base proxy: -1");
+    assert(memeq(wlc_reason(), "wlclient: binding xdg_wm_base failed", 37) == 1, "the reason");
+    assert_eq(_fw_listen_null, 0, "no listener added to a NULL proxy");
+    assert_eq(_fw_destroyed, 2, "the wl_compositor and the registry destroyed");
+    assert_eq(_fw_dn, 0, "no xdg_wm_base.destroy sent for one never made");
+    _fw_setup();
+    assert_eq(_wlc_bind_globals(), 1, "every proxy made: 1");
+    assert(_wlc_compositor == 0x40 && _wlc_wm == 0x50, "wl_compositor and xdg_wm_base bound");
+    assert_eq(_wlc_cv, 4, "wl_compositor's version 5 capped at 4");
+    assert_eq(_fw_listen_n, 2, "the registry and xdg_wm_base listened to");
+    assert_eq(_fw_listen_null, 0, "none NULL");
+    _fw_teardown();
+    return 0;
+}
+
+# 4.5.3 (the audit's 58 / 72): wlc_window_new checks get_xdg_surface and get_toplevel as it
+# checks create_surface, destroying what was made; sends a NULL title as "" (libwayland's
+# refusal of a NULL one is fatal to the whole connection); and names a failed roundtrip as
+# the connection's failure, after which every window reads closed and wlc_pump fails.
+fn test_window_checks() {
+    _fw_setup();
+    assert_eq(_wlc_bind_globals(), 1, "connected (the fake)");
+    _fw_xs = 0;
+    _fw_listen_n = 0;
+    _fw_dn = 0;
+    assert_eq(wlc_window_new("t", 64, 64), 0, "no xdg_surface: no window");
+    assert(memeq(wlc_reason(), "wlclient: xdg_wm_base.get_xdg_surface failed", 45) == 1, "the reason");
+    assert_eq(_fw_listen_n, 0, "no listener added (one went to the NULL proxy)");
+    assert_eq(_fw_dn, 1, "one destroy");
+    assert_eq(load64(_fw_dl), 0x60, "the wl_surface's");
+    _fw_xs = 0x70;
+    _fw_top = 0;
+    _fw_listen_null = 0;
+    _fw_dn = 0;
+    assert_eq(wlc_window_new("t", 64, 64), 0, "no toplevel: no window");
+    assert(memeq(wlc_reason(), "wlclient: xdg_surface.get_toplevel failed", 42) == 1, "the reason");
+    assert_eq(_fw_listen_null, 0, "no listener added to a NULL proxy");
+    assert_eq(_fw_dn, 2, "two destroys");
+    assert(load64(_fw_dl) == 0x70 && load64(_fw_dl + 8) == 0x60, "the xdg_surface, then the wl_surface");
+    _fw_top = 0x80;
+    _fw_xs_data = 0;
+    _fw_title_n = 0;
+    var win = wlc_window_new(0, 64, 48);
+    assert(win != 0, "a window with a NULL title");
+    assert_eq(_fw_title_n, 1, "set_title sent once");
+    assert(_fw_title != 0, "with a string, not NULL");
+    if (_fw_title != 0) { assert_eq(load8(_fw_title), 0, "the empty one"); }
+    assert_eq(wlc_window_surface(win), 0x60, "its wl_surface");
+    assert_eq(wlc_window_closed(win), 0, "open");
+    wlc_window_destroy(win);
+    _fw_xs_data = 0;
+    var w2 = wlc_window_new("mabda", 64, 48);
+    assert(w2 != 0, "a titled window");
+    assert_eq(_wlc_streq(_fw_title, "mabda"), 1, "its title sent");
+    wlc_window_destroy(w2);
+    # 4.5.3 (the audit's 1024): a title longer than one Wayland message carries is refused
+    # before anything is sent (libwayland's refusal of the request is fatal to the connection
+    # every window and surface shares); WLC_TITLE_MAX bytes go out whole
+    assert_eq(WLC_TITLE_MAX, 4096 - 8 - 4 - 1, "WLC_TITLE_MAX: a 4096-byte message less header, length, NUL");
+    var ttl = alloc(WLC_TITLE_MAX + 2);
+    memset(ttl, 0x61, WLC_TITLE_MAX + 1);
+    store8(ttl + WLC_TITLE_MAX + 1, 0);
+    var why = "wlclient: the window title is longer than WLC_TITLE_MAX";
+    _fw_xs_data = 0;
+    _fw_calls = 0;
+    _fw_title_n = 0;
+    assert_eq(wlc_window_new(ttl, 64, 64), 0, "a title of WLC_TITLE_MAX + 1 bytes: no window");
+    assert(memeq(wlc_reason(), why, strlen(why)) == 1, "the reason names the title");
+    assert_eq(_fw_calls, 0, "nothing sent: no create_surface, no set_title");
+    store8(ttl + WLC_TITLE_MAX, 0);
+    var w3 = wlc_window_new(ttl, 64, 48);
+    assert(w3 != 0, "a title of WLC_TITLE_MAX bytes: a window");
+    assert_eq(_fw_title_n, 1, "set_title sent once");
+    assert_eq(_fw_title, ttl, "with the title as given");
+    wlc_window_destroy(w3);
+    _fw_xs_data = 0;
+    _fw_rt = 0xFFFFFFFF;
+    _fw_rt_n = 0;
+    assert_eq(wlc_window_new("t", 64, 64), 0, "a failed roundtrip: no window");
+    assert(memeq(wlc_reason(), "wlclient: the connection to the compositor failed", 49) == 1,
+      "named as the connection's failure (it read as never configured)");
+    assert_eq(_fw_rt_n, 1, "one roundtrip, not ten");
+    var other[72];
+    memset(&other, 0, 72);
+    assert_eq(wlc_window_closed(&other), 1, "every window reads closed once the connection failed");
+    assert_eq(wlc_pump(), 0 - 1, "and wlc_pump fails");
+    _fw_rt = 0;
+    assert_eq(wlc_disconnect(), 0, "disconnected");
+    assert_eq(wlc_window_closed(&other), 0, "a fresh connection's windows are not closed");
+    _fw_teardown();
+    return 0;
+}
+
+# 4.5.3 (the audit's 66): wlc_pump reads the socket without blocking (prepare_read, poll with no
+# wait, read_events or cancel_read), so the compositor's close and ping arrive in a loop that
+# does not present; a failed dispatch or read is -1, and the window reads closed.
+fn test_pump_reads() {
+    _fw_setup();
+    _wlc_display_prepare_read = &_fw_prepare;
+    _wlc_display_get_fd = &_fw_get_fd;
+    _wlc_display_read_events = &_fw_read;
+    _wlc_display_cancel_read = &_fw_cancel;
+    var fds[8];
+    memset(&fds, 0, 8);
+    assert_eq(syscall(22, &fds), 0, "a pipe stands in for the socket");
+    var rfd = load32(&fds);
+    var wfd = load32(&fds + 4);
+    _fw_fd = rfd;
+    var win[72];
+    memset(&win, 0, 72);
+    assert_eq(wlc_pump(), 0, "nothing to read: 0");
+    assert_eq(_fw_prep_n, 1, "prepare_read");
+    assert_eq(_fw_cancel_n, 1, "not readable: the read cancelled");
+    assert_eq(_fw_read_n, 0, "no read_events (it would wait)");
+    assert_eq(_fw_disp_n, 1, "then the queue dispatched");
+    syscall(1, wfd, "x", 1);
+    assert_eq(wlc_pump(), 0, "a byte waiting: 0");
+    assert_eq(_fw_read_n, 1, "readable: read_events");
+    assert_eq(_fw_cancel_n, 1, "not cancelled");
+    _fw_prep_n = 0;
+    _fw_disp_n = 0;
+    _fw_prep_fail = 2;
+    assert_eq(wlc_pump(), 0, "events queued already: 0");
+    assert_eq(_fw_prep_n, 3, "prepare_read refused twice, then taken");
+    assert_eq(_fw_disp_n, 3, "the queue dispatched before each retry, and after the read");
+    assert_eq(_fw_read_n, 2, "then read");
+    _fw_read_ret = 0xFFFFFFFF;
+    assert_eq(wlc_pump(), 0 - 1, "a failed read (the compositor gone): -1");
+    assert(memeq(wlc_reason(), "wlclient: the connection to the compositor failed", 49) == 1, "the reason");
+    assert_eq(wlc_window_closed(&win), 1, "the window reads closed");
+    var reads = _fw_read_n;
+    assert_eq(wlc_pump(), 0 - 1, "and stays -1");
+    assert_eq(_fw_read_n, reads, "without reading again");
+    assert_eq(wlc_disconnect(), 0, "disconnected");
+    _wlc_display = 0xD15;
+    _fw_read_ret = 0;
+    _fw_prep_n = 0;
+    _fw_prep_fail = 1000;
+    _fw_disp_ret = 0xFFFFFFFF;
+    assert_eq(wlc_pump(), 0 - 1, "queued events and a failing dispatch: -1");
+    assert_eq(_fw_prep_n, 1, "the prepare_read loop ended at the failure (it spun)");
+    assert_eq(wlc_window_closed(&win), 1, "closed");
+    assert_eq(wlc_disconnect(), 0, "disconnected");
+    _wlc_display = 0xD15;
+    _fw_disp_ret = 0;
+    _fw_prep_fail = 0;
+    _fw_prep_n = 0;
+    _fw_disp_n = 0;
+    _wlc_display_read_events = 0;
+    assert_eq(wlc_pump(), 0, "a lookup missing: it dispatches and flushes, as before 4.5.3");
+    assert_eq(_fw_prep_n, 0, "no read prepared");
+    assert_eq(_fw_disp_n, 1, "dispatched");
+    assert_eq(wlc_window_closed(&win), 0, "open");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    _fw_teardown();
     return 0;
 }
 
@@ -176,7 +681,13 @@ fn main() {
     alloc_init();
     test_xdg_tables();
     test_elf_lookup_on_the_vdso();
+    test_maps_line();
+    test_maps_scan();
+    test_registry_listener();
     test_listeners_and_requests();
+    test_connect_checks();
+    test_window_checks();
+    test_pump_reads();
     test_unconnected();
     return assert_summary();
 }

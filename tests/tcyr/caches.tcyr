@@ -13,13 +13,10 @@ include "lib/assert.cyr"
 # tests — see git tag 1.0.0.
 #
 # All three are hashmap wrappers + (for shader) an FNV-1a hash. None of the
-# cache logic touches the GPU, so these run entirely standalone. The
-# shader_cache_get_or_compile path is intentionally skipped because it calls
-# into wgpu_device_create_shader_module.
-
-# shader_cache, pipeline_cache, bind_group_cache all need wgpu_ffi only for
-# the shader_cache_get_or_compile path. We skip that function by including
-# just enough to compile the cache modules.
+# cache logic touches the GPU, so these run entirely standalone.
+# shader_cache_get_or_compile(_spirv) creates a module through wgpu: it is tested
+# against a mock slot table in errors.tcyr (test_shader_cache_compile_scoped), and
+# shader_cache_release in render.tcyr (test_shader_cache_release) and below.
 
 # ================================================================
 # FNV-1a hash is deterministic
@@ -128,11 +125,158 @@ fn test_shader_cache_spirv_roundtrip() {
     return 0;
 }
 
+# 4.5.3 audit (finding 9): the @public shader_cache_get_or_compile_spirv with a null words
+# pointer and a header-sized length returns 0 before the hash or any wgpu call; it used to
+# read address 0 inside _spirv_validate. The control proves the trap table sees a real call.
+var _cc_ffi_calls = 0;
+fn _cc_ffi_trap(a, b, c, d, e, f): i64 {
+    _cc_ffi_calls = _cc_ffi_calls + 1;
+    return 0x5EAD;
+}
+
+fn test_shader_cache_spirv_null_words() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) {
+        store64(&table + i * 8, &_cc_ffi_trap);
+    }
+    wgpu_ffi_init_table(&table);
+    var cache = shader_cache_new();
+    _cc_ffi_calls = 0;
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, 0, 64, 0), 0, "spirv null words -> 0");
+    assert_eq(_cc_ffi_calls, 0, "spirv null words: no wgpu call");
+    # Control: a valid 5-word header reaches the create (slot 16) once.
+    var hdr[20];
+    store32(&hdr + 0, MABDA_SPIRV_MAGIC);
+    store32(&hdr + 4, 0x00010300);
+    store32(&hdr + 8, 0);
+    store32(&hdr + 12, 1);
+    store32(&hdr + 16, 0);
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &hdr, 20, 0), 0x5EAD,
+      "control: a valid header is created");
+    assert_eq(_cc_ffi_calls, 1, "control: one wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# 4.5.3 audit (finding 9): the other public cache peers take a null source as no source:
+# a get or a compile answers 0, a set stores nothing (GPU_ERR_OTHER). Each hashed the
+# source first: strlen(0) for WGSL, a byte loop from address 0 for SPIR-V.
+fn test_shader_cache_null_sources() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) {
+        store64(&table + i * 8, &_cc_ffi_trap);
+    }
+    wgpu_ffi_init_table(&table);
+    var cache = shader_cache_new();
+    shader_cache_set(cache, "@compute fn x() {}", 0x77);
+    var words[8];
+    store32(&words, 0x07230203);
+    store32(&words + 4, 0x00010000);
+    shader_cache_set_spirv(cache, &words, 8, 0x78);
+    _cc_ffi_calls = 0;
+    assert_eq(shader_cache_get(cache, 0), 0, "get: a null WGSL source -> 0");
+    assert_eq(shader_cache_set(cache, 0, 0x88), GPU_ERR_OTHER, "set: a null WGSL source -> GPU_ERR_OTHER");
+    assert_eq(shader_cache_get_or_compile(cache, 0xD0, 0, 0), 0, "get_or_compile: a null WGSL source -> 0");
+    assert_eq(_cc_ffi_calls, 0, "get_or_compile: nothing compiled");
+    assert_eq(shader_cache_get_spirv(cache, 0, 8), 0, "get_spirv: a null SPIR-V source -> 0");
+    assert_eq(shader_cache_set_spirv(cache, 0, 8, 0x99), GPU_ERR_OTHER, "set_spirv: a null source -> GPU_ERR_OTHER");
+    assert_eq(shader_cache_get(cache, "@compute fn x() {}"), 0x77, "the WGSL entry is as it was");
+    assert_eq(shader_cache_get_spirv(cache, &words, 8), 0x78, "the SPIR-V entry is as it was");
+    assert_eq(shader_cache_set(cache, "", 0x55), 0, "an empty (non-null) source is still a source");
+    assert_eq(shader_cache_get(cache, ""), 0x55, "and is cached");
+    # 2026-06-16 Phase S review: the SPIR-V get-or-compile validates the blob BEFORE the
+    # cache lookup. shader_cache_set_spirv does not validate, so the 8-byte blob above (under
+    # the 20-byte header) sits in the cache: a lookup first would answer it with 0x78.
+    _cc_ffi_calls = 0;
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &words, 8, 0), 0,
+      "a malformed blob is refused before the cache lookup");
+    assert_eq(_cc_ffi_calls, 0, "  no wgpu call");
+    assert_eq(shader_cache_get_spirv(cache, &words, 8), 0x78, "  the cached entry is left as it was");
+    # 4.5.3 (audit finding 220): and the whole _spirv_validate runs first, not just a length
+    # gate: a header-sized blob with a bad magic, cached the same way, is refused as well.
+    var bad[24];
+    memset(&bad, 0, 24);
+    store32(&bad + 12, 1);   # an id bound, so only the magic is wrong
+    shader_cache_set_spirv(cache, &bad, 20, 0x1234);
+    assert_eq(shader_cache_get_spirv(cache, &bad, 20), 0x1234, "a 20-byte bad-magic blob cached");
+    assert_eq(shader_cache_get_or_compile_spirv(cache, 0xD0, &bad, 20, 0), 0, "  refused before the lookup");
+    assert_eq(_cc_ffi_calls, 0, "  no wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
 fn test_shader_cache_update_overwrites() {
     var cache = shader_cache_new();
     shader_cache_set(cache, "same key", 100);
     shader_cache_set(cache, "same key", 200);
     assert_eq(shader_cache_get(cache, "same key"), 200, "newer value wins");
+    return 0;
+}
+
+# 4.5.3 (audit): a hit was decided by the 64-bit FNV-1a key alone. FNV-1a can be
+# inverted a step at a time, so a crafted blob can take any source's key; it was then
+# served that source's module, or put its own where that source would find it. A hit
+# now needs the same length and bytes, and sources that share a key are chained. A
+# real colliding pair takes an offline search, so the collisions here are planted:
+# one source's chain is stored under the other's key, as if the two hashed alike.
+var _scc_released = 0;   # vec: every handle slot 21 released
+var _scc_wrong = 0;
+fn _scc_trap(a, b, c, d, e, f): i64 { _scc_wrong = _scc_wrong + 1; return 0; }
+fn _scc_release(m): i64 { vec_push(_scc_released, m); return 0; }
+fn _scc_released_count(h): i64 {
+    var n = 0;
+    for (var i = 0; i < vec_len(_scc_released); i = i + 1) {
+        if (vec_get(_scc_released, i) == h) { n = n + 1; }
+    }
+    return n;
+}
+
+# A 5-word SPIR-V header (_spirv_validate's minimum) whose id bound is `bound`.
+fn _scc_spirv(p, bound): i64 {
+    store32(p, 0x07230203);
+    store32(p + 4, 0x00010000);
+    store32(p + 8, 0);
+    store32(p + 12, bound);
+    store32(p + 16, 0);
+    return p;
+}
+
+fn test_shader_cache_key_is_not_identity() {
+    var cache = shader_cache_new();
+    var a[20];
+    var b[20];
+    _scc_spirv(&a, 7);
+    _scc_spirv(&b, 9);
+    var ka = _shader_hash_n(&a, 20, SHADER_SRC_SPIRV);
+    var kb = _shader_hash_n(&b, 20, SHADER_SRC_SPIRV);
+    assert(ka != kb, "the two blobs' own keys differ (their collision is planted)");
+    shader_cache_set_spirv(cache, &a, 20, 0xA1);
+    map_u64_set(cache, kb, map_u64_get(cache, ka));          # a, under b's key
+    assert_eq(shader_cache_get_spirv(cache, &b, 20), 0, "b's key holding a's module is not a hit for b");
+    assert_eq(shader_cache_set_spirv(cache, &b, 20, 0xB1), 0, "b is stored under the shared key");
+    assert_eq(shader_cache_get_spirv(cache, &b, 20), 0xB1, "and found there");
+    assert_eq(shader_cache_get_spirv(cache, &a, 20), 0xA1, "a still finds its own module");
+    map_u64_set(cache, ka, map_u64_get(cache, kb));          # a's key: b's entry, then a's
+    assert_eq(shader_cache_get_spirv(cache, &a, 20), 0xA1, "a is found behind b in the chain");
+    # WGSL: the length counts too (a cached source whose prefix is another source).
+    shader_cache_set(cache, "fn a() {} ", 0x901);
+    map_u64_set(cache, _shader_hash("fn a() {}"), map_u64_get(cache, _shader_hash("fn a() {} ")));
+    assert_eq(shader_cache_get(cache, "fn a() {}"), 0, "WGSL: a prefix of the cached source is not a hit");
+    assert_eq(shader_cache_get(cache, "fn a() {} "), 0x901, "WGSL: the cached source still hits");
+    # Release: every chained module once, though two keys reach some entries.
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(&table + i * 8, &_scc_trap); }
+    store64(&table + 21 * 8, &_scc_release);                 # shader module release
+    wgpu_ffi_init_table(&table);
+    _scc_released = vec_new();
+    _scc_wrong = 0;
+    assert_eq(shader_cache_release(cache), 3, "three modules released");
+    assert_eq(_scc_released_count(0xA1), 1, "a's module released once");
+    assert_eq(_scc_released_count(0xB1), 1, "b's module released once");
+    assert_eq(_scc_released_count(0x901), 1, "the WGSL module released once");
+    assert_eq(_scc_wrong, 0, "no other wgpu call");
+    assert_eq(shader_cache_get_spirv(cache, &a, 20), 0, "the released cache is empty");
+    wgpu_ffi_init_table(0);
     return 0;
 }
 
@@ -202,6 +346,54 @@ fn test_cache_sentinel_keys() {
     return 0;
 }
 
+# 4.5.3 (2026-07-01 L3, and the texture cache of the same class): the texture cache passed
+# its key straight to map_u64_*, and the shader cache refused a source whose hash was one
+# of the two keys the map reserves, so a texture or a shader under either was never cached.
+# Both remap the key through _cache_safe_key now. The shader cache's stand-in key is shared
+# with any source that hashes to it: the byte compare tells them apart.
+fn test_cache_sentinel_keys_texture_shader() {
+    var tc = texture_cache_new();
+    texture_cache_set(tc, 0, 0x7A);
+    assert_eq(texture_cache_get(tc, 0), 0x7A, "texture key=0 round-trip");
+    assert_eq(texture_cache_has(tc, 0), 1, "texture key=0 has");
+    texture_cache_set(tc, 0xFFFFFFFFFFFFFFFF, 0x7B);
+    assert_eq(texture_cache_get(tc, 0xFFFFFFFFFFFFFFFF), 0x7B, "texture key=MAX round-trip");
+    assert_eq(texture_cache_has(tc, 0xFFFFFFFFFFFFFFFF), 1, "texture key=MAX has");
+    assert_eq(texture_cache_get(tc, 0), 0x7A, "texture key=0 unaffected by key=MAX");
+    texture_cache_set(tc, 42, 0x7C);
+    assert_eq(texture_cache_get(tc, 42), 0x7C, "texture: a normal key alongside them");
+    var sc = shader_cache_new();
+    assert_eq(_shader_cache_put(sc, 0, "abc", 3, 0x11), 0, "shader key=0: stored");
+    var e = _shader_cache_find(sc, 0, "abc", 3);
+    assert_nonnull(e, "  and found");
+    if (e != 0) { assert_eq(load64(e + 8), 0x11, "  its module"); }
+    assert_eq(_shader_cache_put(sc, 0xFFFFFFFFFFFFFFFF, "xyz", 3, 0x22), 0, "shader key=MAX: stored");
+    e = _shader_cache_find(sc, 0xFFFFFFFFFFFFFFFF, "xyz", 3);
+    assert_nonnull(e, "  and found");
+    if (e != 0) { assert_eq(load64(e + 8), 0x22, "  its module"); }
+    assert_eq(_shader_cache_find(sc, _CACHE_KEY_REMAP_ZERO, "abd", 3), 0,
+      "other bytes under key 0's stand-in: a miss");
+    assert_eq(_shader_cache_put(sc, _CACHE_KEY_REMAP_ZERO, "abd", 3, 0x33), 0, "  stored beside it");
+    e = _shader_cache_find(sc, _CACHE_KEY_REMAP_ZERO, "abd", 3);
+    assert_nonnull(e, "  and found");
+    if (e != 0) { assert_eq(load64(e + 8), 0x33, "  its module"); }
+    e = _shader_cache_find(sc, 0, "abc", 3);
+    assert_nonnull(e, "key 0's source still found");
+    if (e != 0) { assert_eq(load64(e + 8), 0x11, "  its module"); }
+    # The release walk skips only the map's own reserved keys, so it reaches all three.
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(&table + i * 8, &_scc_trap); }
+    store64(&table + 21 * 8, &_scc_release);                 # shader module release
+    wgpu_ffi_init_table(&table);
+    _scc_released = vec_new();
+    _scc_wrong = 0;
+    assert_eq(shader_cache_release(sc), 3, "three modules released");
+    assert_eq(_scc_released_count(0x11) + _scc_released_count(0x22), 2, "  both remapped keys' modules");
+    assert_eq(_scc_wrong, 0, "no other wgpu call");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
 # ================================================================
 # bind_group_cache get/set/has
 # ================================================================
@@ -254,12 +446,16 @@ fn main() {
     test_shader_hash_n_kind_separation();
     test_shader_hash_n_embedded_nul();
     test_shader_cache_spirv_roundtrip();
+    test_shader_cache_spirv_null_words();
+    test_shader_cache_null_sources();
     test_shader_cache_update_overwrites();
+    test_shader_cache_key_is_not_identity();
     test_pipeline_cache_miss();
     test_pipeline_cache_set_and_get();
     test_pipeline_cache_distinct_keys();
     test_pipeline_cache_large_key();
     test_cache_sentinel_keys();
+    test_cache_sentinel_keys_texture_shader();
     test_bind_group_cache_miss();
     test_bind_group_cache_set_and_get();
     test_bind_group_cache_distinct();

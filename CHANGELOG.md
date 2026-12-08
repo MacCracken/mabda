@@ -13,9 +13,2380 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
-## [4.5.3] — unreleased
+## [4.5.3] — 2026-12-07
 
-**A P(-1) pass: audit, hardening, repairs.** (In progress.)
+**A deep P(-1) pass: audit, hardening, repairs.** A whole-tree audit
+([`docs/audit/2026-12-07-4.5.3-audit.md`](docs/audit/2026-12-07-4.5.3-audit.md)) confirmed
+521 findings (2 HIGH, 70 MEDIUM, 300 LOW, 149 INFO), re-checked every earlier audit's findings (33 regression items)
+and swept the advisories since 4.5.0 (51). 490 are fixed here; 15 are partly fixed, each with the rest tracked or left to a maintainer decision; 2 are tracked open work; 14 INFO items are accepted as they are. Every repair of a real defect landed
+with a CPU assertion that fails without it; the CPU suite grows from 9,312 assertions to
+17,882. The two HIGH findings: queue-targeted native AMD submits restaged their PM4 into the
+IB slice a queued job had not fetched yet (each slice is now owned until its job retires), and the
+GFX9 compiler's scratch VGPR landed on the high half of an f64 register pair (`ldexp(a, -1)` came
+back NaN on every lane). A test-gap finding (#290) turned out to be a MEDIUM defect once its gate
+ran on the Cezanne: native AMD targets and textures whose rows were not a multiple of 256 bytes
+(64 RGBA8 texels) drew and sampled at the wrong pitch, a 1366-wide window or a 36-wide texture
+among them. Their rows are now padded to 256 bytes.
+
+**Upgrading.** No public function was removed or renamed. Four things a consumer can see:
+- **`GPU_CONTEXT_SIZE` is 216** (208 since 4.3.0): the native IB slice owners live at +208. Code
+  that sizes a stand-in context by a number (a test's `var ctx[208]`, soorat's
+  `_fk_ctx: u8[208]` and its `GPU_CONTEXT_SIZE == 208` pin) must use the constant.
+- **Many refusals now record their reason** (`gpu_last_error_message()`), and some calls that
+  accepted bad input refuse it (see *Changed*): every one returns the error code its function
+  already documented, and each is listed with its migration note.
+- **Native AMD rows are 256-byte aligned** (#290): a render target's, sampleable texture's and
+  render-graph view's CPU mapping steps rows by `native_tex_row_pitch(record)`. Code that goes
+  through `gpu_texture_write` / `_read` / `gpu_render_target_read` is unaffected (tight rows);
+  code that indexes `NATIVE_RT_FIELD_ADDR` / `NATIVE_TEX_FIELD_ADDR` directly must use the pitch.
+  A storage RGBA8 texture whose width is not a multiple of 64 is refused as an attachment.
+- **Deployment:** the native backends want Linux 7.3.8 or later, and the wgpu path Mesa 26.3.1 or
+  later (SECURITY.md, "Deployment requirements").
+
+### Added
+- **`gpu_surface_frame_addr(ctx, surface)` and `gpu_surface_frame_pitch(ctx, surface)`**: the CPU
+  address and row pitch of the XRGB8888 frame `gpu_surface_acquire` hands out on native AMD and
+  NVIDIA, read from the surface's own state (0 on wgpu, the reason recorded, and 0 for a released
+  surface, whose address read records why). AMD's acquired record alternates between a `NativeKmsFb`
+  and the `NativeKmsScanout`, and NVIDIA's is an `NV_SFB_*` record, so the documented `NativeKmsFb`
+  read gave a wild address on every other AMD frame and every NVIDIA one; the acquire doc now says
+  so. `native_surface_frame_addr(surface, fb)` and `native_surface_frame_pitch(surface)` read AMD's
+  two shapes (audit #202 / #250).
+- **`gpu_timestamps_read(ts, query_count, dst, dst_len)`** maps the read buffer, copies the resolved
+  timestamps (u64 ticks, the count clamped to the record's queries) into `dst`, which must hold
+  `query_count` × 8 bytes, and unmaps before it returns, so no pointer into wgpu's mapping escapes.
+  It polls the device the timestamps were created on; a refusal is a `GPU_ERR_*` with the reason
+  recorded and `dst` untouched (audit #1009).
+- **`GPU_TIMESTAMPS_MAX_PASSES`** (2048): the most `max_passes` `gpu_timestamps_new` takes, two
+  queries a pass in a query set of at most 4096 (audit #227).
+- **`make test-native-queue-burst-e2e`** (`programs/native_queue_burst_e2e.cyr`): 40 rounds of
+  submits with no wait between them (24 compute-queue dispatches, so the 16 IB slices wrap; two on
+  the GRAPHICS queue behind a barrier; a synchronous dispatch; an SDMA `gpu_buffer_copy`), then one
+  `gpu_device_wait_idle`; every buffer must read 0xDEADBEEF and the IB slice owner table must be as
+  expected (audit #156).
+- **`make test-native-dds-ktx2-sample-e2e`** (`programs/native_dds_ktx2_sample_e2e.cyr`): loads a
+  single-level BC1 DDS and a BC7 KTX2 through the public loaders, reads each back against the file's
+  blocks and samples it texel by texel against mabda's CPU decode (audit R1-32).
+- **`make test-native-bo-create-fail-e2e`**, a masterless gate on the render node: a buffer object
+  whose mmap fails after GEM_CREATE (a 256 MiB BO under a lowered `RLIMIT_AS`) must close its GEM
+  handle, which the next create then takes. No test reached that branch of
+  `_native_bo_create_domain` (regression check RG-25); with the close removed the gate fails on the
+  Cezanne.
+- **`native_linear_pitch_bytes(row_bytes)`, `native_rt_pitch_bytes(width)` and
+  `native_tex_row_pitch(record)`**: the native AMD linear row pitch (the twin of NVIDIA's
+  `native_nv_rt_pitch_bytes`), and the pitch a given texture or target record's rows sit at (0 for a
+  tiled surface) (#290).
+- **Gates for the linear pitch, all on the Cezanne's render node** (#290): `make
+  test-native-npot-target-e2e` (new) clears and draws render targets 36 x 20, 50 x 40, 100 x 36, 96
+  x 64, 2 x 2, 1366 x 768 and 1260 x 682 (64 x 64 and 256 x 256 as controls), reads each back with
+  `gpu_render_target_read`, compares every pixel and checks the row padding is never written, then
+  checks a 36-wide storage texture is refused as an attachment. `make
+  test-native-npot-linear-sample-e2e` samples textures 36 x 20, 100 x 36, 1 x 1, 3 x 5 and 65 x 33
+  (a texel per (x, y), every pixel compared) and checks each T# PITCH and the tight write / read
+  round trip. `make test-native-array-sample-e2e` adds a 36 x 20 x 4 array read back through a 36 x
+  20 target, and `make test-native-cube-sample-e2e` a 36 x 36 cube. The KTX2 array / cube load gates
+  and the RT allocator gate step the padded layout.
+- **`native_build_cs_chunk_ib`, `native_build_cs_chunk_fence` and
+  `native_build_cs_timeline_chunks`** (@internal, `src/backend_native_amdgpu.cyr`): pure builders
+  for the 32-byte IB chunk and 8-byte fence chunk of a native AMD CS submit, and for the timeline
+  submit's chunk list (4 chunks, or 5 with a wait). The submits now use them (see Fixed) (audit
+  #279).
+- **`WGPU_SURFACE_STATUS_OUTDATED` (4), `WGPU_SURFACE_STATUS_LOST` (5) and
+  `WGPU_SURFACE_STATUS_ERROR` (6)** in `src/surface.cyr` (@public): webgpu.h v29's other
+  WGPUSurfaceGetCurrentTextureStatus values, through which both wgpu acquire paths now map a status
+  to its `GPU_ERR_*` (with audit #60, above).
+- **Additive names in @internal modules**: `GFX9_EVENT_TYPE_CACHE_FLUSH_TS` (0x04; audit #234) and
+  `GFX9_CB_ROP3_COPY` (0xCC; #305); for the compute topology (#294),
+  `native_gfx9_compute_topo_derive`, `native_compute_topo_se_mask`, `native_compute_topo_limits`,
+  `native_pm4_compute_thread_mgmt`, `native_pm4_build_compute_store_deadbeef_topo`,
+  `native_pm4_build_compute_dispatch_topo`, `native_pm4_build_compute_downsample_topo` and
+  `NATIVE_COMPUTE_TOPO_CEZANNE`, the topology the composers' older names pass; for a native
+  surface's pending flip (#240), `NATIVE_SURFACE_FLIP_SEQ` (+92) and `NATIVE_SURFACE_FLIP_PENDING`
+  (+116), and NVIDIA's `NV_SURFACE_FLIP_SEQ` (+44) and `NV_SURFACE_FLIP_PENDING` (+244), fields in
+  former padding (the record sizes are unchanged).
+- **`KMS_STATE_FIELD_POOL_MARK` (+72)** in the @internal `src/backend_native_kms.cyr`: a KmsState
+  that `native_kms_init` made carries its pool's mark here, in bytes the header called reserved. The
+  state is still 96 bytes, a caller's own state keeps 0 there, and `native_kms_release` gives back
+  only a marked one (audit #244).
+- **`gpu_shader_module_set_sass_info(ctx, shmod, regcount, nbind, x, y, z)`** sets what SASS bytes
+  do not carry: a native NVIDIA module's register count, binding count and block. The create gives
+  the proof-of-life kernel's (4 registers, no bindings, 1 x 1 x 1) and no public call could change
+  them; the render tier's shaders need 24, which every gate patched into the module record by hand.
+  A value out of range, a released or compiled (SPIR-V) module, and one a render pipeline already
+  uses are refused (`GPU_ERR_SHADER`, reason recorded, nothing changed), and another context's
+  module is `GPU_ERR_OTHER`; wgpu and native AMD answer `GPU_ERR_NOT_IMPLEMENTED` (audit #380).
+- **`SHMOD_ERR_REG_BUDGET` (123)**, named by `gpu_shader_error_name`: a compiled native NVIDIA
+  kernel whose register count cannot fit one block of its LocalSize on the SM (more than 64
+  registers at 1024 threads, more than 128 at 512, more than 255 at any size; NAK's limit) is
+  refused at module create, before anything is allocated. Since 4.4.0 such a kernel was made, and
+  its dispatch failed on the GPU. Native AMD refuses its own VGPR budget with `SHMOD_ERR_LOCAL_SIZE`
+  (audit #341 / #381 / #430).
+- **Nine compiler error codes**, each named by `gpu_shader_error_name`: `LOWER_ERR_DESCRIPTOR_SET`
+  (36), `LOWER_ERR_LOCAL_SIZE` (37), `LOWER_ERR_FLOAT_CONTROLS` (38), `LOWER_ERR_MEMBER_OFFSET` (39)
+  and `LOWER_ERR_ENTRY_AMBIGUOUS` (40) from the shared lowering (its band is now 26-29 and 33-40);
+  `CMP_ERR_UNALLOCATED_OPERAND` (89), `CMP_ERR_CONSTANT_BUS` (90) and `CMP_ERR_UNALLOCATED_DST` (91)
+  from the GFX9 encoder; and `SM75_ERR_NO_EXIT` (140) from `sm75_emit`. The items above say when
+  each is returned. (audit #313 / #314 / #1017 / #316 / #321 / #412 / #355 / #1035 / #344)
+- **`@internal` entry points**: `gfx9_emit_program_ex(m, isel, n_isel, alloc, abi, buf, pos,
+  buf_len, scratch_out)`, `gfx9_emit_program` with an out-parameter that receives the scratch VGPR
+  an emitter wrote, or -1 (the 8-argument form calls it, and the buffer-sizing gate knows it);
+  `spirv_count_entry_points(ptr, byte_len, model)`, which counts one execution model's
+  `OpEntryPoint`s (a null pointer counts 0); and the SOPK encoder `gfx9_enc_sopk(op, sdst, simm16)`.
+  (audit #350 / #321 / #336)
+- **`gpu_pipeline_desc_strip_index_format(d, format)`** (0, `GPU_INDEX_UINT16` or
+  `GPU_INDEX_UINT32`): a LINE_STRIP / TRIANGLE_STRIP pipeline's index format, which an indexed strip
+  draw needs equal to its index buffer's; an all-ones index then restarts the strip. The descriptor
+  field (+160) was documented and copied to wgpu but had no setter, so wgpu refused every indexed
+  strip draw at `gpu_render_pass_end`. `gpu_pipeline_desc_validate` refuses any other value, and a
+  strip format on a topology that is not a strip. (audit #119)
+- **`gpu_render_pass_debug_push` / `_pop` / `_marker` and `gpu_compute_pass_debug_push` / `_pop` /
+  `_marker`**: debug groups and markers on a render or compute tier pass (wgpu: launcher slot 80
+  with the pass's encoder; native AMD and NVIDIA: a no-op returning 0). `debug_render_*` /
+  `debug_compute_*` take a raw encoder, which the tiers never hand out, so a tier pass given to them
+  reached wgpu-native as an encoder. `make test-launcher-slots-e2e` sends a marker and a pop through
+  a pass, on the Cezanne. (audit #149)
+- **`WGPU_DEPTH_STENCIL_STATE_SIZE` (72)**, the v29 sizeof of WGPUDepthStencilState and what
+  `depth_stencil_state` writes, so its `dst` must hold that many bytes; src/depth.cyr's header said
+  68, its last field's offset. (audit #152)
+- **`DRAW_CMD_SIZE` (48), `WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE` (8) and `WLC_TITLE_MAX` (4083)**: a
+  DrawCommand's size, the most storage buffers `compute_pipeline_new` takes, and the longest title
+  `wlc_window_new` sends (each under Fixed). (audit #187 / #170 / #1024)
+- **Hardware checks for 4.5.3's wgpu fixes**, passing on the Cezanne
+  (`build/logs/wgpu-r2-checks-20261207-174921.log`): `make test-error-channel-e2e` (a buffer past
+  `maxBufferSize`, `compute_pipeline_new` with invalid WGSL and an 8x `rtb_build` each return 0 with
+  wgpu's reason), `make test-wgpu-transfer-copy-e2e` (10,000 copies add 0 bytes of mabda heap and
+  keep the RSS within 4 MiB; a MAP_READ buffer is a copy source; a same-buffer copy returns 0),
+  `make test-render-tier-e2e` part F (an indexed strip a 0xFFFF restart splits in two), `make
+  test-wgpu-array-layer-select-e2e` (two layers in one pass, one per half) and `make
+  test-compressed-texture-e2e` (a BC1 chain down to 1x1, its last three levels read back
+  byte-exact). (audit R1-28 / R1-29 / R1-30 / R1-31)
+- **`rg_node_set_bind_group(g, node, bind_group)` and `rg_node_set_copy(g, node, src, dst)`** set a
+  compute node's bind group (a WGPUBindGroup on wgpu, the bindings array on native AMD) and a copy
+  node's source and destination (a buffer copy's two buffers, or a texture copy's texture and
+  buffer; offsets, size and extent stay as added), before or after the build, as `rg_node_set_pass`
+  sets a render node's pass. Each returns 0, or 1, writing nothing, for a bad id, another node kind
+  or a null graph (audit #388).
+- **`gpu_image_set_max_decoded_bytes(n)`, `gpu_image_max_decoded_bytes()` and
+  `GPU_IMAGE_MAX_DECODED_DEFAULT`**: a budget for a PNG / JPEG decode's RGBA8 output, 256 MiB by
+  default (8192 x 8192 RGBA8; `n <= 0` restores it), as `gpu_ktx2_set_max_decoded_bytes` is for
+  KTX2. It replaces chitra's fixed 16.7-megapixel cap (4096 x 4096) for these loads, so images up to
+  the texture limit now load. A budget refusal comes before the decode, as `GPU_ERR_IMAGE_DECODE`
+  with the setter named on the error channel. A decode's working set peaks at up to about 4x its
+  output (a 16-bit interlaced PNG), all returned when the load ends (audit #132).
+- **`gpu_pipeline_desc_strip_index_format(d, format)`** (`GPU_INDEX_UINT16` / `_UINT32`, or 0 for
+  none; anything else is `GPU_ERR_PIPELINE`, the reason recorded). A descriptor's strip index format
+  had no setter, so wgpu refused every indexed draw on a LINE_STRIP / TRIANGLE_STRIP pipeline;
+  `gpu_pipeline_desc_validate` refuses one on a list topology, as wgpu does. (audit #31)
+- **`frame_resources_release_textures(fr)`** releases a tracker's textures through the context's
+  backend (`gpu_texture_release`), as `frame_resources_release_buffers` releases its buffers, and
+  returns how many; the texture half had no release, behind a stale "Phase C" deferral. Track only
+  `gpu_texture_create_*` / `_cube` textures there. A null tracker is tolerated: the counts, clear
+  and releases answer 0, and `frame_resources_track_*` returns `GPU_ERR_OTHER`, recorded, where it
+  faulted. (audit #25)
+- **`instance_buffer_update(ctx, ib, data, count)` and `instance_buffer_release(ctx, ib)`** finish
+  the InstanceBuffer, whose record promised a GPU buffer "set on first update" that nothing could
+  create. The first update creates it on any backend (VERTEX | COPY_DST, at the capacity, at least
+  16 instances); a count past the capacity grows it to count * 3 / 2, as Rust 1.0's did; a failed
+  create, write or release of the old buffer leaves the record as it was and returns the failure (a
+  refused create always with a reason). Drawing from it is wgpu-only: the native render tiers have
+  no vertex buffers. (audit #211)
+- **`color_lerp_write(a, b, t, dst)`**: `color_lerp` into a Color the caller keeps, with no
+  allocation. It clamps `t` as `color_lerp` does, `dst` may be `a` or `b`, and it returns 0, as
+  `color_write_f32` / `_f64` do. Every Color constructor (`color_new`, `color_rgb`,
+  `color_from_rgba8`, `color_from_hex`, `color_lerp`) bump-allocates 32 bytes that are never freed.
+  A clear colour faded every frame therefore grew the heap by 32 bytes a frame, about 7 MB an hour
+  at 60 fps. A colour that changes every frame can now live in one 32-byte Color the caller keeps
+  (`var c[32]`), filled with `color_lerp_write` or `color_set_*`. `color.cyr`'s header and the
+  Colors section of `docs/guides/usage.md` now say so. `color_lerp` is now an `alloc(32)` followed
+  by `color_lerp_write`, with the same results. It returns 0 when the heap is exhausted, where it
+  stored through address 0 (audit #222).
+- **`make test-wgpu-all` (what `make test-gpu` runs now) and `make test-nvidia-all`**: tallied
+  roll-ups like `test-native-all`, all three through `scripts/hw-rollup.sh`. `test-gpu` ran nine of
+  the eighteen headless wgpu gates and stopped at the first failure, and nothing ran the 23 NVIDIA
+  gates together (`make seat-closeout-nvidia` ran six of them): the gap that once left native SAXPY
+  red from 4.0.5 to 4.0.10. The seat closeout now runs all 23; `make check-gate-rollups` (CI,
+  test-all) fails on a GPU gate no roll-up runs, and `make check-make-dry-run` requires the three
+  roll-ups. `f64_compute_e2e` SKIPs, not fails, on an adapter without shaderFloat64 (audit #404 /
+  #438 / #439).
+- **Two fuzz harnesses over untrusted input**, in `make fuzz` (CI, test-all), where the three before
+  fuzzed internal code only (the ioctl encoder, the PM4 builder, the aliasing planner).
+  `fuzz/spirv_compile.fcyr` compiles 20,000 mutants of the in-tree kernels through both native
+  compilers' production frames, each module ending at a `PROT_NONE` page and every output buffer
+  guarded. `fuzz/asset_parse.fcyr` loads 20,000 mutated DDS and KTX2 files (mip chains, arrays,
+  cubes, Zstandard / ZLIB levels) on a stub backend that checks what every write reads and that a
+  refused load releases what it made. Each harness runs under `timeout` (`FUZZ_TIMEOUT`), so a hang
+  is a FAIL row (audit #451).
+
+### Changed
+- **Native AMD waits for the context's queued GPU work before it touches memory that work may use.**
+  `gpu_device_wait_idle` was a stub that returned 0, `gpu_render_target_read` waited through it, and
+  the buffer and texture reads, writes and releases (targets and shader modules too) did not wait,
+  so they could race a queued job. Each now waits out the context's queues and any submit whose own
+  wait failed (no ioctl when nothing is outstanding), and a failed wait is the call's error:
+  `GPU_ERR_SURFACE_TIMEOUT` when work still runs after 15 s, `GPU_ERR_DEVICE_LOST` once a reset has
+  hit the context. A release refuses, keeping the object, only when a wait fails, so a lost
+  context's objects still free (audit #156 / #188). **Migration:** Check the result of
+  `gpu_device_wait_idle` (it was documented to return 0) and of the native releases: a refused
+  release keeps the object, so release it again once its work retires. A native read or write now
+  blocks until the context's queued work retires, and after a reset returns `GPU_ERR_DEVICE_LOST`.
+- **Native AMD applies a render pass's clear colour**, which was stored and never read: a clear-only
+  pass, or pixels a draw left uncovered, showed the target's old contents where wgpu shows the
+  clear. The begin keeps the colour and writes nothing; the target is filled at the pass's first
+  draw, or at its end if nothing drew, once the context's queued work has retired. So a render graph
+  clears each target when its node runs, and under `rg_aliasing` a transient uploaded before the
+  begins is read before the clear reuses its bytes (audit #42). **Migration:** `gpu_render_pass_end`
+  on native AMD can now return a `GPU_ERR_*` (queued work that did not retire, or an attachment the
+  clear cannot fill); check it. A pass's first draw waits on the CPU for the context's queued work,
+  so each render node of `rg_execute_mq` is a CPU sync point.
+- **Native AMD render passes check their colour attachment** at `gpu_render_pass_begin` /
+  `gpu_render_pass_begin_desc` and again at the draw: anything but a live RGBA8 object with even
+  sides up to 8192 holding width × height × 4 bytes is refused with the reason (`GPU_ERR_TEXTURE`,
+  `GPU_ERR_TEXTURE_DIMENSION`, or `GPU_ERR_NOT_IMPLEMENTED` for another colour format). An R8, R16F
+  or BC texture took the draw's writes past its BO; a BGRA8, sRGB or RGB10A2 one was drawn as RGBA8.
+  NVIDIA's render-tier draw refuses an object smaller than its 128-byte-pitched rows (audit #199).
+  **Migration:** Render natively into an RGBA8 render target (`gpu_render_target_create`) or an
+  RGBA8 texture with even sides; other formats render on wgpu.
+- **`gpu_render_target_read` on the native backends reads only an RGBA8 object that holds the
+  read**, and records why it refuses another. On AMD an R8 or R16F texture passed as the target was
+  read past its mapping, and a BGRA8, sRGB or RGB10A2 one came back as raw bytes; on NVIDIA, which
+  reads 128-byte-pitched rows, an RGBA8 texture whose width is not a multiple of 32 was read past
+  its mapping. The released, size and `n` refusals record their reason as well (audit #201).
+  **Migration:** Read back a native texture the target read now refuses (on AMD any format but
+  RGBA8; on NVIDIA an RGBA8 texture whose width is not a multiple of 32) with `gpu_texture_read`.
+- **Native AMD `gpu_texture_generate_mipmaps` takes RGBA8 and BGRA8 chains only**: R8, R16F,
+  RGBA16F, the sRGB, RGB10A2, depth and compressed chains are refused with
+  `GPU_ERR_FORMAT_UNSUPPORTED` (wgpu's code for a format it cannot blit), even with one level, and a
+  released texture with `GPU_ERR_TEXTURE`, before anything is allocated. It ran the RGBA8 kernel at
+  RGBA8 level offsets, writing past the chain's BO or over its own level 0. The public doc says so
+  (audit #155 / #470). **Migration:** Build another format's levels yourself and upload them with
+  `gpu_texture_write_level`; a single-level texture of another format now gets
+  `GPU_ERR_FORMAT_UNSUPPORTED` where it got 0.
+- **Native AMD bounds a module's workgroup.** `gpu_shader_module_create_spirv` refuses, with
+  `SHMOD_ERR_LOCAL_SIZE` as NVIDIA has since 4.4.0, a LocalSize GFX9 cannot launch: a side of 0 or
+  past 1024, more than 1024 invocations, or more waves than one CU holds at the kernel's VGPR count.
+  It went into COMPUTE_NUM_THREAD_X/Y/Z unchecked (a 0 was raised to 1). The dispatch refuses a
+  module record past the limits (`GPU_ERR_WORKGROUP_LIMIT`), and
+  `gpu_shader_error_name(SHMOD_ERR_LOCAL_SIZE)` no longer names NVIDIA (audit #158 / #291).
+  **Migration:** Give a kernel a LocalSize of 1 .. 1024 a side and at most 1024 invocations; a
+  refused create reads `SHMOD_ERR_LOCAL_SIZE` from `gpu_last_shader_error()`.
+- **`gpu_render_pass_draw_vertices` on native NVIDIA refuses an instance count other than 1 with
+  `GPU_ERR_NOT_IMPLEMENTED`**, as AMD does (it returned `GPU_ERR_OTHER`), and both backends record
+  the reason for that and for a vertex count below 1 (`GPU_ERR_OTHER`). A missing pipeline is still
+  reported first, as `GPU_ERR_PIPELINE` (audit #44). **Migration:** On NVIDIA, match
+  `GPU_ERR_NOT_IMPLEMENTED` for an instanced draw.
+- **The native presents refuse a released or unconfigured surface with `GPU_ERR_SURFACE_CONFIG`**
+  and a reason, as wgpu does; they reported `GPU_ERR_ADAPTER_NOT_FOUND`. A failed flip, flip wait or
+  NVIDIA block-linear swizzle records the code it returns, and the kiosk and logind configure
+  entries record their refusals, including no card from logind and a build without `-D MABDA_LOGIND`
+  (`GPU_ERR_NOT_IMPLEMENTED`) (audit #251). **Migration:** Match `GPU_ERR_SURFACE_CONFIG`, not
+  `GPU_ERR_ADAPTER_NOT_FOUND`, for a present on a released surface.
+- **A kernel -ENOMEM is `GPU_ERR_OUT_OF_MEMORY` on both native backends** (it was `GPU_ERR_BUFFER`,
+  the code for a refused argument), as on wgpu and in the native render graph: context and BO
+  creation, NVIDIA VA exhaustion, submits, SDMA copies, the KMS present. Whether a compute wait's
+  timeout and a missing syncobj get codes of their own is the roadmap's "Native errno map" (audit
+  #278). **Migration:** Match `GPU_ERR_OUT_OF_MEMORY` where a native out-of-memory was matched as
+  `GPU_ERR_BUFFER`.
+- **`gpu_queue_barrier`, `gpu_queue_wait_idle`, `gpu_queue_transfer_copy` and
+  `gpu_ctx_set_current_queue` take only the context's own queues**, the ones `gpu_queue_get` handed
+  out for it: another is `GPU_ERR_OTHER` (-1 from the setter, which keeps its stash), the reason
+  recorded. On native AMD a queue of another context, or one kept across a release, named a syncobj
+  of none of this context's queues: its wait failed the submit and was put back, so the queue failed
+  every later submit (audit #224). **Migration:** Get each queue with `gpu_queue_get(ctx, kind)`
+  from the context it is used with; a test registers a stand-in queue with `gpu_ctx_set_queue_slot`
+  first.
+- **`gpu_timestamps_new` refuses, before anything is created, a null queue, a `max_passes` outside 1
+  .. `GPU_TIMESTAMPS_MAX_PASSES` (2048, new) and a timestamp period that is not a positive finite
+  f32**, with `Err(GPU_ERR_OTHER)` and the reason. A `max_passes` of 0, a negative one, or one past
+  2048 (more than 4096 queries) made a query set wgpu refuses, yet the call returned Ok holding it
+  and every encoder that used it was dropped. The stored period is always the queue's nanoseconds
+  per tick (audit #227 / #275 / R1-13). **Migration:** Pass a live queue and a `max_passes` of 1 ..
+  `GPU_TIMESTAMPS_MAX_PASSES`.
+- **`native_texture_create_2d_rgba8` and `native_texture_create_mipped_2d_rgba8` are the RGBA8 cases
+  of their format peers** (`@internal` primitives the bundle ships), which refuse an unknown format
+  or a side outside 1..8192, and for a chain a level count past the natural chain, with
+  `GPU_ERR_TEXTURE` before any ioctl. The RGBA8 primitive sent `width * height * 4` straight to
+  GEM_CREATE, so a side past 8192 got a BO (regression check RG-8). **Migration:** Keep the
+  primitives' sides within `MABDA_MAX_TEXTURE_DIM_2D` (8192) and `mip_count` within the chain, as
+  the public creates require.
+- **On native AMD a render target's, sampleable texture's and render-graph view's CPU mapping has
+  rows `native_tex_row_pitch(record)` bytes apart**, a multiple of 256 (#290).
+  `native_rt_size_2d_rgba8(w, h)` is `native_rt_pitch_bytes(w) * h` (1 x 1 is 256 bytes; any
+  64-texel-wide size is unchanged), so a target's BO and VA step grow for other widths (a 1260 x 682
+  target takes 0x360000, was 0x350000), and a native-backed render graph's backing, transient
+  offsets and `rg_plan_aliasing_stats` count padded rows (the backend-agnostic plan does not). A
+  storage RGBA8 texture whose width is not a multiple of 64 texels has tight rows the colour buffer
+  cannot take, and a render pass on it is refused (`GPU_ERR_TEXTURE`, the reason recorded); it was
+  drawn at the wrong pitch. **Migration:** Read and write native textures and targets through
+  `gpu_texture_write` / `gpu_texture_read` / `gpu_render_target_read` (tight rows, unchanged). Code
+  that indexes `NATIVE_RT_FIELD_ADDR` / `NATIVE_TEX_FIELD_ADDR` directly must step rows by
+  `native_tex_row_pitch(record)` and layers by that times the height. Draw into a render target, not
+  a storage texture, when the width is not a multiple of 64.
+- **The native AMD SDMA packet builders refuse a count their fields cannot hold**, returning 0 and
+  writing nothing, where they encoded it. `native_sdma_build_copy_linear` refuses a count of 0 or
+  less, where 0 encoded a 4 MiB copy (COUNT 0x3FFFFF), and a count over 4 MiB, which wrapped to a
+  short copy. `native_sdma_build_copy_tiled` refuses four kinds of value: an extent, linear pitch or
+  copy size outside 1..16384 (a 0 encoded a 16384-element copy); a copy row wider than the linear
+  pitch; a linear slice pitch below pitch × copy height (a 0 encoded 0xFFFFFFFF); and a slice pitch
+  above 2^28, Mesa's bound for SDMA4's 28-bit LINEAR_SLICE_PITCH (such a pitch set the field's
+  reserved bits). No in-tree caller passed such values, and a valid call's packet is unchanged.
+  `native_tex_build_tiled_copy_packet` returns the tiled builder's result, and its header now
+  documents the 0 (audit #293). **Migration:** The builders were documented to return 28 and 56.
+  Check a direct call's result for 0, and use `native_sdma_build_copy_chained` for a copy over 4
+  MiB. mabda's library callers already treat 0 as a failure. None of soorat, ranga, bijli or
+  aethersafta calls these builders.
+- **Configuring a WGPUSurface again supersedes the record on it** (`gpu_surface_configure`,
+  `gpu_surface_configure_wgpu`): its unpresented frame is dropped before wgpu configures, every call
+  then refuses it, and its release frees only its record. Only the newest record's
+  `gpu_surface_release` releases the context's WGPUSurface, which is mabda's (the doc said the
+  caller's). A context keeps live records on at most 16 WGPUSurfaces; a 17th is refused
+  (`GPU_ERR_SURFACE_CONFIG`, recorded). Before, the first record released freed the surface under
+  the others, and a stale one could free a new surface at its address: a use after free in
+  wgpu-native (audit #49 / #59 / #90 / #55). **Migration:** Acquire and present through the newest
+  record, and still release the older ones (they free only their record); after a reconfigure,
+  `gpu_surface_create_wayland` is refused until the newest is released. Don't release a WGPUSurface
+  handed to `gpu_surface_configure_wgpu` while the context holds it; one it no longer holds (another
+  was handed in since) is yours again once its records are presented or released. Release a record
+  before configuring a 17th WGPUSurface on one context.
+- **`gpu_texture_release` and `gpu_render_target_release` refuse a wgpu surface frame**
+  (`GPU_ERR_TEXTURE`, recorded). They freed its view and dropped its texture reference unreleased,
+  so wgpu kept the frame acquired: the surface never presented again, and its next acquire or
+  configure aborted. A frame released after its present, which returned 0, is refused too (audit #53
+  / #61; also filed as #100). **Migration:** Don't release a surface frame: `gpu_surface_present`,
+  `gpu_surface_resize` and `gpu_surface_release` drop it. Remove a release of one after its present,
+  which now returns `GPU_ERR_TEXTURE`.
+- **An Outdated frame is `GPU_ERR_SURFACE_OUTDATED`** (recoverable: resize, then acquire again) on a
+  `gpu_surface_configure_wgpu` surface and through `surface_state_acquire`, as on a
+  `gpu_surface_configure` surface. The older path read it as `GPU_ERR_SURFACE_LOST`, which
+  `gpu_err_is_recoverable` refuses (audit #60). **Migration:** A caller that resized on
+  `GPU_ERR_SURFACE_LOST` from these paths checks `GPU_ERR_SURFACE_OUTDATED`, or
+  `gpu_err_is_recoverable`; a Lost or Error status is still `GPU_ERR_SURFACE_LOST`.
+- **`wlc_pump` reads the compositor's socket without blocking** (libwayland's prepare_read, a poll,
+  then read_events or cancel_read), so a loop that pumps without presenting sees close and answers
+  ping; it only dispatched what the Vulkan WSI had read. Once the connection fails it returns -1,
+  with the reason in `wlc_reason()`, and `wlc_window_closed` reads 1 for every window; a failed
+  dispatch was dropped (audit #66). **Migration:** A loop that ends on `wlc_window_closed` (soorat's
+  does) needs no change. Take -1 from `wlc_pump` as the connection lost: `wlc_disconnect`, then
+  `wlc_connect` for a new one. Where libwayland lacks the read calls, the pump only dispatches and
+  flushes, as before.
+- **A native present whose page-flip wait fails has queued its frame all the same**, on AMD and
+  NVIDIA: front and back swap once the kernel accepts the flip, and each flip carries its own
+  user_data (a flip count over the FB id). The next `gpu_surface_acquire` waits for it (AMD, NVIDIA
+  linear) and returns 0, `GPU_ERR_SURFACE_TIMEOUT` recorded, while it is in flight; a retried
+  `gpu_surface_present` flips nothing new and returns 0 once it lands. Before, the next acquire
+  handed out the framebuffer being flipped to, and a retry flipped it again and took the first
+  flip's late event for its own (audit #240 / #258). **Migration:** On a 0 from a native
+  `gpu_surface_acquire`, read `gpu_last_error()`: `GPU_ERR_SURFACE_TIMEOUT` means acquire again.
+  After `gpu_surface_present` returns `GPU_ERR_SURFACE_TIMEOUT` its frame is queued: present again,
+  which waits for it, or acquire the next frame. NVIDIA block-linear's acquire does not wait; its
+  present does. A flip still unseen after 3 s of waits is dropped from the record, and if it is in
+  fact still queued the next flip is refused (`GPU_ERR_DEVICE_REQUEST`).
+- **A native present reports a lost DRM master as `GPU_ERR_SURFACE_LOST`, and a released or
+  never-configured surface as `GPU_ERR_SURFACE_CONFIG`** (wgpu's answer for a present on an
+  unconfigured surface), on AMD and NVIDIA alike. Both read as `GPU_ERR_ADAPTER_NOT_FOUND`, the
+  errno table's code for a device that cannot be opened (audit #243; the released-surface half is
+  also #251). **Migration:** A consumer that took `GPU_ERR_ADAPTER_NOT_FOUND` from a native
+  `gpu_surface_present` as a lost master (a VT switch, a logind PauseDevice) checks
+  `GPU_ERR_SURFACE_LOST`, and configures again once it has master back.
+- **`native_kms_present` leaves the scanout record alone.** A completed flip wrote the FB it flipped
+  to into the record's `fb_id`, the id `native_kms_release_scanout` removes, so after an odd number
+  of flips a direct caller's release removed the other FB and leaked the scanout's own (the cause of
+  4.4.0's double-buffer bug). The AMD surface no longer writes FB A's id back after every flip, and
+  `programs/native_present_e2e.cyr` checks the record each frame (audit #260). **Migration:** A
+  direct caller that read the record's `fb_id` after `native_kms_present` to learn which FB is on
+  screen tracks that itself. None of soorat, ranga, bijli or aethersafta calls it.
+- **A native AMD colour attachment must be 256-byte aligned** (CB_COLOR0_BASE takes the VA >> 8; the
+  docs said 8-byte). A render pass refuses a misaligned one at begin and at draw (`GPU_ERR_TEXTURE`,
+  recorded), and `native_render_pass_pm4_compose` returns -1 before writing, where the draw landed
+  up to 255 bytes early. Every target and render-graph view mabda makes was already aligned (audit
+  #297). **Migration:** Align a hand-built attachment's VA to 256 bytes; mabda's own targets and
+  render-graph views need nothing.
+- **The native AMD N-binding compute composer refuses more than 8 bindings.** GFX9's 16 USER_DATA
+  registers hold 8 binding pairs, but the compiled dispatch allowed 16, so a 9th pair went into SH
+  registers gfx9.json does not map. `native_pm4_build_compute_dispatch` and
+  `native_pm4_build_compute_dispatch_topo` return 0 for a count outside 0..8, and a compiled
+  dispatch with more than `GFX9_USER_DATA_MAX / 2` bindings is `GPU_ERR_OTHER` (audit #235).
+  **Migration:** A compiled kernel already had at most 8 (`gfx9_abi_assign` refuses more). A
+  hand-built shader record or a direct composer call with more is refused; its bindings past the 8th
+  never reached the kernel.
+- **`GFX9_EVENT_TYPE_CACHE_FLUSH` is 0x06**, gfx9.json's CACHE_FLUSH. It was 0x04, the timestamp
+  event CACHE_FLUSH_TS, now `GFX9_EVENT_TYPE_CACHE_FLUSH_TS` (an EOP-form event, which needs an
+  address). No mabda path emits either, so no stream changes; a test pins both, with the other five
+  event ids, against gfx9.json (audit #234). **Migration:** Code that emitted
+  `GFX9_EVENT_TYPE_CACHE_FLUSH` for the timestamp flush uses `GFX9_EVENT_TYPE_CACHE_FLUSH_TS`,
+  through RELEASE_MEM or EVENT_WRITE_EOP with `GFX9_EVENT_INDEX_TS` and an address. No checked
+  consumer uses either name.
+- **A native NVIDIA surface configure asked for a size other than the connector's preferred mode**
+  now returns 0 with `GPU_ERR_SURFACE_CONFIG` and both sizes in the message, as AMD has since 3.0
+  (2026-04-30 HIGH-1). Since 4.0 it adopted the mode silently, so a consumer that asked for a larger
+  size and filled it wrote past the framebuffer's mapping, and one that asked for a smaller one saw
+  a sheared frame. The refusal message, shared with AMD, no longer names AMD (audit #422 / #469).
+  **Migration:** Configure with the size `native_kms_first_connected_mode(card_fd, out)` reads (no
+  DRM master needed), as on AMD; `programs/nvidia_surface_present_e2e.cyr` now does.
+- **Native NVIDIA `gpu_texture_write` / `gpu_texture_read` take the AMD and wgpu length contract**:
+  `n` must be the image's width × height × 4. A short `n` was taken, and a null pointer, `n <= 0`, a
+  released texture or an `n` past the texture's size returned `GPU_ERR_TEXTURE`; each now returns
+  `GPU_ERR_BUFFER`, as on AMD. A render target written or read through them has its rows copied at
+  its 128-byte pitch; they were copied raw, which sheared the image (audit #491). **Migration:**
+  Pass exactly width × height × 4 bytes, for a render target too (not its padded size), and expect
+  `GPU_ERR_BUFFER` for a bad pointer, a wrong length or a released texture.
+- **A compiled compute kernel with no bindings takes `bp = 0` on every backend**, as it takes a
+  count-0 array. Native AMD and NVIDIA refused `bp = 0`, and NVIDIA read a count-0 array as a single
+  (handle, va) pair, copying the 8 bytes after it into the kernel's parameter bank. A compiled
+  NVIDIA module now always takes the count-prefixed array, so a single pair given for one with no
+  bindings is refused as a count mismatch, as on AMD. The native refusals of `bp = 0`, and AMD's of
+  a count mismatch (NVIDIA's already did), now record their reason (audit #476). **Migration:** For
+  a compiled (SPIR-V) kernel with no bindings, pass `bp = 0` or a count-0 array on any backend; on
+  NVIDIA give a compiled module the count-prefixed array at every count, never the single pair.
+  Pre-compiled kernels (AMD's v3.0 shader, NVIDIA SASS that declares no binding array) still take
+  the pair.
+- **Native NVIDIA's v2 draw (`gpu_render_pass_draw`) returned `GPU_ERR_OTHER` for an instance count
+  of 0 or more than 1**; it now returns `GPU_ERR_NOT_IMPLEMENTED`, as native AMD does and as
+  `gpu_render_pass_draw_vertices` now does on both native backends (on NVIDIA it reached the same
+  slot and returned `GPU_ERR_OTHER` too). Both native v2 draw slots now record why they refuse a
+  vertex count below 1 (still `GPU_ERR_OTHER`) or an instance count other than 1 (audit #429 /
+  #474). **Migration:** A caller that read `GPU_ERR_OTHER` from an instanced native NVIDIA draw
+  reads `GPU_ERR_NOT_IMPLEMENTED`, as on AMD: native draws take one instance.
+- **A bool `OpPhi`, bool-vector component or select value fed by an integer compare is refused on
+  both native back ends.** An integer compare's result lives in a flag (SCC / VCC on AMD, a
+  predicate on NVIDIA), not a register. AMD encoded the copy as `v_mov_b32 vN, 0`, so the code
+  glslang's short-circuit `a && b` guarded never ran, and SM75 read RZ, so an `OpSelect` on such a
+  phi gave its false value on every lane. AMD returns the new `CMP_ERR_UNALLOCATED_OPERAND` (89);
+  SM75 refuses any operand with no register (`SM75_ERR_BAD_OPERAND`), as it already refused a branch
+  on such a phi. (audit #412 / #331 / #363) **Migration:** Replace a short-circuit `&&` / `||` whose
+  right side is not trivial with nested `if`s, or compute the condition as an integer (an `OpSelect`
+  of 1 / 0 from each compare) and test that. Compiling the bool form natively is still open.
+- **The native compilers refuse a buffer in DescriptorSet 1 or above** (`LOWER_ERR_DESCRIPTOR_SET`,
+  36). The native binding ABI is one flat array filled from `@group(0)`, so (set 1, binding b)
+  silently aliased (set 0, binding b). `gpu_compute_dispatch`'s doc and gfx9_abi.cyr's ABI block now
+  say only set 0 exists. (audit #313 / #356) **Migration:** Declare every buffer in DescriptorSet 0
+  (WGSL `@group(0)`, GLSL `set = 0`), each with its own binding. `gpu_compute_dispatch` binds group
+  0 on wgpu as well; another group is a wgpu-only shape, bound through the compute tier's
+  `gpu_compute_pass_set_bind_group`.
+- **The native compilers refuse a workgroup size stated other than by `LocalSize`**
+  (`LOWER_ERR_LOCAL_SIZE`, 37): `OpExecutionModeId LocalSizeId`, and a `WorkgroupSize` built-in that
+  is not a constant equal to the `LocalSize` (glslang's `local_size_x_id` form). Both compiled as 1
+  x 1 x 1 and ran a fraction of the invocations. `gpu_shader_error_name(-SHMOD_ERR_LOCAL_SIZE)` no
+  longer names NVIDIA's limits: native AMD refuses an unlaunchable workgroup with that code too.
+  (audit #314) **Migration:** Give the size as a literal `LocalSize` (GLSL `layout(local_size_x =
+  64) in;`, not `local_size_x_id`). glslang's ordinary `WorkgroupSize` constant, equal to the
+  `LocalSize`, still compiles.
+- **A block whose member 0 carries a non-zero `Offset` (GLSL `layout(offset = 16)`) is refused**
+  (`LOWER_ERR_MEMBER_OFFSET`, 39) by both native compilers. They addressed the runtime array from
+  the block's start, N bytes low, with no error. (audit #316) **Migration:** Put the runtime array
+  at byte 0 of its own block: native assumes std430 with the array first, as it does for
+  `ArrayStride`.
+- **An `OpAccessChain` whose base is not a bound buffer variable is refused at lowering**
+  (`MIR_ERR_BAD_ACCESS_CHAIN`): a push-constant block, a Workgroup or Private variable, an
+  undecorated StorageBuffer. Its binding came from the decoration row, so a shared-memory kernel
+  failed late with a misleading code (`CMP_ERR_BINDING_RANGE` on AMD, `SM75_ERR_BAD_OPERAND` on
+  NVIDIA), and GFX9 masked a Binding of 256 to binding 0, reading and writing the kernel's first
+  buffer; its encoder no longer masks the binding to 8 bits either. (audit #315 / #334)
+  **Migration:** Native has no Workgroup, Private or push-constant memory: keep such data in a bound
+  storage buffer, or run the module on wgpu. A module that only declares a push-constant block still
+  compiles.
+- **A float-controls execution mode the target cannot honour is refused at module create**
+  (`LOWER_ERR_FLOAT_CONTROLS`, 38): `DenormPreserve` 32 on AMD, which flushes f32 denormals;
+  `DenormFlushToZero` 32 on NVIDIA, which keeps them; `DenormFlushToZero` 16 / 64 and
+  `RoundingModeRTZ` on both. They were ignored. The constant folder now flushes f32 denormals on AMD
+  as the hardware does (`1e-20f * 1e-20f` over two constants folded to a denormal where the runtime
+  multiply gave 0). (audit #1017) **Migration:** Drop the mode: the module then gets its target's
+  rule (AMD flushes f32 denormals, NVIDIA keeps them, both round to nearest even).
+  `RoundingModeRTE`, `SignedZeroInfNanPreserve` and `DenormPreserve` 16 / 64 still compile on both.
+- **A module with more than one GLCompute `OpEntryPoint` is refused** (`LOWER_ERR_ENTRY_AMBIGUOUS`,
+  40; the new `@internal` `spirv_count_entry_points` counts them). `gpu_compute_dispatch` names no
+  entry point: native compiled the first and dropped the rest, where wgpu refuses the module when it
+  builds the dispatch pipeline. One GLCompute entry beside a Vertex or Fragment entry still
+  compiles. (audit #321) **Migration:** One compute kernel per module: split a multi-kernel module
+  into one module per kernel.
+- **SM75 register allocation stops at R252** (`SM75_GPR_CAP` 253). The QMD's REGISTER_COUNT adds the
+  two program-counter registers and must not pass 255 (NAK caps allocation at `255 -
+  hw_reserved_gprs`), so a kernel that reached R253 / R254 compiled with a count of 256 / 257; it is
+  refused with `SM75_ERR_REG_OVERFLOW` now. (audit #338 / #364) **Migration:** A kernel has R0..R252
+  (126 f64 pairs) on NVIDIA: keep fewer values live at once, or split the kernel.
+- **`gpu_render_pass_begin_desc` (wgpu) refuses attachments the pass cannot take**
+  (`GPU_ERR_TEXTURE`, reason recorded): attachments that differ in sample count, and a resolve
+  target of another format (exactly: an sRGB twin is refused, as WebGPU does) or size, of more than
+  one level or layer, or not made to be rendered into. These began, and the pass failed at
+  `gpu_render_pass_end` with `GPU_ERR_VALIDATION`, its frame lost. (audit #118) **Migration:** Give
+  a pass's colour and depth attachments one sample count, and resolve into a single-level,
+  single-layer view (`gpu_texture_view_attachment`) of a texture made to be rendered into, in the
+  attachment's exact format and size. A refused begin returns 0.
+- **`gpu_texture_release` / `gpu_render_target_release` refuse a wgpu surface frame**
+  (`GPU_ERR_TEXTURE`, reason recorded, the frame untouched). They released its view and lost its
+  acquired texture: `gpu_surface_present` then refused, and the next acquire aborted inside
+  wgpu-native, the texture still acquired. (audit #100) **Migration:** Don't release a frame
+  `gpu_surface_acquire_target` returned: `gpu_surface_present`, `gpu_surface_resize` and
+  `gpu_surface_release` drop it. Such a release returned 0 and now returns `GPU_ERR_TEXTURE`.
+- **`gpu_context_release` forgets the context.** A wgpu context's handles and backend are zeroed, so
+  a later call on it is refused at its dispatcher, where it handed wgpu-native the released device,
+  and a second release does nothing, where it released the handles again. The NVIDIA release zeroes
+  the fd, channel and BO fields it frees: a second release closed the same fd number again, by then
+  perhaps another context's. (audit #143) **Migration:** Release what a context made (buffers,
+  textures, pipelines, surfaces) before the context: a release through a released wgpu context does
+  nothing, so a child released after it stays allocated.
+- **`gpu_buffer_create` refuses a size <= 0 on every backend** (reason recorded): a zero-length
+  buffer, which WebGPU allows, now returns 0 on wgpu, as it always did on native. The wgpu create is
+  error-scoped, so a buffer its validation refuses (past `maxBufferSize`) returns 0 with wgpu's
+  reason, where it returned an invalid handle whose failure surfaced later. (audit #166)
+  **Migration:** Don't create a zero-size buffer. Check `gpu_buffer_create` for 0;
+  `gpu_last_error_message()` says why.
+- **A lost wgpu device reports `GPU_ERR_DEVICE_LOST`, and a create's out-of-memory
+  `GPU_ERR_OUT_OF_MEMORY`**, where both read as `GPU_ERR_VALIDATION`. wgpu-native v29 reports both
+  as Validation: once wgpu-core lost the device (an out-of-memory or driver error in a create),
+  every later create and command-buffer finish read as a validation error, and recovery keyed on
+  `GPU_ERR_DEVICE_LOST` never ran on wgpu. A create's scope, `gpu_error_scope_pop`, `gpu_error_take`
+  and the v2 read now match wgpu-core's message, a whole line. (audit #1011) **Migration:** On wgpu,
+  expect `GPU_ERR_DEVICE_LOST` / `GPU_ERR_OUT_OF_MEMORY` from a create, `gpu_render_pass_end`,
+  `gpu_error_scope_pop` and `gpu_error_take` where `GPU_ERR_VALIDATION` came back; a test for
+  `GPU_ERR_VALIDATION` alone misses them. A lost device does not come back: stop using its context.
+- **Buffer bindings reach wgpu with an explicit size (wgpu).** A bind group buffer entry bound to
+  the end (size 0) and every `gpu_compute_dispatch` binding went as `WGPU_WHOLE_SIZE`, which wgpu
+  turns into a `VK_WHOLE_SIZE` range over its padding: a 256-byte VERTEX | STORAGE buffer bound to
+  the end showed shaders 260 bytes, the last 4 never initialized. Sizes are resolved against the
+  buffer's, and `gpu_bg_buffer` refuses an offset that is not a multiple of 256,
+  `gpu_bind_group_create` an offset at or past the buffer's end or a range past it,
+  `gpu_compute_dispatch` a buffer of size 0, each `GPU_ERR_BUFFER` with the reason recorded; wgpu
+  refused these in its own words. (audit #1007) **Migration:** Bind a buffer at an offset that is a
+  multiple of 256 (`GPU_DYNAMIC_OFFSET_ALIGN`), with a range inside it, and check `gpu_bg_buffer`'s
+  return: a refused entry is not added.
+- **`gpu_render_pass_set_vertex_buffer` / `_set_index_buffer` (wgpu) refuse a window past the
+  buffer's end** before wgpu (`GPU_ERR_BUFFER`, reason recorded), and an index buffer bound at its
+  end. Such a window failed the pass at `gpu_render_pass_end`, dropping the frame, and an index
+  buffer at its end reached Vulkan at an offset `vkCmdBindIndexBuffer` does not allow. (audit #1006)
+  **Migration:** Keep a vertex or index window inside its buffer (size 0 still binds to the end),
+  and bind an index buffer at an offset below its size.
+- **`growable_buffer_update` returns -1 for a grow wgpu refuses, and keeps the old buffer.** It
+  released the old buffer first and returned 1 with an invalid one in its place: a 160 MiB buffer
+  asked for 170 MiB doubled past `maxBufferSize` into an invalid 320 MiB one that every later write
+  went to. The new buffer is created, error-scoped, before the old one goes, and the doubling stops
+  at 256 MiB. `rtb_build` and `depth_texture_new` likewise return 0 for what wgpu refuses (an
+  unsupported format, a sample count the device does not grant), where they returned a target with
+  an invalid attachment. (audit #181) **Migration:** Test `growable_buffer_update` for -1: nothing
+  was written, and the old buffer, its capacity and its bind groups stay valid
+  (`gpu_last_error_message()` says why). A test of `!= 0` reads -1 as a grow.
+- **A consumer's error scope no longer sees what the context-less v2 creates refuse**:
+  `compute_pipeline_new`, `rtb_build`, `depth_texture_new`, `growable_buffer_update` and the shader
+  cache's compiles. Each now error-scopes its own creates and has no context to hand the error to,
+  so a `gpu_error_scope_push` / `_pop` around one pops 0 where it popped wgpu's
+  `GPU_ERR_VALIDATION`; the call's own return reports the refusal, its reason in
+  `gpu_last_error_message()`, as for `render_pipeline_create_simple` since 4.3.0. (audit #170 / #181
+  / #151) **Migration:** Test these calls' returns (0; -1 from `growable_buffer_update`) and read
+  `gpu_last_error()` / `gpu_last_error_message()`, not a scope around them.
+- **`gpu_surface_configure_native_kiosk` / `_native_logind` refuse a context that is not native AMD
+  or NVIDIA** (`GPU_ERR_SURFACE_CONFIG`, reason recorded). On wgpu they reconfigured the context's
+  WGPUSurface and returned a wgpu record as a native surface, and the logind entry kept the device
+  and fd it took from logind; it now checks the backend and its configure slot before it asks logind
+  for a device. (audit #254) **Migration:** On a wgpu context, configure with
+  `gpu_surface_configure_wgpu`, `gpu_surface_create_wayland` or `gpu_surface_wayland_new`.
+- **Every `rg_add_*` returns -1 on a built graph**, allocating nothing, until `rg_release` unbuilds
+  it; 4.5.0 refused only `rg_node_reads` / `_writes` / `_queue` there. A node added after the build
+  had no lifetime, wait or schedule batch: wgpu encoded it last, outside the sort, and native AMD
+  dispatched it but drained only the scheduled queues, so it could outlive `rg_execute_mq`. The
+  native executor also refuses a schedule made for another node count (`GPU_ERR_OTHER`, recorded,
+  before any dispatch) (audit #388 / #417). **Migration:** Add every node and transient before
+  `rg_build` / `rg_build_ctx`, or after `rg_release`. A node that uses a transient is added with 0
+  where the handle goes and given it after the build: `rg_node_set_pass` (render), and the new
+  `rg_node_set_bind_group` (compute) and `rg_node_set_copy` (copy). A rebuild after `rg_release`
+  makes new transients, so set them again: on wgpu `rg_release` zeroes a copy node's handle to a
+  transient it releases, so a copy not set again is refused at execute instead of reaching
+  wgpu-native.
+- **`rg_build` with a wgpu device checks every transient before creating any**: a buffer size <= 0
+  or a usage bit past `WGPU_BUFFER_USAGE_QUERY_RESOLVE` (0x200) is `GPU_ERR_BUFFER`, a texture side
+  outside 1 .. 8192 `GPU_ERR_TEXTURE_DIMENSION` (the u32 descriptor field made a texture declared
+  0x100000040 wide 64 wide). If wgpu creates nothing for a transient, the build returns
+  `GPU_ERR_OUT_OF_MEMORY` and releases what it made; it used to succeed. Each leaves the graph
+  unbuilt with the reason recorded; `rg_build_ctx` passes the codes through on wgpu (audit #419).
+  **Migration:** `rg_build` returned only 0 or 1 (a cycle): treat any non-zero result as a failure.
+  A `GPU_ERR_*` result has its reason in `gpu_last_error_message()`; a cycle's 1 records none, as
+  before. A zero-size transient buffer, which wgpu created, is now refused, as `gpu_buffer_create`
+  and native AMD refuse one: give it a positive size. `rg_build(g, 0)` (no device) creates and
+  checks nothing, as before.
+- **Render-graph copy nodes default to `QUEUE_KIND_TRANSFER`** (`rg_add_copy_buf_buf`,
+  `rg_add_copy_tex_buf`), the SDMA ring native AMD copies on. They defaulted to GRAPHICS, where
+  native AMD refused every copy with `GPU_ERR_TRANSFER` and stopped the graph. wgpu's command stream
+  is unchanged; `rg_node_queue_get`, the `rg_schedule_*` accessors, `rg_node_batch_idx` and
+  `rg_to_dot` report TRANSFER for a copy node (audit #420). **Migration:** A copy no longer needs
+  `rg_node_queue(g, node, QUEUE_KIND_TRANSFER)` to run on native AMD; a graph that sets it is
+  unchanged. Code that reads a copy node's queue, or the schedule's batches and fence edges, sees
+  TRANSFER. To keep a copy on GRAPHICS, call `rg_node_queue(g, node, QUEUE_KIND_GRAPHICS)` before
+  the build; native AMD still refuses a copy there.
+- **`rg_build` / `rg_build_ctx` on wgpu error-scope each transient's creates, and refuse a transient
+  texture usage bit past `RENDER_ATTACHMENT` (0x10).** A create wgpu refuses (a buffer past
+  `maxBufferSize`, a texture usage of 0, a format and usage wgpu does not pair) still built with
+  result 0. wgpu hands back a handle even for a create it refuses, so the error waited in the
+  launcher's uncaptured record and the frame was lost at `rg_execute`'s finish. The build now fails
+  with the code the scope caught (`GPU_ERR_VALIDATION`, or `GPU_ERR_DEVICE_LOST` /
+  `GPU_ERR_OUT_OF_MEMORY` when wgpu's message says so), with its reason in
+  `gpu_last_error_message()`. It releases what it made and leaves the graph unbuilt. Transients are
+  created in the order they were added, so those after the refused one are never created.
+  `rg_build_ctx` also notes the code on an error scope open on its context. With a launcher older
+  than 4.3.0 (no scope slots) the creates run unscoped, as before. A texture usage bit past 0x10
+  (webgpu.h's `TransientAttachment` 0x20, wgpu's native bits, or a bit nothing defines) is refused
+  before anything is created: `GPU_ERR_TEXTURE`, with the reason recorded. Such a bit used to reach
+  wgpu-native's texture create, which aborts the process on a usage bit it cannot convert. The
+  transient descriptors are on the stack: the v2 builders bump-allocated 48 bytes for each buffer
+  and 144 for each texture on every build (audit #387). **Migration:** A `gpu_error_scope_push` /
+  `_pop` around a plain `rg_build` now pops 0 where it popped wgpu's `GPU_ERR_VALIDATION`: test
+  `rg_build`'s result and read `gpu_last_error_message()`, or build with `rg_build_ctx`, whose
+  context's scope still sees the error. Give a transient texture only the usages mabda names
+  (`WGPU_TEXTURE_USAGE_COPY_SRC` to `WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT`, 0x01 to 0x10).
+- **On native AMD `gpu_ctx_supports_format` answers per format**, as `native_texfmt_sampleable`
+  (which the native sampleable create uses) does: BC6H, which native AMD cannot sample, answers 0;
+  BC1 / BC3 / BC4 / BC5 / BC7 and the BC1 / BC3 / BC7 sRGB ids still answer 1. A BC6H DDS or KTX2
+  there is now refused with `GPU_ERR_FORMAT_UNSUPPORTED` before anything is created. A 2D one loaded
+  as storage that could not be sampled, and an array or cube failed at create as `GPU_ERR_TEXTURE`
+  (audit #127). **Migration:** Sample BC6H on wgpu; native AMD BC6H sampling is open work
+  (`docs/development/roadmap.md`, "BC6H sampling"). To hold BC6H blocks as storage on native AMD,
+  create the texture with `gpu_texture_create_2d_fmt_mipped` and write its levels with
+  `gpu_texture_write_level`.
+- **A volume (3D) DDS or KTX2 is refused** as `GPU_ERR_FORMAT_UNSUPPORTED`: a DDS with caps2 VOLUME,
+  or DDSD_DEPTH and a depth past 1, or a DX10 `resourceDimension` of texture3D or buffer, and a KTX2
+  with a pixelDepth past 1. A volume DDS loaded as a 2D texture of its first depth slice (a mipped
+  one uploaded its next slices' bytes as its mip levels), and the load reported success; a volume
+  KTX2 failed as `GPU_ERR_CONTAINER_PARSE`. A DX10 `resourceDimension` past 4 is now
+  `GPU_ERR_CONTAINER_PARSE` (audit #126 / #134). **Migration:** mabda has no 3D texture. Write the
+  slices as a single-level 2D array (DX10 `arraySize`, KTX2 `layerCount`), which the loaders take,
+  or upload them with `gpu_texture_create_2d_array` and `gpu_texture_write_layer_level`. A DX10
+  header's `resourceDimension` must be 0, 2 or 3 (3 is texture2D).
+- **KTX2 and DDS containers map RGB10A2, R8 and R16F** (VkFormat 64 / 9 / 76, DXGI 24 / 61 / 54),
+  and the legacy DDS FourCCs 'ATI1' / 'BC4U' load as BC4 and 'ATI2' / 'BC5U' as BC5 ('BC4S' / 'BC5S'
+  stay refused). All were refused as unmapped (`GPU_ERR_FORMAT_UNSUPPORTED`). The three formats load
+  on wgpu; native AMD, which has no T# for them, and NVIDIA refuse them before anything is created
+  (audit #141). **Migration:** `mabda_texfmt_from_vk_format` / `mabda_texfmt_from_dxgi_format`
+  return these ids for those numbers instead of -1. A consumer that mapped them itself can drop its
+  mapping; one that relied on the refusal reads `gpu_texture_format` after the load.
+- **On wgpu, `gpu_buffer_create` returns 0 for a buffer it does not make.** A buffer wgpu refuses
+  (past the default 256 MiB `maxBufferSize`) is released and 0 returned, wgpu's reason recorded and
+  reported to an error scope open on the context; it came back as an invalid buffer whose writes
+  reported success. A size <= 0 and a usage bit WebGPU does not define (0x400 and up; from 0x1000
+  wgpu-native aborted) are refused before wgpu, by `gpu_buffer_create` on every backend (the reason
+  recorded) and again in the wgpu slot, so a 0-byte buffer, which WebGPU allows, is refused on wgpu
+  as on native. (audit #77 / #92) **Migration:** Ask for at least one byte and test the handle for
+  0, as on native; gpu_last_error_message() says why. An out-of-memory error, which the create's
+  Validation scope does not catch, still leaves an invalid buffer for gpu_error_take.
+- **`growable_buffer_new` returns 0, the reason recorded, for a capacity <= 0, a usage bit past
+  `WGPU_BUFFER_USAGE_QUERY_RESOLVE`, or a buffer wgpu refuses** (its create is error-scoped, in a
+  scope of its own). It returned its record whatever happened, holding the refused buffer's invalid
+  handle, and an undefined usage bit aborted the process inside wgpu-native. A 0 is safe to pass on:
+  the accessors answer 0 and `growable_buffer_update` returns -1. (audit R1-20) **Migration:** Test
+  growable_buffer_new's result for 0; gpu_last_error_message() says why. An error scope a consumer
+  has open around the call no longer sees wgpu's refusal: read gpu_last_error().
+- **`texture_create_rgba8` and `texture_create_render_target_rgba8` are error-scoped** like the
+  other v2 builders: a texture wgpu refuses is released and 0 returned, with wgpu's reason in
+  `gpu_last_error_message()`, where the refused handle came back looking valid. The scope is mabda's
+  own, so an error scope a consumer has open around them no longer sees that refusal. (audit R1-19)
+  **Migration:** Test the handle for 0 and read gpu_last_error() / gpu_last_error_message(); a
+  gpu_error_scope_pop around these calls returns 0 for their refusals.
+- **A KTX2 or DDS load on a backend with no create or level upload for its shape fails
+  `GPU_ERR_FORMAT_UNSUPPORTED`, before its levels are read**, the reason recorded. On NVIDIA, which
+  has no sampleable, mipped, array or cube create, an RGBA8 container passed the format gate, had
+  its levels checked, and failed at create as `GPU_ERR_TEXTURE`. (audit #1039) **Migration:** Treat
+  GPU_ERR_FORMAT_UNSUPPORTED from gpu_texture_load_ktx2 / gpu_texture_load_dds as "this context
+  cannot load the file", as for a format it cannot sample; on NVIDIA that is every container.
+- **A KTX2 BC1_RGB file (vkFormat 131 / 132) whose three-colour block uses index 3 is refused**
+  (`GPU_ERR_FORMAT_UNSUPPORTED`, reason recorded, the texture released). mabda loads BC1_RGB as BC1,
+  which reads that texel as transparent black where BC1_RGB's is opaque black, so it sampled
+  transparent on wgpu and native AMD. Each level is checked before it is written; every other
+  BC1_RGB file loads as before, and DDS (punch-through BC1 by definition) is unchanged. (audit
+  #1038) **Migration:** Re-encode such a texture without index 3 in its three-colour blocks
+  (four-colour blocks only), or ship it uncompressed, until mabda has BC1_RGB format ids.
+- **A KTX2 file with levelCount 0** (its base level only, the rest to be generated): with a
+  block-compressed format, which KTX2 forbids, it is refused (`GPU_ERR_CONTAINER_PARSE`, reason
+  recorded) where it loaded as one level; an uncompressed 2D one loads on wgpu as its full chain,
+  level 0 written and the rest generated (RGBA8, BGRA8, their sRGB twins, RGBA16F). Elsewhere it
+  still loads its one level. (audit #1040) **Migration:** Re-export a compressed levelCount-0 file
+  with its levels. On wgpu an uncompressed one now comes back mipped; a consumer that generated its
+  levels itself after the load can stop.
+- **Removed the unused `mabda_wgsl_downsample_2x2` and `_wgsl_append`** (`src/backend_wgpu.cyr`,
+  @internal): wgpu mip generation has been a render blit since 4.3.1, nothing ran that shader, and
+  its comment claimed the wgpu generate slot did. (audit #87) **Migration:** None needed: nothing in
+  mabda or the checked consumers (soorat, ranga, bijli, aethersafta) called them, and an @internal
+  name is not API (ADR 005). Mips come from gpu_texture_generate_mipmaps.
+- **`sampler_descriptor` and `blend_state_new` return 0, and `blend_state` returns
+  `GPU_ERR_PIPELINE`, for an unknown preset.** Each records `GPU_ERR_PIPELINE` with the reason
+  before anything is allocated, and `blend_state` leaves `dst` untouched. `sampler_descriptor`
+  handed back an all-zero descriptor (`maxAnisotropy` 0), which wgpu refused at the sampler create,
+  a later and unrelated call. `blend_state` wrote nothing and returned 0, and `blend_state_new`
+  handed back 24 zero bytes, which wgpu blends as opaque; neither reported an error. With the heap
+  exhausted, `sampler_descriptor`, `blend_state_new` and `wgpu_sampler_descriptor_from_intent`
+  return 0, where they stored through address 0 (audit #221). **Migration:** Check
+  `sampler_descriptor` and `blend_state_new` for 0 before passing the result to wgpu:
+  `wgpuDeviceCreateSampler` takes a NULL descriptor as a default sampler, and a colour target with
+  no blend state does not blend. Test `blend_state`'s return (0 or `GPU_ERR_PIPELINE`). The Blend
+  Modes example in `docs/guides/usage.md` notes `blend_state_new`'s 0.
+- **`gpu_surface_configure_wgpu` takes a wgpu context only.** Any other context (native AMD, NVIDIA,
+  or a backend with no kind) is refused before anything is stashed, with `GPU_ERR_SURFACE_CONFIG`
+  and the reason recorded. This mirrors the native entries' check (#254). On a native AMD or NVIDIA
+  context it ran the native modeset on the card fd that a live kiosk or logind surface had left on
+  the context, a second modeset on that card. It then returned that native surface as the wgpu one
+  and left the WGPUSurface on the context. A kiosk configure that the backend refuses no longer
+  leaves the caller's card fd stashed on the context; the logind entry already cleared it (audit
+  #242). **Migration:** On a native AMD or NVIDIA context, configure with
+  `gpu_surface_configure_native_kiosk` or `_native_logind`. A stand-in context handed to
+  `gpu_surface_configure_wgpu` needs a backend of kind `BACKEND_KIND_WGPU` (`backend_set_kind`).
+- **`gpu_buffer_write` / `gpu_buffer_read` refuse a null buffer with `GPU_ERR_BUFFER` on every
+  backend**, with the reason recorded, before the backend is reached. Native AMD and NVIDIA answered
+  `GPU_ERR_OTHER` and wgpu `GPU_ERR_BUFFER`, so a caller that branched on the code saw two values
+  for one mistake. The calls' docs now say where the backends differ. On wgpu a write's `off` and
+  `n` must be multiples of 4 and a read is at most 256 MiB; native takes any byte size and has no
+  read cap. wgpu's refusal of an unaligned write now records why, since the same write passes on
+  native (audit #472). **Migration:** On native AMD / NVIDIA, match `GPU_ERR_BUFFER`, not
+  `GPU_ERR_OTHER`, for a null buffer. Keep a buffer write that must run on both backends 4-byte
+  aligned.
+
+### Deprecated
+- **`native_cs_submit` (the BO-list-by-handle CS submit), `native_bo_create_vram` and
+  `native_probe_device`**: nothing in mabda, its programs or its consumers calls them. They stay in
+  4.5.3 with their 4.5.2 behaviour (a VRAM BO still asks for CPU_ACCESS_REQUIRED); removing them
+  waits for v5.0 at the earliest (roadmap, "Removals 4.5.3 deprecated") (audit #280).
+- **A native AMD mipped texture's whole padded chain as `gpu_texture_write` / `gpu_texture_read`'s
+  `n`.** Both calls move layer 0, level 0, with `n` that level's tight size
+  (`mabda_texfmt_data_size`), on every backend; native AMD refused that size for a mipped texture
+  and took only the whole chain, every level padded to 256 bytes. The chain size is still taken in
+  4.5.3, native AMD only (audit #473).
+- **`GFX9_CB_COLOR_CONTROL_NORMAL` (0xCC)** is not a CB_COLOR_CONTROL register value, whatever its
+  name says: 0xCC is the ROP3 field's COPY, now also named `GFX9_CB_ROP3_COPY`, and written to the
+  register it decodes as CB_DECOMPRESS with degamma on and ROP3_CLEAR. The register value is
+  `GFX9_CB_COLOR_CONTROL_NORMAL_COPY` (0xCC0010), which the pipeline composer emits and its test now
+  decodes field by field. No library path, program or checked consumer reads the old name (audit
+  #305 / #289).
+- **`native_pm4_context_control` and `IT_CONTEXT_CONTROL`** are unused, kept only so the bundle's
+  names stay put (removal: the roadmap's "Removals 4.5.3 deprecated"). The function's doc told
+  callers to emit a CONTEXT_CONTROL at the start of every IB, but amdgpu writes one before every GFX
+  submission, and a second one in the IB left the 2026-05-12 hang unchanged. A test pins that no
+  render stream carries one (audit #237 / #300).
+- **`GFX9_EXEC_SAVE_SGPR` and `gfx9_reg_lastuse`** (`@internal`) are deprecated: nothing has read
+  the constant since 4.4.0 replaced the single saved-EXEC pair with a stack of them, and nothing has
+  ever called the function. They stay in this patch release because the dist bundle exports them;
+  removing them, a breaking change, is the maintainer's call. (audit #362)
+- **19 unused wgpu FFI helpers and the `WGPUCallbackMode` / `WGPURequestStatus` enums** (all
+  @internal), several of which cannot work through the launcher: a callback info goes to wgpu by
+  value, and slots 26 and 29 take a label string. The builders `wgpu_instance_descriptor`,
+  `wgpu_request_adapter_options`, `wgpu_callback_info`, `wgpu_queue_descriptor`,
+  `wgpu_device_descriptor`, `wgpu_device_descriptor_set_lost_callback`,
+  `wgpu_command_encoder_descriptor`, `wgpu_texture_descriptor_mipped`,
+  `wgpu_texel_copy_texture_info_layer`, `wgpu_command_buffer_descriptor`,
+  `wgpu_buffer_map_callback_info`, `wgpu_request_adapter_callback_info` and
+  `wgpu_request_device_callback_info`; the wrappers `wgpu_create_instance`,
+  `wgpu_instance_process_events`, `wgpu_request_adapter_sync`, `wgpu_request_device_sync`,
+  `wgpu_device_get_queue` and `wgpu_buffer_destroy`. All remain in 4.5.3; the two request helpers no
+  longer allocate 8 bytes a call. (audit #36)
+
+### Fixed — native AMD: queues, sync, resources and the render path
+- **Native AMD submits own their IB slice until its job is done.** The GPU fetches an IB when the
+  job runs, but only the render-graph executor rotated the 16 slices: submits outside it
+  (`gpu_compute_dispatch` on a current queue, `gpu_buffer_copy`, `gpu_render_pass_draw`, the tiled
+  texture copies) shared one, so a queued job could run the next one's PM4. A submit now waits out
+  its slice's last job or refuses, changing nothing, and a textured draw keeps its descriptor block
+  in its own slice. `GPU_CONTEXT_SIZE` 208 → 216. HW gate: `make test-native-queue-burst-e2e` (audit
+  #156, HIGH; #188).
+- **Native AMD reuses a released GPU VA range for any create that fits**, not only one of the same
+  size: a create takes the smallest listed range that holds it, a release merges with its free
+  neighbours (or, when it ends at its region's cursor, moves the cursor back), and render targets
+  keep their own list. Churning objects of varying sizes (images, per-operation buffers) ran the 2
+  GiB texture / buffer region or the 256 MiB target region out with nothing live. A full region in
+  `gpu_texture_generate_mipmaps` is now `GPU_ERR_OUT_OF_MEMORY` with the reason recorded, not a bare
+  `GPU_ERR_OTHER` (audit #266).
+- **A native AMD texture bound into two render passes samples in each with that pass's own sampler
+  and array layer.** The bind wrote both into the texture's one descriptor block, so a render graph,
+  which binds every node's pass before it runs, drew the first pass with the second bind's filter,
+  wrap mode and layer. The bind now records them on the pass and the draw builds its block in its
+  own IB slice; a 0 or invalid sampler samples with the texture's create-time POINT / CLAMP (wgpu
+  reads a 0 sampler as POINT / CLAMP too). `NATIVE_PASS_STRUCT_SIZE` 40 → 56 (audit #303).
+- **Native texture uploads and readbacks copy with `gpu_copy_bytes`**: on AMD `gpu_texture_write`,
+  `gpu_texture_write_level`, `gpu_texture_write_layer_level` and `gpu_texture_read` (so every PNG /
+  JPEG / DDS / KTX2 load), the tiled copies' staging and the draw's 968-byte pipeline-block splice,
+  and NVIDIA's texture write and read. 4.3.0 moved only the buffer paths off the stdlib byte loop:
+  these ran about 7.5x slower (a 1080p RGBA8 upload took about 13 ms on the Cezanne) (audit #265).
+- **Native AMD `gpu_texture_generate_mipmaps` is correct for non-power-of-two and non-square
+  chains.** The kernel addresses a source exactly twice its level's width: an odd source width
+  sheared every row, a source one texel wide or tall was read past, and the call returned 0. Such a
+  level is now box-filtered on the CPU through the chain's mapping with the kernel's arithmetic ((a
+  + b + c + d) >> 2 a channel); square power-of-two chains dispatch as before, and the kernel's BO
+  is made at the first GPU level, so a chain with none makes no BO and submits nothing (audit #159).
+- **Native AMD `gpu_texture_generate_mipmaps` waits for the context's queued GPU work before its
+  first level.** It waited for nothing, so a level 0 still being written by queue-targeted work
+  could race the first downsample dispatch (amdgpu does not order one VM's rings). A failed wait is
+  returned with its reason, and nothing is dispatched or written (audit R1-8).
+- **The native AMD mipped texture creates give their texture VA range back when the BO create or map
+  fails**, as the single-level creates have since the 2026-07-01 audit (M3).
+  `gpu_texture_create_2d_rgba8_mipped`, `gpu_texture_create_2d_fmt_mipped` and the DDS / KTX2 /
+  mipped PNG / JPEG loads behind them kept the chain's span of the context's 2 GiB texture region on
+  every failure (audit #161).
+- **Native AMD render passes take their record from a pool and give it back at
+  `gpu_render_pass_end`.** Every begin allocated a 40-byte record that nothing gave back, so a frame
+  loop grew the heap by one record a pass; 1000 begin / end pairs now allocate nothing once warm. A
+  second end, or a record no begin issued, is refused by the pool (audit #41 / #471).
+- **The native DRM nodes open close-on-exec and never as fd 0, 1 or 2**: the render node
+  (`native_open_render_node`, so every AMD and NVIDIA context) and NVIDIA's card-node scan
+  (`native_nv_open_card_node`), as libdrm and Mesa open them. A consumer that forked and exec'd
+  handed the child its DRM file (GEM handles, GPU VM, contexts), and a node opened as fd 0 with
+  stdin closed read as "no fd": the context refused every queue and never closed it (audit #190).
+- **Native AMD object records come from record pools, as wgpu's have since 4.5.2.** Buffers,
+  textures, compiled shader modules, render targets and pipelines give their record back at release,
+  and a failed create gives it back too, so create / release churn no longer grows the heap (ranga
+  makes a parameter buffer per operation). As on wgpu, a released handle reads zeros through the
+  pool's 16-release quarantine and can name a newer object after it (audit #164).
+- **`gpu_context_release` on native AMD frees the context's stub BO and zeroes what the record
+  held.** The stub's CPU mapping kept the DRM file, the GPU VM and the BO alive until the process
+  exited, once per context created and released, and a second release closed the same descriptor
+  number again, by then perhaps another context's; it now does nothing (audit #162).
+- **A native AMD render target handed to a texture slot (as wgpu allows) reads as a linear,
+  unsampleable, single-layer surface**, and `gpu_texture_release` of one releases it as a target:
+  its VA goes back to the target region and its record to its pool. The texture slots read and wrote
+  a 48-byte target record at the texture's +48..+63, past its end: `gpu_render_pass_bind_texture`
+  took a descriptor VA from there, and the release made its unmap span from it and zeroed it.
+  `NATIVE_RT_STRUCT_SIZE` 48 → 64 (`NATIVE_TEX_STRUCT_SIZE`), the texture-only fields zero (audit
+  #200).
+- **A native AMD draw whose bound texture was released after `gpu_render_pass_bind_texture` is
+  refused** with `GPU_ERR_TEXTURE`, the reason recorded, as wgpu's draw refuses a released view. It
+  went out as a textured draw whose shader loaded its descriptor from GPU address 0, and reported
+  success. The bind stays on the pass, so each later draw of it is refused too until a live texture
+  is bound (audit #206).
+- **A native AMD texture bind lasts for its pass, as on wgpu.** Each draw cleared it, so a render
+  graph run a second time (it replays the passes it was given) drew its sampling nodes untextured,
+  the textured shader reading a stale descriptor pointer, and `rg_execute_mq` returned 0. A pass
+  begins with no bind (audit #415).
+- **The native AMD render pipeline create refuses a compiled (SPIR-V) module** with
+  `GPU_ERR_PIPELINE` and the reason, before any ioctl. It packed the module record as a pre-compiled
+  (handle, va) pair, so the create succeeded and only the draw failed, its BO list refused and
+  reported as `GPU_ERR_ADAPTER_NOT_FOUND` (audit #270).
+- **A native AMD `gpu_shader_module_create_spirv` given a null pointer returns 0 with
+  `SHMOD_ERR_NULL_WORDS`** (under 20 bytes, `SHMOD_ERR_TOO_SHORT`) instead of faulting: the f64
+  probe read the module before those checks. Native f64 has been on since F.7, so the probe no
+  longer scans the module (audit #163).
+- **On native AMD, `gpu_last_shader_error()` names a module create that ran out of context VA
+  `SHMOD_ERR_VA_ALLOC`** (it read `SHMOD_ERR_ISA_TOO_BIG`), and `gpu_buffer_create` no longer
+  overwrites it: 4.1.0 put the module's VA stamp in the buffer create, which set it on every call,
+  even a successful one (audit #160).
+- **`native_tiled_geometry` and `native_tex_tiled_params` return -1 with the output zeroed for what
+  addrlib's Block256_2d cannot describe.** A 32-byte element divided by a zero block side (SIGFPE),
+  a 12-byte one took the 8-byte block, and a block count of 0, or one so large the size wrapped to
+  0, gave a size of 0 with success. `_native_align_up` returns 0 for a non-positive alignment
+  instead of dividing by it. In-tree callers are unchanged (audit #1013).
+- **The native texture release unmaps `native_texture_va_span(tex)`**, the span the context's free
+  list gets back; it repeated that arithmetic, which could drift and list a range other than the one
+  unmapped. A test pins the span (a sampleable texture's runs past its T# and S#) and that the
+  release clears the descriptor VA, so a released texture does not bind (audit #272, regression
+  check RG-21).
+- **Native AMD render-target and render-pipeline creates record why they return 0.** An odd side is
+  `GPU_ERR_TEXTURE_DIMENSION` before any VA or record is taken (`gpu_render_target_create` took and
+  rolled back a VA, then returned a bare 0); a full target VA region, a failed BO create or map, a
+  failed DEV_INFO query and a failed pack record theirs. A refused target create gives its record
+  back, where each left one on the heap (audit #205 / #45 / #269).
+- **Native AMD texture and buffer creates record why they refuse**; no return value changed. A
+  mipped cube is `GPU_ERR_NOT_IMPLEMENTED` (native cubes are single-level, and
+  `gpu_texture_create_cube`'s default `mip_count` 0 asks for the full chain, as its doc now says); a
+  format with no T#, or one native does not sample (BC6H, ETC2, ASTC), `GPU_ERR_FORMAT_UNSUPPORTED`;
+  a full VA region `GPU_ERR_OUT_OF_MEMORY`; a failed BO create or VA map the `GPU_ERR_*` its errno
+  maps to (audit #193 / #475).
+- **The native AMD surface configure records why it failed** past its size guards: no card or render
+  fd, KMS discovery (MODE_GETRESOURCES refused), and the second framebuffer with its stage (BO,
+  PRIME or ADDFB2), each `GPU_ERR_SURFACE_CONFIG`. They returned a bare 0; the modeset has recorded
+  its reason since 4.4.0 (audit #245 / #269).
+- **Native AMD `gpu_render_pass_bind_texture` records why it refuses a texture with no T#** (a
+  storage texture, a mip chain, or a released texture); it returned a bare `GPU_ERR_TEXTURE` (audit
+  R1-6).
+- **The native AMD texture writes (whole, per level, per layer), the read and the tiled copy under
+  them record the reason for every refusal**, the codes unchanged, so a loader passing one through
+  no longer leaves an older call's message in `gpu_last_error_message` (audit R1-7).
+- **The wgpu texture readback records why it refuses.** `gpu_render_target_read` and
+  `gpu_texture_read` (one slot) record a reason for each refusal, the codes unchanged: a byte count
+  other than the level's size, a compressed format, a level or layer past the texture, a null or
+  negative argument, a failed staging map. They left an older error's message there (audit R1-16).
+- **Tests: the native format-mipped, buffer and RGBA8 create guards are pinned by what a create past
+  them would leave**, a recorded refusal or a reserved VA, each beside a valid-create control; the
+  old asserts passed with the guard deleted. NVIDIA's RGBA8 texture-create slot records its size
+  refusal (`GPU_ERR_TEXTURE_DIMENSION`, a side outside 1..8192) where it returned a bare 0, the same
+  as a failed BO; `gpu_texture_create_2d_rgba8` refuses such a size before the slot, with
+  `GPU_ERR_TEXTURE` (audit #1028).
+- **A native ioctl a signal interrupts is issued again** (`_mabda_ioctl` through
+  `_native_ioctl_retry`), as libdrm's `drmIoctl` does. A syncobj wait that returned -EINTR (a
+  consumer handler installed without `SA_RESTART`) was reported as `GPU_ERR_OTHER` while its job
+  still ran, and an interrupted CS submit failed the same way; it queued nothing, so the retry
+  cannot submit twice. The waits' absolute deadlines bound the retry, and -EAGAIN is not retried
+  (audit #277 / #465).
+- **`native_drm_version` checks the driver-name length a node reports before it sizes a buffer** (at
+  most 64 bytes, else -EINVAL; a failed alloc is -ENOMEM). A reply of 2 GiB or more made `alloc`
+  return 0 and the memset fault, during a device probe or the NVIDIA card-node scan. After the
+  second pass the length is clamped to the buffer and the pointer restored, and a failure leaves the
+  struct zeroed (audit #225).
+- **The native SDMA texture copy keeps the kernel's errno when its syncobj cannot be created** (a
+  clock failure is -EINVAL). Both returned -1, which the errno map read as -EPERM, so a tiled
+  texture write or read reported `GPU_ERR_ADAPTER_NOT_FOUND` (audit #488).
+- **Out of host memory no longer faults three paths**: `queue_new` returns 0, so both queue_get
+  fillers' cleanup runs (native's destroys the syncobj it made); `gpu_timestamps_new` builds its
+  descriptors on its stack (they were allocated unchecked, 128 bytes a call) and, when its 56-byte
+  record cannot be allocated, releases its query set and buffers and returns
+  `Err(GPU_ERR_OUT_OF_MEMORY)`; `gpu_err_new` falls back to one static record (shared, the latest
+  error wins), so an Err made with the heap exhausted is still an Err. All three stored through
+  address 0 (audit #231).
+- **The v2 releases take a null pointer**: `uniform_buffer_release`, `storage_buffer_release`,
+  `texture_release`, `surface_state_release` and `gpu_timestamps_release` return 0 for one, as every
+  v3 release does. They read through it first, so the 0 that a failed `texture_from_rgba` or a
+  refused `surface_state_new` returns faulted (audit R1-21).
+- **`gpu_timestamps_map` records that its mapping is live.** While it is, `gpu_timestamps_resolve`
+  returns `GPU_ERR_BUFFER` with the reason and encodes nothing (its copy into the mapped buffer made
+  the next submit abort the process on wgpu-native v29), and a second map is refused; an unmap with
+  nothing mapped does nothing (it unmapped an idle buffer, a wgpu validation error), and a release
+  unmaps first (audit #1009).
+- **`gpu_timestamps_map` polls the device the timestamps were created on** (0 means that one;
+  another device is refused, with the reason recorded), and **`wgpu_buffer_map_sync` aborts a map
+  whose callback has not run** while its status word is still live. Polling a device that did not
+  own the buffer left the map pending, and its callback later wrote through a dead stack slot. No
+  launcher change (audit #1012).
+- **Native submits take their wait deadline from one helper (`_native_deadline_ns`)**, and the
+  compute dispatch paths no longer zero the PM4 scratch before each build: the composers write every
+  dword they return, and only the stream's bytes are staged into the claimed slice, with
+  `gpu_copy_bytes` (audit #195).
+- **The one-binding native compute drivers are the N-binding ones at n = 1**:
+  `native_compute_dispatch_cached` and `native_compute_dispatch_cached_timeline` wrap
+  `native_compute_dispatch_cached_n` and `native_compute_dispatch_cached_n_timeline`, the RGBA8
+  texture-create slots go through the format slots, and one helper (`_native_bo_list_in`) builds the
+  inline BO-list header, about 170 duplicated lines removed. The ioctl payloads and the texture
+  records are unchanged (audit #196).
+- **`native_ctx_check_reset`'s slow path has CPU coverage**: it takes its reset query through
+  `_native_ctx_check_reset_with`, so the 1 s threshold, the 100 ms settle and the second query are
+  pinned. The assertion labelled "slow path" had taken the fast path (audit #276).
+- **Tests: the native create guards are pinned by what a create past them would leave.** The
+  2D-array, cube and sampleable-create guard tests ran on fd 0 or 1, where GEM_CREATE fails too, so
+  they passed with the guard deleted; on fd -1 they check the recorded reason, an untouched VA
+  cursor and free list, and the tiled span a BC1 64x64 array (0x50000) or cube (0x70000) takes. A
+  target past 8192, and a tiled copy taking no texture VA, are tested (audit #197 / #1027,
+  regression checks RG-15 / RG-23).
+- **Tests: the native dispatch, draw and copy guards are checked with every other argument valid**,
+  on fixtures the call would run on: the compiled dispatch's binding count and LocalSize, the draw
+  slot's vertex count (a refusal stages nothing), the buffer copy's source bound, the
+  compute-dispatch and texture write / read null arguments, the shader-module create's reasons, and
+  the queue's pending-wait refusals. Each old assert passed with its guard deleted, a later check
+  returning the same code (audit #1026 / #1029 / #1030 / #1031 / #1033 / #1043).
+- **Tests:** the native AMD surface release's close of a logind-owned master fd (the 2026-06-14
+  HIGH-2 fix) is pinned, with a second release a no-op and a kiosk fd left open
+  (`test_native_surface_release_master_fd`), and so are the arguments the render tier's descriptor
+  pipeline create hands its slot (`test_native_rtier_pipeline_create_desc_args`) (audit #273).
+- **Tests:** the render tier's `first_instance` refusal is pinned on both native backends, its
+  reason recorded over an older error, and NVIDIA's `first_vertex` too
+  (`test_native_rtier_draw_offsets`); only AMD's `first_vertex` was tested (audit #268).
+- **The 2026-06-14 MED-5 and LOW-6 timestamp fixes have CPU assertions**: a null query set, resolve
+  or read buffer in `gpu_timestamps_new` releases what it made and returns Err, and the resolve and
+  the map clamp a negative or oversized query count (`test_timestamps_new_create_failures`,
+  `test_timestamps_count_clamps`) (audit #229 / #406).
+- **The phase0 timestamp gate no longer hides a missing feature**: on an adapter with
+  TIMESTAMP_QUERY a device without it fails instead of printing SKIP, and the timestamps must carry
+  a positive finite period, exactly 10 ns a tick on the Cezanne (PCI 1002:1638). Any other adapter
+  prints its period: RADV's follows the counter clock, about 37 ns on a 27 MHz AMD part (audit
+  #226).
+- **The native sampling gates clear to their 0x55 sentinel**, so a texel no draw covers still shows
+  as one now that the pass clear lands at the first draw: their opaque-black clear could equal an
+  expected texel and hide a coverage gap (it hid undrawn texels in the sRGB gate and the bilinear
+  POINT check). The ten texture-sampling gates: texture, bilinear, cube, array and compressed
+  sample, BC array, BCn, BC7, PNG load, sRGB (audit R1-27).
+- **Native AMD draws and samples right at any width: a linear surface's rows are 256 bytes apart**
+  (audit #290). GFX9's texture unit (a T#'s PITCH) and colour buffer (`CB_MRT0_EPITCH`) take a
+  SW_LINEAR surface's rows 256 bytes apart, and use a pitch that is not a 256-byte multiple as if
+  rounded down. Native AMD laid every surface out with tight rows (PITCH and EPITCH = width - 1)
+  since v3.0, so any render target, sampleable texture (2D, array, cube; a PNG / JPEG / DDS / KTX2
+  load) or render-graph transient whose rows were not a multiple of 256 bytes (64 RGBA8 texels) drew
+  and sampled wrong. On the Cezanne a solid draw filled only row 0 of a 36 x 20 target, 2340 of 3600
+  pixels of a 100 x 36 one and 829356 of 859320 of a 1260 x 682 window, and a 36 x 20 texture
+  sampled its first row for every row. Every native gate that could see a wrong row had used 64- or
+  256-wide surfaces (the 32-wide bilinear gate's texture is the same on every row). The audit's
+  test-gap finding asked for a gate at such widths (`native_npot_linear_sample_e2e`), and that gate
+  failed on the hardware. Now those surfaces pad each row to `native_linear_pitch_bytes`
+  (`native_rt_pitch_bytes(width)` for a target), the T# and EPITCH carry the padded pitch, an
+  array's or cube's layers sit pitch x height apart, and the CPU paths (`gpu_texture_write`,
+  `_read`, `_write_level`, `_write_layer_level`, `gpu_render_target_read`, the pass clear) move the
+  consumer's tight rows a row at a time. A target record short of its padded span is refused as an
+  attachment and by the readback, where a record holding width x height x 4 bytes was taken. Storage
+  textures and mip chains, which shaders address by VA, keep tight rows. A 64-texel-wide surface's
+  layout is unchanged.
+- **`gpu_texture_write_layer_level` takes level 0's size for layer 0 of a native AMD mip chain**, as
+  `gpu_texture_write` does since #473; it took only the whole chain's bytes (it compared `n` with
+  the record's size, which for a chain is every level). The whole chain is still taken (deprecated,
+  as for `gpu_texture_write`). Found while mapping #290.
+- **`gpu_render_target_release` on a native AMD texture releases it as a texture.** A texture used
+  as an attachment and given to the target release was unmapped by its tight size (not its BO span),
+  the rest of its mapping and its VA range lost, and the target pool refused its record. The target
+  release now hands a texture-region record to the texture release, the mirror of 4.5.3's routing
+  the other way. The leak predates 4.5.3 (it needs a texture released through the target call);
+  reviewing #290 found it.
+- **The native AMD CS submits build their IB chunk, fence chunk and timeline chunk list through pure
+  builders**, so those layouts are CPU-tested: the IB chunk's fields (its pad, instance and ring
+  zero), the fence chunk, and the timeline submit's chunk order and lengths, a TIMELINE_WAIT taking
+  4 dwords a wait. The IB chunk was written by hand in four submits and the fence chunk in two, so
+  only the hardware gates checked them, and a TIMELINE_WAIT length that undercounted would not have
+  failed: the kernel would read fewer waits and the submit race its producer. The submitted bytes
+  are unchanged. The 24-byte CS request in each submit, and the chunk lists of
+  `native_cs_submit_inline_bos` and `native_cs_submit_4chunk`, are still written in place (audit
+  #279).
+- **The native AMD submit drivers size their pending-wait buffers from `QUEUE_PEND_SLOTS`**: `var
+  waits[QUEUE_PEND_SLOTS * 16]` in the compute, SDMA transfer and render timeline drivers, and the
+  timeline CS submit's wait chunk the same, where each was a literal 64. `queue_take_pending_waits`
+  writes 16 bytes for each pending wait, up to `QUEUE_PEND_SLOTS`, so raising the slot count would
+  have overrun every one of these stack buffers, and the stack-array gate cannot bound writes
+  indexed by a separate counter. The frames are unchanged at 4 slots. The queue tests pin the take's
+  write extent, that each of these buffers is sized by the constant, and that the Queue's wait slots
+  end at `QUEUE_STRUCT_SIZE` (audit #282).
+- **`native_syncobj_create` and `native_syncobj_timeline_query` zero their output first**, as
+  `native_syncobj_fence_status` zeroes its status. A failure left the caller's 8 bytes as they were,
+  so a caller that skipped the return check would take stale bytes for a syncobj handle or a
+  timeline point. The one in-tree caller that skips it, the timeline queries in
+  `programs/native_queue_compute_e2e.cyr`, zeroes its buffer first. `native_syncobj_create`'s header
+  said it returns the handle. It returns 0 or a negative errno and writes the handle to
+  `out_handle_ptr`, which holds 0 on failure (audit #283).
+- **Native AMD's textured draw reads a sampler's filter and address bytes through bit 0, as the wgpu
+  draw's sampler cache does.** A tagged value whose bytes are not the 0 / 1 that
+  `gpu_sampler_create` packs sampled differently on the two backends: address 2 was WRAP on native
+  and CLAMP on wgpu, and filter 3 was POINT on native and LINEAR on wgpu. Every value
+  `gpu_sampler_create` returns samples as before (audit #287).
+- **The unused R|W|X GPU-VA permission set `_NATIVE_PERM_FULL` is gone**
+  (`src/backend_native_amdgpu.cyr`). It was left over from bring-up and no mapping used it, but it
+  shipped in `dist/mabda.cyr`, where a new mapping could pick it up. Every native AMD mapping is R|W
+  (`_NATIVE_PERM_DATA`) or R|X (`_NATIVE_PERM_SHADER`, `_NATIVE_PERM_IB`), so no role maps W and X
+  together (audit #485).
+
+### Fixed — surfaces, the Wayland client, KMS, and native AMD PM4 and shaders
+- **`gpu_surface_acquire` on a `gpu_surface_wayland_new` surface hands out its frame record's
+  texture**, as on a `gpu_surface_configure` surface. Since 4.5.1 it took the older path, which
+  asked wgpu for a frame of an unconfigured surface (an abort in wgpu-native) or parked a configured
+  one's frame where `gpu_surface_present` never looks, so the pair never presented and the next
+  resize aborted. An unconfigured window surface is refused (`GPU_ERR_SURFACE_CONFIG`, recorded)
+  (audit #51).
+- **The surface refusals the pinned wgpu-native makes fatal are checked for first.** wgpu-native
+  v29.0.1.1 aborts on any refused `wgpuSurfaceConfigure` / `wgpuSurfaceGetCurrentTexture` rather
+  than report it. Before wgpu configures a WGPUSurface, `gpu_surface_configure` / `_configure_wgpu`
+  drop the unpresented frame of the record the new one supersedes, whichever record owns the
+  context's surface, and resize, `gpu_surface_configure_of` and release drop an older-path texture
+  (a direct `surface_state_acquire`'s) with the frame. `GPU_ALPHA_AUTO` is refused
+  (`GPU_ERR_SURFACE_CONFIG`) on a surface listing neither Opaque nor Inherit (now in
+  `gpu_surface_configure_of`'s doc). A lost device or a driver's refusal still aborts (roadmap,
+  "wgpu-native fatal errors") (audit #50).
+- **A released wgpu surface is refused before wgpu-native sees its NULL WGPUSurface.**
+  `gpu_surface_resize` and `gpu_surface_acquire` on a released record, which the 4.5.2 pool zeroes
+  to kind 0, took the older path and handed wgpu a NULL handle, an abort in wgpu-native (for a
+  window surface's resize, a 4.5.2 regression). Both refuse it now (`GPU_ERR_SURFACE_CONFIG`,
+  recorded). `surface_state_resize` and `surface_state_submit_present` return
+  `GPU_ERR_SURFACE_CONFIG` for a record with no WGPUSurface, and `surface_state_acquire` an `Err` of
+  it, unrecorded (audit #52).
+- **`gpu_surface_configure_wgpu` refuses what the pinned wgpu-native aborted on**, with the reason
+  recorded: a side past 8192 (`GPU_ERR_SURFACE_CONFIG`; a side of 2^32 or more was also cut to its
+  low 32 bits), and a WGPUSurface that does not list RGBA8Unorm (`GPU_ERR_FORMAT_UNSUPPORTED`),
+  Fifo, or Opaque / Inherit for AUTO alpha (`GPU_ERR_SURFACE_CONFIG`); a launcher without slot 79
+  (before 4.3.0) checks only the size. A side of 0 or less, refused before, now records its reason
+  too. A refusal leaves the context's WGPUSurface as it was; the refused handle used to stay there,
+  with no record to release it. `surface_state_new` and `surface_state_resize` cap the size too
+  (audit #54 / #63).
+- **A `gpu_surface_configure_wgpu` record is never offered to the surface pool**: its release (since
+  4.5.2) read the pool's mark 8 to 16 bytes past the record's 104-byte allocation, to refuse it
+  (audit #62).
+- **`gpu_surface_configure` records `GPU_ERR_OUT_OF_MEMORY` when it cannot have a surface record**,
+  as `gpu_surface_wayland_new` does; it returned 0 with no reason (since 4.3.1). It and
+  `gpu_surface_configure_wgpu` record the same when the context's render state, which holds the
+  surface's owner since 4.5.3, cannot be allocated (audit #68).
+- **`gpu_surface_resize` records why it refused a size**; `gpu_last_error_message()` described some
+  earlier error. The surface calls share one size check and one format check, which keep the
+  messages they had (audit #67).
+- **`wlc_window_new` sends a null title as ""**: libwayland's refusal of a NULL one was fatal to the
+  whole connection and read as "never configured". It also checks the xdg_surface and xdg_toplevel
+  it makes, as it checked the wl_surface, and destroys what it made when one is 0 (audit #58).
+- **`wlc_window_surface`, `wlc_window_size` and `wlc_window_closed` take a 0 window** (no
+  wl_surface; 0 x 0; closed, so a loop over a window that never opened ends) instead of reading
+  address 0, 32 or 48 (audit #65).
+- **`wlc_connect` checks the registry, wl_compositor and xdg_wm_base proxies before it uses them**,
+  and names a failed first roundtrip as the connection failing; it read as a missing wl_compositor
+  global. `wlc_window_new` stops at a failed roundtrip and marks the connection dead; it read as a
+  window the compositor never configured (audit #72).
+- **The native AMD surface record is pooled.** Each configure took its 232 bytes from the bump heap
+  for good, so every reconfigure (a resize, recovery from a lost device) grew the heap. A configure
+  that fails gives its record back, one that cannot take a record records `GPU_ERR_OUT_OF_MEMORY`,
+  and a second release is refused by the pool. A record built by hand and handed to the release
+  needs room for the pool's 16-byte trailer: 248 bytes, zeroed (audit R1-3).
+- **The native AMD surface configures a connected connector that no encoder is bound to** (its CRTC
+  switched off by an earlier release, or by another DRM master): it takes an idle CRTC one of the
+  connector's free encoders can drive, never one that drives another display (NVIDIA's configure
+  picks an idle CRTC too since #247). Such a configure always failed ("the modeset failed, stage
+  -3"). `programs/native_kms_modeset_smoke.cyr` now modesets again after a release (audit #257).
+- **`native_kms_get_connector_modes` retries its fill pass when the mode list grew** between the two
+  GETCONNECTOR passes (a hotplug or a reprobe). The kernel copies nothing into a short array, so the
+  old clamp returned zeroed entries: a 0x0 mode, taken for success. It fills at most 4 times, each
+  retry with the count the kernel reported, and every failure, a fill that reports 0 modes included,
+  returns 0 with the count at 0 (audit #239).
+- **The page-flip event drain refuses a malformed event** (-3, which a present reports as
+  `GPU_ERR_SURFACE_LOST`): a header cut off by the read's end, a length shorter than a header, or a
+  FLIP_COMPLETE shorter than a `drm_event_vblank`. It read past them, up to 31 bytes past its
+  256-byte stack buffer (audit #241 / #255).
+- **`native_drm_wait_event` with a 0 ms timeout checks the fd once without blocking**, as poll(2)
+  does. It returned -ETIME before polling, so an event already queued was never read (audit #262).
+- **`native_drm_set_master` / `native_drm_drop_master` are pinned by a test to return the ioctl's
+  result unchanged**, as they have since the 2026-04-30 fix (an -EINVAL is not "already master"),
+  and the comment above `DRM_IOCTL_SET_MASTER` that still called -EINVAL a success is corrected
+  (2026-04-30 MED-5, regression check RG-14).
+- **`native_kms_init`'s fill-pass count clamps are reachable by a CPU test**, through a fake kernel
+  that adds connectors, or removes one, between the two GETRESOURCES passes; behaviour is unchanged,
+  and the comment that said the kernel should never report more than the array holds now says it
+  does. The clamp the same fix gave GETCONNECTOR was wrong, and #239 (above) replaces it (2026-04-30
+  MED-4, regression check RG-7).
+- **Viewport half extents are exact for an odd render-target side** (f64, in
+  `native_pm4_build_render_pass_target` and `native_nv_push_draw`). The integer half left a native
+  NVIDIA target's viewport a pixel short of an odd width or height, so the fullscreen draw never
+  wrote the last column and row, and a 1-wide target drew nothing. Native AMD still refuses odd
+  sides (`GPU_ERR_TEXTURE_DIMENSION`), and its viewport is bit-identical for even ones (audit #292;
+  NVIDIA's half is also #374).
+- **Native AMD compute dispatches program STATIC_THREAD_MGMT_SE0..3 and COMPUTE_RESOURCE_LIMITS from
+  the device's CU topology** (`AMDGPU_INFO_DEV_INFO`, read once a context), as Mesa does. The
+  compiled-kernel, legacy and mip-generation dispatches hardcoded the Cezanne capture (SE0 only, 320
+  waves an SH), so on a multi-SE GFX9 part every dispatch ran on one shader engine. The Cezanne's
+  streams are byte-identical, a failed query or an unsupported topology falls back to them, and no
+  multi-SE part has run the change (audit #294).
+- **The textured fragment shaders issue their T# load last.** It writes s[0:7], over s[0:1], the
+  base every descriptor load reads, and GFX9 does not interlock an outstanding SMEM's destination,
+  so a scale or sampler load issued after it could take the T#'s first dwords as its address. The
+  image-load, 2D-array and image-sample shaders reorder their loads (sizes unchanged), and a test
+  walks every textured shader's opening SMEM run for the hazard (audit #285).
+- **The compute composer tests tie each value to its register** (a packet walker, the render tests'
+  twin) and cover the store-DEADBEEF, FMA-f64 and 8-binding streams; they looked for each value
+  anywhere in the stream, so swapped or misplaced bindings passed. `native_gfx9_shader_fma_f64`, the
+  one hand-written GFX9 kernel only its hardware gate ran, is byte-pinned and decoded by
+  `scripts/disasm-shaders.sh` (audit #296 / #306).
+- **`programs/dump_render_pm4.cyr` dumps the stream `gpu_render_pass_draw` submits**
+  (`native_render_pass_pm4_compose`'s). It dumped the standalone clear-triangle stream, which
+  nothing submits, while its header called it the bytes the GFX ring receives. A test pins both
+  streams' packet order, and the comments that mixed the two up are corrected (audit #301).
+- **Native AMD's BC6H image descriptor matches the reference drivers**: NUM_FORMAT UNORM, BC6's
+  unsigned form (it was FLOAT, which neither Mesa nor PAL programs), and DST_SEL_W = 1, since an
+  RGB-only format reads alpha as 1. Latent: `native_texfmt_sampleable` still refuses BC6H, so no
+  descriptor was ever built with the old values (audit #286).
+- **A native AMD `gpu_buffer_copy` / `gpu_queue_transfer_copy` longer than one SDMA submission
+  carries is refused with the reason recorded** (at most 584 MiB: 146 packets of 4 MiB); the bare
+  `GPU_ERR_BUFFER` looked like an out-of-bounds copy. wgpu caps a buffer at 256 MiB, so a portable
+  copy never reaches the limit (audit #295).
+- **A native present stopped by an earlier flip that has not landed records its reason too**
+  ("native present: an earlier flip has not completed"), on AMD and NVIDIA, like every other present
+  failure since 4.5.3; it returned the wait's code with nothing recorded.
+- **The DRM-master present gates now check the size refusal on hardware.** `test-native-present-e2e`
+  and `test-native-logind-present-e2e` first ask for the connector's width + 2 and require the
+  configure to return 0 with `GPU_ERR_SURFACE_CONFIG` (new exit codes 9 / 10), then configure at the
+  mode; on the logind path that also proves the refused configure gave the device back (2026-04-30
+  HIGH-1 / HIGH-2, regression check RG-3). They run in `make seat-closeout-amd`.
+- **Native KMS discovery and mode reads stop growing the bump heap.** `native_kms_init` took its
+  96-byte KmsState from the heap before its first ioctl, unchecked, and its four id arrays after it;
+  `native_kms_release` only zeroed the state; and every mode read kept the connector's modes (68
+  bytes each) for good. So a refused discovery kept 96 bytes, and each AMD or NVIDIA configure and
+  each `native_kms_first_connected_mode` query kept its state and ids plus about 2.7 KB for a
+  monitor's 40 modes (the surface records themselves are pooled since audit R1-3 / R1-2). Discovery
+  now takes its state from a record pool, with room for 32 ids of each kind, and only once its count
+  pass succeeds; `native_kms_release` gives it back, and so does a refused fill pass. A KmsState the
+  caller built itself is only zeroed, as before. An exhausted allocator now fails the discovery;
+  before, the state's memset wrote through address 0. The modeset, the NVIDIA configure and
+  `native_kms_first_connected_mode` read the modes into a 64-entry stack array. More than 32 ids of
+  a kind or 64 modes still take the heap, and `native_kms_get_connector_modes` still returns a heap
+  array (audit #244).
+- **A native surface configure force-probes its monitor once, not twice.** The connector mode
+  reader's count pass sent GETCONNECTOR with `count_modes` 0. From the DRM master that makes the
+  kernel force-probe the connector: an EDID re-read that blocks and, the uapi warns, may flicker. It
+  did so right after the caller's own connector walk had probed the same connector. The count pass
+  now asks with `count_modes` 1 and a one-entry scratch modeinfo, which is how the uapi reads the
+  count without a probe (libdrm's `drmModeGetConnectorCurrent` does the same). Every connector walk
+  still probes: the AMD modeset's, the NVIDIA configure's, `native_kms_first_connected_mode`'s,
+  `native_kms_summary`'s and the programs'. That is the probe the uapi asks for at startup, and the
+  only refresh of a connector's status. On a master fd, an AMD configure, an NVIDIA configure on a
+  connector an encoder drives, and a `native_kms_first_connected_mode` query now each probe the
+  chosen connector once. An NVIDIA configure on an unbound connector still probes it twice, because
+  its encoder list takes a second GETCONNECTOR. `test-native-present-e2e` reads the mode and then
+  configures twice (the refused width + 2, then the mode), so it probes the monitor three times
+  before its first frame: once per call, where each call used to probe it twice.
+  `native_kms_get_connector_modes` reads the list the caller's walk refreshed. Its doc already told
+  callers to filter with `native_drm_mode_get_connector` first, and now says that call is the probe
+  (audit #248 / #253).
+- **The native AMD configure refuses a size other than the connector's mode before it allocates
+  anything.** The modeset picked the mode, then created a full-screen GTT BO (14.7 MB at 2560x1440),
+  PRIME-imported it, added it as a framebuffer and SETCRTC'd the screen to it. Only then did the
+  configure compare the size, undo all of it and put the console back. The result was a flash to an
+  unfilled frame and back, on the path whose message tells a consumer to retry with the mode's size.
+  A failure at one of those later stages also reported its stage instead of the size. The mode pick
+  now refuses another size before the BO (modeset stage -12, internal;
+  `native_kms_modeset_first_connected_save` still sets whatever mode it finds), and the configure
+  records the same `GPU_ERR_SURFACE_CONFIG` message with both sizes. The compare after the modeset
+  stays as a backstop. A CPU test drives the refusal through a fake kernel, from the modeset's mode
+  pick to the recorded message. `test-native-present-e2e` now also requires the refused width + 2
+  configure's message to name the mode's size (exit 9) (audit #252).
+- **The native NVIDIA configure sizes its framebuffers through `_kms_validate_fb_dims`**, the
+  validator AMD's modeset has used since the 2026-04-30 audit (MED-2). The configure computed the
+  pitch and BO size itself, without the validator's caps (16384 a side, 2 GiB). A mode past them is
+  now refused before the surface record or a framebuffer is allocated (`GPU_ERR_SURFACE_CONFIG`,
+  "native NVIDIA surface: the connector's mode is past the scanout limits (16384 a side)"). This was
+  latent: the configure accepts only the mode's own size, nouveau lists no mode past 16384 a side,
+  and 16384 x 16384 is 1 GiB, under the 2 GiB cap. The AMD configure now reads its pitch from its
+  second framebuffer's record, which `native_kms_alloc_fb` sized through the same validator, instead
+  of computing it a third time; the value is the same (audit #261).
+
+### Fixed — native NVIDIA
+- **NVIDIA submits waited 1 s** (AMD 15 s; nouveau's own job timeout is 10 s): a longer job was
+  reported failed while it ran on, and the next dispatch or draw rewrote the QMD, `c[0x0]` param
+  bank and pushbuffer it was still reading. The wait is now 15 s and an interrupted wait waits
+  again. A job whose wait still fails stays pending: later dispatches, draws, CPU reads / writes and
+  releases wait it out first and refuse while it may run, and `gpu_device_wait_idle` (it returned 0
+  at once) waits for it, as its doc now says: `GPU_ERR_OTHER` while it may run,
+  `GPU_ERR_DEVICE_LOST` once it ended with an error. EXEC on a channel nouveau killed is
+  `GPU_ERR_DEVICE_LOST` (it was `GPU_ERR_OTHER`), and every submit failure records why (audit #373 /
+  #424 / #379).
+- **Releasing an NVIDIA shader module while a render pipeline used it** (the WebGPU idiom of
+  releasing modules right after pipeline creation) unbound its program at once: the next draw
+  faulted the GPU and nouveau killed the channel. A pipeline now holds a reference on its modules,
+  as on wgpu, and the last pipeline release frees a released module; only a pipeline release that
+  frees a module is held back by a pending job. Pipeline create and dispatch refuse a released or
+  zeroed module (`GPU_ERR_PIPELINE`), a dispatch refuses a binding with no GPU VA
+  (`GPU_ERR_BUFFER`), and a draw a pipeline whose programs are gone (`GPU_ERR_PIPELINE`), each with
+  the reason and before anything is written (audit #375 / #428).
+- **The NVIDIA backend never reused a released VA range**: a consumer that created and released
+  buffers, textures or render targets as it ran used up the 512 GiB below nouveau's kernel split (a
+  4K RGBA8 texture a frame lasted about 16,500 frames), and every create failed after. Released data
+  ranges are now reused, as on AMD since 4.1.4, once their unbind succeeded, and the range of a
+  failed `VM_BIND` goes back at once (it stayed taken). Shader-program ranges are not reused:
+  neither the dispatch nor the draw invalidates the SM instruction cache (audit #377).
+- **NVIDIA's object records were never given back**: every render pass bump-allocated a 32-byte
+  record its end never returned, so a frame loop grew the heap every frame, and each buffer,
+  texture, render target, shader module, pipeline and surface configure kept its record for good
+  (296 bytes a configure). They now come from record pools, as on wgpu (4.5.2) and native AMD, and
+  go back at release, at the pass's end, and when a create or configure fails after taking one
+  (audit #376 / #423 / R1-2).
+- **The NVIDIA render pass kept its clear colour as the caller's pointer and never applied it**: a
+  pass that drew nothing, or pixels a draw left uncovered, kept the target's old bytes where wgpu
+  shows the clear, and on the descriptor path the pointer led into a descriptor `gpu_pass_desc_free`
+  may free. The colour is now kept by value and filled in on the CPU at the pass's first draw, or at
+  its end when nothing was drawn; an end that cannot apply it returns why and gives the record back
+  either way. The attachment is checked at begin, in the v2 draw slot and at the end: an RGBA8
+  texture whose width is not a multiple of 32 took the draw's 128-byte-pitched rows past its BO
+  (audit R1-1).
+- **The NVIDIA draw's viewport was the integer half extent** (`width / 2`): an odd-sized render
+  target's viewport ended a pixel short of its far edges (`[0, width - 1]`), so the draw missed
+  texels of its last column and row (101 x 101: texel (100, 100)), and a 1-wide target drew nothing.
+  It is now the exact half extent (`int_ratio_to_f32`): odd sizes are drawn whole, and even sizes
+  give the same bits as before (audit #374).
+- **The NVIDIA submit deadlines read the native backend's checked clock** (`_native_deadline_ns`, -1
+  on a failed read), and a failed read refuses the submit, or the wait for a pending job, with the
+  reason recorded. They read the profiler's `_time_now_ns`, which 4.1.5 moved to the stdlib
+  `clock_now_ns`; that call neither checks the read nor zeroes its timespec, so for NVIDIA it undid
+  2026-04-19 MED-6 (a failed read gave 0): a failed read gave a garbage deadline, an immediate
+  timeout or a near-unbounded wait (2026-04-19 MED-6, regression check RG-4).
+- **Native NVIDIA objects record the context that made them.** Every NVIDIA context's VA cursor
+  starts at the same base, so a module, pipeline, pass, buffer, texture or render target used
+  through another context ran, drew into or freed whatever that context had at the same VA. Such a
+  call is now refused (`GPU_ERR_OTHER`, or 0 from a create, with the reason recorded); a dispatch's
+  binding array, the caller's (handle, va) pairs, names no context and is not checked. The records
+  grow by the owner: a buffer 32 → 40 bytes, a texture or render target 48 → 56; with #375's and
+  #380's fields, a module 72 → 104 and a pipeline 32 → 56 (audit #382).
+- **NVIDIA's surface configure took `crtc_ids[0]` for a connector no encoder drives**, whatever that
+  CRTC drove: on two heads usually the other monitor's, which the modeset moved to this connector
+  and the release then restored onto it. It now takes an idle CRTC one of the connector's encoders
+  can drive, or refuses with `GPU_ERR_SURFACE_CONFIG` and the reason when none is idle. A console
+  restore the kernel refuses at release now switches the CRTC off instead of being ignored (audit
+  #247).
+- **NVIDIA's creates did not check their record allocations**: context create, surface configure and
+  the buffer, texture, render-target, SASS-module, pipeline and pass creates wrote through address 0
+  when one failed, and the SPIR-V module create, which checked, left its program BO bound and mapped
+  then. A SASS module whose program BO was refused returned 0 with the shader error stale, possibly
+  0. Each now checks, frees what it took (the pooled records are taken before any BO) and reports
+  `GPU_ERR_OUT_OF_MEMORY`, `SHMOD_ERR_OOM` or `SHMOD_ERR_BO_CREATE` (audit #383 / #425 / R1-5).
+- **A refused native NVIDIA render-target create records why** (`gpu_last_error_message`) when its
+  BO's create, CPU mapping or `VM_BIND` fails (the errno's `GPU_ERR_*`, mapped as AMD's creates map
+  it) or the VA range below the kernel's split is full (`GPU_ERR_OUT_OF_MEMORY`). The buffer,
+  texture and module creates share that BO path and record a failed BO too. Each returned a bare 0,
+  leaving an older error in the record. A side outside 1..8192 is refused before the slot by the
+  public creates (`GPU_ERR_TEXTURE`, reason recorded); the slot's own check, a backstop, records
+  `GPU_ERR_TEXTURE_DIMENSION` (audit R1-4).
+- **The draw-time calls' backend refusals record their reason.** On wgpu: a pass that is not open, a
+  released pipeline, and on a pre-4.3.0 launcher the missing slots 67-72 (`GPU_ERR_FFI_SYMBOL`).
+  Natively: a draw with no pipeline bound, and the v2 draw slot's pass with no target, released or
+  zero-sized target and released pipeline; on AMD also a released context (no PM4 scratch), a
+  current queue that takes no draw, and a failed clock read. They returned the bare code, so
+  `gpu_last_error_message()` still held an earlier call's reason; the codes are unchanged (audit
+  R1-17).
+- **`native_nv_bl_offset` refuses (-1) what its block-linear siblings refuse**, a block height
+  outside 0..5 or a pitch that is not a positive multiple of 64, and also a negative x or y and an x
+  at or past the row pitch. A height of 61..63 (or -1..-3) shifted the 8-row block height to 0, and
+  the division by it killed the process (SIGFPE) (audit #1014).
+- **The native render-tier hardware gates check the recorded reason their PASS lines claimed**, not
+  only the `GPU_ERR_NOT_IMPLEMENTED` code: the indexed draw and `gpu_texture_copy` in
+  `native_render_tier_e2e`, and the indexed draw in `nvidia_render_tier_e2e` (audit R1-26).
+- **The NVIDIA slots' input guards are pinned on the CPU** (`test_nv_slot_input_guards`): buffer
+  write / read bounds, including an `off + n` that wraps; the v2 draw slot's refusals; the
+  dispatch's grid and binding-count checks; and that a refusal copies or writes nothing (audit
+  #431).
+- **Guards whose deletion the tests could not see are pinned**: the NVIDIA module create's size cap
+  now asserts its recorded `SHMOD_ERR_ISA_TOO_BIG` (the BO path's own cap returned 0 too), and six
+  zero / negative-input refusals (`native_nv_bl_modifier`, `native_nv_bl_pitch`, three
+  `native_nv_bl_size` cases, `mabda_texfmt_blocks_for_dim`) get inputs whose unguarded result
+  differs from the refusal value (audit #1049 / #1048).
+- **A refused native NVIDIA surface configure records why** (`GPU_ERR_SURFACE_CONFIG`), as the AMD
+  configure now does: no DRM card fd or render node fd on the context, KMS discovery
+  (MODE_GETRESOURCES refused), no connected connector, a failed GETENCODER, no CRTC the connector's
+  encoder can use, a connector with no modes, a scanout framebuffer with its stage (-1 BO, -2 PRIME
+  import, -3 ADDFB2), and a failed modeset with SETCRTC's errno (-13: the card fd is not DRM
+  master). Each returned a bare 0, through `gpu_surface_configure_native_kiosk` and the logind entry
+  too, so `gpu_last_error_message()` still held an older call's reason. The size, unbound-connector
+  and record refusals keep the reasons they already recorded, and #261's scanout-limit refusal
+  records its own, so every refusal but a null context now says why; every unwind is unchanged. The
+  fd and discovery refusals are tested directly and through the kiosk entry; the stages past
+  discovery need a KMS card, so on the CPU they are pinned through their two helpers,
+  `_nv_surface_refuse` and `_nv_surface_fb_failed` (audit #245 / #251, NVIDIA half).
+- **A native NVIDIA buffer create past 2 GiB records why** (`GPU_ERR_BUFFER`, "a buffer past 2 GiB,
+  the most one BO takes"), and so does the slot's own refusal of 0 bytes or less, a backstop behind
+  `gpu_buffer_create`'s. Both returned a bare 0, so a `gpu_buffer_create` past 2 GiB left an older
+  call's error in `gpu_last_error_message()`. A BO that could not be made, mapped or bound already
+  recorded its errno's `GPU_ERR_*` (R1-4); that is unchanged. Native AMD answers the same size with
+  `GPU_ERR_OUT_OF_MEMORY` (its 2 GiB VA region is full); on NVIDIA 2 GiB is the most one BO takes,
+  not a full region (audit R1-4 parity).
+- **Native NVIDIA `gpu_texture_write` / `gpu_texture_read` record why they refuse**, worded as AMD's
+  refusals are and with the codes unchanged: a null texture (`GPU_ERR_OTHER`); a null host buffer,
+  an `n` of 0 or less, an `n` other than level 0's width × height × 4, or a released texture
+  (`GPU_ERR_BUFFER`, #491's codes); a record that holds no RGBA8 image (`GPU_ERR_TEXTURE`). They
+  returned the bare code, so a loader passing one on left an older call's message in
+  `gpu_last_error_message()`. Another context's texture and a failed wait for a pending job already
+  recorded theirs (audit #473 parity).
+- **The native NVIDIA buffer, texture and render-target releases share one body**
+  (`_nv_data_release`): the wait for a pending job, the unbind and BO release over the span the
+  create sized (for a render target, its padded pitch × height), the VA given back once its unbind
+  succeeded, the zeroing and the record's return to its pool. Each slot held its own copy, so
+  4.5.3's pending-job wait, VA reuse and record pools were each written three times and could drift;
+  each slot keeps its null and owner checks. `_nv_surface_try_bl` calls `_nv_align64k` instead of
+  repeating the rounding. A test (`test_nv_data_release_shared`) pins the record offsets the body
+  reads, and that a texture or render-target release, like a buffer's, is refused while a job is
+  pending. A shader module's release stays apart (its VA is retired), as do the two scanout
+  framebuffer allocators (the linear one keeps its flags-0 ADDFB2, on a path only DRM master
+  reaches) and the two dispatch push builders. No behaviour change (audit #434).
+
+### Fixed — the native compilers (SPIR-V to GFX9 and SM75)
+- **The GFX9 scratch VGPR no longer lands on an f64 pair's high half.** The register that holds a
+  VOP3 literal or a stored constant sits past every allocated VGPR, counting f64 pairs at full
+  width. It sat one past the topmost value's first register, so with an f64 pair on top `ldexp(a,
+  -1)` wrote its exponent into that pair and came back NaN on every lane (a constant exponent below
+  0 or above 64 is a literal: lowering zero-extends -1 to 0xFFFFFFFF), and a constant store made
+  while such a pair was live corrupted it, with no error. (audit #348)
+- **The GFX9 RSRC1 VGPR grant covers the scratch VGPR whenever an emitter writes it.** It came from
+  a separate check that knew only `v_mul_lo_u32` and the 32-bit store, so a literal `v_ldexp_f64`
+  exponent (the case SPIR-V reaches; the check missed `v_mul_hi_u32` and the f64 ALU too), with a
+  VGPR high-water at a multiple of 4, wrote one register past the wave's allocation. The emitters
+  now report the register they wrote (`gfx9_emit_program_ex`, `@internal`), and a 64-bit store of a
+  constant, which lowering never emits, is refused (`CMP_ERR_FLAT_NONVGPR`) rather than read the
+  scratch's neighbour. (audit #350)
+- **An `OpSelect` on an f64 compare whose two values are different uniform (SGPR) values no longer
+  encodes a `v_bfi_b32` that reads two SGPRs**, a GFX9 constant-bus violation with undefined results
+  and no error. isel copies the second value into a VGPR, and a literal value too (it failed with
+  `CMP_ERR_VOP3_LITERAL`); the encoder refuses a `v_bfi_b32` that reads two SGPRs with the new
+  `CMP_ERR_CONSTANT_BUS` (90). (audit #355)
+- **`OpConvertUToF` is unsigned on both native back ends** (`v_cvt_f32_u32`, `I2F.U32`). It lowered
+  to the signed convert, so a u32 at or above 2^31 converted negative. On native AMD an f64 result
+  compiles to `v_cvt_f64_u32` (`MIR_OP_CVT_F64_U32`); it was a 32-bit convert into the pair's low
+  half. SM75 still refuses an f64 result (`SM75_ERR_BAD_OPERAND`). A result that is neither f32 nor
+  f64 is `MIR_ERR_UNSUPPORTED_TYPE` (for `OpConvertSToF` too), and GFX9 isel checks both sides'
+  widths of every int / float conversion. (audit #349 / #312)
+- **`OpSDiv` / `OpSRem` / `OpSMod` with a constant or uniform operand compile on native AMD** (i32
+  `x / 3`, `x % 4`). The uniform sign mask (`s_ashr_i32`) was filed as a VGPR, so the next SALU op
+  refused it (`CMP_ERR_BAD_SALU_OPERAND`). With both operands uniform, `OpSMod`'s floored fixup
+  would then compare into SCC while its `v_cndmask` read VCC, so the macro compares a VGPR copy. A
+  SALU op whose result is filed as a VGPR fails loud. (audit #351 / #330)
+- **Native AMD f32 `OpFDiv` is no longer 1 ulp off for some numerators between about 2^-103 and
+  2^-101.** There the division macro's residual is an f32 denormal, which compiled kernels flush, so
+  `v_div_fmas_f32` applied no correction. The macro now keeps f32 denormals from the residual FMA
+  through `v_div_fmas_f32` and restores the flush before `v_div_fixup_f32`: two `s_setreg_imm32_b32`
+  (16 bytes) a division. (audit #336)
+- **A SPIR-V result `<id>` of 0, or at or past `id_bound`, is refused at lowering**
+  (`MIR_ERR_ID_OOR`) on both back ends. Result 0 compiled with no destination: on native AMD it
+  encoded as v255, and an f64 `Sqrt` also overwrote v0, which holds LocalInvocationId.x; an `<id>`
+  past `id_bound` could redefine a lowering temporary. Behind that check, GFX9 isel refuses a
+  register-writing op with no result (`GISEL_ERR_UNSUPPORTED_OP`), and the encoder a destination
+  with no allocated register (the new `CMP_ERR_UNALLOCATED_DST`, 91). (audit #1035)
+- **SPIR-V value operand `<id>`s are bounded at lowering.** An operand `<id>` of 0 is refused with
+  `MIR_ERR_UNSUPPORTED_OP` on both back ends: SM75 read it as RZ (`OpIAdd %r %x %0` compiled as x +
+  0), and GFX9 refused it only at encode (`CMP_ERR_UNSUPPORTED_OPERAND`). An operand at or past
+  `id_bound`, which read one of the lowering's temporaries, is `MIR_ERR_ID_OOR`, as is a constant,
+  composite or `OpVariable` result `<id>` there (such a variable was skipped). (audit #335 / #317)
+- **The GFX9 f64 compare encoder (`v_cmp_gt_f64` / `v_cmp_class_f64`) refuses a literal source**
+  (`CMP_ERR_VOP3_LITERAL`). It encoded the literal's operand code without the literal dword, so the
+  next instruction was read as the literal. A crafted module reached it by redefining a lowering
+  temporary, which lowering now refuses. (audit #359)
+- **f32 constants outside GFX9's inline set compile in the three-source VOP3s.** The f32 division
+  macro (`x / 255.0`, `x / 3.0`, `255.0 / x`) and GLSL `Fma` / `FClamp` (`clamp(x, 0.0, 255.0)`,
+  `fma(a, b, 3.0)`) failed with `CMP_ERR_VOP3_LITERAL`, since those VOP3s take no literal. The GFX9
+  lowering copies such a constant into a VGPR first; kernels without one keep their code, and SM75's
+  MIR is unchanged. (audit #354 / #413)
+- **f32 +0.0 is GFX9's inline constant (code 128)**, not a 32-bit literal: `clamp(x, 0.0, 1.0)` and
+  `fma(a, b, 0.0)` compile (they failed with `CMP_ERR_VOP3_LITERAL`), and every other instruction
+  that reads 0.0 is one dword shorter; seven of ranga's kernels shrink by 16 to 28 bytes. -0.0 stays
+  a literal. (audit #352)
+- **A uniform integer op or uniform compare that reads a wave-uniform value held in a VGPR compiles
+  on native AMD**: a float or conversion result (`int(float(WorkgroupId.x))`) or a uniform select's
+  `v_cndmask`. isel copies the value into an SGPR with `v_readfirstlane_b32` first, and a compare
+  stays an `s_cmp`, so its uniform branch or select still reads SCC. It failed with
+  `CMP_ERR_BAD_SALU_OPERAND` while SM75 compiled it. (audit #1018)
+- **f64 GLSL `Floor` and `FClamp`, and f32 `FMin` / `FMax` / `FAbs` whose operands are all
+  constants, compile on native AMD.** `Floor` is `v_floor_f64`, `FClamp` becomes `v_max_f64` then
+  `v_min_f64`, and the constant-only ops copy one constant into the scratch VGPR, which the grant
+  covers. GFX9 refused them (`GISEL_ERR_UNSUPPORTED_OP`; `CMP_ERR_NO_VGPR_OPERAND` /
+  `CMP_ERR_FLAT_NONVGPR`) while SM75 compiled them. (audit #1019)
+- **A reversed shift of a constant or SGPR value (`1u << lid`, `0x80000000u >> lid`) and a divergent
+  compare whose second operand is an SGPR (`lid < wid * 64u + 32u`) compile on native AMD.** They
+  failed with `CMP_ERR_NO_VGPR_OPERAND` or the FLAT code `CMP_ERR_FLAT_NONVGPR`: the compare now
+  swaps its operands, and the shift's value goes through the scratch VGPR. A `v_cmp` operand still
+  not in a VGPR reports `CMP_ERR_NO_VGPR_OPERAND`, not the FLAT code. (audit #353)
+- **`OpConvertFToS` of a double and `OpFConvert` to f32 take an f64 `OpConstant` on native AMD**:
+  the constant goes into a VGPR pair first, as at every other f64 operand. They failed with
+  `CMP_ERR_VOP3_LITERAL` where SM75 compiled them. (audit #318)
+- **Kernels with debug information compile natively.** `OpLine` / `OpNoLine` and the `OpExtInst`s of
+  a `NonSemantic.*` set (glslang `-g` / `-gV`) lower to nothing; they failed with
+  `MIR_ERR_UNSUPPORTED_OP` or `LOWER_ERR_EXT_SET` while wgpu ran the module. The phi scan steps over
+  the lines SPIR-V allows among a block's phis, so the new control-flow kernel `loop_lcg_dbg`
+  compiles to `loop_lcg`'s program byte for byte on both back ends. Any other set but GLSL.std.450
+  is still refused. (audit #329)
+- **The per-branch `OpPhi` scan is bounded**: at most 64 phis (the 65th is `LOWER_ERR_CONTROL_FLOW`,
+  where a valid module already failed on its 65th copy), and a phi longer than 2 x `id_bound` + 1
+  words is refused (`MIR_ERR_UNSUPPORTED_OP`). A crafted block of unmatched phis cost about 10^10
+  word reads inside `gpu_shader_module_create_spirv`; this closes the rest of 4.4.0's LOW-8. (audit
+  #333)
+- **The phi-copy limits are pinned at their boundaries** (the cap is the named `LOWER_PHI_EDGE_MAX`,
+  64): 64 copied phis lower and a 65th is refused, one phi copies in at most three instructions so
+  an edge fits the branch's 8-bit count, and a conditional branch with both targets backward is
+  refused when either edge needs a copy. (audit #328)
+- **`mir_add_ptr` and `mir_alloc_synth_id` (`@internal`) report `MIR_ERR_MOD_UNINIT` for a zeroed
+  module header**, as `mir_emit` does. `mir_add_ptr` said `MIR_ERR_CAP_EXCEEDED`, and
+  `mir_alloc_synth_id` returned -1, which every caller turned into `MIR_ERR_ID_OOR`. At the
+  `cap_ids` ceiling it returns `MIR_ERR_ID_OOR` itself, and its 22 callers in the lowering and both
+  selectors pass the code on. (audit #322)
+- **Dead compiler surface is trimmed or explained**: `_spirv_lower_cond_branch` loses two tests that
+  were always true; `_gisel_one` refuses LABEL and BRANCH as it refused COND_BRANCH (those arms
+  selected a bare record on a path nothing reached: the isel driver selects all control flow); a
+  test assertion that could not fail (`mir_block_count_total(&m) == 1`) is gone;
+  `spirv_hdr_generator`, the one header accessor nothing read, is pinned; and the MIR block record
+  and the ptr record's `const_off` / `dynamic` fields are documented as unused MVP leftovers. (audit
+  #327 / #411 / #362)
+- **SM75 scheduling applies NVIDIA's write-after-read rows**: a decoupled or f64 instruction writes
+  a register at least 2 cycles after a coupled instruction read it, and a `DSETP` writes a predicate
+  at least 2 cycles after a `SEL` read it or (the predicate write-after-write row) an `ISETP` wrote
+  it. ranga's wipe and resize_bilinear had such a register write one cycle after the read. The CPU
+  schedule checker enforces the same rows, and `docs/proposals/n9-spirv-to-sass.md` §5 lists them.
+  (audit #1015)
+- **The SM75 schedule checker (`_ck_sched`) carries its own copy of NVIDIA's latency table**, NAK's
+  rows by NAK's categories (Mesa `ef5fe8c047f0`), not the scheduler's condensed numbers, f64 delays
+  included; three new fault injections pin it. It found one gap: a branch drained 6 cycles after an
+  f64 write where the table asks for 9. `sm75_schedule` now drains 9 there (`SM75_LAT_DRAIN_F64`),
+  which changes no existing kernel's schedule. (audit #1016)
+- **SM75's 64-bit loads and stores wait 2 cycles after the `ULDC` that loads their binding
+  pointer**, as the 32-bit ones do (`SM75_LAT_UR`). Latent: compiled SPIR-V always had a longer
+  dependency in between. (audit #342)
+- **On SM75 a dead f64 load keeps its register pair to the end of the program**, as a dead 32-bit
+  load does and as GFX9 does for both widths. The scheduler's scoreboard already ordered it, so this
+  is a second guard. (audit #370)
+- **`sm75_emit` refuses a program that does not end in `EXIT` or an unguarded branch**, with the new
+  `SM75_ERR_NO_EXIT` (140). A module whose last block had no terminator, or that branched to an
+  empty block at the end, compiled, and every thread spun in the trailing trap until nouveau killed
+  the channel. GFX9 still compiles both (still open). (audit #344)
+- **SM75 refuses a branch or select condition that is not an SSA value its own instruction defines**
+  (`SM75_ERR_BAD_OPERAND`), as GFX9 does (`GISEL_ERR_COND_NOT_COMPARE`). An undefined `<id>`, such
+  as an unseeded `OpConstantTrue`, took the integer compare at MIR index 0 and branched on that
+  compare's operands. (audit #1020)
+- **SM75 encoder refusals carry a named code**: `_sm75_alu_srcs` returns `SM75_ERR_BAD_OPERAND`, not
+  -1, for two non-register sources, and so does `sm75_enc_iadd3` for a negated b outside the src1
+  slot (which holds a register or c[] b): with an immediate b, or an immediate or c[] c, it set bit
+  63, an immediate's top bit, and left b un-negated. `sm75_enc_fadd` refuses a negate on an
+  immediate or c[] b, which it dropped, encoding a SUB as an ADD. Latent: no selection path produced
+  either. (audit #366 / #346)
+- **SM75 branches on an f64 comparison**: the 0/-1 mask an `OpFOrd*` compare leaves in a register is
+  tested with `ISETP.NE`, as GFX9 tests it. Such a kernel compiled for AMD and was refused on NVIDIA
+  (`SM75_ERR_BAD_OPERAND`); a bool copy of an integer compare is still refused. (audit #339)
+- **SM75 accepts an f64 constant among a conditional back edge's phi copies** (the
+  `MIR_OP_F64_CONST` that materializes it), as GFX9 does: a loop whose f64 phi took a constant on a
+  conditional latch compiled for AMD and was refused on NVIDIA (`SM75_ERR_UNSUPPORTED_OP`). The
+  NVIDIA probes now fail the CPU suite when a regenerated control-flow head renumbers an id their
+  hand-assembled bodies use (`nvp_head_drift`). (audit #340)
+- **SM75 takes a constant shift amount of 32 or more mod 32** (`_s75_shamt`), as GFX9, the constant
+  folder and a register amount do. An immediate amount ran in SHF's clamp mode, so `x << 33` gave 0
+  on NVIDIA where the others shift by 1. In-range shifts encode as before. (audit #343 / #365)
+- **Tests pin the SM75 signed integer paths**: the signed compares select a signed `ISETP`, also
+  when a constant swaps out of src0, and an arithmetic shift selects `SHF.R.S32.HI`. Four new NVIDIA
+  probes (`tests/tcyr/spirv_nv_probes.cyr`, run by `make test-nvidia-spirv-compute-e2e`) take
+  `OpSDiv`, `OpSRem`, `OpSMod` and a signed compare over negative operands. (audit #1021)
+- **SM75 f32 `Sqrt` is pinned**: `SM75_MUFU_SQRT` names MUFU's SQRT function (8), and a selection
+  test, encoder rows for `MUFU.SQRT` / `RCP64H` / `RSQ64H` and the NVIDIA probe `sqrt_f32` cover a
+  path no SM75 test or gate reached before. (audit #367)
+- **Tests pin the SM75 refusals that had none**: `sm75_emit`'s 1024-record cap, `sm75_regalloc`'s
+  destination bound and register overflow (single values and f64 pairs), an ALU instruction with two
+  non-register sources, `MIR_OP_CNDMASK` / `MIR_OP_F64_CNDMASK` with no compare since the last
+  label, and back-edge copies on both edges or past the end. (audit #368)
+- **`_s75_ldexp64` and `_s75_fdiv32` lose their unused locals** (a `var u = MIR_T_U32;` in each, and
+  `_s75_ldexp64`'s dead early copies of its arguments); no behaviour change. (audit #371)
+- **`spirv_lower_module` validates its stream first, and the type, constant and decoration table
+  builders refuse a truncated instruction** (all `@internal`). Five of the lowering's walks advance
+  by the word count alone, so a caller that skipped validation and passed an instruction of word
+  count 0 after its `OpEntryPoint` hung instead of getting an error (before it, the entry-point
+  search stopped and the call returned `LOWER_ERR_NO_ENTRY`), and a truncated last instruction was
+  read from past `byte_len`. The builders read a last instruction's operands from past `byte_len`
+  too, so a cut-off `OpDecorate` recorded a Binding the module never had. The lowering now refuses a
+  malformed stream with `CMP_ERR_VALIDATE`, the code both compile drivers give it, and the builders
+  return -1, as they do for a word count of 0. Latent: every production caller validates first, and
+  so does ranga's test before it calls the builders. Several CPU tests drive the lowering without
+  validating, and the new test fails, rather than hanging the suite, if the check is removed. (audit
+  #319 / #337)
+- **`mir_emit` (`@internal`) refuses a field that does not fit 32 bits**: `MIR_ERR_OVERFLOW` for an
+  operand, an immediate, the type or the flags, and `MIR_ERR_ID_OOR` for a negative result. The
+  instruction record packs two fields to a slot (`a | b << 32`, `c | flags << 32`) and stored
+  immediates as given. A negative immediate `a` therefore set every bit of `b`, and when `b` was an
+  operand the uniformity sweep read `vals[0xFFFFFFFF]` and crashed. A `c` past 2^32 set flag bits, a
+  negative operand `<id>` passed the `cap_ids` bound and was read as `vals[-n]`, and a negative
+  result was emitted, which the sweep read back as an `<id>` near 2^32 and wrote far past `vals[]`.
+  A refused emit writes nothing. Latent: no lowering passes such a field, but until now only
+  convention kept the 32-bit rule. `gpu_shader_error_name` now gives `MIR_ERR_OVERFLOW` as "MIR:
+  integer overflow (index math, or an MIR field past 32 bits)", where it said "MIR: integer overflow
+  in index math". (audit #320)
+- **`sm75_schedule` (`@internal`) sizes its predicate tables for P0..P7.** A record's predicate
+  field is 3 bits, and 7 is PT, which the encoder accepts, but the tables held only P0..P6. A branch
+  guarded by PT, or a `SEL` on PT, read one entry past them, so the stall before such a branch came
+  from stack residue (in the new test, 12 cycles where 2 were due, or a spurious
+  `SM75_ERR_SCHEDULE`), and a compare writing PT stored one entry past three stack tables. The
+  predicate write-after-read and write-after-write rows a `DSETP` keeps (audit #1015) hold when it
+  writes PT too, as the CPU schedule checker requires. The fix leaves every P0..P6 schedule as it
+  was. Latent: `sm75_isel` never emits PT. (audit #345)
+
+### Fixed — the wgpu backend
+- **Every wgpu shader create screens its source before wgpu sees it** (`gpu_shader_module_create` /
+  `_spirv`, the shader cache, `compute_pipeline_new`). naga 29's SPIR-V writer wraps the word count
+  of an instruction past 65,535 words (CVE-2026-124921), and RADV / NVK then parse the rest as
+  unvalidated SPIR-V. A source that could produce one is refused, 0 with the reason recorded and
+  `-SHMOD_ERR_VALIDATION`: a name past 4096 bytes, or more list elements, switch selectors,
+  module-scope variables or composite types than `MABDA_SHADER_MAX_LIST` (65,531), `_SWITCH_CASES`
+  (32,766), `_GLOBALS` (60,000) or `_TYPES` (65,528). A SPIR-V module's whole instruction stream is
+  validated, not only its header, and a malformed one records why, with native's code in
+  `gpu_last_shader_error()` (`CMP_ERR_VALIDATE`; `SHMOD_ERR_TOO_SHORT` under the 20-byte header).
+  (audit #1001)
+- **WGSL that is not valid UTF-8 is refused before wgpu-native**, which took it as an unchecked Rust
+  str: one stray byte could abort the process or make naga read past the source. Every wgpu shader
+  create refuses it (0, reason recorded), and a name cut at the 4096-byte label cap is cut at a
+  character boundary. (audit #1002)
+- **No wgpu-native abort from a 0 handle or an unknown buffer usage.** `gpu_buffer_release(ctx, 0)`
+  and `gpu_shader_module_release(ctx, 0)`, the cleanup after a failed create, aborted the process in
+  wgpu-native's NULL-handle panic, and a usage bit from 0x1000 up in its invalid-usage panic. A 0
+  handle is a no-op on every backend, and `gpu_buffer_create` refuses a usage bit past the ten
+  WebGPU buffer usages (`GPU_ERR_BUFFER`, reason recorded). (audit #179)
+- **The shader cache identifies a source by its bytes, not its FNV-1a key.** FNV-1a can be inverted
+  step by step, so a crafted SPIR-V blob or WGSL string that shared a cached source's 64-bit key was
+  served that source's module, or planted its own. A key now holds a chain of entries, each with a
+  copy of its source, and a hit needs the same length and bytes. A stored source costs 24 bytes plus
+  its length, which `shader_cache_release` does not reclaim. (audit #150)
+- **wgpu pipeline and pass records carry their kind** (+16, where a render pass record kept a
+  back-reference nothing read; a pipeline record grows 16 → 24 bytes). A compute pipeline set, drawn
+  with or released as a render pipeline, or a compute pass given to a render pass call (or the
+  reverse), reached wgpu-native as the wrong type, and `gpu_render_pass_bind_texture` / `_layer` on
+  a compute pass wrote over the context's dispatch-cache pointer. Each is refused before any wgpu
+  call, `GPU_ERR_PIPELINE` for a pipeline and `GPU_ERR_OTHER` for a pass (reason recorded), as is a
+  bind into a pass that is not open, which wrote into a pooled record's queue link. A record with no
+  kind (pre-3.0, or a caller's own) passes as before. (audit #47 / #104 / #112)
+- **Pool checks no longer read past a record (wgpu).** A context's own compute pass record, ended
+  through another context, had its pool trailer read 8 bytes past the render state; when that word
+  read as live, the record was queued and zeroed, the dispatch-cache pointer with it. The render
+  state keeps 16 bytes free past the record (`_WGPU_RS_MODULES` 9104 → 9120). A pipeline record with
+  no kind is still released but no longer offered to the pipeline pool, whose check read 8 to 16
+  bytes past it. (audit #109 / R1-18)
+- **`gpu_compute_dispatch` (wgpu) drops a released module's cached pipeline in every context**,
+  including when `shader_cache_release` releases the module. A module released through the shader
+  cache, or on one of two contexts that dispatched it, kept its cached pipeline, so the next module
+  wgpu-native placed at the freed address ran the released module's kernel. (audit #103)
+- **Contexts made over one preinit share the launcher's handles (wgpu).** Each holds the same
+  instance, adapter and device, and each release released all three, so a sibling context, or the
+  next create on that preinit, used freed handles inside wgpu-native. They are released with the
+  last context over them; those handles are then spent, and a create on any preinit that names them
+  is refused (`GPU_ERR_ADAPTER_NOT_FOUND`) before the released adapter is asked anything. mabda only
+  reads the preinit, during the call. (audit #5)
+- **`gpu_context_from_preinit` refuses a preinit with no queue** (`GPU_ERR_DEVICE_REQUEST`), as from
+  a consumer's own launcher or a preinit built by hand. It returned a context whose first submit
+  handed wgpu-native a NULL queue, a process abort. (audit #213)
+- **`gpu_result_unwrap` ends the process on an Err with `exit_group`.** Its raw `exit` ended only
+  the calling thread, so a process with any other thread (every wgpu host) hung instead of exiting
+  with status 1. (audit #145)
+- **A render pipeline descriptor's counts are bounded before anything is copied**, in
+  `gpu_pipeline_desc_validate` and in the wgpu create (`pipeline desc: corrupt ... count`). A group,
+  vertex buffer, attribute or colour target count written into the descriptor directly overran the
+  render state's fixed scratch, the larger ones past its end. The wgpu bind group layout and group
+  creates refuse a builder whose entry count is outside 0..16; a negative one reached wgpu as a
+  ~2^64-entry slice. (audit #102)
+- **`gpu_bg_sampler` refuses a `gpu_sampler_create` intent** (`GPU_ERR_PIPELINE`, reason recorded),
+  as does the wgpu bind group create, and `gpu_sampler_object_release` refuses one with
+  `GPU_ERR_OTHER`. An intent is a tagged integer, which wgpu dereferenced as a WGPUSampler at
+  `gpu_bind_group_create` (a fault inside wgpu-native) or released as one. Bind a
+  `gpu_sampler_object_create` sampler. (audit #101)
+- **wgpu texture views refuse a level or layer count near INT64_MAX.** The view slot added the base
+  to the count, so 0x7FFFFFFFFFFFFFFF wrapped past its check, reached wgpu as 0xFFFFFFFF (the
+  rest-of-the-chain sentinel) and left a view record claiming 4,294,967,295 levels. It compares the
+  count with what is left past the base, and refuses a negative base or count itself (a direct slot
+  call skips the public checks). (audit #98)
+- **`gpu_render_pass_draw` (3.0) refuses a vertex or instance count below 0 or past 0xFFFFFFFF**
+  (`GPU_ERR_OTHER`, reason recorded) on every backend, as `gpu_render_pass_draw_vertices` /
+  `_draw_indexed` do. The GPU takes them as u32: on wgpu -1 became a 4,294,967,295-vertex draw and
+  2^32 + 3 drew 3, and the native slots truncated a count past 32 bits. A count of 0 still reaches
+  the slot. (audit #167 / #183 / #99)
+- **A label with no NUL in its first 4096 bytes goes to the launcher as no label**: a render pass's,
+  a command encoder's, a finish's and a debug call's (`rpb_pass_label`, `gpu_pass_desc_label`,
+  `rg_label`, `debug_*`). The launcher's shims measured these with `strlen()`, which read on to a
+  zero byte or an unmapped page; mabda's 4 KiB label bound now covers them. (audit #186)
+- **`compute_pipeline_new` error-scopes its creates**, as `render_pipeline_create_simple` has since
+  4.3.0: a WGSL error, a missing entry point or a binding its fixed layout contradicts returns 0
+  with wgpu's reason, where it returned a pipeline that silently did nothing, and a `storage_count`
+  past 8 (`WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE`) returns 0 with `GPU_ERR_PIPELINE`. The shader
+  cache no longer caches a module wgpu refuses, and `compute_dispatch` is a no-op for a 0 or
+  released pipeline. (audit #170 / #151)
+- **`gpu_buffer_copy` (wgpu) releases its command encoder** (one leaked a copy) and returns the
+  error of a copy wgpu refuses, where it returned 0 with the error left pending. A buffer copied
+  onto itself returns 0 as before but no longer reaches wgpu (which refused it, an error left
+  pending), as on native. The finish / submit / error-take tail is one function, shared by the
+  render pass end, the compute pass, the texture and buffer copies and the mip blit, and both
+  pipeline creates make their layout through one helper; the compute create refuses a corrupt group
+  count, with which a direct call read handles past its 64-byte descriptor. (audit #115)
+- **`gpu_compute_dispatch` (wgpu) fetches a kernel's group-0 layout in an error scope.** For a
+  kernel with no `@group(0)` that was given buffers, wgpu's reason went to the uncaptured record and
+  the invalid layout was cached, so every later dispatch of the module failed with a secondary
+  reason; it returns `GPU_ERR_PIPELINE` with wgpu's reason and caches nothing.
+  `gpu_render_target_create_2d_rgba8` records why it refuses a size, as `gpu_render_target_create`
+  does. (audit #117)
+- **The wgpu pipeline-layout helper refuses a missing group layout** (`GPU_ERR_PIPELINE`, reason
+  recorded) from a caller that skips `gpu_pipeline_desc_validate` /
+  `gpu_compute_pipeline_create_desc`, such as a direct slot call; wgpu-native aborts on the NULL
+  handle. (audit #1042)
+- **`read_buffer` / `read_buffer_capped` release their command encoder** (one leaked a read) and no
+  longer return the zeros of a staging buffer nothing was copied into: a copy wgpu refuses (a source
+  without COPY_SRC, such as a `create_uniform_buffer` buffer) returns 0 with wgpu's reason. The copy
+  covers whole words, as `gpu_buffer_read`'s does, so an unaligned size now reads. (audit #172)
+- **The buffer, shader-module, dispatch and context dispatchers refuse a context with no backend**,
+  completing 4.3.1's LOW-1: `gpu_buffer_*`, `gpu_shader_module_*`, `gpu_compute_dispatch`,
+  `gpu_context_release` and `gpu_device_wait_idle` called address 0 (`gpu_shader_module_create`
+  loaded from address 80), where the texture and render dispatchers already returned an error.
+  (audit #168)
+- **`compute_pipeline_release` and `ping_pong_release` zero what they release**: a second call
+  handed wgpu-native the same handles again. `ping_pong_release(0)`, `render_pipeline_release(0)`
+  and `rpb_pass_begin(enc, 0)` return 0 instead of loading through the null pointer. (audit #171)
+- **`gpu_buffer_copy` returns `GPU_ERR_NOT_IMPLEMENTED` on a backend with no copy filler (NVIDIA)**,
+  as documented. It resolved the transfer queue first and returned `GPU_ERR_OTHER`. (audit #184)
+- **`rtb_build` gives an MSAA target's depth attachment the target's sample count.** It had one
+  sample, and WebGPU requires one count across a pass's attachments, so an MSAA RenderTarget's
+  render view and depth view could never be used in the same pass. (audit #180)
+- **`gpu_texture_width` / `_height` / `_format` on a wgpu surface frame answer only while it is
+  acquired**, native's rule. After `gpu_surface_present`, `gpu_surface_resize` or
+  `gpu_surface_configure_of` they reported the last frame's size (and `configure_of`'s new format)
+  for a frame no one held; now 0 / -1, as for a released handle. (audit #107)
+- **Releasing a wgpu context gives the mip blit's pipeline records back to the pipeline pool**;
+  4.5.2 pooled pipeline records but left the blit's live. (audit #113)
+- **`gpu_texture_generate_mipmaps` (wgpu) names the formats its blit takes when it refuses a chain**
+  (`GPU_ERR_FORMAT_UNSUPPORTED`): RGBA8, BGRA8, their sRGB twins and RGBA16F. An R8, R16F or RGB10A2
+  chain was told an uncompressed colour format was needed, which all three are, and the blit's
+  comments said it covered every colour render format. (audit #106 / #111)
+- **wgpu texture creates record why they refuse a format** (`GPU_ERR_FORMAT_UNSUPPORTED`): an
+  adapter without the compressed format's family, or an id with no wgpu format, as native's creates
+  do. They returned a bare 0, and `gpu_last_error_message()` showed an earlier call's reason. (audit
+  R1-22)
+- **The textured-draw sampler cache fills its WGPUSamplerDescriptor through the mapping
+  `wgpu_sampler_descriptor_from_intent` uses**, not an untested copy of its own (the bytes do not
+  change), and the mip blit names its bilinear-clamp sampler by its intent. (audit #116)
+- **One writer for the textured-sample bind group (wgpu).** The textured draw and the mip blit wrote
+  their entries and descriptor inline, while the tests pinned `wgpu_texture_bind_group_descriptor` /
+  `wgpu_texture_layer_bind_group_descriptor`, which no draw calls. All four fill through one private
+  writer (the bytes are unchanged), a CPU test pins what the draw hands `wgpuDeviceCreateBindGroup`,
+  and the two public helpers return 0 on an allocation failure, where they wrote to address 0.
+  (audit #174)
+- **`draw_cmd_draw_indexed` records its `first_instance`** at +40: DrawCommand is 48 bytes
+  (`DRAW_CMD_SIZE`), +0..+32 unchanged; the 40-byte record dropped it. (audit #187)
+- **The NVIDIA context release unbinds, unmaps and closes its QMD, pushbuffer and param-bank BOs**
+  before it closes the fd, and so does a create that fails after its first BO. Their live mappings
+  kept the DRM file, the BOs and the GPU VM open until the process exited. (audit #144)
+- **The native contexts check the render node's driver** (`amdgpu` / `nouveau`, through
+  `DRM_IOCTL_VERSION`) before any driver ioctl, and fail with `GPU_ERR_ADAPTER_NOT_FOUND` on another
+  driver's node. With more than one GPU, a context's amdgpu or nouveau ioctls reached whichever
+  driver held renderD128. To reach a GPU on another node, assign its path to `DRM_RENDER_NODE_PATH`
+  before the create. (audit #148)
+- **The profiler's sakshi frame span stays balanced.** `profiler_end_frame` exits only the span its
+  own `profiler_begin_frame` entered (tracked in the FrameProfiler's +8 word, reserved before). An
+  end with no begin, a frame begun twice, or observability switched mid-frame no longer pops the
+  consumer's open span, nor fills sakshi's 16-deep stack until sakshi drops every span in the
+  process. (audit #146)
+- **`profiler_record_pass` checks its label length.** A `label_len` below 0 or past 1 MiB, or a null
+  label with a length, is refused (`GPU_ERR_OTHER`, reason recorded) and nothing is stored:
+  `profiler_export_json` reserved `2 * label_len` a pass, so a negative length shrank its buffer
+  below what it wrote. The export clamps the lengths it reads back, and a pass that cannot be stored
+  returns `GPU_ERR_OTHER`, where it returned 0. (audit #147)
+- **`gpu_shader_error_name` names the ABI band (80-82).** A native AMD kernel with `@binding(8)` or
+  higher gets `ABI_ERR_TOO_MANY_BINDINGS` from the compiler, and its reason read "unrecognized
+  shader compile error"; the RSRC1 VGPR / SGPR overflows from `gfx9_rsrc1` / `_ex` are named too.
+  (audit #169)
+- **wlclient finds libc by streaming all of /proc/self/maps** through an 8 KiB stack buffer, and
+  accepts a libc replaced on disk (" (deleted)"). `wlc_connect` reported libc missing in a process
+  with thousands of mappings or after a glibc upgrade, and parsed a line cut at its 256 KiB read
+  past the buffer. (audit #1023)
+- **`wlc_window_new` refuses a title longer than `WLC_TITLE_MAX`** (4083 bytes, what one Wayland
+  message carries) before it sends anything, with the reason recorded. libwayland treats an
+  over-long `set_title` as fatal, which killed the connection every window and mabda surface shares.
+  (audit #1024)
+- **Tests: wgpu paths no CPU assertion reached.** target_tier.tcyr drives, through a counting mock
+  launcher, the mip blit loop (views, bind groups, attachments, one submit, each failure path) and
+  its pipeline cache, the textured draw's shared sampler, dispatch-cache eviction and the lazy
+  group-0 layout, the context teardown, and the render pipeline record's return to its pool, with
+  200 create / release cycles of render and compute pipelines bounded on the heap. (audit #120 /
+  #405)
+- **Tests pin checks that were unpinned or passed for another reason**: the 16-binding dispatch cap
+  (and 16 taken), each of the texture copy's four single-axis rectangle refusals, the wgpu texture
+  creates' 8192 cap and compression-family check, `surface_state_new` / `_resize` with a
+  non-positive size, the surface capabilities' present- and alpha-mode clamps, and the `bglb_*`
+  buffer builders ranga's compute layouts use. (audit #1046 / #1047 / #403 / #177; 2026-06-14 LOW-3
+  and 2026-06-15 T#2 / T#3, regression checks RG-18 / RG-19)
+- **A CPU suite for the logind surface path, `tests/tcyr/logind.tcyr`**: it defines `MABDA_LOGIND`,
+  which no other suite did, and drives `gpu_surface_configure_native_logind` through a mock samvada.
+  A refused configure gives the device back to logind and closes its fd, and a context with no
+  backend or no configure slot takes nothing; the 2026-04-30 HIGH-2 fix had run on no gate.
+  (2026-04-30 HIGH-2, regression check RG-2)
+- **Tests: surface teardown and guards.** surface.tcyr checks that the configure, acquire, present
+  and release dispatchers refuse bad input before their slots (and logind.tcyr the logind entry's
+  size checks), that `gpu_surface_release` clears the context's card-fd stash, that a native surface
+  release closes a master-owned card fd once and a kiosk fd never, and that a refused SETCRTC falls
+  back to the plain scanout release. kms.tcyr pins `native_kms_get_crtc`'s guards, and wlclient.tcyr
+  the registry listener. (audit #1032 / #259 / #1034 / #408; 2026-04-30 LOW-6, regression check
+  RG-13)
+
+### Fixed — the render graph
+- **Native AMD render nodes that sample one texture** each sample with their own pass's sampler,
+  layer and target scale. The bind wrote the sampler and layer into the texture's one descriptor
+  block, and a graph's passes are all bound before `rg_execute_mq` runs, so every node sampled with
+  the last bind's filter, wrap mode and layer; each draw wrote its scale there while an earlier
+  node's draw could still be queued. Each draw now builds its own block in its IB slice from its
+  pass's bind (audit #416 / #303).
+- **The wgpu executor refuses a render node with no pass, and a copy node whose buffer or texture is
+  0**, as native AMD's does: `rg_execute` returns 1 with `GPU_ERR_OTHER`, `GPU_ERR_BUFFER` or
+  `GPU_ERR_TEXTURE` recorded, the encoder released unfinished and nothing submitted. In 4.5.2 such a
+  render node crashed the process (`rpb_pass_begin` read address 8), and a 0 copy handle reached
+  wgpu-native, which aborts on one. On wgpu the pass is an `rpb_pass_new` builder, never a
+  `gpu_render_pass_begin` pass, as the comments and guide now say (audit #386 / #418).
+- **A render node's `draw_verts` outside 0 .. 0xFFFFFFFF** is refused by both executors before the
+  draw, `GPU_ERR_OTHER` with the reason recorded, as `gpu_render_pass_draw` refuses such a count:
+  `rg_execute` returns 1 and submits nothing, and native AMD's `rg_execute_mq` returns the code and
+  stops at that node. wgpu drew 2^32 + 3 as 3 vertices and took a negative count as a clear-only
+  pass that reported success; native AMD cut the count to 32 bits (audit R1-14).
+- **A compute node's workgroup count past 65535** (`MABDA_MAX_DISPATCH_DIM`) is refused by the wgpu
+  executor before its pass begins, `GPU_ERR_WORKGROUP_LIMIT` with the reason recorded (`rg_execute`
+  returns 1, nothing submitted), as `gpu_compute_pass_dispatch` and `gpu_compute_dispatch` refuse it
+  (`compute_dispatch` dispatches nothing). wgpu's own refusal surfaced only as the graph's command
+  buffer refused at the finish; native AMD refused it already, in `gpu_compute_dispatch` (audit
+  R1-15).
+- **A render-graph command buffer wgpu refuses at the finish** has wgpu's reason in
+  `gpu_last_error_message()` (`GPU_ERR_VALIDATION` and the graph's own when the launcher recorded
+  none), and `rg_execute_mq` notes it on an error scope open on the context, as every other wgpu
+  finish does. The reason stayed in the launcher's record for the next unrelated `gpu_error_take`,
+  and the scope popped 0. Both executors still return 1, the render graph's own code, not
+  `GPU_ERR_ADAPTER_NOT_FOUND` (the same value), as the comments now say (audit #391).
+- **A null graph or pointer is refused** instead of read or written through address 0: `rg_build`
+  returns 1, `rg_is_scheduled` false, the `rg_schedule_*` accessors 0 or -1, `rg_label` and
+  `rg_aliasing` 0, and every `rg_add_*` -1, allocating nothing. `rg_add_compute` with a null
+  `dims_xyz` and `rg_add_copy_tex_buf` with a null `args` return -1, and `rg_plan_aliasing_stats`
+  with a null `out` returns 1 (audit #392).
+- **A rebuilt graph reports its own plan and schedule.** `rg_build` resets each transient's planner
+  outputs with its lifetimes (offset 0, `rg_transient_alias_of` -1, planned size 0), so a rebuild
+  with `rg_aliasing` off no longer reports the previous build's plan, and `rg_release` resets each
+  node's batch, so `rg_node_batch_idx` returns -1 once the schedule is dropped.
+  `rg_transient_offset` returns 0 until the planner runs, as its comment now says (it said -1)
+  (audit #393).
+- **`gpu_render_pass_bind_texture_layer` refuses a layer at or past `MABDA_MAX_TEXTURE_ARRAY_LAYERS`
+  (256)** on every backend, before the backend's slot, `GPU_ERR_TEXTURE` with the reason recorded; a
+  negative layer, refused before, now records a reason too. 4.5.2 refused only a negative layer, and
+  native AMD wrote any other into the descriptor its sampling shader reads (audit R1-12).
+- **`rg_execute_mq` on native AMD leaves the context's current-queue stash as the caller set it**
+  (`gpu_ctx_set_current_queue`), whatever the result. It cleared it to 0, so a queue the consumer
+  had stashed was lost and its later queue-targeted dispatches silently stopped going to that queue
+  (audit #398).
+- **`rg_to_dot` escapes the graph and node labels**: a `"` or a backslash in a label is written with
+  a backslash before it, so any label gives valid DOT. A quote ended the quoted ID early, a trailing
+  backslash escaped the closing quote, and `\N` in a node label became a graphviz substitution
+  (audit #399).
+- **`compute_dispatch` releases its command encoder and returns 0 when wgpu begins no compute
+  pass**, instead of setting the pipeline, dispatching and ending on a NULL pass encoder, as the
+  render graph's compute nodes refuse one. Tests now pin its 4.3.1 releases (the pass and command
+  encoders, the pass descriptor on the stack) and the wgpu buffer and texture readbacks, which
+  allocate nothing once warm (4.3.1 LOW-2, regression check RG-12).
+- **`rg_execute`'s unbuilt-graph, null-device and null-queue refusals** are each pinned alone
+  (`test_rg_execute_guards_each_refuse`, under a launcher table that would create, finish and
+  submit). The tests passed device 0 and queue 0 together, so a regression in any one guard still
+  passed (audit #1041).
+- **Render-graph paths no test reached are pinned**: the wgpu executor's debug group per node;
+  `rg_build_ctx` and `rg_execute_mq` on a wgpu context (a graph built on another one refused) and on
+  Intel (`GPU_ERR_NOT_IMPLEMENTED`); `rg_add_copy_tex_buf` copying its 72-byte args; native AMD's
+  buffer-copy node on its TRANSFER queue, its offset refusal and a queue that cannot be acquired;
+  and `rg_to_dot` at a cap of exactly its length (audit #396).
+- **`test_audit_rpb_label_fits` catches the overflow it guards**: it passed with `rpb_new`'s
+  original 80-byte allocation too, since the label's high half landed in the vec allocated after the
+  builder, and now checks that vec comes through the label write intact (2026-04-19 HIGH-2,
+  regression check RG-9).
+- **`wgpu_string_view`'s 4 KiB label cap is pinned** (`test_audit_string_view_bounded`): only the
+  helper under it was tested, so `wgpu_string_view` back on an unbounded length passed every suite.
+  A 4159-byte label must give length 4096 (`WGPU_LABEL_MAX_BYTES`) (2026-04-19 LOW-4, regression
+  check RG-10).
+- **The textured wgpu draw's sampler, group-0 layout and layer-buffer refusals are tested**
+  (`test_wgpu_textured_draw_refusals`): each returns `GPU_ERR_OTHER` with nothing set, drawn or
+  cached. Of its four null-handle refusals only the bind group's was tested (2026-06-15 TS LOW-2,
+  regression check RG-20).
+- **A wgpu render-graph transient texture with a format wgpu-native cannot convert is refused at the
+  build** (`GPU_ERR_TEXTURE`, the reason recorded, nothing created): Undefined (0), anything past
+  webgpu.h's last value (0x65) other than wgpu.h's NV12 / P010. wgpu-native's
+  `wgpuDeviceCreateTexture` panicked on them across the C ABI, aborting the process. A format or
+  usage past 32 bits, which `rg_add_transient_texture` packs into one field, is refused the same
+  way; a usage bit 32 used to change the format silently (audit round 3, from the #387 repair's
+  notes).
+- **The render graph's sort and aliasing planner reuse scratch vecs the graph keeps**, so a repeat
+  `rg_plan_aliasing_stats` query and a rebuild after `rg_release` no longer allocate them. Each
+  query bump-allocated ten new vecs, about 1.5 KB that was never freed (1520 bytes on a 5-transient
+  chain), so a query every frame grew the heap without bound. Each rebuild also made the sort's two
+  new vecs (304 bytes), and the plan's ten as well with `rg_aliasing` on (1824 bytes in all) or on
+  native AMD, where `rg_build_ctx` plans its backing on every build. The scratch block (56 bytes) is
+  made at the graph's first build or plan, and each vec at its first use, so a build that does not
+  plan (`rg_build`, or `rg_build_ctx` on wgpu, with aliasing off) makes only the sort's two: its
+  first build makes 56 bytes more than in 4.5.2, and later builds make none. `RG_STRUCT_SIZE` grows
+  from 80 to 88 bytes: +80 holds the block's pointer, and the block's layout (`RgScratch`) is in the
+  struct header. On native AMD with aliasing on, `rg_build_ctx` now plans the graph once, in its
+  backing; it used to plan it twice on the same inputs. `rg_schedule` still makes a new schedule
+  after each build, and native AMD still makes new transient views, as `rg_release`'s comment says.
+  The planner bench's comments now say that a query made ten `vec_new` calls (they said four) and
+  makes none now (audit #389).
+
+### Fixed — textures, assets and the BC codecs
+- **`gpu_ctx_supports_format` answers by the backend's kind.** It asked every context that was not
+  native AMD as a wgpu one: on native NVIDIA the nouveau channel id went to the wgpu adapter query,
+  a SIGSEGV in a native program on any compressed DDS or KTX2 load (or on the call with a compressed
+  id), and a context with no backend faulted too. wgpu answers as before; NVIDIA, Intel and a
+  context with no backend answer 0 for every id but RGBA8 (NVIDIA has no create for any other
+  format), so such a load is refused with `GPU_ERR_FORMAT_UNSUPPORTED` before anything is created
+  (audit #122).
+- **PNG and JPEG loads no longer keep their decode for the life of the process.** Through 4.5.2 each
+  load decoded on the bump heap, which cannot free, and kept its pixels, working buffers and image
+  record. `gpu_texture_load_png` / `_jpeg` and their mipped forms now decode through chitra's
+  budgeted entry (`chitra_image_decode_budget_via`) with an allocator that maps each block on its
+  own, and free the image on every path once the upload has copied the pixels: 20 loads add 0 bytes
+  of heap (audit #123 / #132).
+- **A single-level 2D DDS or KTX2 loads sampleable.** Every 2D file was created with
+  `gpu_texture_create_2d_fmt_mipped`, LINEAR storage with no T# on native AMD, so the load succeeded
+  and `gpu_render_pass_bind_texture` then refused a texture that wgpu samples. A one-level file now
+  takes `gpu_texture_create_2d_sampleable` (the same texture on wgpu; one with a T# on native AMD,
+  tiled for BC). A mip chain, and `gpu_texture_load_png_mipped` / `_jpeg_mipped`, stay storage-only
+  on native AMD, as the loader docs and `docs/guides/native-migration.md` now say (audit #133 /
+  #128).
+- **A DDS file is checked for every level and image before its texture is created**, as KTX2 has
+  been since 4.5.0. Both DDS paths created the texture first: a 148-byte DX10 header declaring an
+  8192 RGBA8 cube made a 1.5 GiB GTT allocation on native AMD before the load failed. Such a file is
+  now refused with `GPU_ERR_CONTAINER_PARSE` and nothing is created (audit #124).
+- **A KTX2 or DDS cube whose faces are not square is refused** by the parse
+  (`GPU_ERR_CONTAINER_PARSE`), before anything is created. The loaders made a width x width cube and
+  sized each face width x height, so a file of about 400 KB (8192 x 1 RGBA16F) made a 3 GiB cube on
+  wgpu before its first face write failed with `GPU_ERR_BUFFER` (audit #125).
+- **The texture loaders say why they refused.** `gpu_texture_load_dds` / `_ktx2` / `_png` / `_jpeg`,
+  `_png_mipped` / `_jpeg_mipped` and `gpu_texture_load` record each refusal they find on the error
+  channel, and all but the KTX2 level checks return it as the Err's detail too, where most were a
+  bare code the handle|0 forms dropped: a malformed or truncated header, a legacy bitmask DDS or a
+  1D KTX2 (each named), a format the backend cannot sample, a level not in the file, chitra's
+  reason, a build without `-D MABDA_PNG` / `-D MABDA_JPEG`. The codes are unchanged; a failure
+  passed up from a create, write or generate is not recorded again (audit #135).
+- **The texture create dispatchers record why they refused** (`gpu_last_error_message`), as
+  `gpu_render_target_create` does, and still return 0: a side not positive or past 8192, a mip or
+  layer count out of range (`GPU_ERR_TEXTURE`), an unknown format id (`GPU_ERR_FORMAT_UNSUPPORTED`),
+  or no backend slot for the create (`GPU_ERR_NOT_IMPLEMENTED`; NVIDIA has only the RGBA8 one).
+  `gpu_texture_write` / `_read` on a backend without the slot (every shipped backend fills both)
+  return `GPU_ERR_NOT_IMPLEMENTED`, as their siblings do, not `GPU_ERR_OTHER`, which stays for a
+  null context or one with no backend (audit #28).
+- **`gpu_caps_supports_format` answers 0 for a null caps** and a compressed id; it read the bitset
+  from address 120. Its doc now says what it answers: RGBA8 and the compressed families only, since
+  a GpuCapabilities holds just that bitset, so a render id answers 0 there and is
+  `gpu_ctx_supports_format`'s question (audit #136).
+- **The DDS and KTX2 layered loaders share one cube-or-array create** (`_asset_create_layered`), as
+  the four PNG / JPEG loaders now share one body (`_asset_img_load`). The re-checks of an invariant
+  an earlier check owns stay, as defense, with a comment naming that check. No behaviour change
+  (audit #142).
+- **`gpu_texture_load_png_mipped` / `_jpeg_mipped` are tested**
+  (`test_png_jpeg_mipped_orchestration`); nothing called them. It pins the full-chain create at the
+  image's size, the whole level-0 write, then one generate; a refused write or generate releases the
+  texture and returns its code, and a refused write is not followed by a generate (audit #138).
+- **The DDS / KTX2 loader branches that nothing exercised are tested**: the DDS mip walk (each
+  level's offset and size), a legacy DDS cube, the dwSize / zero-side / 1D refusals, and the release
+  after a refused write on every loader path (2D, chain, array, cube, a zlib cube) (audit #139).
+- **Every format id is checked against every per-format function** (`test_texfmt_table_invariants`):
+  block geometry, data size, the wgpu value, the compressed / render partition, the compression
+  family and the sRGB twins, in one loop, so a format appended later cannot miss one. It is the
+  first test of BC6H's family (that it has one); all 28 ids pass (audit #140).
+- **BC1's three-colour fit reaches the one-colour optimum.** A block with a transparent texel takes
+  three colours, and that fit had no one-colour step, so a solid colour beside cut-outs came out up
+  to 4.5 times the reachable error (grey 51 decoded (49, 52, 49) where (50, 51, 50) fits). Two
+  midpoint tables (`_BCN_TAB_ENTRIES` 1040 → 1552) now give the mean colour's best pair, tried after
+  the one-code search and searched again when it wins; the quality bar gains two punch-through
+  images (10828 → 8870 and 7096 → 5464) (audit #0).
+- **BC4 / BC5 / BC3-alpha refine their endpoints** (`_bc4_refine`). The search around the block's
+  extremes had no refinement step; it now ends as the colour fit does: up to two least-squares
+  solves from the winner's indices (its mode kept, each tried with its 8 neighbours), then one-step
+  moves while they help. On the bar's noise image BC4 goes 264505 → 228824 (30.03 → 30.66 dB) and
+  BC5 519665 → 456349; the BC4 / BC5 bars are re-pinned 1% above. The six-value fallback for a block
+  of only 0s and 255s, which could never win, is gone (audit #13 / #2).
+- **`_bc4_try` stops a candidate once it can no longer win** (BC4, BC5, BC3 alpha), scoring 23 to
+  71% fewer texels on the bar images; the stop changes no output byte. The BC4 / BC5 / BC3 bytes of
+  three bar images are now pinned by hash, so later speed work must keep them (audit #14).
+- **A partial block is fitted to the image's own texels** (`_bc_encode_image`, every BC format). The
+  edge texels repeated into it weighed in its fit (a 2 x 2 image's 1 : 3 : 3 : 9), though only the
+  image's texels are sampled: on the test's 2 x 2 image BC1 goes 56648 → 51276 and BC4 / BC5 25 → 15
+  / 42 → 30, BC7 on small images 197275 → 187784 summed; a full block is unaffected. BCn padding
+  still decodes as the edge texel it repeats; BC7 padding takes the nearest colour of its own
+  subset, and a subset holding only padding is fitted to that padding (audit #12).
+- **The principal-axis helper no longer locks onto a lesser axis** (`_bc_axis`: the BC1 / BC3 colour
+  fit and BC7). Its power iteration started from the covariance column of the largest variance,
+  which is orthogonal to the principal axis when that axis has no weight on that channel (the
+  comment said never). When the axis found holds under half the trace, the other columns are now
+  tried and the largest v'Cv / v'v kept: a block whose R varies apart from G = B goes from 80152
+  (fitted along R, BC1) to 57760; the bar images' errors move by under 0.25% (audit #11).
+- **One image loop for every BC coder.** `mabda_bc7_encode` / `_decode` and the BC1 / BC3 / BC4 /
+  BC5 coders all run through `_bc_encode_image` / `_bc_decode_image` (`src/texture_bcn.cyr`), so the
+  image contract (guards, block order, partial blocks) exists once. The helpers BCn shares with BC7
+  drop their `_bc7_` prefix (`_bc_rows_fit`, `_bc_rdiv`, `_bc_clamp8`, `_bc_stats`, `_bc_axis`), and
+  `src/lib.cyr` and `texture_bcn.cyr`'s header say the two modules need each other. No API change
+  (audit #17).
+- **The unused `_BC1_RES` constant is gone** (`src/texture_bcn.cyr`): dead since 4.5.2, it shipped
+  in `dist/mabda.cyr` (audit #18).
+- **The BCn tables are pinned by hash** (`test_bcn_tables_pinned`), both tie rules included, with
+  the new midpoint tables pinned apart. 4.5.2's surviving mutation, reordering ties between equally
+  good one-colour pairs, now fails the suite (audit #15).
+- **The by-id BC API's BC7 route and sRGB-id mapping are tested**: `mabda_bc_decode` with BC7,
+  BC1_SRGB, BC3_SRGB and BC7_SRGB, and `mabda_bc_encode` with BC7_SRGB byte-compared with
+  `mabda_bc7_encode`. Deleting the BC7 branch or the UNORM mapping had passed both suites (audit
+  #16).
+- **A first BC1 / BC3 / BC4 / BC5 decode builds only the part of the table it reads**
+  (`src/texture_bcn.cyr`). The first decode built the encoders' whole table: about 2.6 million
+  search steps, up from 1.3 million in 4.5.2 because this release added the midpoint tables. The
+  decoders read only its 16 BC4 weight entries, and the first decode of one block measured 22 to 35
+  ms. A first decode now allocates the table and writes only the weights (`_bcn_init_weights`: one
+  allocation and 16 stores). The first encode writes the rest into the same table (`_bcn_init`).
+  That function is now guarded by `_bcn_enc_ready` rather than by whether the table is set, so an
+  encode after a decode still builds its tables. The table is set once (`_bcn_tab_publish`, a
+  compare-and-swap). When a first decode races a first encode on another thread, both use the table
+  published first and the encoder fills it, so no encode reads a weights-only table. The encoders'
+  output bytes are unchanged. `test_bcn_decode_builds_only_the_weights` pins a decode followed by
+  the first encode, and `test_bcn_table_is_set_once` replays the race in one thread (audit #466).
+
+### Fixed — the public API and the error channel
+- **`gpu_buffer_copy` / `gpu_queue_transfer_copy` on wgpu** leaked a command encoder on every call,
+  and a copy wgpu refused at finish returned 0, with nothing copied and its error left for a later
+  `gpu_error_take`. The encoder is released, a refused copy returns the launcher's recorded error
+  (`GPU_ERR_VALIDATION` when it recorded none) with wgpu's reason, also reported to an error scope
+  open on the context, and a null encoder is `GPU_ERR_OTHER`. A buffer copied onto itself returns 0
+  without reaching wgpu, which refuses it, as on native. (audit #3 / #75 / #91)
+- **`GPU_BUFFER_USAGE_MAP_READ` / `MAP_WRITE` have no effect on wgpu, as on native**: wgpu's
+  `gpu_buffer_create` drops them and gives every buffer COPY_SRC | COPY_DST. WebGPU's pairing rules
+  left a MAP_WRITE buffer without COPY_DST, so `gpu_buffer_write` into it returned 0 and wrote
+  nothing; a MAP_READ buffer was no copy source; and MAP_* with any other usage was refused at
+  create. Nothing maps a `gpu_buffer_create` buffer on wgpu (`gpu_buffer_map` answers 0 there).
+  (audit #95)
+- **`gpu_buffer_release(ctx, 0)` and `gpu_shader_module_release(ctx, 0)` on wgpu** aborted the
+  process: wgpu-native panics on a NULL release. Both are no-ops now, as on native. (audit #78)
+- **The wgpu `gpu_buffer_read` bounds its window without overflow**, as the write does: an offset
+  near 2^63 wrapped `off + n` past both checks and sent wgpu a staging copy from that offset. It
+  returns `GPU_ERR_BUFFER` before it makes a staging buffer or a copy. (audit #83)
+- **`read_buffer` / `read_buffer_capped` return 0 for a null buffer**; it reached
+  `wgpuBufferGetSize`, which panics on NULL, a process abort. (audit R1-10)
+- **`storage_buffer_write` refuses a write past the buffer's byte capacity, and a negative count.**
+  The 2.3.0 MED-5 fix clamped only `storage_buffer_wrap`'s metadata, so a clamped wrap (64 bytes,
+  count 128, element size 8 stored as 1) or any `storage_buffer_wrap_raw` view let a write past the
+  buffer reach wgpu (128 bytes into the clamped wrap's 64): 2.3.0's "enforces `capacity ≥ count ×
+  element_size`" held for the wrap's metadata only. A negative count reached wgpu as a huge size.
+  (2026-04-19 MED-5, regression check RG-1)
+- **`growable_buffer_update` refuses a negative size, and null `data` with a size**, before it
+  creates or writes anything (-1, `GPU_ERR_BUFFER` recorded), as `storage_buffer_write` now refuses
+  a negative count: a negative size reached `wgpuQueueWriteBuffer` as a huge u64, and null data made
+  wgpu-native copy from address 0. A grow whose create returns NULL with no error records a reason
+  too. (round-2 audit review)
+- **`gpu_caps_uniform_fits`, `gpu_caps_storage_fits` and `webgpu_uniform_fits` answer 0 for a
+  negative size**, which compared below every limit and answered 1, so an underflowed size passed;
+  the two caps forms also answer 0 for a null caps record, which they read at address 40 / 48.
+  (audit #1004)
+- **A wgpu shader-module create that returns 0 always sets `gpu_last_shader_error()`**, to native's
+  code for the same input: `SHMOD_ERR_NULL_CTX` / `_NULL_WORDS` / `_TOO_SHORT` / `_SRC_KIND`,
+  `CMP_ERR_VALIDATE` for a SPIR-V binary the stream check refuses, and `SHMOD_ERR_VALIDATION` when
+  wgpu returns no module, scoped or not. After a create that worked, a refused SPIR-V binary read as
+  0, no error. (audit #80 / #96)
+- **`gpu_shader_module_create` / `_create_spirv`** set `gpu_last_shader_error()` to
+  `-SHMOD_ERR_NULL_CTX` when they refuse a null context, or one with no backend or no shader-module
+  slot (refusals new in 4.5.3; 4.5.2 faulted there), as every backend slot does for a null one. A
+  null context left the previous call's code: 0, no error, after a create that worked. (audit R1-11)
+- **A null shader source is refused, not read.** The SPIR-V header check (`_spirv_validate`) refuses
+  a null pointer first, so `spirv_validate_stream` and `spirv_count_instructions` return their
+  refusal, and `shader_cache_get_or_compile_spirv` returns 0 with `SHMOD_ERR_NULL_WORDS`; native
+  AMD's `gpu_shader_module_create_spirv` returns 0 with `SHMOD_ERR_NULL_WORDS` (its f64 check read
+  address 20 first); and the shader cache's get, set and get-or-compile, WGSL and SPIR-V, take it as
+  no source (a set returns `GPU_ERR_OTHER`). (audit #9)
+- **`compute_pipeline_new` returns 0 with `GPU_ERR_OUT_OF_MEMORY` recorded** when it has no memory
+  for its layout entries; its entry loop wrote from address 0. A `storage_count` of 2^61 + 1, whose
+  `* 120` wrapped to 120 and let the loop overrun the heap in 4.5.2, is pinned as refused by the
+  8-binding cap 4.5.3 adds (`WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE`). (audit #1003)
+- **`shader_cache_get_or_compile` / `_get_or_compile_spirv` build the shader source and module
+  descriptor on the stack**: each cache miss took 56 bytes of heap that were never freed. (audit
+  #209)
+- **The shader and texture caches remap keys 0 and all-ones** through `_cache_safe_key`, as the
+  pipeline and bind-group caches do: a shader whose hash was one of them, or a texture cached under
+  one, was never cached. The shader cache's byte compare keeps a stand-in key from matching another
+  source. (2026-07-01 L3, regression check RG-6)
+- **A second `gpu_context_release` of a wgpu context releases nothing.** The release slot zeroes the
+  instance, adapter and device it released, and the queue handle; a second release released the
+  three again, a use after free inside wgpu-native (the launcher holds no reference of its own).
+  (audit #82)
+- **`backend_kind(0)` answers `BACKEND_KIND_NULL`**, as `backend_get_slot` answers 0: it read
+  address 80, so `gpu_ctx_supports_format`, and with it a compressed DDS / KTX2 load, faulted on a
+  context never wired with a backend. (audit #84)
+- **`gpu_caps_detect_texture_compression` answers 0 when no launcher table is installed** (every
+  native program) instead of reading slot 38 from a null table: `gpu_ctx_supports_format` passed it
+  a native NVIDIA context's channel id, so loading a compressed DDS / KTX2 there crashed the
+  process. (audit #76)
+- **`backend_is_complete` walks slots 280..328 and `texture_info` (656) too**: the per-level and
+  per-layer uploads, the format-mipped create, arrays, cubes and the layer-select bind, which wgpu
+  and native AMD both fill. The walk stopped at 280, so a builder missing one of them read complete.
+  (audit #88)
+- **The wgpu backend's `ctx_create_from_preinit` slot returns 0**, as native AMD's and NVIDIA's do:
+  it was an unused second context builder that skipped `gpu_context_from_preinit`'s v4.0.1 AMD
+  vendor guard. Nothing dispatches the slot. (audit #86)
+- **The wgpu legacy draw slot refuses a vertex or instance count below 0 or past 0xFFFFFFFF**
+  (`GPU_ERR_OTHER`) before it encodes anything, as `gpu_render_pass_draw` now does: wgpu read -1 as
+  0xFFFFFFFF, a draw of about 4 billion vertices that the vertex-less legacy pipeline gave it
+  nothing to bound. A count of 0 stays wgpu's no-op draw. (audit #79 / #94)
+- **A compute pass's record given to a wgpu render-pass slot** is pinned as refused, the reason
+  recorded and the record left whole: the bind, layer bind, draw and end refuse the context's own
+  compute record and a pooled one by their kind tag, and a bind refuses an ended one, which has no
+  pass encoder. A bind on the context's own compute record overwrote the `gpu_compute_dispatch`
+  cache pointer and wrote 8 bytes past the render state. The layer bind's slot also refuses a layer
+  of 256 (`MABDA_MAX_TEXTURE_ARRAY_LAYERS`) or more (`GPU_ERR_TEXTURE`), which no texture has.
+  (audit #97)
+- **The textured legacy wgpu draw** fetches its pipeline's group-0 layout once and keeps it until
+  the pipeline is released, where every draw fetched and released one; a layered draw binds the
+  context's 16-byte uniform buffer for its layer, made and written at that layer's first draw and
+  released with the context, where every layered draw created, wrote and released one. (audit #110)
+- **Reading a wgpu surface frame after `gpu_surface_present`, a resize or a reconfigure** returns
+  `GPU_ERR_TEXTURE` with the reason recorded; it handed the copy shim a NULL texture, which aborted
+  the process inside wgpu-native. A write to such a frame is refused the same way. (audit #93)
+- **wgpu compressed uploads (`gpu_texture_write_level`, `_write_layer_level`) size the copy extent
+  in whole blocks.** wgpu refused a level under one block or off the block grid (a full DDS / KTX2
+  chain's 2 x 2 and 1 x 1 levels, level 1 of a 100 x 100) while the write returned 0, so those
+  levels stayed zero. Uncompressed formats are unchanged. (audit #74)
+- **`gpu_texture_view_create` refuses a level count past 32 and a layer count past
+  `MABDA_MAX_TEXTURE_ARRAY_LAYERS` (256)**, the reason recorded. A count near 2^63 from a base above
+  0 wrapped the wgpu backend's range check and reached wgpu as the rest of the chain (0xFFFFFFFF),
+  and the view's record claimed 2^32 - 1 levels or layers. (audit #46)
+- **`gpu_render_target_read` and `gpu_texture_copy_rect` record why they refuse**, as the rest of
+  the target tier does: a null ctx, target or destination, a non-positive `n`, and a backend without
+  the call (`GPU_ERR_NOT_IMPLEMENTED`; "texture copy: this backend has no texture copies" on native
+  AMD and NVIDIA, where the previous call's message stayed). A null ctx in
+  `gpu_render_target_create`, `gpu_render_pass_begin_desc` and `gpu_texture_view_create` records its
+  reason too. The codes are unchanged. (audit #23 / #48)
+- **The draw-time calls and the compute pass calls record why they refuse.**
+  `gpu_render_pass_set_*`, `_draw_vertices`, `_draw_indexed` and the compute tier's pass calls
+  returned the bare code, so `gpu_last_error_message()` held an earlier call's reason. Each argument
+  check, a null pass, and a backend without the call (named in the message; on native AMD and
+  NVIDIA, every draw-time call but set_pipeline and draw_vertices) now records one. The codes are
+  unchanged. (audit #24)
+- **`gpu_render_pass_draw_vertices` / `_draw_indexed` refuse a count or first past 0xFFFFFFFF**
+  (`GPU_ERR_OTHER`, reason recorded), as `gpu_render_pass_set_scissor` did: wgpu takes them as u32
+  and the native draws store 32 bits, so 0x100000003 vertices drew 3. (audit #26 / #121)
+- **A NaN viewport depth, x or y, and a NaN pass clear depth are refused at the call**
+  (`GPU_ERR_OTHER`, reason recorded). `f64_lt` / `f64_gt` are false on a NaN, so the [0, 1] checks
+  let one through: wgpu dropped the frame at the pass's end for a depth, and passed an x or y on to
+  the driver. (audit #27)
+- **`gpu_pipeline_desc_vertex_preset` is all or nothing.** Only the last attribute's result was
+  returned, so a preset whose @location an earlier buffer held returned 0 with that attribute
+  missing and its buffer left behind; it now takes the buffer off again and returns the refusal, its
+  reason recorded. (audit #20)
+- **`gpu_pipeline_desc_vertex_attribute` follows WebGPU's offset rules**: a multiple of min(4, the
+  format's size), so an 8x2 attribute may sit at 2 mod 4 (wgpu takes it; mabda asked 4 of every
+  format), and a stride-0 buffer's attributes must end inside 2048 (unchecked before). The stride
+  test no longer wraps for an offset near 2^63, which it accepted. (audit #21)
+- **A record pool no longer takes another pool's record for its own.** Every pool's trailer carried
+  one LIVE tag, so a pool handed another's shorter record (`gpu_bind_group_free` on a pass
+  descriptor) or a run of records whose stride lined up read past it onto a live neighbour's
+  trailer, accepted it, zeroed the neighbour and queued a record over it. The tag now carries its
+  pool, so the wrong `gpu_*_free` gets `GPU_ERR_OTHER` and a `surface_state_new` record is never
+  queued; the builder frees' docs add that they take nothing else, since the check reads past the
+  pointer. (audit #19 / #43)
+- **`rg_execute` (and `rg_execute_mq` on a wgpu context)** releases its command encoder on every
+  path and each compute pass encoder after its end, and fills the compute pass descriptor on the
+  stack (`wgpu_compute_pass_descriptor_fill`, @internal): every execute leaked an encoder, plus a
+  pass encoder and 32 bytes of heap per compute node. A compute node whose pipeline is 0 or released
+  makes it return 1, `GPU_ERR_PIPELINE` recorded and nothing submitted: pipeline 0 read address 0,
+  and a released one reached wgpu-native as a NULL pipeline. (audit #4 / #34)
+- **Launcher slot 36 no longer leaks the adapter's strings.** It holds `wgpu_shim_adapter_get_info`,
+  which copies the four strings `wgpuAdapterGetInfo` returns with ownership (up to 255 bytes each)
+  into storage the launcher owns and frees wgpu's with `wgpuAdapterInfoFreeMembers`; every context
+  creation leaked them (audit 2026-07-02 accepted it, believing the free needed a new slot). Same
+  slot and arguments, still 84 slots; the views stay valid until the next call and must not be
+  freed. (audit #38)
+- **The reference launcher requests `TimestampQuery`** when the adapter has it; it never did, so
+  `gpu_timestamps_new` refused on every device. Slot 43 returns the queue's own period from
+  `wgpuQueueGetTimestampPeriod` (nanoseconds per tick; 0 for a null queue) instead of 1.0 for every
+  adapter. (audit #7)
+- **The launcher's label shims (slots 26, 29, 58 and 80) measure a label with a scan capped at 4096
+  bytes** (`WGPU_LABEL_MAX_BYTES`, the cap the Cyrius side has applied since audit 2026-04-19 LOW-4)
+  instead of an unbounded `strlen`; `rg_to_dot` cuts a graph or node label at the same 4 KiB instead
+  of scanning to its first NUL. (audit #8)
+- **A failed GPU pre-init says why on stderr**: the adapter and device request callbacks print
+  wgpu's status and message, and `preinit_gpu` names the step that failed. mabda still sees any of
+  these as a null preinit, which `gpu_context_from_preinit` reports as `GPU_ERR_ADAPTER_NOT_FOUND`.
+  (audit #40)
+- **`wgpu_device_create_shader_module_spirv_passthrough` answers 0 without calling launcher slot
+  66**, as `gpu_wgpu_spirv_passthrough_supported` answers 0 for every device: no device on the
+  pinned wgpu-native can serve it, and a caller that skipped the gate reached the slot. (audit #10)
+- **`wgpu_adapter_get_limits`, `wgpu_device_poll` and `wgpu_surface_present` return the low 32 bits
+  of their WGPUStatus / WGPUBool**, as the 4.5.0 and 4.5.2 wrappers do, and
+  `wgpu_command_encoder_copy_texture_to_buffer` returns 0, not what its void shim left in rax. No
+  caller read these results. (audit #39)
+- **A PNG or JPEG with a side past 8192 is refused from its header** (IHDR, or the first SOFn)
+  before the decode, as `GPU_ERR_TEXTURE` with the reason recorded. It was decoded in full, only for
+  the create to refuse it; the PNG / JPEG decode budget 4.5.3 adds bounds only the area, which 16384
+  x 1 (64 KiB) passes. (audit R1-23)
+- **`profiler_end_frame` drops a full history's oldest frame with the stdlib's `vec_remove`**, a raw
+  shift, in place of a private one that made two bounds-checked calls per entry every frame;
+  `profiler_reset` clears the history with `vec_truncate`, where it popped one entry a call. The
+  history's contents and order are unchanged. (audit #212)
+- **Assertions that could not fail.** The BC quality bars passed a failed encode or decode, whose -1
+  sat under every bar (BC7's noise and blurred-noise bars are also re-pinned 1% over the 4.5.3
+  principal-axis fix's measurements, about 6% and 7% tighter); `buffer.tcyr` tested copies of
+  `uniform_buffer_new`'s and `storage_buffer_write`'s checks, not the functions; and a later check
+  returning the same code hid the KTX2 parser's 80-byte header guard, `gpu_texture_load`'s 4-byte
+  minimum and `gpu_pipeline_desc_vertex_attribute`'s 16-attribute cap, now each pinned by an input
+  only it refuses or by its reason. (audit R1-25 / #1045 / #1044 / #1050)
+- **Suite hygiene**: `asset_load.tcyr` returns its assert summary as its exit code, as every other
+  suite does (its binary exited 0 on a failed summary, which only `cyrius test`'s summary check
+  caught), and `errors.tcyr`'s stack pass record has room for a pool record's trailer. (audit R1-24)
+- **Guards and layouts no test reached**, now pinned: the KTX2 level-span checks (a byteOffset
+  inside the header or level index, a negative one, a ZSTD or ZLIB byteLength of 0 or less); the
+  pipeline, bind-group and compute builders' capacity and negative-index guards, with each record's
+  pool trailer left intact; and `vertex3d_attributes`, `instance_data_attributes`, `vertex3d_new`,
+  the InstanceData writers, the colour setters and `profiler_with_alpha`. (audit #400 / #401 / #220)
+- **Dispatch bounds**: a workgroup count past 65535 in y or z is pinned as refused by
+  `gpu_compute_dispatch`, the v2 `compute_dispatch` (no encoder made) and both native slots, and
+  `validate_dispatch` is tested on its own; `docs/guides/usage.md` no longer says nothing calls it.
+  (audit #402)
+- **Releases and readbacks no test reached**, now pinned: `gpu_bind_group_release`,
+  `gpu_sampler_object_release` and `gpu_compute_pipeline_release` each reach their own wgpu slot
+  (the last giving its pooled record back); `gpu_timestamps_resolve` / `_map` / `_unmap` with the
+  2026-06-14 LOW-6 query-count clamp; `profile_end_record`; the render pipeline release returning
+  its record to the pool it shares with compute pipelines; and `gpu_buffer_copy` on NVIDIA's real
+  backend table, `GPU_ERR_NOT_IMPLEMENTED`. `programs/compute_tier_e2e.cyr` gains check E, its
+  pipeline released. (audit #33 / #482 / #477)
+- **Earlier audits' fixes, now pinned**: `texture_from_color`'s [0, 1] clamp, through the texel it
+  uploads (2026-04-19 LOW-6, regression check RG-11); the explicit WGSL length the wgpu
+  shader-module slot passes, not a NUL scan capped at 4 KiB (2026-06-14 MED-4, regression check
+  RG-16); `shader_cache_get_or_compile_spirv` validating a blob before its cache lookup, even one
+  `shader_cache_set_spirv` cached (an 8-byte blob, and a 20-byte one with a bad magic number;
+  2026-06-16 Phase S review, regression check RG-22, audit #220); the GpuContext size test, renamed
+  `test_gpu_context_size`, with the 4.3.0 and 4.5.3 field offsets (2026-07-01 L1, regression check
+  RG-33).
+- **`gpu_timestamps_resolve` refuses a null record or encoder (`GPU_ERR_OTHER`) and released
+  timestamps (`GPU_ERR_BUFFER`)**, with the reason recorded and nothing encoded. A null record
+  faulted. A null encoder went to wgpu-native, and so did a released record's zeroed query set and
+  buffers (slots 42 and 28); wgpu-native panics on a null handle, which aborts the process.
+  `gpu_timestamps_map` returns 0 for a null record and records `GPU_ERR_OTHER`, and the six
+  accessors answer 0 for one. `gpu_timestamps_supported` answers 0 when no launcher table is
+  installed, as in every native program, where it read slot 44 off a null table and faulted
+  (`gpu_timestamps_new` is then Err). Its doc now says `device` must be a WGPUDevice (audit #228).
+
+### Fixed — build, CI, tooling and docs
+- **Program rules rebuild after a toolchain or stdlib change.** Every `programs/*.cyr` binary and
+  object depended on `src/*.cyr` alone, so after a pin bump or a `cyrius deps` refresh the roll-ups,
+  the seat closeout and the soak ran binaries the old toolchain built. Each rule now lists
+  `PROG_DEPS`: `src/*.cyr`, the resolved `lib/*.cyr` less the git-dep bundles every cyrius compile
+  re-copies (`docs/development/2026-04-30-toolchain-issues.md` E6), `cyrius.cyml` and the pinned
+  compiler. New `make check-build-rules` (CI, test-all) holds every program rule to it (audit #441).
+- **`make dist` regenerates every bundle** (`cyrius distlib --all`). It ran the bare `cyrius
+  distlib`, which writes `dist/mabda.cyr` alone, so since 4.5.1 a `src/wlclient.cyr` edit or a
+  version bump left a green `make test-all` facing CI's red `dist/mabda-wlclient.cyr` gate. New
+  `make dist-check` (`cyrius distlib --check`) names a stale bundle and changes nothing, and `make
+  check-build-rules` keeps `make dist` covering every `[lib.*]` profile (audit #440).
+- **`make test-all` runs `lint`, `fmt-check`, `vet` and the smoke build.** README and CONTRIBUTING
+  called it the full sweep (lint, fmt, vet, ...), but it ran no lint warning check, fmt check, vet
+  or DCE smoke build, so a green `test-all` could meet a red CI. It now runs every gate of CI's
+  Build & Test job but the bench and the ELF-magic check (it regenerates the bundles CI diffs), plus
+  the version, doc-claim, workflow and dangerous-pattern checks of CI's other two jobs; `make
+  check-build-rules` keeps the four in it (audit #447).
+- **`make build-gpu-programs` runs in CI** (a new "Program compile check" step) and in `test-all`.
+  Called a CI gate since 2.4.0, it had never run there, so a missing include or a renamed API in a
+  hardware-gate program surfaced only on the next HW run. It now also fails on `cyrius check`'s exit
+  code, not only on a printed warning, and checks each program with the `-D` flags its build rule
+  passes (`-D MABDA_LOGIND`, `-D MABDA_PNG`). Its first full run found every program clean (audit
+  #437).
+- **CI checks the control-flow kernel fixture.** CI never ran `make check-cf-fixtures`, which needs
+  SPIRV-Tools, so an edited `tests/spirv/control_flow/*.body` with a stale
+  `tests/tcyr/spirv_cf_kernels.cyr` passed CI while the compiler suites tested the old kernel. CI
+  now installs `spirv-tools` and runs it. New `make check-fixtures`, in `test-all` (which checked
+  none of the three generated fixtures), checks all three and reports the control-flow one SKIPPED,
+  not passed, where SPIRV-Tools is missing (audit #452).
+- **`scripts/check-stack-array-sizing.py` reads `const`.** It read named constants only from `var`
+  declarations, so once 4.5.0 made mabda's constants `const` it skipped every write sized by one
+  (`BACKEND_SIZE`, `GPU_CONTEXT_SIZE`, the DRM ioctl requests): the overrun class it was written
+  for. A write inside a top-level `if (C) { ...; return ...; }` no longer counts as unreachable when
+  C is known true. On the 4.5.3 tree it checks about 34,900 writes where it checked about 24,100,
+  still 0 out of bounds; its self-test grows from 39 to 52 cases (audit #436).
+- **`build/dump_render_pm4` has a rule.** `programs/diagnostics/radv_capture_triangle` builds it
+  through the root Makefile, which had none, so GNU make's built-in `%: %.o` linked it with plain
+  `cc` and no launcher. The `gpu-baseline` target, whose `build/shader/cl_probe` nothing made, is
+  removed, and the four GPU-hang diagnostics of the v3.0 bring-up moved from `scripts/` to
+  `docs/archive/scripts/`. `make check-build-rules` now fails on a prerequisite no rule makes and on
+  a program with no build rule (audit #457).
+- **The workflows' token, installer and checkouts.** `release.yml` gave every job `contents: write`,
+  the CI gate and the build job included; both workflows ran the cyrius installer from `main` rather
+  than the pinned tag; and each checkout left its token in `.git/config` for every later step. Both
+  workflows' top-level token is now read-only (only the release job asks for write), the installer
+  comes from the tag `cyrius.cyml` pins, and no checkout persists credentials. New `make
+  check-workflows` (CI, test-all) refuses a fetch from a `main` / `master` branch, a top-level token
+  that is not read-only, a persisted checkout token and a hardcoded cyrius version (audit #450).
+- **CI's dangerous-pattern scan catches the other spellings of fork, clone and exec.** It matched
+  only `syscall( *59` / `syscall( *57` (tripping on `syscall(590`) and a `sys_system(` the stdlib
+  does not define, so `syscall(SYS_EXECVE, ...)`, `sys_execve(...)`, clone, vfork and execveat
+  passed. It is now `scripts/check-dangerous-patterns.sh` (`make check-dangerous-patterns`, CI and
+  test-all): the `SYS_*` names and numbers, the stdlib wrappers, `lib/process.cyr`'s spawning API
+  and libc spawners looked up by name, with a self-test that plants each (audit #460).
+- **`make check-lib-wiring` refuses any symlink in `lib/`.** It refused only `lib/` itself being
+  one, so a single linked file (say `lib/dynlib.cyr` into a cyrius checkout), the same cross-repo
+  write hazard, passed; `cyrius deps` also lets such a link stand while its bytes match the pin's.
+  It now names every symlink under `lib/`: files, dangling links, subdirectories, at any depth. New
+  `make check-lib-wiring-guard` (CI, test-all) runs the guard in throwaway trees (audit #462).
+- **`scripts/version-check.sh` checks the version strings consumers copy.** It checked the CHANGELOG
+  header (its dots as regex wildcards) and README's Version line, and CI ran a CHANGELOG grep
+  instead, so the `[deps.mabda]` tags lagged VERSION at several cuts (4.0.2–4.0.3, 4.1.1–4.1.2,
+  4.3.1, 4.5.1). It now also checks those tags in the example consumer and three guides, README's
+  file tree and the guides' "Written against" stamps, with a self-test; CI runs `make
+  version-check`, and `scripts/version-bump.sh` lists every string to edit (audit #442).
+- **The AMD seat closeout and the soak fail on a kernel log they cannot read.**
+  `scripts/seat-closeout.sh amd` logged an empty or truncated journal (a user outside wheel / adm /
+  systemd-journal gets nothing, exit 0) as "none (a clean boot)", and `scripts/soak.sh` ran with its
+  dmesg detector blind. The closeout now records UNKNOWN and fails with `clean-boot-unknown`; the
+  soak refuses to start, and fails a checkpoint whose log became unreadable. New `make
+  check-kernel-log` (CI, test-all) runs both on stub journalctl / dmesg / make (audit #448).
+- **`scripts/count-test-assertions.sh` runs every suite.** The first failing suite ended the run, so
+  a second stayed hidden until the first was fixed. Each failure is now named, and a run with any
+  ends with a PARTIAL sum (never a TOTAL), `FAILED: <suites>` and exit 1. Its header no longer says
+  the `texture.tcyr` stack overrun, fixed in 4.1.3, is still there (audit #458).
+
+### Docs and comments
+Comment, header-block and guide text that contradicted the code, corrected without a behaviour
+  change (each finding's record is in the audit's Appendix A):
+- **Native AMD: queues, sync, resources and the render path:** Native AMD backend comments that
+  contradicted the code are corrected; More native AMD header comments made true; The context and
+  queue headers are true; Comment fixes in the amdgpu layer and the shader-kind comments; Two stale
+  tracking pointers fixed (#165, #198, #207, #271, R1-39, #214, #230, R1-38, #281, R1-36, RG-27,
+  RG-28).
+- **Surfaces, the Wayland client, KMS, and native AMD PM4 and shaders:** wgpu surface comments match
+  the code; KMS and native surface comments match the code; The ACQUIRE_MEM comments decode
+  coher_cntl 0x28C40000 per gfx9.json; PM4 comments match the code; The DISPATCH_DIRECT doc names
+  `GFX9_DISPATCH_INITIATOR` (0x45); GFX9 shader headers match their bytes and register values; Other
+  GFX9 shader-module comments; 4.5.2's surface records given back "when wgpu refuses a
+  configuration" (#69, #249, #263, #236, #298, #302, #238, #299, #304, #288, #1036, #309, #289,
+  #50).
+- **Native NVIDIA:** `gpu_shader_module_create_spirv` and `gpu_compute_dispatch` say that native
+  kernels get no robust buffer access; Stale NVIDIA comments (#1008, #384, #372).
+- **The native compilers (SPIR-V to GFX9 and SM75):** The native GFX9 compiler's open limits are
+  tracked; The back ends' comments match the code; spirv_lower.cyr's and spirv_parse.cyr's comments
+  describe the code; mir.cyr's design notes match the code; `OpSDiv`'s comment says what native
+  division by zero gives (#360, #361, #1037, #347, R1-37, #323, #325, #324, #326, #1022).
+- **The wgpu backend:** `gpu_shader_module_create` on native AMD; The wgpu shader and pipeline
+  creates no longer say an invalid module cannot abort; The Backend slot table and the render pass
+  docs say what the slots do; Surface docs match the code; `vertex.cyr` documents SkinnedVertex3D as
+  the preset builds it; render_pipeline.cyr and render_pass.cyr comments; Stale comments and struct
+  headers (#173, #182, #1005, R1-35, #185, #407, R1-42, #1025, #256, #210, #178, #480, #479).
+- **The render graph:** The sort's edge contract; Render-graph comments (`render_graph.cyr`,
+  `lib.cyr`) and the guide match the code; The guide's "Execution semantics"; The TransientResource
+  header (#390, #395, #386, #391, R1-14, R1-15, #394).
+- **Textures, assets and the BC codecs:** `src/asset_load.cyr`'s comments describe the code again;
+  `src/asset_format.cyr` gives the unmapped sentinel as -1; `src/texture.cyr`'s comments describe
+  the backends (#137, #130, #131, #29).
+- **The public API and the error channel:** Backend comments; The wgpu FFI comments match the
+  launcher; Builder, caps and compute-pass docs; Texture docs; Error-channel docs; Test comments
+  (#89, #114, #35, #10, #30, #219, R1-41, R1-33, R1-34, #218, R1-43, #216, #215).
+- **Build, CI, tooling and docs:** What still aborts on wgpu; CLAUDE.md's shader, test-context and
+  JPEG rules; The consumer wiring docs; The render-graph guide; The native migration guide;
+  SECURITY.md; Stale counts and inventories; CLAUDE.md's closeout pass and the Makefile's comments;
+  The roadmap names every piece of open work the audit found; `scripts/soak.sh`'s header cites the
+  archived punchlists (#1010, R1-53, #445, #444, #443, R1-44, #421, R1-40, #446, R1-47, #454, #455,
+  RG-29, #453, R1-46, R1-45, #459, #456, R1-49, R1-50, R1-51, R1-52, #360, #461).
+
+### Open
+- What these repairs left is listed, each with its tracking entry, in the audit's "Open work this
+  audit leaves" and "Decisions left to the maintainer" sections; every source comment that defers
+  work names one of those roadmap entries or issue files.
+
+### Security
+- **External CVE sweep, 2026-11-17 → 2026-12-07** (51 advisories; the audit's "External CVE
+  sweep"). Five kernel bugs on ioctls the native backends issue are unfixed in Linux 7.3.7
+  (CVE-2026-143661 `drm/sched`, nouveau's synchronous VM_BIND, CVE-2026-143656 on Cezanne laptops,
+  CVE-2026-143660, CVE-2026-143659 on vkms): SECURITY.md's "Deployment requirements" now asks for
+  Linux 7.3.8 or later and, for the wgpu path, Mesa 26.3.1 or later (Mesa #16794). On the wgpu
+  path, shader sources are screened against CVE-2026-124921's word-count wrap and malformed UTF-8
+  (#1001, #1002), and vertex / index / binding windows are bounded before wgpu (#1006, #1007,
+  CVE-2026-124915's class); the fixes for CVE-2026-135500, the naga panics and wgpu #10593 wait for
+  a wgpu-native release on wgpu 31 or later (roadmap, "Blocked upstream"). CVE-2026-53313 /
+  CVE-2026-53135, which the 2026-07-01 audit left to the next sweep, are kernel-internal and covered
+  by the same deployment requirement.
+
+### Verified
+- **CPU:** 34 suites, **17,882 assertions**, 0 failed (4.5.2: 33, 9,312;
+  `scripts/count-test-assertions.sh`, `build/logs/count-assertions-453final-20261207-201554.log`).
+  Lint (with untracked deferrals) and fmt are clean over CI's whole file set, vet is clean, and
+  every CI gate passes locally on the merged tree, the new ones included (program compile check: all
+  132 programs; build rules; gate roll-ups; doc claims; dangerous patterns; workflow hygiene;
+  kernel-log stubs; the two new fuzz harnesses). Both bundles regenerate from `src/`, unchanged on a
+  second run.
+- **Cezanne, native AMD** (`build/logs/test-native-all-453final2-20261207-200713.log`): `make
+  test-native-all`, **85 passed, 0 failed, 3 skipped** (the DRM-master gates) of 88, the new gates
+  included: `test-native-queue-burst-e2e` (HIGH #156), `test-native-spirv-f64-ldexp-e2e` (HIGH
+  #348), `test-native-spirv-f32-div-e2e`, `test-native-dds-ktx2-sample-e2e` and
+  `test-native-bo-create-fail-e2e` (a failed BO create's GEM handle is closed: mutation-checked on
+  the GPU), and the #290 pitch gates, `test-native-npot-target-e2e` (mutation-checked on the GPU:
+  with EPITCH back at width - 1 it fails) and `test-native-npot-linear-sample-e2e`. No amdgpu reset
+  in the kernel log over the run.
+- **Cezanne, wgpu** (`build/logs/test-gpu-453final-20261207-201002.log`): `make test-gpu`, **18 of
+  18** gates, with the four checks round 2 wrote logged in full
+  (`build/logs/wgpu-r2-checks-20261207-174921.log`): a 512 MiB buffer refused with wgpu's reason,
+  10,000 copies adding 0 bytes of heap and 0 pages of RSS, a strip restart, two array layers in one
+  pass, and a BC1 chain's tail levels byte-exact.
+- **chew, NVIDIA TU116** (`build/logs/test-nvidia-all-453final2-20261207-200724.log`): `make
+  test-nvidia-all`, **17 passed, 0 failed, 6 skipped** (the card-node gates) of 23; `make
+  test-nvidia-spirv-compute-e2e`: 52 exact, 3 refused as expected, the eight new probes 64 / 64
+  lanes each. The six SM75 encodings round 2 derived decode exactly under `nvdisasm -b SM75` (CUDA
+  13.5).
+- **Consumers** (scratch clones): ranga `cca5976` 48 / 0, 52 / 1 (its own filed row), 102 / 0, 54 /
+  0 on the Cezanne, as at 4.5.0; soorat `055265d`'s MB1 probe 11 of 11 pipelines and the draw,
+  MB2–MB5 8 of 8, and its suite green but `surface.tcyr`'s two size pins (see *Upgrading*).
+- **Benchmarks:** CPU, `cyrius bench tests/bcyr/mabda.bcyr` on the Cezanne, three runs against the
+  pre-audit baseline (`docs/audit/baselines/2026-12-07-4.5.3-pre-cpu-bench-baseline.csv` / `-post-`;
+  `build/logs/bench-cpu-453final-20261207-201554-*`). The stdlib's own `memcpy` rows, code 4.5.3 did
+  not touch, ran 3.8-4.5 % slower than at the baseline (the machine's drift), and most rows sit
+  inside that band. Faster: `rg_plan_aliasing_stats_5` -28 % and `profiler_frame_8_passes` -34 %
+  (the planner reuses its scratch vecs; `profiler_reset` truncates instead of popping). Slower
+  beyond the drift, the cost of 4.5.3's new argument checks:
+  `draw_indexed_plus_dynamic_group_dispatch` +21 % (47 -> 57 ns: `set_bind_group` now checks the
+  group, the offset count and each dynamic offset's 256-byte alignment, `draw_indexed` its u32
+  ranges) and `bgl_fill_pbr_ibl_6` +8 % (486 -> 527 ns over six entries). `make bench-gpu` was not
+  run.
+- **Not run:** the DRM-master gates on the Cezanne and the card-node gates on chew (a seated run:
+  `make seat-closeout-amd`, `make seat-closeout-nvidia`), and the Wayland gate (`make
+  test-surface-wayland-e2e`).
+
+### Metrics
+- **Findings:** 521 confirmed (2 HIGH, 70 MEDIUM, 300 LOW, 149 INFO), 490 fixed; 72 round-1
+  carry-overs and 33 regression-check items settled; 21 candidates refuted.
+- **CPU:** 34 suites (4.5.2: 33; `logind.tcyr` is new), **17,882 assertions** (4.5.2: 9,312).
+- **Hardware gates:** native AMD 88 (4.5.2: 83), wgpu 18 in `make test-gpu` (4.5.2: 9), NVIDIA 23 in
+  the new `make test-nvidia-all`.
+- **Bundles:** `dist/mabda.cyr` 53,505 lines (4.5.2: 42,990).
+
+### Next
+- The maintainer's decisions the audit lists ("Decisions left to the maintainer"): among them the
+  next launcher revision (R1-55, #1011), the deprecated removals for v5.0, the native zero-count
+  draw, `GPU_LOAD_LOAD` on the native tier, and confirming the new public names
+  (`gpu_surface_frame_addr` / `_pitch`, `rg_node_set_bind_group` / `_copy`, the native pitch
+  helpers `native_linear_pitch_bytes` / `native_rt_pitch_bytes` / `native_tex_row_pitch`).
+- The seat runs: `make seat-closeout-amd` (Cezanne, from a text console on a clean boot),
+  `make seat-closeout-nvidia` (chew) and `make test-surface-wayland-e2e` (Hyprland).
+- soorat moves to 4.5.3: its `surface.tcyr` stand-in context becomes `u8[216]` (or
+  `GPU_CONTEXT_SIZE`) and its two struct-size pins follow (`GPU_CONTEXT_SIZE` 216,
+  `BACKEND_SIZE` 672). Then v5.0 (`docs/development/roadmap.md`).
 
 ## [4.5.2] — 2026-12-07
 

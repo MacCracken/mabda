@@ -12,25 +12,35 @@
 #   - a variable-latency ("decoupled") op sets a scoreboard, and the first instruction that
 #     reads or overwrites its result waits on it; one that overwrites a register it still reads
 #     gets a read scoreboard (a forward look decides whether one is needed);
-#   - every branch and EXIT waits on all scoreboards and is followed by the worst coupled
-#     latency, so a branch target never inherits a hazard.
+#   - every branch and EXIT waits on all scoreboards and is followed by the worst read-after-
+#     write latency still in flight (6 coupled, 9 after an f64 write), so a branch target never
+#     inherits a hazard;
+#   - (4.5.3) the non-RAW rows above 1: a decoupled or FP64 op writes a register no sooner
+#     than 2 after a coupled op read it (write_after_read), and a DSETP writes a predicate no
+#     sooner than 2 after a SEL read it or an ISETP wrote it (pred_write_after_read / _write).
 # v1 (N9.3–N9.6) stalled 15 cycles after every instruction and waited on every scoreboard at
 # the next one. Wrong control bits fail silently, so the schedule is checked independently in
 # the CPU suite and every NVIDIA gate runs on it. Yield stays clear, NAK's default (stall 15
-# with yield set is not a valid encoding — nvdisasm rejects 0x1F).
+# with yield set is not a valid encoding — nvdisasm rejects 0x1F). NAK (needs_yield) and ptxas
+# set it on BSYNC; the 4.5.3 audit judged that not needed for correctness here (the TU116 gates
+# reconverge without it) and left the choice to the maintainer.
 #
 # LAYOUT. One instruction per record, then — as ptxas lays out every kernel, and as the
 # captured ones in backend_nvidia_sass.cyr show — a BRA to itself after the last EXIT (a
 # trap for anything that falls through) and NOPs to a 128-byte boundary (the instruction
-# fetch reads ahead).
+# fetch reads ahead). Nothing compiled may reach the trap: the last record must be EXIT or an
+# unguarded BRA, else SM75_ERR_NO_EXIT (4.5.3). Malformed SPIR-V whose last block had no
+# terminator, or that branched to a label after the last instruction, compiled and every
+# thread spun there until the channel was killed.
 
 const SM75_ERR_SASS_OVERFLOW = 137;  # the program would not fit the caller's sass_len
 const SM75_ERR_UNRESOLVED_LABEL = 138; # a branch to a label the program does not contain
+const SM75_ERR_NO_EXIT = 140;  # the last record is not EXIT or an unguarded BRA: it runs into the trap
 
 # Compile output descriptor (caller buffer, SM75_DESC_SIZE bytes).
 const SM75_DESC_LEN = 0;    # SASS byte length (a multiple of 128)
 const SM75_DESC_REGS  = 8;    # the QMD REGISTER_COUNT (sm75_register_count)
-const SM75_DESC_NBIND = 16;   # binding pointers the kernel reads (NV_SHMOD_NBIND)
+const SM75_DESC_NBIND = 16;   # one past the highest binding the kernel declares (NV_SHMOD_NBIND)
 const SM75_DESC_SIZE  = 24;
 
 # 1 for a variable-latency ("decoupled") op: its result is tracked by a scoreboard.
@@ -71,7 +81,8 @@ fn _s75_encode(isel, i, alloc, ins): i64 {
     var op = sm75i_op(isel, i);
     var fl = sm75i_flags(isel, i);
     var d = sm75_reg(alloc, sm75i_dst(isel, i));
-    var a = sm75_reg(alloc, sm75i_a(isel, i));
+    # a flagged `a` (a UR, a barrier) is a value: it never indexes alloc[]
+    var a = _s75_v(alloc, fl, MIR_FLAG_A_IMM, sm75i_a(isel, i));
     var bk = _s75_k(fl, MIR_FLAG_B_IMM);
     var b = _s75_v(alloc, fl, MIR_FLAG_B_IMM, sm75i_b(isel, i));
     var ck = _s75_k(fl, MIR_FLAG_C_IMM);
@@ -155,7 +166,10 @@ const SM75_LAT_SEL_F64 = 9;  # DSETP -> SEL (pred RAW from RedirectedFP64), with
 const SM75_LAT_GUARD_F64 = 15; # DSETP -> a guarded branch
 const SM75_LAT_UR    = 2;    # ULDC -> LDG / STG reading the UR (VectorDecoupled)
 const SM75_LAT_WAW_DEC = 6;    # a coupled write, then a decoupled write of the same register
+const SM75_LAT_WAR_DEC = 2;    # a coupled read, then a decoupled / FP64 write of the same register
+const SM75_LAT_PRED_F64 = 2;   # a SEL read or an ISETP write of a predicate, then a DSETP writing it
 const SM75_LAT_DRAIN = 6;    # the worst coupled GPR read-after-write: what a target may read
+const SM75_LAT_DRAIN_F64 = 9;  # and after an f64 write (RedirectedFP64 -> any reader but FP64: 9)
 const SM75_SB_SET_WAIT = 2;    # a scoreboard is waited on no sooner than 2 cycles after its set
 const SM75_EXIT_STALL  = 5;    # what ptxas gives EXIT
 const SM75_BSYNC_STALL = 5;    # and BSYNC
@@ -364,7 +378,7 @@ fn _s75_need_rd(isel, n, alloc, i, srcs, ns, ds, nd): i64 {
 fn _s75_sb_clear(sbw, sbr, k): i64 {
     var m = 0 - 1 - (1 << k);    # ~(1 << k)
     var r = 0;
-    while (r < 263) {            # sbw: 256 GPRs, then P0..P6 (a DSETP's pending write)
+    while (r < 264) {            # sbw: 256 GPRs, then P0..P7 (a DSETP's pending write)
         store64(sbw + r * 8, load64(sbw + r * 8) & m);
         r = r + 1;
     }
@@ -397,32 +411,41 @@ fn _s75_sb_pick(busy, sseq): i64 {
 # in program order, which is also the fall-through order: a label inherits its fall-through
 # predecessor's state, and anything reaching it by a branch arrives with nothing outstanding.
 # Returns 0 or a negative error.
+# The predicate tables hold P0..P7 (4.5.3, audit #345). A record's predicate field is 3 bits (SEL
+# fl >> 9, a guarded BRA fl >> 10, ISETP / DSETP fl >> 12), and 7 is PT, which the encoder takes.
+# sm75_isel never emits it (_s75_palloc gives P0..P6), but a hand-built record could: with tables
+# of 7, a branch guarded by PT read past pcyc (stack residue: a spurious stall or
+# SM75_ERR_SCHEDULE) and a compare writing PT stored past pcyc, pcls and sbw.
 fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
     if (n > ctl_len / 8) { return 0 - SM75_ERR_SCHEDULE; }
     var wcyc[2048];     # 256 GPRs: issue cycle of the last coupled write (_S75_NEVER: none)
     var wcls[2048];     # its latency class
-    var sbw[2104];      # scoreboards to wait on before reading or writing (a pending result):
-    # 256 GPRs, then P0..P6 at 256 + k (a DSETP's)
+    var sbw[2112];      # scoreboards to wait on before reading or writing (a pending result):
+    # 256 GPRs, then P0..P7 at 256 + k (a DSETP's)
     var sbr[2048];      # scoreboards to wait on before writing (a pending decoupled read)
     var urc[512];       # 64 uniform registers: issue cycle of the ULDC that wrote them
     var sset[48];       # 6 scoreboards: the cycle each was last set
     var sseq[48];       # 6 scoreboards: allocation order
-    var pcyc[56];       # P0..P6: issue cycle of the ISETP / DSETP that wrote each
-    var pcls[56];       # its class
+    var pcyc[64];       # P0..P7: issue cycle of the ISETP / DSETP that wrote each
+    var pcls[64];       # its class
+    var rcyc[2048];     # 256 GPRs: issue cycle of the last COUPLED read (the WAR row)
+    var prc[64];        # P0..P7: issue cycle of the last SEL that read each (the pred WAR row)
     var srcs[48];
     var dsts[16];
     memset(&wcls, 0, 2048);
-    memset(&sbw, 0, 2104);
-    memset(&pcls, 0, 56);
+    memset(&sbw, 0, 2112);
+    memset(&pcls, 0, 64);
     memset(&sbr, 0, 2048);
     memset(&sset, 0, 48);
     memset(&sseq, 0, 48);
     var r = 0;
-    while (r < 256) { store64(&wcyc + r * 8, _S75_NEVER); r = r + 1; }
+    while (r < 256) { store64(&wcyc + r * 8, _S75_NEVER); store64(&rcyc + r * 8, _S75_NEVER); r = r + 1; }
     r = 0;
     while (r < 64) { store64(&urc + r * 8, _S75_NEVER); r = r + 1; }
     r = 0;
-    while (r < 7) { store64(&pcyc + r * 8, _S75_NEVER); r = r + 1; }
+    while (r < 8) { store64(&pcyc + r * 8, _S75_NEVER); r = r + 1; }
+    r = 0;
+    while (r < 8) { store64(&prc + r * 8, _S75_NEVER); r = r + 1; }
     var busy = 0;
     var seq = 1;
     var tprev = 0 - 1;
@@ -469,9 +492,23 @@ fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
         if (op == SM75I_ISETP) { pw = (fl >> 12) & 7; }
         if (op == SM75I_DSETP) { pw = (fl >> 12) & 7; }
         if (pw >= 0) { wait = wait | load64(&sbw + (256 + pw) * 8); }
+        # and a DSETP writes it 2 after a SEL read it or an ISETP wrote it (NAK
+        # pred_write_after_read / pred_write_after_write, a RedirectedFP64 writer; 4.5.3). PT too
+        # (#345): skipped while pcyc / pcls had no P7, which the suite's independent check refused.
+        if (op == SM75I_DSETP) {
+            var prd = load64(&prc + pw * 8) + SM75_LAT_PRED_F64;
+            if (t < prd) { t = prd; }
+            if (load64(&pcls + pw * 8) == _S75_C_ALU) {
+                var piw = load64(&pcyc + pw * 8) + SM75_LAT_PRED_F64;
+                if (t < piw) { t = piw; }
+            }
+        }
+        # the UR a load / store reads, both widths (the 64-bit ones carry it in the same bits)
         var ur = 0 - 1;
         if (op == SM75I_LDG) { ur = (fl >> 8) & 0x3F; }
         if (op == SM75I_STG) { ur = (fl >> 8) & 0x3F; }
+        if (op == SM75I_LDG64) { ur = (fl >> 8) & 0x3F; }
+        if (op == SM75I_STG64) { ur = (fl >> 8) & 0x3F; }
         if (ur >= 0) { if (t < load64(&urc + ur * 8) + SM75_LAT_UR) { t = load64(&urc + ur * 8) + SM75_LAT_UR; } }
         k = 0;
         while (k < nd) {
@@ -483,6 +520,9 @@ fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
             if (dec_w == 1) {
                 var lw = load64(&wcyc + d * 8) + SM75_LAT_WAW_DEC;
                 if (t < lw) { t = lw; }
+                # WAR: 2 after the last coupled read of the register (NAK write_after_read)
+                var lwr = load64(&rcyc + d * 8) + SM75_LAT_WAR_DEC;
+                if (t < lwr) { t = lwr; }
             }
             k = k + 1;
         }
@@ -586,13 +626,29 @@ fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
                 if (u < 63) { store64(&urc + u * 8, t); store64(&urc + (u + 1) * 8, t); }
             }
         }
+        # the reads the WAR rows count from: a coupled op's GPRs, a SEL's predicate
+        var coup = 0;
+        if (cls == _S75_C_ALU) { coup = 1; }
+        if (cls == _S75_C_FMA) { coup = 1; }
+        if (coup == 1) {
+            k = 0;
+            while (k < ns) {
+                store64(&rcyc + load64(&srcs + k * 8) * 8, t);
+                k = k + 1;
+            }
+        }
+        if (op == SM75I_SEL) { store64(&prc + ((fl >> 9) & 7) * 8, t); }
         minnext = 0;
         if (cls == _S75_C_CTL) {
             # Whatever runs next (the fall-through or the target) may read any register: it
-            # issues after the worst coupled latency of everything still in flight.
+            # issues after the worst read-after-write of everything still in flight — an f64
+            # write's 9 too (4.5.3, item 1016: a drain of 6 let a jump target read a DADD's result
+            # at +6; the branch's scoreboard wait covers the result, NVIDIA's table asks for both).
             r = 0;
             while (r < 256) {
-                var dr = load64(&wcyc + r * 8) + SM75_LAT_DRAIN;
+                var dl = SM75_LAT_DRAIN;
+                if (load64(&wcls + r * 8) == _S75_C_F64) { dl = SM75_LAT_DRAIN_F64; }
+                var dr = load64(&wcyc + r * 8) + dl;
                 if (dr > minnext) { minnext = dr; }
                 r = r + 1;
             }
@@ -612,9 +668,18 @@ fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
 
 # Encode `n` records into `sass` (`sass_len` bytes) with sm75_schedule's control words, then
 # the tail. At most SM75_EMIT_MAX_RECS records. Returns the byte length (a multiple of 128) or
-# a negative error.
+# a negative error; -SM75_ERR_NO_EXIT unless the last record is EXIT or an unguarded BRA.
 const SM75_EMIT_MAX_RECS = 1024;
 fn sm75_emit(isel, n, alloc, sass, sass_len): i64 {
+    # The program must end in EXIT or an unguarded BRA (see LAYOUT): the LAST record, not the
+    # last instruction, so a label at the end (a branch to it would land on the trap) is
+    # refused too. An empty program would be the trap alone.
+    if (n <= 0) { return 0 - SM75_ERR_NO_EXIT; }
+    var lop = sm75i_op(isel, n - 1);
+    var ends = 0;
+    if (lop == SM75I_EXIT) { ends = 1; }
+    if (lop == SM75I_BRA) { if (((sm75i_flags(isel, n - 1) >> 8) & 1) == 0) { ends = 1; } }
+    if (ends == 0) { return 0 - SM75_ERR_NO_EXIT; }
     # Pass 1: instruction count, and each label's byte offset (labels emit nothing).
     var laboff[2048];   # 256 label <id>s (SPIR-V OpLabel ids: under the id bound, <= 256)
     memset(&laboff, 0xFF, 2048);
@@ -675,7 +740,7 @@ fn sm75_emit(isel, n, alloc, sass, sass_len): i64 {
         i = i + 1;
     }
     # BRA to itself (-4 words from the next instruction), then NOP padding. Never reached: the
-    # program ends in EXIT, which waited on every scoreboard.
+    # program ends in EXIT (which waited on every scoreboard) or a BRA, checked on entry.
     var tb = sass + nins * SM75_INS;
     sm75_enc_bra(tb, 0 - 4);
     sm75_set_ctrl(tb, 15, 0, 7, 7, 0, 0);

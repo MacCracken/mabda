@@ -12,6 +12,11 @@
 #
 # Uses BC1 8x8 = 2x2 blocks = 32 bytes (2 block rows), so the multi-row
 # upload layout + the 256-byte copy-to-buffer row padding are both exercised.
+# 4.5.3 (audit #74): then a full BC1 chain whose tail levels are smaller than a block
+# (20x12 down to 1x1, five levels), each level uploaded with gpu_texture_write_level.
+# A level off the block grid is copied in whole blocks (its physical size); the logical
+# size was sent, and wgpu dropped the 5x3, 2x1 and 1x1 levels while the write returned 0.
+# The three tail levels are read back byte-exact, and nothing reached gpu_error_take.
 # Linked with deps/wgpu_main.c via the Makefile target.
 #
 # Skips cleanly if no GPU or the adapter lacks BC (gate via gpu_caps).
@@ -50,6 +55,82 @@ fn _e2e_summary(): i64 {
     store8(&nb, 10);
     fmt_int_buf(_e2e_passes, &nb + 1);
     _e2e_line(1, &nb, " passed, 0 failed");
+    return 0;
+}
+
+fn _info(msg): i64 { _e2e_line(1, "    ", msg); return 0; }
+
+# 4.5.3 (audit #74): a BC1 20x12 full chain. Levels 20x12 (5x3 blocks), 10x6 (3x2), 5x3
+# (2x1), 2x1 (1x1) and 1x1 (1x1); level L's dwords are 0xBC000000 + L * 0x10000 + i. The
+# three tail levels are copied back in whole blocks (8x4, 4x4, 4x4 texels: their physical
+# sizes), one 256-byte row each, and must round-trip byte-identical.
+fn _check_bc1_chain(device, queue): i64 {
+    var W = 20;
+    var H = 12;
+    var levels = mip_level_count(W, H);
+    if (levels != 5) { return _fail("chain: 20x12 should have 5 levels"); }
+    gpu_error_take(_gpu_ctx);   # drain
+    var tex = gpu_texture_create_2d_fmt_mipped(_gpu_ctx, W, H, MABDA_TEXFMT_BC1, 0);
+    if (tex == 0) { return _fail("chain: BC1 20x12 full-chain create"); }
+    var blk[128];   # level 0: 15 blocks x 8 bytes = 120
+    var w = W;
+    var h = H;
+    for (var lv = 0; lv < levels; lv = lv + 1) {
+        var n = mabda_texfmt_data_size(MABDA_TEXFMT_BC1, w, h);
+        memset(&blk, 0, 128);
+        for (var k = 0; k < n / 4; k = k + 1) { store32(&blk + k * 4, 0xBC000000 + lv * 0x10000 + k); }
+        if (gpu_texture_write_level(_gpu_ctx, tex, lv, &blk, n) != 0) { return _fail("chain: a level upload"); }
+        w = w / 2;
+        if (w < 1) { w = 1; }
+        h = h / 2;
+        if (h < 1) { h = 1; }
+    }
+    gpu_device_wait_idle(_gpu_ctx);
+    if (gpu_error_take(_gpu_ctx) != 0) {
+        _info(gpu_last_error_message());
+        return _fail("chain: an upload was refused (gpu_error_take)");
+    }
+    _pass("BC1 20x12 full chain (5 levels, to 1x1) uploaded level by level, no error reported");
+    var read_usage = WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_COPY_DST;
+    var read_buf = wgpu_device_create_buffer(device, wgpu_buffer_descriptor("bc1-chain-readback", read_usage, 768, 0));
+    if (read_buf == 0) { return _fail("chain: readback buffer"); }
+    var enc = wgpu_device_create_command_encoder(device, "bc1-chain-enc");
+    if (enc == 0) { return _fail("chain: encoder"); }
+    for (var lvl = 2; lvl < 5; lvl = lvl + 1) {
+        var pw = 4;
+        if (lvl == 2) { pw = 8; }   # 5x3 -> 8x4 texels; 2x1 and 1x1 -> 4x4
+        var cargs = alloc(72);
+        memset(cargs, 0, 72);
+        store64(cargs + 0, load64(tex + 0));   # src_texture
+        store32(cargs + 8, lvl);               # mip
+        store64(cargs + 32, read_buf);         # dst_buffer
+        store64(cargs + 40, (lvl - 2) * 256);  # dst_offset
+        store32(cargs + 48, 256);              # dst_bytes_per_row
+        store32(cargs + 52, 1);                # dst_rows_per_image: one block row
+        store32(cargs + 56, pw);               # copy_w (whole blocks)
+        store32(cargs + 60, 4);                # copy_h (one block)
+        store32(cargs + 64, 1);                # copy_depth
+        wgpu_command_encoder_copy_texture_to_buffer(enc, cargs);
+    }
+    var cmd = wgpu_command_encoder_finish(enc, "bc1-chain-cmd");
+    if (cmd == 0) { return _fail("chain: a tail-level copy was refused"); }
+    wgpu_queue_submit_one(queue, cmd);
+    var status = wgpu_buffer_map_sync(device, read_buf, WGPU_MAP_MODE_READ, 0, 768);
+    if (status != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) { return _fail("chain: map readback"); }
+    var mapped = wgpu_buffer_get_const_mapped_range(read_buf, 0, 768);
+    if (mapped == 0) { return _fail("chain: get mapped range"); }
+    var bad = 0;
+    for (var d = 0; d < 4; d = d + 1) {   # level 2: 2 blocks = 4 dwords
+        if (load32(mapped + d * 4) != 0xBC020000 + d) { bad = 1; }
+    }
+    for (var e = 0; e < 2; e = e + 1) {   # levels 3 and 4: 1 block = 2 dwords each
+        if (load32(mapped + 256 + e * 4) != 0xBC030000 + e) { bad = 1; }
+        if (load32(mapped + 512 + e * 4) != 0xBC040000 + e) { bad = 1; }
+    }
+    wgpu_buffer_unmap(read_buf);
+    if (bad != 0) { return _fail("chain: the 5x3 / 2x1 / 1x1 levels did not round-trip"); }
+    _pass("BC1 chain: the 5x3, 2x1 and 1x1 levels round-trip byte-identical (whole-block copies)");
+    gpu_texture_release(_gpu_ctx, tex);
     return 0;
 }
 
@@ -148,6 +229,9 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_buffer_unmap(read_buf);
     if (bad != 0) { return _fail("BC1 block bytes did not round-trip"); }
     _pass("BC1 blocks round-trip byte-identical (2 rows, 256-padded)");
+
+    # --- 5. A full chain down to 1x1 (4.5.3, audit #74) ---
+    if (_check_bc1_chain(device, queue) != 0) { return 1; }
 
     _e2e_summary();
     return 0;

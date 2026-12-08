@@ -25,7 +25,7 @@ all three, routed through an `@internal` `Backend` slot table).
 └─────────────────┬───────────────────────────────────────┘
                   │
 ┌─────────────────▼───────────────────────────────────────┐
-│ mabda (31 @public + 25 @internal; 56 domain modules)     │
+│ mabda (@public API + @internal FFI / backend modules)    │
 │                                                          │
 │  Core:      error, color, capabilities, context,         │
 │             profiler, resource, debug                     │
@@ -44,8 +44,8 @@ all three, routed through an `@internal` `Backend` slot table).
 ┌──────────▼─────────────────────┐ ┌──────────▼───────────────────────┐
 │ wgpu-native C API (v29) via a   │ │ direct amdgpu DRM ioctls (no      │
 │ 84-slot fn table; C launcher    │ │ libdrm): GFX9 PM4 + GEM/syncobj/CS │
-│ (deps/wgpu_main.c) — 2 struct-  │ │ + KMS; SPIR-V→GFX9 compute compiler│
-│ packing shims                   │ │ (gfx9_encode/spirv_parse/mir/      │
+│ (deps/wgpu_main.c); C shims for │ │ + KMS; SPIR-V→GFX9 compute compiler│
+│ by-value / float args           │ │ (gfx9_encode/spirv_parse/mir/      │
 │                                 │ │ spirv_lower/gfx9_isel/regalloc/    │
 │                                 │ │ waitcnt/abi/compile)               │
 └──────────┬─────────────────────┘ └──────────┬───────────────────────┘
@@ -65,7 +65,7 @@ all three, routed through an `@internal` `Backend` slot table).
 ## Flat Layout
 
 ```
-src/   (68 domain modules + lib.cyr — annotated below; the filesystem is authoritative)
+src/   (the domain modules + lib.cyr, annotated below; the filesystem is authoritative)
 ├── lib.cyr              — single include chain (stdlib + domain modules)
 ├── error.cyr, color.cyr, capabilities.cyr, profiler.cyr, resource.cyr, debug.cyr
 ├── the render tier (v4.3.0 MB1; v4.3.1 MB2-MB5) — what a geometry renderer draws through:
@@ -93,8 +93,10 @@ src/   (68 domain modules + lib.cyr — annotated below; the filesystem is autho
 ├── vertex.cyr, blend.cyr, sampler.cyr, depth.cyr, bind_group.cyr
 ├── texture.cyr, texture_format.cyr, render_target.cyr, render_pipeline.cyr
 ├── asset_format.cyr     — container format ids (VkFormat / DXGI) → MABDA_TEXFMT_*
-├── texture_bc7.cyr      — BC7 block decode + the CPU reference encoder (4.5.0)
-├── texture_bcn.cyr      — BC1 / BC3 / BC4 / BC5 decode + CPU reference encoders (4.5.2)
+├── texture_bc7.cyr      — BC7 block decode + the CPU reference encoder (4.5.0); its image
+│                          loops are texture_bcn.cyr's (4.5.3)
+├── texture_bcn.cyr      — BC1 / BC3 / BC4 / BC5 decode + CPU reference encoders (4.5.2), and
+│                          the BC image loops BC7 shares (_bc_encode_image / _bc_decode_image, 4.5.3)
 ├── asset_load.cyr       — DDS / KTX2 container loaders; PNG / JPEG via chitra
 │                          (`-D MABDA_PNG` / `-D MABDA_JPEG`; untrusted input); KTX2
 │                          zstd / zlib levels via decoders the consumer registers
@@ -138,13 +140,16 @@ Instead:
    Vulkan backend via `WGPUInstanceExtras { backends = Vulkan }`
    (the default `All` crashes on headless boxes — see v2.4.2), and
    creates the GPU context pre-Cyrius.
-2. **Function table** — C populates an array of 83 function pointers
-   (wgpu entry points plus launcher shims) covering buffer / shader /
-   pipeline / texture / render pass / render pipeline / surface /
-   timestamp query / copy operations.
+2. **Function table** — C populates an array of `FN_COUNT` function
+   pointers (84 since 4.5.2: wgpu entry points plus launcher shims)
+   covering buffer / shader / pipeline / texture / render pass / render
+   pipeline / surface / timestamp query / copy operations, and reports the
+   count through the weak `mabda_wgpu_launcher_slots` (4.3.0), so a call
+   whose slot an older launcher lacks fails with `GPU_ERR_FFI_SYMBOL` (or
+   its documented null result) instead of reading past the table.
 3. **Cyrius code** receives the table pointer and calls functions
-   via `fncall1` .. `fncall6` for scalar-arg entry points (never
-   `fncall6` with a struct-by-value / float arg — see next section).
+   via `fncall0` .. `fncall8` for scalar-arg entry points (never
+   `fncallN` with a struct-by-value / float arg — see next section).
 4. **Struct-packing shims** handle wgpu calls where the C callee
    takes a struct-by-value / float / variadic argument (NOT by arg
    count). Cyrius allocates a packed-args struct and calls the shim
@@ -153,6 +158,13 @@ Instead:
 5. **Callback wrappers** handle wgpu functions that pass callback
    descriptors by value (request-adapter / request-device /
    buffer-map-async).
+6. **Errors** (4.3.0) — the launcher gives the device an uncaptured-error
+   callback that records instead of panicking, mabda scopes its own creates
+   and the finish shim drops an invalid command buffer, so a validation
+   error returns a `GPU_ERR_*`. Errors wgpu-native itself hands to
+   `handle_error_fatal` still abort the process: a lost device at the next
+   submit or poll, and a validation error raised at submit. The native
+   backends return `GPU_ERR_DEVICE_LOST` instead.
 
 ```
 C main() → _cyrius_init() → alloc_init() → preinit_gpu(Vulkan) → mabda_main(fn_table, preinit)
@@ -166,11 +178,12 @@ C main() → _cyrius_init() → alloc_init() → preinit_gpu(Vulkan) → mabda_m
 
 ## Object Mode Compilation
 
-Cyrius `.o` files are linked with gcc against wgpu-native. The four
-GPU integration programs (`phase0`, `compute_e2e`, `render_e2e`,
-`render_graph_e2e`) and the benchmark program (`benchmarks`) use
-this path; the rest of the library runs through `cyrius test` /
-`cyrius bench` / `cyrius build` directly.
+Cyrius `.o` files are linked with gcc against wgpu-native. Every wgpu
+integration program (the Makefile's `WGPU_GATES`, plus
+`surface_wayland_e2e`, which needs a compositor) and the benchmark
+program (`benchmarks`) use this path: each `build/<name>` rule links
+`build/<name>.o` with `deps/wgpu_main.o`. The rest of the library runs
+through `cyrius test` / `cyrius bench` / `cyrius build` directly.
 
 ```
 programs/render_graph_e2e.cyr → printf 'object;\n' | cycc → build/render_graph_e2e.o
@@ -189,7 +202,7 @@ Key requirements (all validated in v2.4.x runtime sweep):
   strstr and crashing Mesa's driver-string probing.
 
 For non-GPU modules, `cyrius build programs/smoke.cyr` or
-`make test` (globs `tests/tcyr/*.tcyr`, 18 domain suites) drives
+`make test` (globs `tests/tcyr/*.tcyr`, one suite per domain) drives
 everything; no object mode, no C linker.
 
 ## Struct-Packing Shim Pattern
@@ -211,22 +224,43 @@ The historical framing of this was "fncall6 + wgpu crashes"; cyrius
   un-shimmed at v4.0.2 and now call the raw wgpu functions directly via
   `fncall6`.
 
-The shim accepts `(subject_handle, struct_ptr)` and unpacks in C; Cyrius
-invokes it via `fncall2`. The remaining **struct-packing** shims in
-`deps/wgpu_main.c`:
+A struct-packing shim accepts `(subject_handle, struct_ptr)` and unpacks in
+C; Cyrius invokes it via `fncall2`. The **struct-packing** shims in
+`deps/wgpu_main.c` (slot numbers are the function table's):
 
 - `wgpu_shim_command_encoder_begin_render_pass(encoder, WgpuBeginPassArgs*)`
-  — v2.4.3; packs the render-pass descriptor + color-attachment array.
+  (slot 58) — v2.4.3; packs the render-pass descriptor + color-attachment array.
 - `wgpu_shim_command_encoder_copy_texture_to_buffer(encoder, WgpuCopyTexToBufArgs*)`
-  — v2.4.3; packs src `WGPUTexelCopyTextureInfo` + dst
+  (slot 64) — v2.4.3; packs src `WGPUTexelCopyTextureInfo` + dst
   `WGPUTexelCopyBufferInfo` + `WGPUExtent3D`.
+- `wgpu_shim_render_pass_set_viewport(pass, const float*)` (slot 70, 4.3.0) —
+  the six `float`s, written by Cyrius as f32 into a 24-byte block.
 
-(The launcher also carries non-struct-packing shims: callback bridges for
-request-adapter / request-device / buffer-map-async, label-descriptor
-builders for create/finish command encoder, single-buffer queue-submit,
-the timestamp-period reinterpret, and the raw-SPIR-V passthrough. And
-`wgpu_shim_buffer_map` is now a natural 6-arg async→sync bridge, not a
-struct-packer.)
+The shims that take scalar arguments and build the by-value or chained C
+argument themselves:
+
+- `wgpu_shim_pop_error_scope` (slot 74, 4.3.0) — the pop's callback info goes
+  by value; with `wgpu_shim_take_uncaptured_error` (slot 75), which hands over
+  what the launcher's uncaptured-error callback recorded, it is the error channel.
+- `wgpu_shim_instance_create_surface_wayland` (slot 78, 4.3.0) — the chained
+  Wayland surface descriptor.
+- `wgpu_shim_surface_get_capabilities` (slot 79, 4.3.0) — copies the
+  capabilities into a 168-byte block the caller owns, then frees wgpu's arrays
+  (`wgpuSurfaceCapabilitiesFreeMembers` takes the struct by value).
+- `wgpu_shim_debug_op` (slot 80, 4.3.0) — the nine debug-group / marker calls
+  through one slot; each label goes as a `WGPUStringView` by value.
+- `wgpu_shim_adapter_get_info` (slot 36, 4.5.3) — copies the adapter's four
+  strings into launcher-owned buffers, then frees wgpu's
+  (`wgpuAdapterInfoFreeMembers` takes the struct by value).
+
+(The launcher also carries shims that are neither: the callback bridges for
+request-adapter / request-device / device-poll (slots 1 / 2 / 39), the natural
+6-arg async→sync `wgpu_shim_buffer_map` (slot 10), the label-taking create /
+finish command encoder (slots 26 / 29; the finish runs in an error scope since
+4.3.0), the single-buffer queue-submit (slot 35), the timestamp-period
+reinterpret (slot 43) and the raw-SPIR-V passthrough (slot 66, which mabda no
+longer calls since 4.5.3). `docs/stdlib-integration.md` section 3 walks the
+whole list.)
 
 Any future wgpu entry that takes a struct-by-value (most descriptor
 parameters), a float, or is variadic should follow the same pattern —
@@ -239,9 +273,11 @@ the ABI handshake is what matters, not the arg count.
 2. wgpu_buffer_descriptor(...)              → C struct on heap
 3. wgpu_device_create_buffer(d, desc)       → WGPUBuffer handle (opaque i64)
 4. wgpu_queue_write_buffer(q, b, 0, data, size)  → data uploaded to GPU
-5. compute_pipeline_new(d, wgsl, "main", n) → ComputePipeline (pipeline/bgl/layout)
+5. compute_pipeline_new(d, wgsl, "main", n) → ComputePipeline (pipeline/bgl/layout),
+                                              or 0 when wgpu refuses it (the reason in
+                                              gpu_last_error_message)
 6. compute_dispatch(d, q, cp, bg, dims_xyz) → GPU execution (dims is 12-byte u32 triple)
-7. read_buffer(d, q, b, size)               → heap-allocated copy of GPU data
+7. read_buffer(d, q, b, size)               → heap-allocated copy of GPU data, or 0
 ```
 
 ## Data Flow: Render
@@ -292,6 +328,10 @@ On native AMD (4.5.0), step 7 is `rg_build_ctx(g, ctx)` and step 8 `rg_execute_m
 the transients become views into one GTT allocation (shared bytes with `rg_aliasing(g, 1)`),
 and each node is submitted on its queue's ring after waits for its producers and for every
 queue that used a slot it reuses.
+
+A node that uses a transient is added with 0 in its place and given the handle after the build
+(`rg_node_set_pass` / `rg_node_set_bind_group` / `rg_node_set_copy`, 4.5.3): every `rg_add_*`
+refuses a built graph.
 
 See [`../guides/render-graph.md`](../guides/render-graph.md) for the
 full authoring guide.

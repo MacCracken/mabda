@@ -2,7 +2,8 @@
 # sampler.cyr — sampler presets and creation helpers
 # Ported from mabda/src/sampler.rs
 #
-# WGPUSamplerDescriptor layout (56 bytes — from webgpu.h):
+# WGPUSamplerDescriptor layout (64 bytes — from webgpu.h; sizeof, padded past the
+# u16 at +60):
 #   +0:  nextInChain (8)
 #   +8:  label (StringView = 16)
 #   +24: addressModeU (u32)
@@ -64,8 +65,19 @@ fn _sampler_desc_init(dst, label): i64 {
     return 0;
 }
 
+# A WGPUSamplerDescriptor for a SAMPLER_* preset, in a fresh 64-byte allocation (bump-
+# allocated, never freed). 4.5.3 (audit finding 221): an unknown preset returns 0 with
+# GPU_ERR_PIPELINE recorded, before the alloc. It returned the block unfilled, all zero:
+# maxAnisotropy 0, which wgpu refuses at the sampler create, so the mistake surfaced as an
+# invalid sampler at a later, unrelated call. Check for 0 before wgpu_device_create_sampler:
+# wgpuDeviceCreateSampler takes a NULL descriptor (WGPU_NULLABLE) as a default sampler.
 fn sampler_descriptor(preset): i64 {
+    if (preset < SAMPLER_NEAREST || preset > SAMPLER_COMPARISON) {
+        _gpu_err_record(GPU_ERR_PIPELINE, "sampler_descriptor: unknown preset", 1);
+        return 0;
+    }
     var desc = alloc(64);
+    if (desc == 0) { return 0; }
     if (preset == SAMPLER_NEAREST) {
         _sampler_desc_init(desc, "sampler_nearest");
         store32(desc + 36, WGPU_FILTER_MODE_NEAREST);
@@ -102,7 +114,10 @@ fn sampler_descriptor(preset): i64 {
 # gpu_sampler_create returns a backend-agnostic sampler-intent HANDLE that
 # packs the filter + address mode (NATIVE_SAMP_FILTER_* / NATIVE_SAMP_ADDR_*).
 # It is NOT a backend object: the actual GFX9 S# (native) / WGPUSampler (wgpu)
-# is materialized at gpu_render_pass_bind_texture time from this intent (TS.5),
+# is materialized from this intent by the textured draw the bind feeds (TS.5):
+# wgpu takes the context's cached sampler for it (_wgpu_cached_sampler, 4.3.0),
+# and native AMD builds the S# in the draw's own descriptor block
+# (_native_draw_desc_block, 4.5.3; the bind used to write it into the texture),
 # so there is no per-sampler backend slot. A non-zero tag in the high bits
 # means a (point, clamp) = (0, 0) intent is never mistaken for a 0 failure.
 # Returns 0 on null ctx or an out-of-range filter/addr.
@@ -119,7 +134,8 @@ fn gpu_sampler_create(ctx, filter, addr): i64 {
     return MABDA_SAMPLER_TAG | ((addr & 0xFF) << 8) | (filter & 0xFF);
 }
 
-# Unpack a gpu_sampler_create handle (used by the bind_for_sample fillers).
+# Unpack a gpu_sampler_create handle (used by the textured draws: wgpu's sampler
+# cache and native AMD's descriptor block).
 fn gpu_sampler_filter(s): i64 { return s & 0xFF; }
 fn gpu_sampler_addr(s): i64 { return (s >> 8) & 0xFF; }
 fn gpu_sampler_is_valid(s): bool {
@@ -127,13 +143,25 @@ fn gpu_sampler_is_valid(s): bool {
     return false;
 }
 
-# v3.2 TS.5 (wgpu sample path) — build a 64-byte WGPUSamplerDescriptor from a
-# NATIVE_SAMP_* intent (filter + addr), ready for wgpu_device_create_sampler.
-# NEAREST/CLAMP_TO_EDGE is the point/clamp MVP; BILINEAR -> LINEAR, WRAP ->
-# REPEAT. mipmapFilter NEAREST, lodMaxClamp 32.0, maxAnisotropy 1 (a 0 trips a
-# wgpu validation error). Field offsets pinned vs the layout above.
-fn wgpu_sampler_descriptor_from_intent(filter, addr): i64 {
-    var d = alloc(64);
+# true for exactly the values gpu_sampler_create returns (0x5A4D0000 ..
+# 0x5A4DFFFF: every bit above 15 compared). 4.5.3: what the sampler-object paths
+# refuse (gpu_bg_sampler, the wgpu bind group create and sampler release), where an
+# intent reached wgpu as a WGPUSampler pointer. gpu_sampler_is_valid masks bits 16-31
+# only, so a 48-bit pointer whose bits 16-31 are 0x5A4D matches it too.
+fn _gpu_sampler_tagged(s): bool {
+    if ((s & (0 - 0x10000)) == MABDA_SAMPLER_TAG) { return true; }
+    return false;
+}
+
+# v3.2 TS.5 (wgpu sample path) — fill the 64-byte WGPUSamplerDescriptor at `d`
+# from a NATIVE_SAMP_* intent (filter + addr), ready for
+# wgpu_device_create_sampler. NEAREST/CLAMP_TO_EDGE is the point/clamp MVP;
+# BILINEAR -> LINEAR, WRAP -> REPEAT. mipmapFilter NEAREST, lodMaxClamp 32.0,
+# maxAnisotropy 1 (a 0 trips a wgpu validation error). Field offsets pinned vs the
+# layout above. Returns `d`. 4.5.3: the one copy of this mapping; the textured-draw
+# sampler cache (_wgpu_cached_sampler, src/backend_wgpu_rtier.cyr) fills its
+# descriptor here, where it had kept a second copy.
+fn _wgpu_sampler_desc_from_intent(d, filter, addr): i64 {
     _sampler_desc_init(d, 0);
     var amode = WGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (addr == NATIVE_SAMP_ADDR_WRAP) { amode = WGPU_ADDRESS_MODE_REPEAT; }
@@ -146,4 +174,12 @@ fn wgpu_sampler_descriptor_from_intent(filter, addr): i64 {
     store32(d + 40, fmode);   # minFilter
     store32(d + 44, WGPU_MIPMAP_FILTER_NEAREST);   # mipmapFilter
     return d;
+}
+
+# The same descriptor in a fresh 64-byte allocation (bump-allocated: it is never
+# freed, so this is for one-off use; the draw path fills the render state instead).
+fn wgpu_sampler_descriptor_from_intent(filter, addr): i64 {
+    var d = alloc(64);
+    if (d == 0) { return 0; }
+    return _wgpu_sampler_desc_from_intent(d, filter, addr);
 }

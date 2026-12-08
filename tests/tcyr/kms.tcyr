@@ -123,7 +123,10 @@ fn test_kms_state_field_offsets() {
     assert_eq(KMS_STATE_FIELD_MAX_WIDTH,      60, "max_w");
     assert_eq(KMS_STATE_FIELD_MIN_HEIGHT,     64, "min_h");
     assert_eq(KMS_STATE_FIELD_MAX_HEIGHT,     68, "max_h");
+    assert_eq(KMS_STATE_FIELD_POOL_MARK,      72, "pool mark (4.5.3)");
     assert_eq(KMS_STATE_STRUCT_SIZE,          96, "size");
+    # the pooled record the header states: the 96 bytes, then 32 ids of each of the 4 kinds
+    assert_eq(_KMS_STATE_POOL_SIZE, 608, "pooled state: 96 + 4 x 32 x 4");
     return 0;
 }
 
@@ -329,6 +332,359 @@ fn test_native_kms_get_connector_modes_null_safe() {
     return 0;
 }
 
+# A fake GETCONNECTOR for _kms_get_connector_modes_via, answering as drm_mode_getconnector does:
+# the connector's mode count on call k is _fgc_counts[k] (the last repeats); the modes (hdisplay
+# 100 + i) are copied only when the array holds them all, and the count is written back always.
+# It keeps call 0's count_modes and modes_ptr (_fgc_first_cap / _ptr), and counts the requests
+# with count_modes 0 (_fgc_probes): on a master fd the kernel force-probes the connector for each.
+var _fgc_counts = 0;
+var _fgc_n = 0;
+var _fgc_calls = 0;
+var _fgc_first_cap = 0;
+var _fgc_first_ptr = 0;
+var _fgc_probes = 0;
+fn _fake_getconnector(fd, req): i64 {
+    var k = _fgc_calls;
+    if (k >= _fgc_n) { k = _fgc_n - 1; }
+    var n = load32(_fgc_counts + k * 4);
+    var cap = load32(req + DRM_MODE_GET_CONNECTOR_COUNT_MODES);
+    var ptr = load64(req + DRM_MODE_GET_CONNECTOR_MODES_PTR);
+    if (_fgc_calls == 0) {
+        _fgc_first_cap = cap;
+        _fgc_first_ptr = ptr;
+    }
+    if (cap == 0) { _fgc_probes = _fgc_probes + 1; }
+    _fgc_calls = _fgc_calls + 1;
+    if (n > 0) {
+        if (cap >= n) {
+            for (var i = 0; i < n; i = i + 1) {
+                store16(ptr + i * DRM_MODE_MODEINFO_SIZE + DRM_MODE_MODEINFO_HDISPLAY, 100 + i);
+            }
+        }
+    }
+    store32(req + DRM_MODE_GET_CONNECTOR_COUNT_MODES, n);
+    return 0;
+}
+
+fn _fgc_run(counts, n, c): i64 {
+    _fgc_counts = counts;
+    _fgc_n = n;
+    _fgc_calls = 0;
+    store32(c, 7);
+    return _kms_get_connector_modes_via(9, 1, c, &_fake_getconnector);
+}
+
+# _fgc_run into the caller's array `buf` of `cap` modeinfos (_kms_get_connector_modes_into).
+fn _fgc_run_into(counts, n, buf, cap, c): i64 {
+    _fgc_counts = counts;
+    _fgc_n = n;
+    _fgc_calls = 0;
+    store32(c, 7);
+    return _kms_get_connector_modes_into(9, 1, buf, cap, c, &_fake_getconnector);
+}
+
+# 4.5.3 (audit #248 / #253) — the mode read's count pass asks for the count the uapi's non-probing
+# way (count_modes 1 and a one-entry scratch modeinfo). It sent count_modes 0, which from the DRM
+# master force-probes the connector (an EDID re-read: slow, can flicker) right after the caller's
+# own connector walk had probed it, so a configure probed its monitor twice.
+fn test_kms_get_connector_modes_count_pass_no_probe() {
+    var counts[8];
+    var c[4];
+    store32(&counts, 3);
+    store32(&counts + 4, 3);
+    _fgc_probes = 0;
+    var m = _fgc_run(&counts, 2, &c);
+    assert_eq(_fgc_first_cap, 1, "the count pass asks for one mode (was 0: a forced probe)");
+    assert_neq(_fgc_first_ptr, 0, "  into a scratch modeinfo");
+    assert_eq(_fgc_probes, 0, "no count_modes 0 request at all");
+    assert_eq(load32(&c) * 1000 + native_kms_mode_hdisplay(m, 2), 3102, "the fill pass still returns all 3");
+    # exactly one mode: the kernel copies it into the scratch entry; the fill pass returns it as before
+    store32(&counts, 1);
+    store32(&counts + 4, 1);
+    m = _fgc_run(&counts, 2, &c);
+    assert_eq(load32(&c), 1, "one mode");
+    assert_eq(native_kms_mode_hdisplay(m, 0), 100, "  filled");
+    assert_eq(_fgc_calls, 2, "  one count pass, one fill");
+    return 0;
+}
+
+# 4.5.3 (audit #244) — the modeset, both configures and the mode query read the modes into the
+# caller's stack array (_kms_get_connector_modes_into), the bump heap only past it: every read
+# took count x 68 bytes of the heap for good (2720 for a monitor's 40 modes).
+fn test_kms_get_connector_modes_into_buffer() {
+    var buf[680];   # 10 modeinfos
+    var counts[8];
+    var c[4];
+    store32(&counts, 8);
+    store32(&counts + 4, 8);
+    var used = alloc_used();
+    var m = _fgc_run_into(&counts, 2, &buf, 10, &c);
+    assert_eq(m, &buf, "8 modes fit the 10-entry array: into it");
+    assert_eq(alloc_used() - used, 0, "  no bump heap");
+    assert_eq(load32(&c) * 1000 + native_kms_mode_hdisplay(m, 7), 8107, "  all 8 filled");
+    # grew within the array between the passes: it goes in with its whole capacity, one fill
+    store32(&counts + 4, 9);
+    m = _fgc_run_into(&counts, 2, &buf, 10, &c);
+    assert_eq(m, &buf, "grew to 9: still the array");
+    assert_eq(load32(&c) * 1000 + native_kms_mode_hdisplay(m, 8), 9108, "  all 9 filled");
+    assert_eq(_fgc_calls, 2, "  one count pass, one fill");
+    # more than the array holds: the heap, every entry filled
+    store32(&counts, 12);
+    store32(&counts + 4, 12);
+    m = _fgc_run_into(&counts, 2, &buf, 10, &c);
+    assert(m != &buf, "12 modes: not the 10-entry array");
+    assert_eq(load32(&c) * 1000 + native_kms_mode_hdisplay(m, 11), 12111, "  the heap's, all 12 filled");
+    # grew past the array between the passes: the kernel copied nothing, the retry takes the heap
+    store32(&counts, 9);
+    m = _fgc_run_into(&counts, 2, &buf, 10, &c);
+    assert(m != &buf, "grew 9 -> 12: not the array");
+    assert_eq(load32(&c) * 1000 + native_kms_mode_hdisplay(m, 11), 12111, "  retried on the heap, all 12 filled");
+    assert_eq(_fgc_calls, 3, "  one count pass, two fills");
+    # no buffer: the heap, as native_kms_get_connector_modes
+    store32(&counts, 2);
+    store32(&counts + 4, 2);
+    m = _fgc_run_into(&counts, 2, 0, 10, &c);
+    assert(m != 0, "no array given: the heap's");
+    assert_eq(load32(&c), 2, "  two");
+    # 100 reads of a 40-mode monitor through the readers' _KMS_MODES_BUF array: no heap at all
+    var big[4352];   # _KMS_MODES_BUF x DRM_MODE_MODEINFO_SIZE
+    assert_eq(_KMS_MODES_BUF * DRM_MODE_MODEINFO_SIZE, 4352, "the readers' array is 4352 bytes");
+    store32(&counts, 40);
+    store32(&counts + 4, 40);
+    used = alloc_used();
+    var same = 0;
+    for (var i = 0; i < 100; i = i + 1) {
+        if (_fgc_run_into(&counts, 2, &big, _KMS_MODES_BUF, &c) == &big) { same = same + 1; }
+    }
+    assert_eq(same, 100, "100 reads of 40 modes: each into the array");
+    assert_eq(alloc_used() - used, 0, "  0 bytes of bump heap (was 272000)");
+    return 0;
+}
+
+# 4.5.3 (audit) — when the mode list grew between the two GETCONNECTOR passes, the kernel copied
+# nothing and reported the larger count; the old clamp returned the unfilled array as modes (a
+# 0x0 mode, taken for success). The fill pass is retried with the reported count instead.
+fn test_kms_get_connector_modes_fill_retry() {
+    assert_eq(_kms_fill_complete(3, 5), false, "grew past the array: nothing was copied");
+    assert_eq(_kms_fill_complete(5, 5), true, "all copied");
+    assert_eq(_kms_fill_complete(5, 3), true, "shrank: the first 3 copied");
+    var counts[24];
+    var c[4];
+    store32(&counts, 2);
+    store32(&counts + 4, 2);
+    var m = _fgc_run(&counts, 2, &c);
+    assert_neq(m, 0, "stable: modes");
+    assert_eq(load32(&c), 2, "stable: two");
+    assert_eq(native_kms_mode_hdisplay(m, 1), 101, "stable: filled");
+    # grew between the passes (2 -> 3): retried with 3
+    store32(&counts + 4, 3);
+    m = _fgc_run(&counts, 2, &c);
+    assert_neq(m, 0, "grown: modes after a retry");
+    assert_eq(load32(&c), 3, "grown: all three");
+    assert_eq(native_kms_mode_hdisplay(m, 0) * native_kms_mode_hdisplay(m, 2), 100 * 102, "every entry filled");
+    assert_eq(_fgc_calls, 3, "one count pass, two fills");
+    # shrank (3 -> 2): the kernel filled two
+    store32(&counts, 3);
+    store32(&counts + 4, 2);
+    m = _fgc_run(&counts, 2, &c);
+    assert_eq(load32(&c), 2, "shrank: two");
+    assert_eq(native_kms_mode_hdisplay(m, 1), 101, "shrank: filled");
+    # all went (2 -> 0): no modes
+    store32(&counts, 2);
+    store32(&counts + 4, 0);
+    assert_eq(_fgc_run(&counts, 2, &c), 0, "gone: no modes");
+    assert_eq(load32(&c), 0, "gone: count 0");
+    # never stable (1, 2, 3, 4, 5): four fills, then no modes
+    for (var i = 0; i < 6; i = i + 1) { store32(&counts + i * 4, i + 1); }
+    assert_eq(_fgc_run(&counts, 6, &c), 0, "never stable: no modes");
+    assert_eq(load32(&c), 0, "never stable: count 0");
+    assert_eq(_fgc_calls, 5, "one count pass, four fills");
+    # a failed first pass zeroes the count too
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    store32(&c, 7);
+    assert_eq(native_kms_get_connector_modes(load32(&p), 1, &c), 0, "a pipe is no card");
+    assert_eq(load32(&c), 0, "the count zeroed");
+    syscall(3, load32(&p));
+    syscall(3, load32(&p + 4));
+    return 0;
+}
+
+# A fake GETRESOURCES for _native_kms_init_via, answering as drm_mode_getresources does: on call k
+# the card has _fgr_counts[k * 4 + c] resources of category c (FBs, CRTCs, connectors, encoders;
+# the last call's counts repeat). Each array gets min(its capacity, the count) ids, 100 * (c + 1)
+# + i, and every count is written back.
+var _fgr_counts = 0;
+var _fgr_n = 0;
+var _fgr_calls = 0;
+fn _fake_getresources(fd, req): i64 {
+    var k = _fgr_calls;
+    if (k >= _fgr_n) { k = _fgr_n - 1; }
+    _fgr_calls = _fgr_calls + 1;
+    for (var c = 0; c < 4; c = c + 1) {
+        var n = load32(_fgr_counts + (k * 4 + c) * 4);
+        var cap = load32(req + DRM_MODE_CARD_RES_COUNT_FBS + c * 4);
+        var ptr = load64(req + DRM_MODE_CARD_RES_FB_PTR + c * 8);
+        for (var i = 0; i < n; i = i + 1) {
+            if (i < cap) { store32(ptr + i * 4, 100 * (c + 1) + i); }
+        }
+        store32(req + DRM_MODE_CARD_RES_COUNT_FBS + c * 4, n);
+    }
+    store32(req + DRM_MODE_CARD_RES_MAX_WIDTH, 16384);
+    return 0;
+}
+
+# 4.5.3 (audit RG-7) — native_kms_init clamps the fill pass's counts to the arrays pass 1 sized
+# (audit 2026-04-30 MED-4), so a connector hot-added between the passes is not read past its
+# array. The clamps sat between two live ioctls, out of every test's reach; a fake kernel now
+# drives both passes.
+fn test_kms_init_clamps_fill_counts() {
+    assert_eq(_native_kms_clamp_count(12, 4), 4, "past the capacity: the capacity");
+    assert_eq(_native_kms_clamp_count(3, 4), 3, "below it: the count");
+    assert_eq(_native_kms_clamp_count(4, 4), 4, "at it: the count");
+    var req[64];
+    memset(&req, 0, DRM_MODE_CARD_RES_SIZE);
+    store32(&req + DRM_MODE_CARD_RES_COUNT_FBS, 9);
+    store32(&req + DRM_MODE_CARD_RES_COUNT_CRTCS, 5);
+    store32(&req + DRM_MODE_CARD_RES_COUNT_CONN, 7);
+    store32(&req + DRM_MODE_CARD_RES_COUNT_ENC, 3);
+    var st[96];
+    memset(&st, 0, KMS_STATE_STRUCT_SIZE);
+    _native_kms_store_counts(&st, &req, 2, 4, 7, 1);
+    assert_eq(kms_state_count_fbs(&st), 2, "FBs clamped to 2");
+    assert_eq(kms_state_count_crtcs(&st), 4, "CRTCs clamped to 4");
+    assert_eq(kms_state_count_conn(&st), 7, "connectors: all 7 fit");
+    assert_eq(kms_state_count_enc(&st), 1, "encoders clamped to 1");
+    # native_kms_init on a fake kernel: two connectors at the count pass, four at the fill pass
+    var counts[32];
+    store32(&counts + 0, 1);
+    store32(&counts + 4, 2);
+    store32(&counts + 8, 2);
+    store32(&counts + 12, 3);
+    store32(&counts + 16, 1);
+    store32(&counts + 20, 2);
+    store32(&counts + 24, 4);
+    store32(&counts + 28, 3);
+    _fgr_counts = &counts;
+    _fgr_n = 2;
+    _fgr_calls = 0;
+    var s = _native_kms_init_via(9, &_fake_getresources);
+    assert_neq(s, 0, "a state");
+    assert_eq(_fgr_calls, 2, "a count pass and a fill pass");
+    assert_eq(kms_state_count_conn(s), 2, "a connector hot-added between the passes: the two the array holds");
+    assert_eq(load32(kms_state_conn_ids(s) + 4), 301, "both of them copied");
+    assert_eq(kms_state_count_crtcs(s) * 10 + kms_state_count_enc(s), 23, "the other counts as reported");
+    assert_eq(load32(kms_state_enc_ids(s) + 8), 402, "the encoder ids filled");
+    assert_eq(kms_state_max_width(s), 16384, "the extent from the count pass");
+    # one went away between the passes: the fill pass's smaller count is the truth
+    store32(&counts + 24, 1);
+    _fgr_calls = 0;
+    s = _native_kms_init_via(9, &_fake_getresources);
+    assert_eq(kms_state_count_conn(s), 1, "an unplugged connector: one");
+    assert_eq(native_kms_init(0), 0, "fd 0: no state");
+    return 0;
+}
+
+# A GETRESOURCES that refuses (ENOTTY, as a pipe or /dev/null does) from call _fgr_refuse_at on,
+# and answers as _fake_getresources before that.
+var _fgr_refuse_at = 0;
+fn _fake_getres_refuse(fd, req): i64 {
+    if (_fgr_calls >= _fgr_refuse_at) {
+        _fgr_calls = _fgr_calls + 1;
+        return 0 - 25;
+    }
+    return _fake_getresources(fd, req);
+}
+
+# One discovery on the fake kernel (_fake_getres_refuse from call `refuse_at`, the counts at
+# `counts` for `n` calls), released at once. Returns the state it got (0 when refused).
+fn _fgr_cycle(counts, n, refuse_at): i64 {
+    _fgr_counts = counts;
+    _fgr_n = n;
+    _fgr_calls = 0;
+    _fgr_refuse_at = refuse_at;
+    var s = _native_kms_init_via(9, &_fake_getres_refuse);
+    native_kms_release(s);
+    return s;
+}
+
+# 4.5.3 (audit #244) — discovery takes its KmsState only once the count pass succeeded, from a
+# record pool, with room for the id arrays, and native_kms_release gives it back. The state (96
+# bytes) and the four id arrays came from the bump heap and the release only zeroed the 96 bytes:
+# a refused discovery kept 96 bytes for good, every configure and mode query ~160 more.
+fn test_kms_init_state_pooled() {
+    var counts[32];   # 2 calls x (FBs, CRTCs, connectors, encoders)
+    for (var k = 0; k < 2; k = k + 1) {
+        store32(&counts + k * 16, 1);
+        store32(&counts + k * 16 + 4, 4);
+        store32(&counts + k * 16 + 8, 5);
+        store32(&counts + k * 16 + 12, 5);
+    }
+    # the count pass refused: no state taken, nothing allocated (refuse_at 9 below: never refused)
+    var used = alloc_used();
+    var s = _fgr_cycle(&counts, 2, 0);
+    var grew = alloc_used() - used;
+    assert_eq(s, 0, "a refused discovery: no state");
+    assert_eq(grew, 0, "  and 0 bytes of bump heap (was 96)");
+    # a state: the pool's mark, the ids in its own room, the counts as before
+    _fgr_counts = &counts;
+    _fgr_n = 2;
+    _fgr_calls = 0;
+    _fgr_refuse_at = 9;
+    s = _native_kms_init_via(9, &_fake_getres_refuse);
+    assert_neq(s, 0, "a state");
+    assert_eq(load64(s + KMS_STATE_FIELD_POOL_MARK), _KMS_STATE_POOLED, "  marked as the pool's");
+    assert_eq(kms_state_conn_ids(s), s + KMS_STATE_STRUCT_SIZE + 2 * _KMS_STATE_INLINE_IDS * 4,
+      "  5 connector ids in its own room (+352)");
+    assert_eq(load32(kms_state_conn_ids(s) + 16) * 1000 + kms_state_count_conn(s), 304005, "  filled, 5 of them");
+    assert_eq(load32(kms_state_enc_ids(s) + 16), 404, "  the encoder ids too");
+    assert(_recpool_is_live(_native_kms_state_pool, s), "  a taken record of the pool");
+    native_kms_release(s);
+    assert(_recpool_is_live(_native_kms_state_pool, s) == false, "the release gives it back to the pool");
+    assert_eq(load64(s + KMS_STATE_FIELD_POOL_MARK) + kms_state_count_conn(s), 0, "  zeroed, mark and all");
+    var q = _recpool_queued(_native_kms_state_pool);
+    native_kms_release(s);
+    assert_eq(_recpool_queued(_native_kms_state_pool), q, "a second release gives nothing back");
+    assert_eq(_fgr_cycle(&counts, 2, 1), 0, "a refused fill pass: no state");
+    # more ids than its room: the heap for that array, filled all the same
+    store32(&counts + 24, 40);
+    store32(&counts + 8, 40);
+    _fgr_calls = 0;
+    _fgr_refuse_at = 9;
+    s = _native_kms_init_via(9, &_fake_getres_refuse);
+    assert(kms_state_conn_ids(s) != s + KMS_STATE_STRUCT_SIZE + 2 * _KMS_STATE_INLINE_IDS * 4,
+      "40 connectors: not the 32-id room");
+    assert_eq(load32(kms_state_conn_ids(s) + 39 * 4) * 100 + kms_state_count_conn(s), 33940, "  all 40 filled");
+    assert_eq(kms_state_crtc_ids(s), s + KMS_STATE_STRUCT_SIZE + _KMS_STATE_INLINE_IDS * 4, "  the CRTCs still inline");
+    native_kms_release(s);
+    store32(&counts + 24, 5);
+    store32(&counts + 8, 5);
+    # churn past the quarantine: discovery and release grow the heap by nothing
+    for (var w = 0; w < 40; w = w + 1) { _fgr_cycle(&counts, 2, 9); }
+    used = alloc_used();
+    var got = 0;
+    for (var j = 0; j < 100; j = j + 1) {
+        if (_fgr_cycle(&counts, 2, 9) != 0) { got = got + 1; }
+    }
+    grew = alloc_used() - used;
+    assert_eq(got, 100, "100 discoveries");
+    assert_eq(grew, 0, "  and releases: 0 bytes of bump heap (was 168 a discovery)");
+    # a refused fill pass gives its state back: 100 of them grow the heap by nothing either (a
+    # state kept would drain the pool's queue, and the takes after it allocate)
+    used = alloc_used();
+    for (var r = 0; r < 100; r = r + 1) { _fgr_cycle(&counts, 2, 1); }
+    grew = alloc_used() - used;
+    assert_eq(grew, 0, "100 refused fill passes: 0 bytes of bump heap");
+    # a caller's own record is only zeroed: never given to a pool
+    var own[96];
+    memset(&own, 0x5A, 96);
+    q = _recpool_queued(_native_kms_state_pool);
+    native_kms_release(&own);
+    assert_eq(load64(&own + KMS_STATE_FIELD_CONN_IDS) + load64(&own + 88), 0, "a caller's record: zeroed");
+    assert_eq(_recpool_queued(_native_kms_state_pool), q, "  and not queued");
+    return 0;
+}
+
 fn test_native_kms_pick_preferred_null_or_empty() {
     assert_eq(native_kms_pick_preferred_mode(0, 5), 0,  "null modes");
     var modes[68];
@@ -371,12 +727,12 @@ fn test_native_kms_mode_dim_accessors() {
     memset(&modes, 0, 68);
     store16(&modes + DRM_MODE_MODEINFO_HDISPLAY, 1920);
     store16(&modes + DRM_MODE_MODEINFO_VDISPLAY, 1080);
-    store32(&modes + DRM_MODE_MODEINFO_VREFRESH, 60000);
+    store32(&modes + DRM_MODE_MODEINFO_VREFRESH, 60);   # whole Hz, as the uapi has it
     store32(&modes + DRM_MODE_MODEINFO_TYPE,
       DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED);
     assert_eq(native_kms_mode_hdisplay(&modes, 0), 1920, "hdisplay");
     assert_eq(native_kms_mode_vdisplay(&modes, 0), 1080, "vdisplay");
-    assert_eq(native_kms_mode_vrefresh(&modes, 0), 60000, "vrefresh");
+    assert_eq(native_kms_mode_vrefresh(&modes, 0), 60, "vrefresh");
     assert_eq(native_kms_mode_type(&modes, 0),
       DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED, "type");
     # Null-safety on accessors.
@@ -388,7 +744,8 @@ fn test_native_kms_mode_dim_accessors() {
 }
 
 # 4.4.0 — the size a native surface must be configured with, read without master, and the
-# AMD configure's refusal message when it is asked for another (it used to return a bare 0).
+# native configure's refusal message when it is asked for another (it used to return a bare
+# 0). 4.5.3: NVIDIA's configure records it too, so it names no vendor.
 fn test_kms_first_connected_mode_and_size_msg() {
     var wh[16];
     store64(&wh, 7);
@@ -399,7 +756,8 @@ fn test_kms_first_connected_mode_and_size_msg() {
     var m[192];
     var n = _native_surface_size_msg(&m, 2560, 1440, 1920, 1080, 192);
     assert_eq(memeq(&m, "native surface: the connector's mode is 2560x1440, ", 51), 1, "names the mode");
-    assert_eq(memeq(&m + 51, "not the 1920x1080 asked for (AMD does not scale", 47), 1, "and the size asked for");
+    assert_eq(memeq(&m + 51, "not the 1920x1080 asked for (native surfaces do not scale", 57), 1,
+      "and the size asked for");
     assert_eq(n, strlen(&m), "returns its length");
     var t[24];
     n = _native_surface_size_msg(&t, 2560, 1440, 1920, 1080, 24);
@@ -466,6 +824,29 @@ fn test_kms_wait_event_nonblocking() {
     return 0;
 }
 
+# 4.5.3 (audit) — a 0 ms wait checks once without blocking, as poll(2)'s 0 does. It returned
+# -ETIME before polling, so an event already queued was never read.
+fn test_kms_wait_event_zero_timeout() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var buf[256];
+    var t0 = _native_mono_ns();
+    assert_eq(native_drm_wait_event(rfd, &buf, 256, 0), 0 - 62, "0 ms, nothing queued: -ETIME");
+    assert_eq((_native_mono_ns() - t0) / 1000000 < 500, 1, "and at once");
+    var ev[64];
+    _fake_event(&ev, DRM_EVENT_FLIP_COMPLETE, 79);
+    syscall(1, wfd, &ev, 32);
+    memset(&buf, 0, 256);
+    assert_eq(native_drm_wait_event(rfd, &buf, 256, 0), 32, "0 ms, an event queued: read");
+    assert_eq(load32(&buf + DRM_EVENT_VBLANK_SEQUENCE), 79, "that event");
+    assert_eq(native_drm_wait_event(rfd, &buf, 256, 0), 0 - 62, "drained: -ETIME again");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    return 0;
+}
+
 # 4.4.0 audit L1 — the present waits for ITS flip's event. A FLIP_COMPLETE left queued by a
 # wait that timed out (or another CRTC's) is skipped, so a later present doesn't return one
 # flip early. And the timeout is a deadline for the whole wait.
@@ -521,6 +902,351 @@ fn test_kms_wait_flip_for_skips_stale_events() {
     return 0;
 }
 
+# 4.5.3 (audit) — the flip drain reads only inside the bytes it read. A FLIP_COMPLETE shorter
+# than a drm_event_vblank, a header shorter than 8 bytes and a header cut off by the read's end
+# are malformed (-3). The first used to be taken, its sequence read 16 bytes past the buffer.
+fn test_kms_wait_flip_event_bounds() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var ev[256];
+    var seq[4];
+    # a 248-byte VBLANK, then an 8-byte FLIP_COMPLETE that ends the 256-byte read
+    memset(&ev, 0, 256);
+    store32(&ev + DRM_EVENT_HEADER_TYPE, DRM_EVENT_VBLANK);
+    store32(&ev + DRM_EVENT_HEADER_LENGTH, 248);
+    store32(&ev + 248 + DRM_EVENT_HEADER_TYPE, DRM_EVENT_FLIP_COMPLETE);
+    store32(&ev + 248 + DRM_EVENT_HEADER_LENGTH, 8);
+    syscall(1, wfd, &ev, 256);
+    store32(&seq, 0x5EED);
+    assert_eq(native_kms_wait_flip_complete(rfd, &seq), 0 - 3, "an 8-byte FLIP_COMPLETE ending the read: -3");
+    assert_eq(load32(&seq), 0x5EED, "no sequence read from past the buffer");
+    # a lone FLIP_COMPLETE that claims 8 bytes, in a 32-byte read
+    _fake_event(&ev, DRM_EVENT_FLIP_COMPLETE, 3);
+    store32(&ev + DRM_EVENT_HEADER_LENGTH, 8);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(native_kms_wait_flip_complete(rfd, &seq), 0 - 3, "a FLIP_COMPLETE without its payload: -3");
+    # a 4-byte length: the next header would overlap this one
+    _fake_event(&ev, DRM_EVENT_FLIP_COMPLETE, 4);
+    store32(&ev + DRM_EVENT_HEADER_LENGTH, 4);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(native_kms_wait_flip_complete(rfd, &seq), 0 - 3, "a length shorter than a header: -3");
+    # 36 bytes: a whole VBLANK, then 4 bytes of the next header
+    _fake_event(&ev, DRM_EVENT_VBLANK, 5);
+    store32(&ev + 32, DRM_EVENT_FLIP_COMPLETE);
+    syscall(1, wfd, &ev, 36);
+    assert_eq(native_kms_wait_flip_complete(rfd, &seq), 0 - 3, "a header cut off by the read's end: -3");
+    assert_eq(load32(&seq), 0x5EED, "and none of them wrote a sequence");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    return 0;
+}
+
+# A fake kernel for the modeset's Steps A and B (_kms_pick_output_via). GETCONNECTOR: connector 2
+# is CONNECTED, bound to encoder _fpo_cur (0: unbound), and lists the _fpo_nenc encoder ids at
+# _fpo_encs, copied only when they fit the array it was given (the kernel's rule); every other
+# connector is disconnected. GETENCODER: encoder 40 + j (j < 8) has crtc_id _fpo_enc[2j] and
+# possible_crtcs _fpo_enc[2j + 1] (u32s); any other id fails. GETCRTC: CRTC 70 + k (k < 4)
+# reports mode_valid _fpo_on[k] (u32s); any other id fails.
+var _fpo_cur = 0;
+var _fpo_encs = 0;
+var _fpo_nenc = 0;
+var _fpo_enc = 0;
+var _fpo_on = 0;
+var _fpo_crtc_reads = 0;
+fn _fake_po_getconn(fd, req): i64 {
+    var id = load32(req + DRM_MODE_GET_CONNECTOR_CONN_ID);
+    var n = 0;
+    if (id == 2) { n = _fpo_nenc; }
+    var cap = load32(req + DRM_MODE_GET_CONNECTOR_COUNT_ENC);
+    var ptr = load64(req + DRM_MODE_GET_CONNECTOR_ENCODERS_PTR);
+    if (n > 0) {
+        if (cap >= n) {
+            if (ptr == 0) { return 0 - 14; }   # -EFAULT
+            for (var i = 0; i < n; i = i + 1) { store32(ptr + i * 4, load32(_fpo_encs + i * 4)); }
+        }
+    }
+    store32(req + DRM_MODE_GET_CONNECTOR_COUNT_ENC, n);
+    store32(req + DRM_MODE_GET_CONNECTOR_CONNECTION, DRM_MODE_DISCONNECTED);
+    if (id == 2) {
+        store32(req + DRM_MODE_GET_CONNECTOR_CONNECTION, DRM_MODE_CONNECTED);
+        store32(req + DRM_MODE_GET_CONNECTOR_ENCODER_ID, _fpo_cur);
+    }
+    return 0;
+}
+
+fn _fake_po_getenc(fd, req): i64 {
+    var j = load32(req + DRM_MODE_GET_ENCODER_ID) - 40;
+    if (j < 0)  { return 0 - 2; }
+    if (j >= 8) { return 0 - 2; }
+    store32(req + DRM_MODE_GET_ENCODER_CRTC_ID, load32(_fpo_enc + j * 8));
+    store32(req + DRM_MODE_GET_ENCODER_POSS_CRTCS, load32(_fpo_enc + j * 8 + 4));
+    return 0;
+}
+
+fn _fake_po_getcrtc(fd, crtc_id, out): i64 {
+    _fpo_crtc_reads = _fpo_crtc_reads + 1;
+    memset(out, 0, DRM_MODE_CRTC_SIZE);
+    var k = crtc_id - 70;
+    if (k < 0)  { return 0 - 2; }
+    if (k >= 4) { return 0 - 2; }
+    store32(out + DRM_MODE_CRTC_CRTC_ID, crtc_id);
+    store32(out + DRM_MODE_CRTC_MODE_VALID, load32(_fpo_on + k * 4));
+    return 0;
+}
+
+fn _fpo_pick(st, conn): i64 {
+    return _kms_pick_output_via(9, st, conn, &_fake_po_getconn, &_fake_po_getenc, &_fake_po_getcrtc);
+}
+
+# 4.5.3 (audit) — the AMD modeset drives a connected connector bound to no encoder (encoder_id 0:
+# its CRTC was switched off, as a release with no console config to put back leaves it). It
+# returned -3 ("the modeset failed, stage -3") until something bound the output again. It now
+# takes an idle CRTC that a free encoder of the connector can drive, and never a CRTC that drives
+# another display.
+fn test_kms_modeset_unbound_connector() {
+    var conns[8];
+    store32(&conns, 1);
+    store32(&conns + 4, 2);
+    var crtcs[16];
+    for (var k = 0; k < 4; k = k + 1) { store32(&crtcs + k * 4, 70 + k); }
+    var st[96];
+    memset(&st, 0, KMS_STATE_STRUCT_SIZE);
+    store32(&st + KMS_STATE_FIELD_COUNT_CONN, 2);
+    store64(&st + KMS_STATE_FIELD_CONN_IDS, &conns);
+    store32(&st + KMS_STATE_FIELD_COUNT_CRTCS, 4);
+    store64(&st + KMS_STATE_FIELD_CRTC_IDS, &crtcs);
+    var enc[64];
+    memset(&enc, 0, 64);
+    var on[16];
+    memset(&on, 0, 16);
+    var list[80];
+    memset(&list, 0, 80);
+    _fpo_enc = &enc;
+    _fpo_on = &on;
+    _fpo_encs = &list;
+    var conn[4];
+    # bound: encoder 40 drives CRTC 71, which is kept (the 4.4.0 path)
+    store32(&enc, 71);
+    store32(&enc + 4, 0x3);
+    store32(&on + 4, 1);
+    _fpo_cur = 40;
+    store32(&list, 40);
+    _fpo_nenc = 1;
+    assert_eq(_fpo_pick(&st, &conn), 71, "bound: its CRTC");
+    assert_eq(load32(&conn), 2, "the connected connector");
+    # its CRTC switched off: unbound, encoder 40 free; CRTC 70 drives another display, 71 is idle
+    store32(&enc, 0);
+    store32(&on, 1);
+    store32(&on + 4, 0);
+    _fpo_cur = 0;
+    assert_eq(_fpo_pick(&st, &conn), 71, "unbound: the idle CRTC its encoder can drive (was -3)");
+    assert_eq(load32(&conn), 2, "the same connector");
+    # every CRTC the encoder can use drives a display: -3, never one of them
+    store32(&on + 4, 1);
+    assert_eq(_fpo_pick(&st, &conn), 0 - 3, "no idle CRTC: -3");
+    # an encoder another connector is using (41, on CRTC 72) is passed over for a free one (42)
+    store32(&on + 4, 0);
+    store32(&enc + 8, 72);
+    store32(&enc + 12, 0xF);
+    store32(&enc + 16, 0);
+    store32(&enc + 20, 0x8);
+    store32(&list, 41);
+    store32(&list + 4, 42);
+    _fpo_nenc = 2;
+    assert_eq(_fpo_pick(&st, &conn), 73, "a free encoder's idle CRTC, not one through a shared encoder");
+    # a listed encoder whose GETENCODER fails is skipped
+    store32(&list, 39);
+    assert_eq(_fpo_pick(&st, &conn), 73, "an unreadable encoder skipped");
+    # more encoders than the array holds: the kernel copied none, so -3 without reading a CRTC
+    _fpo_nenc = _KMS_CONN_ENC_CAP + 1;
+    _fpo_crtc_reads = 0;
+    assert_eq(_fpo_pick(&st, &conn), 0 - 3, "17 encoders: none listed, -3");
+    assert_eq(_fpo_crtc_reads, 0, "and no CRTC read");
+    _fpo_nenc = 0;
+    assert_eq(_fpo_pick(&st, &conn), 0 - 3, "no encoders: -3");
+    # a possible_crtcs bit past the card's CRTC list is no CRTC
+    store32(&enc, 0);
+    store32(&enc + 4, 0x30);
+    store32(&list, 40);
+    _fpo_nenc = 1;
+    assert_eq(_fpo_pick(&st, &conn), 0 - 3, "possible_crtcs past the card's 4 CRTCs: -3");
+    # nothing connected: -2, and no connector
+    store32(&conns + 4, 3);
+    assert_eq(_fpo_pick(&st, &conn), 0 - 2, "nothing connected: -2");
+    assert_eq(load32(&conn), 0, "no connector");
+    store32(&conns + 4, 2);
+    # bound, but its GETENCODER fails: -4; its encoder can use no CRTC: -5
+    _fpo_cur = 39;
+    assert_eq(_fpo_pick(&st, &conn), 0 - 4, "a bound encoder unreadable: -4");
+    _fpo_cur = 40;
+    store32(&enc + 4, 0);
+    assert_eq(_fpo_pick(&st, &conn), 0 - 5, "a bound encoder with no CRTC: -5");
+    return 0;
+}
+
+# _fake_po_getconn with modes, for Steps A to C (_kms_pick_mode_via): connector 2 has _fpm_n
+# modes, mode i of hdisplay 1000 + i and vdisplay 500 + i, mode _fpm_pref PREFERRED, copied only
+# when the array holds them all (the kernel's rule). _fpm_probes counts the requests with
+# count_modes 0: on a master fd the kernel force-probes the connector for each.
+var _fpm_n = 0;
+var _fpm_pref = 0;
+var _fpm_probes = 0;
+fn _fake_pm_getconn(fd, req): i64 {
+    var cap = load32(req + DRM_MODE_GET_CONNECTOR_COUNT_MODES);
+    var ptr = load64(req + DRM_MODE_GET_CONNECTOR_MODES_PTR);
+    if (cap == 0) { _fpm_probes = _fpm_probes + 1; }
+    var rc = _fake_po_getconn(fd, req);
+    var n = 0;
+    if (load32(req + DRM_MODE_GET_CONNECTOR_CONN_ID) == 2) { n = _fpm_n; }
+    if (n > 0) {
+        if (cap >= n) {
+            for (var i = 0; i < n; i = i + 1) {
+                var m = ptr + i * DRM_MODE_MODEINFO_SIZE;
+                memset(m, 0, DRM_MODE_MODEINFO_SIZE);
+                store16(m + DRM_MODE_MODEINFO_HDISPLAY, 1000 + i);
+                store16(m + DRM_MODE_MODEINFO_VDISPLAY, 500 + i);
+                var t = DRM_MODE_TYPE_DRIVER;
+                if (i == _fpm_pref) { t = t | DRM_MODE_TYPE_PREFERRED; }
+                store32(m + DRM_MODE_MODEINFO_TYPE, t);
+            }
+        }
+    }
+    store32(req + DRM_MODE_GET_CONNECTOR_COUNT_MODES, n);
+    return rc;
+}
+
+fn _fpm_pick(st, conn, mode, want_w, want_h): i64 {
+    return _kms_pick_mode_via(9, st, conn, mode, want_w, want_h, &_fake_pm_getconn, &_fake_po_getenc,
+      &_fake_po_getcrtc);
+}
+
+# 4.5.3 (audit #252) — the modeset's Steps A to C pick the connector, the CRTC and the preferred
+# mode, and with a size wanted (the AMD configure's) refuse another mode there, stage -12, before
+# the modeset allocates anything. The configure compared the sizes only after the whole modeset
+# (a full-screen BO, PRIME, ADDFB2 and two visible SETCRTCs). Also pinned here: the modes are read
+# into a stack array (audit #244) and the walk's probe is the only one (audit #248 / #253).
+fn test_kms_pick_mode_refuses_other_size() {
+    var conns[8];
+    store32(&conns, 1);
+    store32(&conns + 4, 2);
+    var crtcs[16];
+    for (var k = 0; k < 4; k = k + 1) { store32(&crtcs + k * 4, 70 + k); }
+    var st[96];
+    memset(&st, 0, KMS_STATE_STRUCT_SIZE);
+    store32(&st + KMS_STATE_FIELD_COUNT_CONN, 2);
+    store64(&st + KMS_STATE_FIELD_CONN_IDS, &conns);
+    store32(&st + KMS_STATE_FIELD_COUNT_CRTCS, 4);
+    store64(&st + KMS_STATE_FIELD_CRTC_IDS, &crtcs);
+    var enc[64];
+    memset(&enc, 0, 64);
+    var on[16];
+    memset(&on, 0, 16);
+    var list[80];
+    memset(&list, 0, 80);
+    _fpo_enc = &enc;
+    _fpo_on = &on;
+    _fpo_encs = &list;
+    # bound: encoder 40 drives CRTC 71
+    store32(&enc, 71);
+    store32(&enc + 4, 0x3);
+    store32(&on + 4, 1);
+    _fpo_cur = 40;
+    store32(&list, 40);
+    _fpo_nenc = 1;
+    _fpm_n = 40;
+    _fpm_pref = 3;
+    var conn[4];
+    var mode[68];
+    _fpm_probes = 0;
+    var used = alloc_used();
+    var rc = _fpm_pick(&st, &conn, &mode, 0, 0);
+    var grew = alloc_used() - used;
+    assert_eq(rc, 71, "any size: the CRTC");
+    assert_eq(load32(&conn), 2, "  the connected connector");
+    assert_eq(native_kms_mode_hdisplay(&mode, 0) * 1000 + native_kms_mode_vdisplay(&mode, 0), 1003503,
+      "  its preferred mode copied out (1003x503)");
+    assert_eq(native_kms_mode_type(&mode, 0), DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED, "  the whole entry");
+    assert_eq(grew, 0, "  40 modes read into the stack: no bump heap (audit #244)");
+    assert_eq(_fpm_probes, 2, "  one forced probe per connector walked, none for the modes (audit #248)");
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1003, 503), 71, "the mode's own size: the CRTC");
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1005, 503), 0 - 12, "another width: -12, before any BO");
+    assert_eq(native_kms_mode_hdisplay(&mode, 0) * 1000 + native_kms_mode_vdisplay(&mode, 0), 1003503,
+      "  the mode left for the message");
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1003, 504), 0 - 12, "another height: -12");
+    # more modes than the stack array holds: the heap's, the preferred one all the same
+    _fpm_n = _KMS_MODES_BUF + 6;
+    _fpm_pref = _KMS_MODES_BUF + 2;
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1066, 566), 71, "70 modes: the 67th is preferred, and wanted");
+    # no modes: -6; a stage before the modes (nothing connected: -2) passes through, the mode zeroed
+    _fpm_n = 0;
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1003, 503), 0 - 6, "no modes: -6");
+    store32(&conns + 4, 3);
+    _fpm_n = 40;
+    assert_eq(_fpm_pick(&st, &conn, &mode, 1003, 503), 0 - 2, "nothing connected: -2");
+    assert_eq(native_kms_mode_hdisplay(&mode, 0), 0, "  no mode");
+    store32(&conns + 4, 2);
+    # the public modeset keeps its arity and wants any size: its guards are as before
+    var scan[40];
+    var dummy[96];
+    memset(&dummy, 0, 96);
+    assert_eq(_kms_modeset_want(0, 7, &dummy, &scan, 0, 1920, 1080), 0 - 1, "a size wanted, card_fd 0: -1");
+
+    # The hand-off to the configure, end to end (audit #252 review): the modeset itself, Steps A to
+    # C on the fake kernel, into a surface record; then the configure's answer to its stage. A pipe
+    # stands in for the render fd: Step D's BO create on it is refused (-8), so a refusal that came
+    # after Step D would read -8, not -12.
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    _fpm_n = 40;
+    _fpm_pref = 3;   # the preferred mode 1003x503 again
+    var ns = _native_surf_record();
+    var so = ns + NATIVE_SURFACE_SCANOUT;
+    var sv = ns + NATIVE_SURFACE_SAVED;
+    memset(so, 0x5A, NATIVE_KMS_SCANOUT_SIZE);
+    memset(sv, 0x5A, DRM_MODE_CRTC_SIZE);
+    var rc2 = _kms_modeset_want_via(9, rfd, &st, so, sv, 1005, 503, &_fake_pm_getconn, &_fake_po_getenc,
+      &_fake_po_getcrtc);
+    assert_eq(rc2, 0 - 12, "modeset, 1005x503 wanted of a 1003x503 mode: -12, before Step D's BO");
+    assert_eq(load32(so + NATIVE_KMS_SCANOUT_WIDTH) * 1000 + load32(so + NATIVE_KMS_SCANOUT_HEIGHT), 1003503,
+      "  the mode's size in the scanout record (+20, +32)");
+    assert_eq(load32(so + NATIVE_KMS_SCANOUT_FB_ID), 0, "  no FB");
+    assert_eq(load32(so + NATIVE_KMS_SCANOUT_BO_SIZE), 0, "  no BO");
+    assert_eq(load32(sv), 0x5A5A5A5A, "  Step G's GETCRTC never ran: `saved` untouched");
+    gpu_error_clear();
+    assert_eq(_native_surface_modeset_failed(ns, &st, rc2, 1005, 503), 0, "configure: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "  GPU_ERR_SURFACE_CONFIG recorded");
+    var want = "native surface: the connector's mode is 1003x503, not the 1005x503 asked for";
+    assert_eq(memeq(gpu_last_error_message(), want, 76), 1, "  the size message, with the mode's size");
+    assert(_recpool_is_live(_native_surf_pool, ns) == false, "  the surface record back in its pool");
+    # the mode's own size passes Step C: on to Step D, whose BO the pipe refuses (-8); its message
+    # is the stage's, not a size's (the configure's answer zeroed the stack state: set it again)
+    memset(&st, 0, KMS_STATE_STRUCT_SIZE);
+    store32(&st + KMS_STATE_FIELD_COUNT_CONN, 2);
+    store64(&st + KMS_STATE_FIELD_CONN_IDS, &conns);
+    store32(&st + KMS_STATE_FIELD_COUNT_CRTCS, 4);
+    store64(&st + KMS_STATE_FIELD_CRTC_IDS, &crtcs);
+    ns = _native_surf_record();
+    so = ns + NATIVE_SURFACE_SCANOUT;
+    sv = ns + NATIVE_SURFACE_SAVED;
+    memset(sv, 0x5A, DRM_MODE_CRTC_SIZE);
+    rc2 = _kms_modeset_want_via(9, rfd, &st, so, sv, 1003, 503, &_fake_pm_getconn, &_fake_po_getenc,
+      &_fake_po_getcrtc);
+    assert_eq(rc2, 0 - 8, "modeset, the mode's own size: past Step C, refused at Step D's BO (-8)");
+    assert_eq(load32(sv), 0x5A5A5A5A, "  no SETCRTC reached: `saved` untouched");
+    gpu_error_clear();
+    assert_eq(_native_surface_modeset_failed(ns, &st, rc2, 1003, 503), 0, "configure: refused");
+    var why = "native surface: the modeset failed, stage -8";
+    assert_eq(memeq(gpu_last_error_message(), why, 45), 1, "  the stage message");
+    assert(_recpool_is_live(_native_surf_pool, ns) == false, "  the surface record back in its pool");
+    gpu_error_clear();
+    syscall(3, rfd);
+    syscall(3, load32(&p + 4));
+    return 0;
+}
+
 # 4.4.0 audit L3 — the CRTC already driving the connector is kept, so the console config saved
 # before the modeset is this connector's own.
 fn test_kms_pick_crtc() {
@@ -554,6 +1280,350 @@ fn test_kms_present_rc_mapping() {
     assert_eq(_native_present_rc_to_gpu_err(0 - 3), GPU_ERR_SURFACE_LOST, "-3: a malformed event");
     assert_eq(_native_present_rc_to_gpu_err(0 - 62), _native_neg_rc_to_gpu_err(0 - 62), "-ETIME: the errno map");
     assert_eq(_native_present_rc_to_gpu_err(0 - 16), _native_neg_rc_to_gpu_err(0 - 16), "-EBUSY: the errno map");
+    # 4.5.3 (audit): mabda's -1 sentinel and a lost master's -EACCES read as "no adapter"
+    assert_eq(_native_present_rc_to_gpu_err(0 - 1), GPU_ERR_SURFACE_CONFIG, "-1: a released / unconfigured surface");
+    assert_eq(_native_present_rc_to_gpu_err(0 - 13), GPU_ERR_SURFACE_LOST, "-EACCES: DRM master lost");
+    # both presents on a zeroed (released) record: no card fd, so the flip is refused with -1
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    assert_eq(_backend_native_surface_present(1, &s), GPU_ERR_SURFACE_CONFIG, "AMD: a released surface");
+    var nv[296];
+    memset(&nv, 0, NV_SURFACE_STRUCT_SIZE);
+    assert_eq(_backend_nvidia_surface_present(1, &nv), GPU_ERR_SURFACE_CONFIG, "NVIDIA: a released surface");
+    return 0;
+}
+
+# 4.5.3 (audit) — each flip mabda issues has its own user_data: a flip count over the FB id.
+fn test_kms_flip_user_data() {
+    assert_eq(_native_kms_flip_ud(5, 41), (5 << 32) | 41, "the count high, the FB id low");
+    assert_neq(_native_kms_flip_ud(6, 41), _native_kms_flip_ud(5, 41), "the same FB, another flip");
+    var keep = _native_kms_flip_count;
+    _native_kms_flip_count = 0xFFFFFFFF;
+    assert_eq(_native_kms_next_flip_seq(), 1, "the count wraps past 0 (never a bare FB id)");
+    assert_eq(_native_kms_next_flip_seq(), 2, "and counts on");
+    _native_kms_flip_count = keep;
+    # native_kms_present draws a count for its flip (refused here: a pipe is no card)
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var so[40];
+    memset(&so, 0, NATIVE_KMS_SCANOUT_SIZE);
+    store32(&so + NATIVE_KMS_SCANOUT_CRTC_ID, 7);
+    var c0 = _native_kms_flip_count;
+    assert_neq(native_kms_present(load32(&p), &so, 41, 0), 0, "the flip is refused on a pipe");
+    assert_eq(_native_kms_flip_count, c0 + 1, "native_kms_present drew a flip count");
+    syscall(3, load32(&p));
+    syscall(3, load32(&p + 4));
+    return 0;
+}
+
+# 4.5.3 (audit) — a flip the kernel accepted is the kernel's: the back FB is front from then on,
+# also when the wait for it fails, and the next acquire or present waits for it to land first
+# (acquire used to hand out the FB being flipped to, and a retried present flipped it again and
+# took the first flip's late event). A pipe stands in for the card fd; the PAGE_FLIP itself needs
+# a card, so the test enters where the kernel has accepted it (_native_surface_flip_queued). A
+# short read stands in for the 1 s timeout: both are a failed wait.
+fn test_kms_amd_surface_pending_flip() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    store32(&s + NATIVE_SURFACE_CARD_FD, rfd);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_CRTC_ID, 7);
+    store32(&s + NATIVE_SURFACE_FB_A_ID, 40);
+    store32(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_FB_ID, 41);
+    var ev[128];
+    memset(&ev, 0, 128);
+    # the flip to B (count 5) was accepted and its wait failed
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_native_surface_flip_queued(&s, 5), 0 - 2, "the wait failed");
+    assert_eq(load32(&s + NATIVE_SURFACE_FRONT_IS_B), 1, "B is front all the same");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), _NATIVE_KMS_FRAME_QUEUED | (_NATIVE_KMS_FLIP_WAITS - 1),
+      "its flip pending, its frame queued");
+    assert_eq(_native_surface_flip_ud(&s), _native_kms_flip_ud(5, 41), "with its own user_data");
+    # acquire waits for it: still nothing, so no frame (A may still be on screen)
+    syscall(1, wfd, &ev, 8);
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_acquire(1, &s), 0, "no frame while the flip is pending");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_LOST, "the wait's reason recorded");
+    gpu_error_clear();
+    # it lands late: acquire reads its event and hands out A, the FB not on screen
+    _fake_flip(&ev, 50, _native_kms_flip_ud(5, 41), 7);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(_backend_native_surface_acquire(1, &s), &s + NATIVE_SURFACE_SCANOUT, "A: B is on screen");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "the flip landed");
+    # the flip to A (count 6) skips a duplicate of B's late event: it waits for its own
+    _fake_flip(&ev, 51, _native_kms_flip_ud(5, 41), 7);
+    _fake_flip(&ev + 32, 52, _native_kms_flip_ud(6, 40), 7);
+    syscall(1, wfd, &ev, 64);
+    assert_eq(_native_surface_flip_queued(&s, 6), 0, "the flip to A: its own event");
+    assert_eq(load32(&s + NATIVE_SURFACE_FRONT_IS_B), 0, "A is front");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "nothing pending");
+    assert_eq(_backend_native_surface_acquire(1, &s), &s + NATIVE_SURFACE_FB_B, "B is the next frame");
+    # present waits for a pending flip before its own PAGE_FLIP (which a pipe refuses)
+    store32(&s + NATIVE_SURFACE_FLIP_PENDING, _NATIVE_KMS_FLIP_WAITS);
+    _fake_flip(&ev, 53, _native_kms_flip_ud(6, 40), 7);
+    syscall(1, wfd, &ev, 32);
+    var c0 = _native_kms_flip_count;
+    assert_neq(_backend_native_surface_present(1, &s), 0, "the PAGE_FLIP is refused on a pipe");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "the pending flip was waited for first");
+    assert_eq(_native_kms_flip_count, c0 + 1, "then a flip with a new count was tried");
+    assert_eq(load32(&s + NATIVE_SURFACE_FRONT_IS_B), 0, "a refused flip moves nothing");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_SEQ), 6, "nor the surface's count");
+    # a pending flip that has not landed stops present before any PAGE_FLIP (it would get -EBUSY)
+    store32(&s + NATIVE_SURFACE_FLIP_PENDING, _NATIVE_KMS_FLIP_WAITS);
+    syscall(1, wfd, &ev, 8);
+    c0 = _native_kms_flip_count;
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_present(1, &s), GPU_ERR_SURFACE_LOST, "present: the wait's reason");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_LOST, "  recorded, as every other present failure is");
+    assert_eq(memeq(gpu_last_error_message(), "native present: an earlier flip", 31), 1, "  with its reason");
+    assert_eq(_native_kms_flip_count, c0, "and no flip issued");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), _NATIVE_KMS_FLIP_WAITS - 1, "still pending");
+    # the last wait fails: the flip stops being pending (its event taken as lost), so the surface
+    # is not stuck; the next present flips again (a flip still in flight would refuse it)
+    store32(&s + NATIVE_SURFACE_FLIP_PENDING, 1);
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_backend_native_surface_present(1, &s), GPU_ERR_SURFACE_LOST, "the last wait failed");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "no longer pending");
+    c0 = _native_kms_flip_count;
+    assert_neq(_backend_native_surface_present(1, &s), 0, "the next present: refused on a pipe");
+    assert_eq(_native_kms_flip_count, c0 + 1, "but it flipped");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit) — the same on NVIDIA. Block-linear: acquire hands out the staging buffer (nothing
+# scans it out) without waiting, and present waits before the swizzle writes the back FB.
+fn test_kms_nvidia_surface_pending_flip() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var s[296];
+    memset(&s, 0, NV_SURFACE_STRUCT_SIZE);
+    store32(&s + NV_SURFACE_CARD_FD, rfd);
+    store32(&s + NV_SURFACE_CRTC_ID, 7);
+    store64(&s + NV_SURFACE_FB0 + NV_SFB_FB_ID, 60);
+    store64(&s + NV_SURFACE_FB1 + NV_SFB_FB_ID, 61);
+    var ev[128];
+    memset(&ev, 0, 128);
+    # FB0 on screen; the flip to FB1 (count 9) was accepted and its wait failed
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_nv_surface_flip_queued(&s, 9), 0 - 2, "the wait failed");
+    assert_eq(load32(&s + NV_SURFACE_FRONT), 1, "FB1 is front all the same");
+    assert_eq(load32(&s + NV_SURFACE_FLIP_PENDING), _NATIVE_KMS_FRAME_QUEUED | (_NATIVE_KMS_FLIP_WAITS - 1),
+      "and its flip pending, its frame queued");
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_backend_nvidia_surface_acquire(1, &s), 0, "no frame while the flip is pending");
+    _fake_flip(&ev, 70, _native_kms_flip_ud(9, 61), 7);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(_backend_nvidia_surface_acquire(1, &s), &s + NV_SURFACE_FB0, "FB0: FB1 is on screen");
+    assert_eq(load32(&s + NV_SURFACE_FLIP_PENDING), 0, "the flip landed");
+    # present waits for a pending flip before its own PAGE_FLIP (which a pipe refuses)
+    store32(&s + NV_SURFACE_FLIP_PENDING, _NATIVE_KMS_FLIP_WAITS);
+    _fake_flip(&ev, 71, _native_kms_flip_ud(9, 61), 7);
+    syscall(1, wfd, &ev, 32);
+    assert_neq(_backend_nvidia_surface_present(1, &s), 0, "the PAGE_FLIP is refused on a pipe");
+    assert_eq(load32(&s + NV_SURFACE_FLIP_PENDING), 0, "the pending flip was waited for first");
+    assert_eq(load32(&s + NV_SURFACE_FRONT), 1, "a refused flip moves nothing");
+    # block-linear: FB0 is the back FB; the swizzle waits for the pending flip to FB1
+    var fb0[512];
+    memset(&fb0, 0xEE, 512);
+    var stage[512];
+    memset(&stage, 0x11, 512);
+    store64(&s + NV_SURFACE_FB0 + NV_SFB_MAPPED, &fb0);
+    store64(&s + NV_SURFACE_STAGE + NV_SFB_MAPPED, &stage);
+    store32(&s + NV_SURFACE_LAYOUT, NV_SCANOUT_BLOCKLINEAR);
+    store32(&s + NV_SURFACE_PITCH, 64);
+    store32(&s + NV_SURFACE_BL_PITCH, 64);
+    store32(&s + NV_SURFACE_HEIGHT, 8);
+    store32(&s + NV_SURFACE_FLIP_PENDING, _NATIVE_KMS_FLIP_WAITS);
+    assert_eq(_backend_nvidia_surface_acquire(1, &s), &s + NV_SURFACE_STAGE, "block-linear: the stage, no wait");
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_backend_nvidia_surface_present(1, &s), GPU_ERR_SURFACE_LOST, "present: the wait's reason");
+    assert_eq(load8(&fb0) + load8(&fb0 + 511), 0xEE + 0xEE, "and no swizzle into the FB on screen");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #240, review fix-up) — a present whose wait failed has queued its frame (the kernel
+# took the flip) and returned the wait's error: GPU_ERR_SURFACE_TIMEOUT, which is recoverable.
+# A retry before the next acquire flips nothing of its own: it waits for that flip and returns 0
+# once it landed. It used to flip the other FB, which still held the frame before, back on
+# screen. The next acquire hands out a new frame, and its present flips again. (A short read
+# stands in for the 1 s timeout, as above.)
+fn test_kms_amd_surface_present_retry() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    store32(&s + NATIVE_SURFACE_CARD_FD, rfd);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_CRTC_ID, 7);
+    store32(&s + NATIVE_SURFACE_FB_A_ID, 40);
+    store32(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_FB_ID, 41);
+    var ev[128];
+    memset(&ev, 0, 128);
+    # frame N is drawn into B; its flip (count 5) was accepted and the wait failed
+    assert_eq(_backend_native_surface_acquire(1, &s), &s + NATIVE_SURFACE_FB_B, "frame N: B");
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_native_surface_flip_queued(&s, 5), 0 - 2, "frame N's wait failed");
+    # a retry while the flip is in flight: the wait's reason again, and no flip
+    syscall(1, wfd, &ev, 8);
+    var c0 = _native_kms_flip_count;
+    assert_eq(_backend_native_surface_present(1, &s), GPU_ERR_SURFACE_LOST, "a retry in flight: the wait's");
+    assert_eq(_native_kms_flip_count, c0, "and no flip");
+    # the retry after it landed: 0, with no flip of its own (one would show A, frame N-1)
+    _fake_flip(&ev, 50, _native_kms_flip_ud(5, 41), 7);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(_backend_native_surface_present(1, &s), 0, "the retry: 0 once frame N's flip landed");
+    assert_eq(_native_kms_flip_count, c0, "and no flip of its own");
+    assert_eq(load32(&s + NATIVE_SURFACE_FRONT_IS_B), 1, "B, frame N, stays front");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING) & _NATIVE_KMS_FLIP_WAITS_MASK, 0, "nothing pending");
+    assert_eq(_backend_native_surface_present(1, &s), 0, "another retry: frame N still");
+    assert_eq(_native_kms_flip_count, c0, "still no flip");
+    # acquire hands out frame N+1 (A), and its present flips (refused here: a pipe is no card)
+    assert_eq(_backend_native_surface_acquire(1, &s), &s + NATIVE_SURFACE_SCANOUT, "frame N+1: A");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "the frame is the next present's to flip");
+    assert_neq(_backend_native_surface_present(1, &s), 0, "frame N+1's flip: refused on a pipe");
+    assert_eq(_native_kms_flip_count, c0 + 1, "but it flipped");
+    # a present whose own wait succeeds leaves nothing queued
+    _fake_flip(&ev, 51, _native_kms_flip_ud(6, 40), 7);
+    syscall(1, wfd, &ev, 32);
+    assert_eq(_native_surface_flip_queued(&s, 6), 0, "frame N+1's flip to A landed");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), 0, "nothing pending, nothing queued");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    gpu_error_clear();
+    return 0;
+}
+
+# The same on NVIDIA, linear and block-linear: a block-linear retry neither swizzles the staging
+# buffer into the back FB nor flips it; its acquire hands out the stage without a wait, and the
+# present after it does both.
+fn test_kms_nvidia_surface_present_retry() {
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    var rfd = load32(&p);
+    var wfd = load32(&p + 4);
+    var s[296];
+    memset(&s, 0, NV_SURFACE_STRUCT_SIZE);
+    store32(&s + NV_SURFACE_CARD_FD, rfd);
+    store32(&s + NV_SURFACE_CRTC_ID, 7);
+    store64(&s + NV_SURFACE_FB0 + NV_SFB_FB_ID, 60);
+    store64(&s + NV_SURFACE_FB1 + NV_SFB_FB_ID, 61);
+    var ev[128];
+    memset(&ev, 0, 128);
+    # linear: frame N's flip to FB1 (count 9) was accepted and its wait failed; it lands late
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_nv_surface_flip_queued(&s, 9), 0 - 2, "frame N's wait failed");
+    _fake_flip(&ev, 70, _native_kms_flip_ud(9, 61), 7);
+    syscall(1, wfd, &ev, 32);
+    var c0 = _native_kms_flip_count;
+    assert_eq(_backend_nvidia_surface_present(1, &s), 0, "the retry: 0 once frame N's flip landed");
+    assert_eq(_native_kms_flip_count, c0, "and no flip of its own");
+    assert_eq(load32(&s + NV_SURFACE_FRONT), 1, "FB1, frame N, stays front");
+    assert_eq(_backend_nvidia_surface_acquire(1, &s), &s + NV_SURFACE_FB0, "frame N+1: FB0");
+    assert_neq(_backend_nvidia_surface_present(1, &s), 0, "frame N+1's flip: refused on a pipe");
+    assert_eq(_native_kms_flip_count, c0 + 1, "but it flipped");
+    # block-linear: frame N+1's flip to FB0 (count 10) was accepted and its wait failed
+    var fb1[512];
+    memset(&fb1, 0xEE, 512);
+    var stage[512];
+    memset(&stage, 0x11, 512);
+    store64(&s + NV_SURFACE_FB1 + NV_SFB_MAPPED, &fb1);
+    store64(&s + NV_SURFACE_STAGE + NV_SFB_MAPPED, &stage);
+    store32(&s + NV_SURFACE_LAYOUT, NV_SCANOUT_BLOCKLINEAR);
+    store32(&s + NV_SURFACE_PITCH, 64);
+    store32(&s + NV_SURFACE_BL_PITCH, 64);
+    store32(&s + NV_SURFACE_HEIGHT, 8);
+    syscall(1, wfd, &ev, 8);
+    assert_eq(_nv_surface_flip_queued(&s, 10), 0 - 2, "block-linear: frame N+1's wait failed");
+    _fake_flip(&ev, 71, _native_kms_flip_ud(10, 60), 7);
+    syscall(1, wfd, &ev, 32);
+    c0 = _native_kms_flip_count;
+    assert_eq(_backend_nvidia_surface_present(1, &s), 0, "block-linear retry: 0 once it landed");
+    assert_eq(_native_kms_flip_count, c0, "and no flip");
+    assert_eq(load8(&fb1) + load8(&fb1 + 511), 0xEE + 0xEE, "nor a swizzle into the back FB");
+    # the stage is handed out at once; the present after it swizzles into FB1 and flips it
+    assert_eq(_backend_nvidia_surface_acquire(1, &s), &s + NV_SURFACE_STAGE, "frame N+2: the stage");
+    assert_neq(_backend_nvidia_surface_present(1, &s), 0, "frame N+2's flip: refused on a pipe");
+    assert_eq(_native_kms_flip_count, c0 + 1, "but it flipped");
+    assert_eq(load8(&fb1) + load8(&fb1 + 511), 0x11 + 0x11, "after the swizzle into FB1");
+    syscall(3, rfd);
+    syscall(3, wfd);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit R1-3) — the NativeSurface record is pooled. The release gives it back (a second
+# release is refused by the pool), a configure that fails gives it back, and configure / release
+# churn grows the heap by nothing once the pool holds its quarantine. Each configure used to
+# take 232 bytes of the bump heap for good.
+fn test_native_surface_record_pooled() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    var s = _native_surf_record();
+    assert_neq(s, 0, "a record");
+    # the 16-byte pool trailer the header states: the release reads the pool tag at +240, so a
+    # record a caller builds for the release is 248 bytes
+    assert_eq(load64(s + NATIVE_SURFACE_SIZE + 8), _RECPOOL_LIVE ^ _native_surf_pool, "the pool tag at +240");
+    var q0 = _recpool_queued(_native_surf_pool);
+    assert_eq(_backend_native_surface_release(&ctx, s), 0, "released");
+    assert_eq(_recpool_queued(_native_surf_pool), q0 + 1, "back in the pool");
+    assert_eq(_backend_native_surface_release(&ctx, s), 0, "a second release: nothing to do");
+    assert_eq(_recpool_queued(_native_surf_pool), q0 + 1, "and the pool refused it");
+    # a configure that fails (discovery: the card fd is a pipe) gives its record back
+    var p[8];
+    assert_eq(syscall(293, &p, 0x800, 0), 0, "pipe2(O_NONBLOCK)");
+    store64(&ctx, load32(&p));   # the render fd (native_ctx_fd)
+    gpu_ctx_set_native_card_fd(&ctx, load32(&p));
+    var q1 = _recpool_queued(_native_surf_pool);
+    assert_eq(_backend_native_surface_configure(&ctx, 64, 64), 0, "a pipe is no card");
+    assert_eq(_recpool_queued(_native_surf_pool), q1 + 1, "its record went back");
+    # churn past the quarantine: no growth
+    for (var i = 0; i < 40; i = i + 1) { _backend_native_surface_release(&ctx, _native_surf_record()); }
+    var used = alloc_used();
+    for (var j = 0; j < 200; j = j + 1) { _backend_native_surface_release(&ctx, _native_surf_record()); }
+    assert_eq(alloc_used() - used, 0, "200 surface records: 0 bytes of bump heap");
+    syscall(3, load32(&p));
+    syscall(3, load32(&p + 4));
+    return 0;
+}
+
+# 4.5.3 (audit #252) — the AMD configure's answer to the modeset's stage -12 (a mode of another
+# size, refused before anything was allocated): the size message names the mode's size, read from
+# the scanout record before the record goes back to its pool (which zeroes it), and the discovery
+# state goes back to its own pool.
+fn test_native_surface_mode_refused() {
+    var counts[16];
+    store32(&counts, 0);
+    store32(&counts + 4, 2);
+    store32(&counts + 8, 2);
+    store32(&counts + 12, 2);
+    _fgr_counts = &counts;
+    _fgr_n = 1;
+    _fgr_calls = 0;
+    var state = _native_kms_init_via(9, &_fake_getresources);
+    assert_neq(state, 0, "a discovery state");
+    var ns = _native_surf_record();
+    store32(ns + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_WIDTH, 2560);
+    store32(ns + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_HEIGHT, 1440);
+    gpu_error_clear();
+    assert_eq(_native_surface_mode_refused(ns, state, 2562, 1440), 0, "refused: configure returns 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "  GPU_ERR_SURFACE_CONFIG recorded");
+    var want = "native surface: the connector's mode is 2560x1440, not the 2562x1440";
+    assert_eq(memeq(gpu_last_error_message(), want, 68), 1, "  naming the mode's size and the one asked for");
+    assert(_recpool_is_live(_native_surf_pool, ns) == false, "  the surface record back in its pool");
+    assert(_recpool_is_live(_native_kms_state_pool, state) == false, "  the discovery state back in its pool");
+    gpu_error_clear();
     return 0;
 }
 
@@ -676,6 +1746,34 @@ fn test_native_kms_set_crtc_null_safe() {
 fn test_native_kms_disable_crtc_null_safe() {
     assert_eq(native_kms_disable_crtc(0, 1), -1, "fd=0");
     assert_eq(native_kms_disable_crtc(7, 0), -1, "crtc=0");
+    return 0;
+}
+
+# 4.4.0's console save (4.5.3 audit 259): native_kms_get_crtc refuses fd <= 0, CRTC id 0 and a
+# null `out` before any ioctl, and hands GETCRTC an `out` zeroed but for its crtc_id. GETCRTC
+# was the one DRM ioctl number no test pinned.
+fn test_native_kms_get_crtc() {
+    assert_eq(DRM_IOCTL_MODE_GETCRTC, (3 << 30) | (104 << 16) | (0x64 << 8) | 0xA1, "GETCRTC derived");
+    assert_eq(DRM_IOCTL_MODE_GETCRTC, 0xC06864A1, "GETCRTC literal (SETCRTC's 0xA2 less one)");
+    var o[104];   # DRM_MODE_CRTC_SIZE
+    memset(&o, 0x5A, 104);
+    assert_eq(native_kms_get_crtc(0, 1, &o), -1, "fd=0");
+    assert_eq(native_kms_get_crtc(0 - 1, 1, &o), -1, "fd<0");
+    assert_eq(native_kms_get_crtc(7, 0, &o), -1, "crtc=0");
+    assert_eq(native_kms_get_crtc(7, 1, 0), -1, "out=0");
+    assert(load8(&o) == 0x5A && load8(&o + 103) == 0x5A, "a refusal leaves out untouched");
+    var fd = syscall(2, "/dev/null", 0, 0);
+    assert(fd > 0, "/dev/null stands in for a card");
+    if (fd <= 0) { return 0; }
+    assert_eq(native_kms_get_crtc(fd, 41, &o), 0 - 25, "not a card: GETCRTC's -ENOTTY");
+    var nz = 0;
+    for (var i = 0; i < 104; i = i + 1) {
+        if (i < DRM_MODE_CRTC_CRTC_ID) { if (load8(&o + i) != 0) { nz = nz + 1; } }
+        if (i >= DRM_MODE_CRTC_CRTC_ID + 4) { if (load8(&o + i) != 0) { nz = nz + 1; } }
+    }
+    assert_eq(nz, 0, "out zeroed, all 104 bytes but crtc_id");
+    assert_eq(load32(&o + DRM_MODE_CRTC_CRTC_ID), 41, "crtc_id at +12");
+    syscall(3, fd);
     return 0;
 }
 
@@ -932,6 +2030,29 @@ fn test_native_drm_master_fd_guard() {
     return 0;
 }
 
+# Audit 2026-04-30 MED-5 (4.5.3 regression pin) — SET_MASTER / DROP_MASTER's result comes back
+# unchanged. -EINVAL is not "already master": it was once remapped to 0, a success. /dev/urandom
+# answers an ioctl it does not know with -EINVAL (random_ioctl) and /dev/null with -ENOTTY.
+fn test_native_drm_master_rc_unchanged() {
+    var r = sys_open("/dev/urandom", O_RDONLY, 0);
+    assert(r > 0, "open /dev/urandom");
+    var raw = syscall(SYS_IOCTL, r, DRM_IOCTL_SET_MASTER, 0);
+    assert_eq(raw, 0 - 22, "SET_MASTER on /dev/urandom: -EINVAL");
+    assert_eq(native_drm_set_master(r), raw, "set_master: -EINVAL unchanged, not taken as already master");
+    raw = syscall(SYS_IOCTL, r, DRM_IOCTL_DROP_MASTER, 0);
+    assert_eq(raw, 0 - 22, "DROP_MASTER on /dev/urandom: -EINVAL");
+    assert_eq(native_drm_drop_master(r), raw, "drop_master: -EINVAL unchanged");
+    sys_close(r);
+    var n = sys_open("/dev/null", O_RDWR, 0);
+    assert(n > 0, "open /dev/null");
+    raw = syscall(SYS_IOCTL, n, DRM_IOCTL_SET_MASTER, 0);
+    assert(raw < 0, "SET_MASTER on /dev/null fails (-ENOTTY)");
+    assert_eq(native_drm_set_master(n), raw, "set_master: -ENOTTY unchanged");
+    assert_eq(native_drm_drop_master(n), syscall(SYS_IOCTL, n, DRM_IOCTL_DROP_MASTER, 0), "drop_master: unchanged");
+    sys_close(n);
+    return 0;
+}
+
 # Audit LOW-2: _kms_summary_print_u32 used a 16-byte stack buffer,
 # too small for a 19-digit max-i64. fmt_int_buf is i64-typed, so a
 # max-magnitude input would have overflowed. Verify the underlying
@@ -958,6 +2079,12 @@ fn test_kms_validate_fb_dims_caps() {
     # Width 1921: pitch_raw = 7684, aligned to 7936.
     assert_eq(_kms_validate_fb_dims(1921, 1080, &pitch, &bo), 0, "1921 ok");
     assert_eq(load64(&pitch), 7936, "1921 pitch aligned");
+    # 4.5.3 (audit #290): a native AMD target's rows follow the same 256-byte rule, so a
+    # target of the mode's width has the frame's rows (1366: 5632, not 5464).
+    assert_eq(_kms_validate_fb_dims(1366, 768, &pitch, &bo), 0, "1366 ok");
+    assert_eq(load64(&pitch), 5632, "1366 pitch aligned");
+    assert_eq(load64(&pitch), native_rt_pitch_bytes(1366), "the frame pitch is a 1366-wide target's pitch");
+    assert_eq(load64(&bo), native_rt_size_2d_rgba8(1366, 768), "and its BO the target's span");
     # Cap reached — 16384x16384 must validate, 1 GiB bo_size.
     assert_eq(_kms_validate_fb_dims(MABDA_KMS_MAX_FB_DIM,
         MABDA_KMS_MAX_FB_DIM,
@@ -989,6 +2116,39 @@ fn test_native_kms_alloc_fb_rejects_oversized_dims() {
     return 0;
 }
 
+# 4.5.3 (audit #202) — the native surface's acquire alternates between two record
+# shapes: FB B is a NativeKmsFb (mapping at +16), FB A the NativeKmsScanout (mapping
+# at +24; +16 is its render handle, +20 its width). native_surface_frame_addr reads
+# the frame's mapping off whichever one acquire returned, and native_surface_frame_
+# pitch the pitch both share. A NativeKmsFb read of FB A's record, what the
+# documented "a NativeKmsFb pointer" reading does, gets (width << 32) | render handle.
+fn test_native_surface_frame_addr_both_shapes() {
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    store64(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_MAPPED_ADDR, 0x1000);
+    store32(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_PITCH, 7680);
+    store64(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_MAPPED_ADDR, 0x2000);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_RENDER_HANDLE, 2);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_WIDTH, 1920);
+    store32(&s + NATIVE_SURFACE_PITCH, 7680);
+    var want = 0x1000;
+    var bad = 0;
+    for (var f = 0; f < 4; f = f + 1) {
+        var fb = _backend_native_surface_acquire(1, &s);
+        if (native_surface_frame_addr(&s, fb) != want) { bad = bad + 1; }
+        if (native_surface_frame_pitch(&s) != 7680) { bad = bad + 1; }
+        _native_surface_after_flip(&s);   # what a completed present does
+        want = 0x3000 - want;
+    }
+    assert_eq(bad, 0, "4 frames: B's mapping, A's, B's, A's, at pitch 7680 each time");
+    assert_eq(load64(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_FB_MAPPED_ADDR), (1920 << 32) | 2,
+      "FB A read as a NativeKmsFb: the width and render handle, not a mapping");
+    assert_eq(native_surface_frame_addr(&s, &s + 8), 0, "a pointer that is neither FB -> 0");
+    assert_eq(native_surface_frame_addr(0, &s + NATIVE_SURFACE_FB_B), 0, "null surface -> 0");
+    assert_eq(native_surface_frame_pitch(0), 0, "null surface: pitch 0");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
@@ -1014,6 +2174,11 @@ fn main() {
     test_native_kms_summary_null_safe();
     test_drm_mode_type_constants();
     test_native_kms_get_connector_modes_null_safe();
+    test_kms_get_connector_modes_fill_retry();
+    test_kms_get_connector_modes_count_pass_no_probe();
+    test_kms_get_connector_modes_into_buffer();
+    test_kms_init_clamps_fill_counts();
+    test_kms_init_state_pooled();
     test_native_kms_pick_preferred_null_or_empty();
     test_native_kms_pick_preferred_finds_first_preferred();
     test_native_kms_pick_preferred_falls_back_to_zero();
@@ -1022,9 +2187,20 @@ fn main() {
     test_drm_mode_fb_cmd2_field_offsets();
     test_kms_first_connected_mode_and_size_msg();
     test_kms_wait_event_nonblocking();
+    test_kms_wait_event_zero_timeout();
     test_kms_wait_flip_for_skips_stale_events();
+    test_kms_wait_flip_event_bounds();
     test_kms_pick_crtc();
+    test_kms_modeset_unbound_connector();
+    test_kms_pick_mode_refuses_other_size();
     test_kms_present_rc_mapping();
+    test_kms_flip_user_data();
+    test_kms_amd_surface_pending_flip();
+    test_kms_nvidia_surface_pending_flip();
+    test_kms_amd_surface_present_retry();
+    test_kms_nvidia_surface_present_retry();
+    test_native_surface_record_pooled();
+    test_native_surface_mode_refused();
     test_drm_format_fourcc_constants();
     test_native_kms_add_fb_xrgb8888_null_safe();
     test_native_kms_rm_fb_null_safe();
@@ -1032,6 +2208,7 @@ fn main() {
     test_drm_mode_crtc_field_offsets();
     test_native_kms_set_crtc_null_safe();
     test_native_kms_disable_crtc_null_safe();
+    test_native_kms_get_crtc();
     test_drm_prime_ioctl_numbers();
     test_drm_prime_handle_field_offsets();
     test_drm_prime_flag_constants();
@@ -1054,8 +2231,10 @@ fn main() {
     test_native_kms_present_null_safe();
     test_native_kms_mode_refresh_hz_computation();
     test_native_drm_master_fd_guard();
+    test_native_drm_master_rc_unchanged();
     test_kms_summary_print_u32_buf_holds_max_i64();
     test_kms_validate_fb_dims_caps();
     test_native_kms_alloc_fb_rejects_oversized_dims();
+    test_native_surface_frame_addr_both_shapes();
     return assert_summary();
 }

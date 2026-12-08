@@ -1,30 +1,32 @@
 # @internal — native NVIDIA backend, Backend-slot integration (Phase N4.7)
 # backend_nvidia.cyr — the backend_native.cyr analogue for the v4.0 NVIDIA
-# arc. Fills the @internal `Backend` v0 slot block (offsets 0..80) so the
-# pure-Cyrius nouveau compute path the N4 arc gate proved
-# (programs/nvidia_compute_store.cyr) is reachable through the SAME public
-# API (gpu_context_* / gpu_buffer_* / gpu_shader_module_* / gpu_compute_*)
+# arc. Fills the @internal `Backend` slots so the pure-Cyrius nouveau paths (first
+# the compute path the N4 arc gate proved, programs/nvidia_compute_store.cyr) are
+# reachable through the SAME public API (gpu_context_* / gpu_buffer_* /
+# gpu_shader_module_* / gpu_compute_* / gpu_texture_* / gpu_render_* / gpu_surface_*)
 # the wgpu + AMD-native backends use. Public surface does not change.
 #
-# v0 only (this phase): ctx_create_from_preinit (stub), ctx_release,
-# buffer_create/write/read/release, shader_module_create/release,
-# compute_dispatch, device_wait_idle, kind=+80. Texture / render / surface
-# slots (88..328) land in N6 / N7 / N8. backend_is_complete stays honest:
-# it walks 0..80 + the activated higher ranges; this backend fills only v0,
-# so it reports incomplete past v0 until those phases — by design.
+# Slots filled (backend_nvidia_new): v0 (0..80: ctx_create_from_preinit (stub),
+# ctx_release, buffer_create/write/read/release, shader_module_create/release,
+# compute_dispatch, device_wait_idle, kind=+80); the v1 texture (88..120, N6), v2
+# render (120..176, N7) and v3 surface (176..208, N8) ranges; buffer_map and the
+# render tier's native subset (4.3.0), the target block's (4.3.1) and texture_info
+# (4.5.2). The slots from 208 to 328 (mipmap, queue, texfmt, buffer copy, sample,
+# write-level, format-mipped, array / cube and bind-layer) stay zero, so
+# backend_is_complete honestly reads false for this backend.
 #
 # DRIVES the HW-proven N4 path: a persistent channel + NVIF 0xC5C0 object +
 # persistent QMD / pushbuffer / param-bank BOs allocated once at context
 # create, reused per dispatch (the AMD cached-IB pattern). compute_dispatch
-# writes the bound output buffer's VA into the param bank (c[0x0]+0x160,
+# writes the bound buffers' VAs into the param bank (from c[0x0]+0x160, the
 # ptxas ABI), builds the QMD + dispatch pushbuffer, EXECs, and waits on an
 # ABSOLUTE syncobj deadline (the N4 blocker was a relative deadline — see
 # programs/nvidia_compute_store.cyr).
 #
-# NVIDIA GpuContext field map (reuses the 176-byte GpuContext blob). The
-# cross-backend-fixed fields it MUST honor are the Backend* at +32 (read by
-# gpu_ctx_backend) and the v3 surface consumer-stash slots at +96
-# (wgpu_surface_handle — unused on native) and +104 (native_card_fd — written
+# NVIDIA GpuContext field map (reuses the GPU_CONTEXT_SIZE GpuContext blob, 216
+# bytes; src/context.cyr). The cross-backend-fixed fields it MUST honor are the
+# Backend* at +32 (read by gpu_ctx_backend) and the v3 surface consumer-stash
+# slots at +96 (wgpu_surface_handle — unused on native) and +104 (native_card_fd — written
 # by gpu_surface_configure_native_kiosk BEFORE the configure slot runs). The
 # param block was relocated past +104 (N8.5) so configuring a present surface
 # can't clobber the persistent c[0x0] bank pointer the compute path reads:
@@ -37,6 +39,13 @@
 #   +64  push_handle   +72 push_va   +80 push_addr    (persistent pushbuf BO)
 #   +88  param_handle  +112 param_va +120 param_addr  (persistent c[0x0] bank;
 #        +96 / +104 deliberately skipped — reserved v3 surface-stash slots)
+#   +160 pending_sync  (4.5.3: the syncobj of a submit whose own wait failed while its
+#                       job may still run, else 0; see _nv_pending_wait. AMD's +160, the
+#                       IB slice cursor, is not used on NVIDIA)
+#   +176 va_free       (4.5.3: the released-VA free list, AMD's native_ctx_va_free list;
+#                       see _nv_ctx_give_va)
+# The queue table (+128..+152) and the cross-backend fields from +184 keep their
+# context.cyr meaning.
 
 const NV_CTX_FD         = 0;
 const NV_CTX_CHID       = 8;
@@ -52,18 +61,24 @@ const NV_CTX_PUSH_ADDR  = 80;
 const NV_CTX_PARAM_HANDLE = 88;
 const NV_CTX_PARAM_VA   = 112;
 const NV_CTX_PARAM_ADDR = 120;
+const NV_CTX_PENDING_SYNC = 160;
 
-# NVIDIA buffer struct (32 bytes, the NativeBuf shape): handle, va, addr,
-# size. The BO's mmap addr IS the data (CPU-coherent host BO), so write/read
+# NVIDIA buffer struct (40 bytes since 4.5.3, 32 before; the NativeBuf shape): handle,
+# va, addr, size, and (4.5.3, audit #382) +32 owner, the context that made it (see
+# _nv_owner_check). The BO's mmap addr IS the data (CPU-coherent host BO), so write/read
 # collapse to bounds-checked memcpy. `bp` (the dispatch bind pointer) points
-# at one of these; the dispatch reads its VA at +8.
+# at one of these; the dispatch reads only its VA, at +8 (so a caller's own
+# NV_BUF-shaped record still binds). Since 4.5.3 the record comes
+# from _nv_buf_pool (a 16-byte pool trailer follows the 40 bytes). +0..+24 are at the
+# NV_TEX / NV_RT offsets too: the three share one release (_nv_data_release).
 const NV_BUF_HANDLE = 0;
 const NV_BUF_VA   = 8;
 const NV_BUF_ADDR = 16;
 const NV_BUF_SIZE = 24;
-const NV_BUF_STRUCT_SIZE = 32;
+const NV_BUF_OWNER = 32;
+const NV_BUF_STRUCT_SIZE = 40;
 
-# NVIDIA shader-module struct (72 bytes since 4.4.0; 48 before): handle, va (program GPU VA),
+# NVIDIA shader-module struct (104 bytes since 4.5.3, 72 since 4.4.0, 48 before): handle, va (program GPU VA),
 # addr (CPU mmap, for release), regcount, size, nbind, and the LocalSize x / y / z the QMD's
 # CTA_THREAD_DIMENSION takes (N9: a compiled kernel's OpExecutionMode LocalSize; 1, 1, 1 for
 # pre-captured SASS, the proof-of-life block). The QMD's PROGRAM_ADDRESS = va;
@@ -71,8 +86,23 @@ const NV_BUF_STRUCT_SIZE = 32;
 # kernel takes: 0 = the v0 single-output kernel, whose dispatch `bp` is ONE
 # (handle, va) pair; N > 0 = the count-prefixed binding array AMD's compiled
 # kernels take (count, then count x (handle, va)), pointer i at
-# c[0x0][0x160 + 8*i]. Set by native_nv_shmod_set_bindings (and by the N9
-# compiler for the modules it builds).
+# c[0x0][0x160 + 8*i]. A compiled (SPIR-V, +96) module takes that array at every
+# count, 0 included (4.5.3, audit #476: _nv_bind_form; bp 0 too when it has no
+# bindings). Set by native_nv_shmod_set_bindings (and by the N9
+# compiler for the modules it builds; since 4.5.3, for a SASS module, with its register
+# count and block, by gpu_shader_module_set_sass_info).
+# 4.5.3 (audit #375): +72 refs, how many live render pipelines
+# use the module, and +80 released, 1 once gpu_shader_module_release ran while refs
+# was not 0. A pipeline draws the module's program BO by VA, so that release only
+# marks the module (a dispatch refuses it) and the last pipeline release frees it, as
+# wgpu's refcounting does (_nv_shmod_unref). The release freed it at once: the next
+# draw of a pipeline made from it fetched its program from an unmapped VA, and the
+# fault made nouveau kill the channel (DEVICE_LOST for the whole context). Since
+# 4.5.3 the record comes from _nv_shmod_pool (a 16-byte pool trailer follows).
+# 4.5.3: +88 owner, the context that made it (audit #382, _nv_owner_check), and +96
+# src, the form it was made from: SHADER_SRC_SASS (the create guessed its metadata;
+# gpu_shader_module_set_sass_info sets it, audit #380) or SHADER_SRC_SPIRV (compiled:
+# the compile's own metadata).
 const NV_SHMOD_HANDLE = 0;
 const NV_SHMOD_VA     = 8;
 const NV_SHMOD_ADDR   = 16;
@@ -82,12 +112,42 @@ const NV_SHMOD_NBIND  = 40;
 const NV_SHMOD_LOCALX = 48;
 const NV_SHMOD_LOCALY = 56;
 const NV_SHMOD_LOCALZ = 64;
-const NV_SHMOD_STRUCT_SIZE = 72;
+const NV_SHMOD_REFS   = 72;
+const NV_SHMOD_RELEASED = 80;
+const NV_SHMOD_OWNER  = 88;
+const NV_SHMOD_SRC    = 96;
+const NV_SHMOD_STRUCT_SIZE = 104;
 
 # Turing compute block limits (CUDA compute capability 7.5): 1024 threads per block,
 # x / y <= 1024, z <= 64.
 const NV_MAX_BLOCK_THREADS = 1024;
 const NV_MAX_BLOCK_Z     = 64;
+
+# 4.5.3 (audit #341 / #381) — the register budget of one block. A Turing SM has 65,536
+# registers; a warp's are granted in steps of 8 a thread and a block's in groups of 4
+# warps, and a thread has at most 255. A block whose threads cannot all hold
+# REGISTER_COUNT registers at once is never resident: its launch fails on the GPU (a
+# channel error, the context lost) although the module was made. The most registers a
+# block of `threads` threads can have (NAK's gpr_limit_from_local_size): 65536 / the
+# count rounded up to 128, rounded down to a multiple of 8, at most 255. 1024
+# threads: 64; 512: 128; 256 or fewer: 255.
+const NV_SM_REGISTERS = 65536;
+const NV_MAX_THREAD_REGS = 255;
+
+fn _nv_gpr_limit(threads): i64 {
+    var t = (threads + 127) / 128 * 128;
+    if (t < 128) { t = 128; }
+    var lim = NV_SM_REGISTERS / t / 8 * 8;
+    if (lim > NV_MAX_THREAD_REGS) { lim = NV_MAX_THREAD_REGS; }
+    return lim;
+}
+
+# Does a REGISTER_COUNT of `regs` fit a block of `threads` threads?
+fn _nv_regs_fit(regs, threads): bool {
+    if (regs <= 0) { return false; }
+    return regs <= _nv_gpr_limit(threads);
+}
+
 # The SASS staging buffer a compiled module is built in: 1024 16-byte instructions. The selector
 # holds 1024 records (SM75_EMIT_MAX_RECS); a program that would not fit is refused before any
 # write (SM75_ERR_SASS_OVERFLOW).
@@ -101,7 +161,8 @@ const NV_PARAM_BANK  = 0x200;
 const NV_MAX_BINDINGS  = 16;
 
 # Declare that `shmod` takes an n-pointer binding array (1 .. NV_MAX_BINDINGS),
-# or 0 for the single-pair form. Returns 0 or GPU_ERR_OTHER.
+# or 0 for the single-pair form (a SASS module's; a compiled module with 0 takes no
+# pointer, _nv_bind_form). Returns 0 or GPU_ERR_OTHER.
 fn native_nv_shmod_set_bindings(shmod, n): i64 {
     if (shmod == 0) { return GPU_ERR_OTHER; }
     if (n < 0) { return GPU_ERR_OTHER; }
@@ -110,11 +171,16 @@ fn native_nv_shmod_set_bindings(shmod, n): i64 {
     return 0;
 }
 
-# NVIDIA texture struct (48 bytes, the NativeTexture shape): a v0 NVIDIA
-# texture is a host-visible LINEAR RGBA8 image — a 2D-shaped buffer. The BO
+# NVIDIA texture struct (56 bytes since 4.5.3, 48 before; the NativeTexture shape): a v0
+# NVIDIA texture is a host-visible LINEAR RGBA8 image — a 2D-shaped buffer. The BO
 # mmap addr IS the pixels (row pitch = width*4, no tiling), so write/read are
-# bounds-checked memcpy. GPU sampling (Turing TIC/TSC descriptors + a sampling
-# dispatch) is a later N6 bite; these slots are the CPU-side image lifecycle.
+# bounds-checked memcpy. GPU sampling landed in N6.2 as building blocks (the Turing
+# TIC / TSC builders in backend_nvidia_tex.cyr and native_nv_push_dispatch_sample,
+# HW-proven by programs/nvidia_texture_sample_e2e.cyr), but no backend slot samples
+# on NVIDIA: these slots are the CPU-side image lifecycle.
+# Since 4.5.3 the record comes from _nv_tex_pool (a 16-byte pool trailer follows),
+# and +48 is its owner, the context that made it (audit #382; NV_RT_OWNER's offset).
+# +0..+24 are the buffer's offsets (one release: _nv_data_release).
 const NV_TEX_HANDLE = 0;
 const NV_TEX_VA   = 8;
 const NV_TEX_ADDR = 16;
@@ -122,9 +188,11 @@ const NV_TEX_SIZE = 24;   # logical linear bytes = width*height*4 (r/w bound)
 const NV_TEX_WIDTH  = 32;
 const NV_TEX_HEIGHT = 36;
 const NV_TEX_FMT  = 40;   # MABDA_TEXFMT_* (0 = RGBA8)
-const NV_TEX_STRUCT_SIZE = 48;
+const NV_TEX_OWNER = 48;  # 4.5.3: the context that made it
+const NV_TEX_STRUCT_SIZE = 56;
 
-# NVIDIA render-target struct (48 bytes since 4.5.2 — the AMD NATIVE_RT shape): a v0
+# NVIDIA render-target struct (56 bytes since 4.5.3, 48 since 4.5.2 — the AMD NATIVE_RT
+# shape, then +48 owner, the context that made it, at NV_TEX_OWNER's offset): a v0
 # RT is a host-visible LINEAR RGBA8 color surface, structurally the NV_TEX. Its fmt
 # tag (+40, the texture's offset; soorat's L31) is RGBA8 (0), as the zeroed record
 # already says: an RT is always RGBA8 in v0. The 3D engine draws into it (the draw
@@ -133,6 +201,8 @@ const NV_TEX_STRUCT_SIZE = 48;
 # NV_RT_SIZE holds the ALLOCATED bytes = 128-aligned row pitch * height —
 # the draw engine's stride (== width*height*4 only when width % 32 == 0).
 # Readers must row-address at native_nv_rt_pitch_bytes(width), not width*4.
+# Since 4.5.3 the record comes from _nv_rt_pool (a 16-byte pool trailer follows).
+# +0..+24 are the buffer's offsets (one release: _nv_data_release).
 const NV_RT_HANDLE = 0;
 const NV_RT_VA   = 8;
 const NV_RT_ADDR = 16;
@@ -140,7 +210,8 @@ const NV_RT_SIZE = 24;   # allocated bytes (pitch * height, see above)
 const NV_RT_WIDTH  = 32;
 const NV_RT_HEIGHT = 36;
 const NV_RT_FMT    = 40;   # 4.5.2: MABDA_TEXFMT_* (0 = RGBA8), at NV_TEX_FMT
-const NV_RT_STRUCT_SIZE = 48;
+const NV_RT_OWNER  = 48;   # 4.5.3 (audit #382): the context that made it, at NV_TEX_OWNER
+const NV_RT_STRUCT_SIZE = 56;
 
 # Every nouveau BO this backend allocates is VM_BIND'd at a 64 KiB-aligned
 # VA with a 64 KiB-multiple span (big-page mapping; QMD's 256-byte alignment
@@ -158,10 +229,9 @@ const NV_BO_SIZE = 0x10000;
 const NV_BO_MAX_SIZE = 0x80000000;
 
 # UMD VA allocator base: low, 64 KiB-aligned, well below the kernel-managed
-# split (1<<39). The bump cursor starts here; persistent + per-object BOs all
-# draw distinct 64 KiB-aligned, size-derived VA spans from it (the native
-# no-reclaim model — VAs are not returned to the cursor on release; a context
-# is process-lifetime).
+# split (1<<39). The cursor starts here; persistent + per-object BOs all draw
+# distinct 64 KiB-aligned, size-derived VA spans from it. Since 4.5.3 a released
+# data object's range is reused (_nv_ctx_take_va / _nv_ctx_give_va).
 const NV_VA_BASE = 0x100000;
 
 # Round `n` up to a 64 KiB multiple (BO + VM_BIND span granularity).
@@ -171,9 +241,8 @@ fn _nv_align64k(n): i64 {
 
 # Bump-allocate a distinct, 64 KiB-aligned UMD VA range of >= `size` bytes.
 # Returns the VA and advances the cursor, or 0 if the span would reach the
-# kernel-managed reservation at 1<<39 — the exhaustion backstop for the
-# native no-reclaim model (VAs are not returned to the cursor on release; a
-# context is process-lifetime).
+# kernel-managed reservation at 1<<39 (the exhaustion backstop). It takes no
+# released range: a shader program and the context's own BOs come from here.
 fn _nv_ctx_alloc_va(ctx, size): i64 {
     var va = load64(ctx + NV_CTX_VA_CURSOR);
     var span = _nv_align64k(size);
@@ -182,39 +251,153 @@ fn _nv_ctx_alloc_va(ctx, size): i64 {
     return va;
 }
 
+# 4.5.3 (audit #377) — VA reclaim. A released buffer, texture or render target gives
+# its range back once its VM_UNBIND succeeded (_nv_release_va), and a later create of
+# the same span takes it before the cursor moves (_nv_ctx_take_va), on AMD's per-
+# context free list (native_ctx_va_free at ctx +176; _native_va_take / _native_va_give).
+# A range that ends at the cursor moves the cursor back instead, past any free ranges
+# it then reaches. The cursor only advanced, so a consumer that made and released
+# objects as it ran used up the 512 GiB below the kernel's split (one 4K RGBA8 texture
+# a frame lasted about 16,500 frames), and every create on the context failed after.
+# A shader program's range is never reused: neither the dispatch nor the draw stream
+# invalidates the SM instruction cache, so new code at a VA that held a program could
+# run the old code.
+fn _nv_ctx_take_va(ctx, size): i64 {
+    var span = _nv_align64k(size);
+    var fl = native_ctx_va_free(ctx);
+    if (fl != 0) {
+        var va = _native_va_take(fl, NV_VA_BASE, NOUVEAU_VM_KERNEL_RESERVATION_START, span);
+        if (va != 0) { return va; }
+    }
+    return _nv_ctx_alloc_va(ctx, span);
+}
+
+# Give the range at `va` (`size` bytes, rounded as it was taken) back: the cursor moves
+# back when the range ends at it (and past the free ranges that then end at it), else
+# the range goes on the free list (a full list drops it, as on AMD). Call only once
+# nothing can use it: no mapping (its VM_UNBIND succeeded, or its bind never did) and
+# no job of the context still running. Returns 0.
+fn _nv_ctx_give_va(ctx, va, size): i64 {
+    if (va == 0) { return 0; }
+    var span = _nv_align64k(size);
+    if (va + span != load64(ctx + NV_CTX_VA_CURSOR)) {
+        return _native_va_give(ctx, va, span, NV_VA_BASE, NOUVEAU_VM_KERNEL_RESERVATION_START);
+    }
+    var cur = va;
+    var fl = native_ctx_va_free(ctx);
+    var i = 0;
+    while (fl != 0) {
+        if (i >= load64(fl)) { break; }
+        var e = fl + _NATIVE_VA_FREE_HDR + i * 16;
+        if (load64(e) + load64(e + 8) == cur) {
+            # a free range ends at the cursor: the cursor moves past it, and the entry
+            # leaves the list (the last entry takes its place); scan again from the top
+            cur = load64(e);
+            var last = fl + _NATIVE_VA_FREE_HDR + (load64(fl) - 1) * 16;
+            store64(e, load64(last));
+            store64(e + 8, load64(last + 8));
+            store64(fl, load64(fl) - 1);
+            i = 0;
+        } else {
+            i = i + 1;
+        }
+    }
+    store64(ctx + NV_CTX_VA_CURSOR, cur);
+    return 0;
+}
+
+# A released data object's range: given back when its VM_UNBIND returned 0 (`urc`),
+# else retired (a failed unbind may leave it mapped). Returns 0.
+fn _nv_release_va(ctx, urc, va, size): i64 {
+    if (urc != 0) { return 0; }
+    return _nv_ctx_give_va(ctx, va, size);
+}
+
 # Accessors (read the NVIDIA GpuContext field map above).
 fn nv_ctx_fd(ctx): i64   { return load64(ctx + NV_CTX_FD); }
 fn nv_ctx_chid(ctx): i64 { return load64(ctx + NV_CTX_CHID); }
+
+# 4.5.3 (audit #382) — which context an object belongs to. Each NVIDIA context has its own
+# fd and GPU VM, and every context's VA cursor starts at NV_VA_BASE, so one context's VA
+# (and often its GEM handle number) names another object, or nothing, in the next. A
+# module dispatched, or a pass or pipeline drawn, through another context ran or drew
+# into whatever that context had at the VA, and a release through it unbound and closed
+# that context's object (and, with 4.5.3's VA reuse, listed its range as free). Every
+# record a create makes now keeps its context (*_OWNER; a pass, NV_PASS_CTX), and the
+# calls that hand its handles or VAs to a context's VM or channel, or that wait on a
+# context for it, refuse another context's. Returns 0 when the owner at `rec` + `off` is
+# `ctx`, or 0 (no create made the record: zeroed by its release, or the caller's own,
+# which the other checks judge); else GPU_ERR_OTHER with `msg` recorded.
+fn _nv_owner_check(ctx, rec, off, msg): i64 {
+    var owner = load64(rec + off);
+    if (owner == 0) { return 0; }
+    if (owner == ctx) { return 0; }
+    return _native_fail_with(GPU_ERR_OTHER, msg);
+}
+
+# The pass is `ctx`'s (NV_PASS_CTX, which its begin sets): 0, else GPU_ERR_OTHER with the
+# reason recorded. An ended pass (zeroed) is no context's.
+fn _nv_pass_owner_check(ctx, pass): i64 {
+    if (load64(pass + NV_PASS_CTX) == ctx) { return 0; }
+    return _native_fail_with(GPU_ERR_OTHER, "native NVIDIA render pass: the pass is another context's, or ended");
+}
 
 # Allocate one host BO of >= `size` bytes (rounded up to the 64 KiB span
 # granularity), VM_BIND it at a fresh UMD VA, and return its pieces via
 # `out` (24 bytes: +0 handle, +8 va, +16 cpu_addr). Returns 0 on success or
 # a negative errno; on VA exhaustion or bind failure the BO is released so
-# nothing leaks. `dom` is a NOUVEAU_GEM_DOMAIN_* set. The create slots cap
-# `size` (NV_BO_MAX_SIZE) with a friendly 0-return before calling; the
-# guards here are the defense-in-depth backstop.
+# nothing leaks, and (4.5.3) the VA of a failed bind is given back (it was
+# never mapped; it stayed taken). `dom` is a NOUVEAU_GEM_DOMAIN_* set. The
+# create slots cap `size` (NV_BO_MAX_SIZE) with a friendly 0-return before
+# calling; the guards here are the defense-in-depth backstop. The VA is new to
+# the context (_nv_ctx_alloc_va): shader programs and the context's BOs.
+# 4.5.3 (audit R1-4): every failure records its reason (_nv_bo_fail; the full VA range
+# its own). The buffer, texture and render-target creates returned a bare 0 for a BO
+# that could not be made, mapped or bound, so gpu_last_error_message() still showed an
+# older, unrelated error (gpu_render_target_create documents the reason there).
 fn _nv_ctx_bo_alloc_bind(ctx, dom, size, out): i64 {
+    return _nv_ctx_bo_bind(ctx, dom, size, out, 0);
+}
+
+# 4.5.3 — the data objects' variant (buffers, textures, render targets): the VA may
+# be a released range of the same span (_nv_ctx_take_va).
+fn _nv_ctx_bo_alloc_bind_reuse(ctx, dom, size, out): i64 {
+    return _nv_ctx_bo_bind(ctx, dom, size, out, 1);
+}
+
+# A failed step of _nv_ctx_bo_bind: `msg` recorded as the reason, with the GPU_ERR_* the
+# negative errno `rc` maps to (_native_neg_rc_to_gpu_err, as AMD's creates record a
+# failed BO); returns `rc`.
+fn _nv_bo_fail(rc, msg): i64 {
+    _gpu_err_record(_native_neg_rc_to_gpu_err(rc), msg, 1);
+    return rc;
+}
+
+fn _nv_ctx_bo_bind(ctx, dom, size, out, reuse): i64 {
     store64(out + 0, 0);
     store64(out + 8, 0);
     store64(out + 16, 0);
-    if (size <= 0)             { return 0 - 22; }   # -EINVAL
-    if (size > NV_BO_MAX_SIZE) { return 0 - 22; }   # -EINVAL
+    if (size <= 0)             { return _nv_bo_fail(0 - 22, "native NVIDIA: a BO of 0 bytes or less"); }   # -EINVAL
+    if (size > NV_BO_MAX_SIZE) { return _nv_bo_fail(0 - 22, "native NVIDIA: a BO past 2 GiB"); }   # -EINVAL
     var span = _nv_align64k(size);
     var fd = nv_ctx_fd(ctx);
     var bo[16];
     var rc = native_nv_bo_create_dom(fd, span, dom, &bo);
-    if (rc != 0) { return rc; }
+    if (rc != 0) { return _nv_bo_fail(rc, "native NVIDIA: the BO create (GEM_NEW) or its CPU mapping failed"); }
     var handle = load64(&bo + 0);
     var addr   = load64(&bo + 8);
-    var va = _nv_ctx_alloc_va(ctx, span);
+    var va = 0;
+    if (reuse == 1) { va = _nv_ctx_take_va(ctx, span); } else { va = _nv_ctx_alloc_va(ctx, span); }
     if (va == 0) {
         native_nv_bo_release_host(fd, handle, addr, span);
+        _gpu_err_record(GPU_ERR_OUT_OF_MEMORY, "native NVIDIA: the GPU VA range below the kernel's split is full", 1);
         return 0 - 12;   # -ENOMEM: UMD VA range exhausted
     }
     rc = native_nv_vm_bind_map(fd, handle, va, span);
     if (rc != 0) {
         native_nv_bo_release_host(fd, handle, addr, span);
-        return rc;
+        _nv_ctx_give_va(ctx, va, span);
+        return _nv_bo_fail(rc, "native NVIDIA: the BO's VM_BIND at its GPU VA failed");
     }
     store64(out + 0, handle);
     store64(out + 8, va);
@@ -230,9 +413,18 @@ fn _nv_ctx_bo_alloc_bind(ctx, dom, size, out): i64 {
 # persistent BOs (QMD / pushbuffer / param bank), and attaches a
 # backend_nvidia_new() at +32. Returns Result<ctx>. Mirrors the N4 gate's
 # setup but with the persistent-BO + VA-allocator shape of a real context.
+# 4.5.3 (audit): the render node must be nouveau's (as gpu_context_new_native
+# checks amdgpu, src/context.cyr): another driver's node is closed before any
+# nouveau ioctl, GPU_ERR_ADAPTER_NOT_FOUND. A failure after the first persistent
+# BO tears down the BOs made so far (_nv_ctx_teardown); they stayed bound and
+# mapped, and the mapping kept the DRM file open after the close.
 fn gpu_context_new_native_nvidia(): i64 {
     var fd = native_open_render_node();
     if (fd < 0) { return gpu_err_result(_native_neg_rc_to_gpu_err(fd)); }
+    if (_native_fd_is_driver(fd, NV_DRIVER_NAME) == 0) {
+        sys_close(fd);
+        return gpu_err_result(GPU_ERR_ADAPTER_NOT_FOUND);
+    }
 
     var rc = native_nv_vm_init(fd, NOUVEAU_VM_KERNEL_RESERVATION_START,
       NOUVEAU_VM_KERNEL_RESERVATION_SIZE);
@@ -267,18 +459,26 @@ fn gpu_context_new_native_nvidia(): i64 {
         return gpu_err_result(_native_neg_rc_to_gpu_err(rc_save));
     }
 
+    # 4.5.3 (audit #383): with no memory for the record, the channel and the fd go back
+    # (the memset wrote through address 0).
     var ctx = alloc(GPU_CONTEXT_SIZE);
+    if (ctx == 0) {
+        native_nv_channel_free(fd, chid);
+        sys_close(fd);
+        return gpu_err_result(GPU_ERR_OUT_OF_MEMORY);
+    }
     memset(ctx, 0, GPU_CONTEXT_SIZE);
     store64(ctx + NV_CTX_FD, fd);
     store64(ctx + NV_CTX_CHID, chid);
     store64(ctx + NV_CTX_NVIF_HANDLE, nvif_handle);
     store64(ctx + NV_CTX_VA_CURSOR, NV_VA_BASE);
 
-    # Three persistent host BOs, VM_BIND'd once: QMD, pushbuffer, param bank.
+    # Three persistent host BOs, VM_BIND'd once: QMD, pushbuffer, param bank. On a
+    # failure the context so far is torn down (the channel, the BOs made, the fd).
     var bo[24];
     rc = _nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, NV_BO_SIZE, &bo);
     if (rc != 0) {
-        native_nv_channel_free(fd, chid); sys_close(fd);
+        _nv_ctx_teardown(ctx);
         return gpu_err_result(_native_neg_rc_to_gpu_err(rc));
     }
     store64(ctx + NV_CTX_QMD_HANDLE, load64(&bo + 0));
@@ -287,7 +487,7 @@ fn gpu_context_new_native_nvidia(): i64 {
 
     rc = _nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, NV_BO_SIZE, &bo);
     if (rc != 0) {
-        native_nv_channel_free(fd, chid); sys_close(fd);
+        _nv_ctx_teardown(ctx);
         return gpu_err_result(_native_neg_rc_to_gpu_err(rc));
     }
     store64(ctx + NV_CTX_PUSH_HANDLE, load64(&bo + 0));
@@ -296,7 +496,7 @@ fn gpu_context_new_native_nvidia(): i64 {
 
     rc = _nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, NV_BO_SIZE, &bo);
     if (rc != 0) {
-        native_nv_channel_free(fd, chid); sys_close(fd);
+        _nv_ctx_teardown(ctx);
         return gpu_err_result(_native_neg_rc_to_gpu_err(rc));
     }
     store64(ctx + NV_CTX_PARAM_HANDLE, load64(&bo + 0));
@@ -318,37 +518,134 @@ fn _backend_nvidia_ctx_create_from_preinit(preinit_ptr): i64 {
     return 0;
 }
 
-# Release: free the NVIF object's channel, close the fd (which auto-releases
-# all BOs the channel owns). Null-safe.
+# Release: tear the context down (_nv_ctx_teardown). Null-safe, and a second call
+# releases nothing.
 fn _backend_nvidia_ctx_release(ctx): i64 {
     if (ctx == 0) { return 0; }
+    return _nv_ctx_teardown(ctx);
+}
+
+# Free what gpu_context_new_native_nvidia made, as far as it got: the channel (nouveau
+# idles it first, and the NVIF objects go with it), then each persistent BO (QMD,
+# pushbuffer, param bank: NV_BO_SIZE each) unbound, unmapped and closed, then the fd.
+# 4.5.3 (audit): the BOs were left bound and CPU-mapped, and closing the fd released
+# none of them, because a live mapping of the render node keeps the DRM file (the BOs
+# and the GPU VM) open until the process exits; the release comment said the close
+# freed them. The fields are zeroed after (+0..+24 and the three BOs'; the backend at
+# +32 and the surface stash at +96 / +104 stay), so a second release finds nothing to
+# free: it closed the same fd number again, by then perhaps another context's node.
+# A pending job's syncobj (+160) is destroyed once the channel is gone (its job with
+# it), and the VA free list (+176) is dropped with the VM.
+fn _nv_ctx_teardown(ctx): i64 {
     var fd = nv_ctx_fd(ctx);
-    var chid = nv_ctx_chid(ctx);
-    if (fd > 0) {
-        native_nv_channel_free(fd, chid);
-        sys_close(fd);
-    }
+    if (fd > 0) { native_nv_channel_free(fd, nv_ctx_chid(ctx)); }
+    var ps = load64(ctx + NV_CTX_PENDING_SYNC);
+    if (fd > 0) { if (ps != 0) { native_syncobj_destroy(fd, ps); } }
+    _nv_ctx_bo_free(ctx, fd, NV_CTX_QMD_HANDLE, NV_CTX_QMD_VA, NV_CTX_QMD_ADDR);
+    _nv_ctx_bo_free(ctx, fd, NV_CTX_PUSH_HANDLE, NV_CTX_PUSH_VA, NV_CTX_PUSH_ADDR);
+    _nv_ctx_bo_free(ctx, fd, NV_CTX_PARAM_HANDLE, NV_CTX_PARAM_VA, NV_CTX_PARAM_ADDR);
+    if (fd > 0) { sys_close(fd); }
+    store64(ctx + NV_CTX_FD, 0);
+    store64(ctx + NV_CTX_CHID, 0);
+    store64(ctx + NV_CTX_NVIF_HANDLE, 0);
+    store64(ctx + NV_CTX_VA_CURSOR, 0);
+    store64(ctx + NV_CTX_PENDING_SYNC, 0);
+    native_ctx_set_va_free(ctx, 0);
     return 0;
+}
+
+# One persistent BO of the context (its fields at h_off / va_off / addr_off), as
+# _nv_ctx_bo_alloc_bind made it: an NV_BO_SIZE span bound at the VA and mapped at the
+# address. A BO never made (handle 0) is skipped. Its fields are zeroed.
+fn _nv_ctx_bo_free(ctx, fd, h_off, va_off, addr_off): i64 {
+    var handle = load64(ctx + h_off);
+    if (handle != 0) {
+        native_nv_vm_unbind(fd, load64(ctx + va_off), NV_BO_SIZE);
+        native_nv_bo_release_host(fd, handle, load64(ctx + addr_off), NV_BO_SIZE);
+    }
+    store64(ctx + h_off, 0);
+    store64(ctx + va_off, 0);
+    store64(ctx + addr_off, 0);
+    return 0;
+}
+
+# 4.5.3 (audit #423, the L41 class; AMD's _native_*_pool) — the object records come
+# from pools and go back at release. Each create took its record from the bump heap
+# and nothing gave it back, so a consumer that made and released buffers, textures,
+# modules, targets or pipelines as it ran grew the heap by a record each time. A
+# released record reads zeros through the pool's quarantine (_RECPOOL_QUARANTINE later
+# releases); after that a stale handle can name a newer object, the trade-off 4.5.2
+# made on wgpu. The pass record's pool, _nv_pass_pool, is with the render slots, and
+# the surface record's, _nv_surf_pool (audit R1-2), with the surface slots.
+var _nv_buf_pool   = 0;
+var _nv_tex_pool   = 0;
+var _nv_shmod_pool = 0;
+var _nv_rt_pool    = 0;
+var _nv_pipe_pool  = 0;
+
+# A zeroed record of each kind (its pool is made on first use), or 0 when the
+# allocator is exhausted.
+fn _nv_buf_record(): i64 {
+    if (_nv_buf_pool == 0) { _nv_buf_pool = _recpool_new(NV_BUF_STRUCT_SIZE); }
+    return _recpool_take(_nv_buf_pool);
+}
+fn _nv_tex_record(): i64 {
+    if (_nv_tex_pool == 0) { _nv_tex_pool = _recpool_new(NV_TEX_STRUCT_SIZE); }
+    return _recpool_take(_nv_tex_pool);
+}
+fn _nv_shmod_record(): i64 {
+    if (_nv_shmod_pool == 0) { _nv_shmod_pool = _recpool_new(NV_SHMOD_STRUCT_SIZE); }
+    return _recpool_take(_nv_shmod_pool);
+}
+fn _nv_rt_record(): i64 {
+    if (_nv_rt_pool == 0) { _nv_rt_pool = _recpool_new(NV_RT_STRUCT_SIZE); }
+    return _recpool_take(_nv_rt_pool);
+}
+fn _nv_pipe_record(): i64 {
+    if (_nv_pipe_pool == 0) { _nv_pipe_pool = _recpool_new(NV_PIPE_STRUCT_SIZE); }
+    return _recpool_take(_nv_pipe_pool);
+}
+
+# A create refused for want of a record: GPU_ERR_OUT_OF_MEMORY recorded, 0 returned.
+fn _nv_refuse_no_record(): i64 {
+    return _native_create_refuse(GPU_ERR_OUT_OF_MEMORY, "native NVIDIA: no memory for the object's record");
 }
 
 # Create a host-visible buffer of `size` bytes (a host BO of the 64 KiB-
 # aligned span VM_BIND'd at a fresh VA; SIZE stays logical — consumers query
 # it and write/read bound against it, release re-derives the span). `usage`
 # is ignored (a host BO is general-purpose). Returns an NV_BUF struct ptr or
-# 0 on bad input / ioctl failure.
+# 0 on bad input / ioctl failure. 4.5.3: the VA may be a released buffer's,
+# texture's or target's (_nv_ctx_take_va), and the record is a pool record
+# (taken before the BO, given back if the BO fails). Every refusal but a null ctx
+# records its reason: a size of 0 or less or past NV_BO_MAX_SIZE (GPU_ERR_BUFFER;
+# 4.5.3 audit I2, a bare 0 until then), a BO that could not be made, mapped or bound
+# (_nv_ctx_bo_bind, audit R1-4), no record (_nv_refuse_no_record).
 fn _backend_nvidia_buffer_create(ctx, size, usage): i64 {
     if (ctx == 0) { return 0; }
-    if (size <= 0) { return 0; }
-    if (size > NV_BO_MAX_SIZE) { return 0; }   # bound before align (2 GiB)
+    if (size <= 0) { return _native_create_refuse(GPU_ERR_BUFFER, "native NVIDIA: a buffer of 0 bytes or less"); }
+    if (size > NV_BO_MAX_SIZE) {   # bound before align (2 GiB)
+        return _native_create_refuse(GPU_ERR_BUFFER, "native NVIDIA: a buffer past 2 GiB, the most one BO takes");
+    }
+    var buf = _nv_buf_record();
+    if (buf == 0) { return _nv_refuse_no_record(); }
     var bo[24];
-    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, size, &bo) != 0) { return 0; }
-    var buf = alloc(NV_BUF_STRUCT_SIZE);
-    memset(buf, 0, NV_BUF_STRUCT_SIZE);
+    if (_nv_ctx_bo_alloc_bind_reuse(ctx, NOUVEAU_GEM_DOMAIN_HOST, size, &bo) != 0) {
+        _recpool_give(_nv_buf_pool, buf);
+        return 0;
+    }
     store64(buf + NV_BUF_HANDLE, load64(&bo + 0));
     store64(buf + NV_BUF_VA,     load64(&bo + 8));
     store64(buf + NV_BUF_ADDR,   load64(&bo + 16));
     store64(buf + NV_BUF_SIZE,   size);   # logical
+    store64(buf + NV_BUF_OWNER,  ctx);    # 4.5.3 (audit #382)
     return buf;
+}
+
+# 4.5.3 (audit #382): the buffer is `ctx`'s (_nv_owner_check). The CPU paths wait out
+# that context's pending job before they copy, and the release unbinds on its VM.
+fn _nv_buf_owner_check(ctx, buf): i64 {
+    return _nv_owner_check(ctx, buf, NV_BUF_OWNER, "native NVIDIA: the buffer is another context's");
 }
 
 # Bounds-checked memcpy into the buffer's coherent mmap. Overflow-safe (off
@@ -356,6 +653,8 @@ fn _backend_nvidia_buffer_create(ctx, size, usage): i64 {
 fn _backend_nvidia_buffer_write(ctx, buf, off, ptr, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (buf == 0) { return GPU_ERR_OTHER; }
+    var oc = _nv_buf_owner_check(ctx, buf);
+    if (oc != 0) { return oc; }
     if (ptr == 0) { return GPU_ERR_BUFFER; }
     if (n <= 0)   { return GPU_ERR_BUFFER; }
     if (off < 0)  { return GPU_ERR_BUFFER; }
@@ -364,6 +663,8 @@ fn _backend_nvidia_buffer_write(ctx, buf, off, ptr, n): i64 {
     if (addr == 0) { return GPU_ERR_BUFFER; }
     if (off > size) { return GPU_ERR_BUFFER; }
     if (n > size - off) { return GPU_ERR_BUFFER; }
+    var qr = _nv_quiesce_release(ctx);   # 4.5.3: no pending job still uses it
+    if (qr != 0) { return qr; }
     gpu_copy_bytes(addr + off, ptr, n);   # 4.3.0: was the stdlib byte-loop memcpy
     return 0;
 }
@@ -372,6 +673,8 @@ fn _backend_nvidia_buffer_write(ctx, buf, off, ptr, n): i64 {
 fn _backend_nvidia_buffer_read(ctx, buf, off, ptr, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (buf == 0) { return GPU_ERR_OTHER; }
+    var oc = _nv_buf_owner_check(ctx, buf);
+    if (oc != 0) { return oc; }
     if (ptr == 0) { return GPU_ERR_BUFFER; }
     if (n <= 0)   { return GPU_ERR_BUFFER; }
     if (off < 0)  { return GPU_ERR_BUFFER; }
@@ -380,44 +683,74 @@ fn _backend_nvidia_buffer_read(ctx, buf, off, ptr, n): i64 {
     if (addr == 0) { return GPU_ERR_BUFFER; }
     if (off > size) { return GPU_ERR_BUFFER; }
     if (n > size - off) { return GPU_ERR_BUFFER; }
+    var qr = _nv_quiesce_release(ctx);   # 4.5.3: no pending job still writes it
+    if (qr != 0) { return qr; }
     gpu_copy_bytes(ptr, addr + off, n);   # 4.3.0: was the stdlib byte-loop memcpy
     return 0;
 }
 
-# v4.3.0 — BACKEND_SLOT_BUFFER_MAP: the buffer's CPU mapping (gpu_buffer_map).
+# v4.3.0 — BACKEND_SLOT_BUFFER_MAP: the buffer's CPU mapping (gpu_buffer_map). It hands
+# back the record's own mapping and touches nothing of the context, so the owner is not
+# checked here (4.5.3).
 fn _backend_nvidia_buffer_map(ctx, buf): i64 {
     if (ctx == 0) { return 0; }
     if (buf == 0) { return 0; }
     return load64(buf + NV_BUF_ADDR);
 }
 
+# 4.5.3 (audit #434) — the release the buffer, texture and render-target slots share,
+# once their null and owner checks pass. Refused (the wait's GPU_ERR_*, nothing freed)
+# while a pending job may still use the object (_nv_quiesce_release). Else, for a record
+# with a BO (all three keep handle +0, va +8, mapping +16 and, at +24, the bytes the
+# create sized the BO from: a buffer's or texture's logical size, a target's padded
+# pitch * height, see NV_RT_SIZE): VM_UNBIND and the BO release over the span re-derived
+# from those bytes, exactly as the create sized it (the AMD release idiom), and the VA
+# back for reuse once its unbind succeeded (_nv_release_va). Then the record (`rec_size`
+# bytes) is zeroed and given back to `pool` (a record no pool issued is refused by it
+# and stays zeroed). Returns 0, or the wait's GPU_ERR_*. Each slot held a copy, so each
+# 4.5.3 fix (the wait, the VA reuse, the pool) was made three times. A shader module's
+# release is not this: its VA is retired (_nv_shmod_teardown).
+fn _nv_data_release(ctx, rec, rec_size, pool): i64 {
+    var qr = _nv_quiesce_release(ctx);
+    if (qr != 0) { return qr; }
+    var fd = nv_ctx_fd(ctx);
+    var handle = load64(rec + 0);
+    var va     = load64(rec + 8);
+    var addr   = load64(rec + 16);
+    var span   = _nv_align64k(load64(rec + 24));
+    if (handle != 0) {
+        var urc = native_nv_vm_unbind(fd, va, span);
+        native_nv_bo_release_host(fd, handle, addr, span);
+        _nv_release_va(ctx, urc, va, span);
+    }
+    memset(rec, 0, rec_size);
+    _recpool_give(pool, rec);
+    return 0;
+}
+
 # Release a buffer: VM_UNBIND + BO release, then zero the struct. The fd
 # close at ctx_release would also reap it, but explicit release lets a
-# program churn buffers without leaking VAs’ BOs. Null-safe.
+# program churn buffers without leaking VAs’ BOs. Null-safe. 4.5.3: refused
+# (the GPU_ERR_*, nothing freed) while a pending job may still use it, and for
+# another context's buffer (audit #382); the VA goes back for reuse once its
+# unbind succeeded, and the record to its pool (_nv_data_release).
 fn _backend_nvidia_buffer_release(ctx, buf): i64 {
     if (ctx == 0) { return 0; }
     if (buf == 0) { return 0; }
-    var fd = nv_ctx_fd(ctx);
-    var handle = load64(buf + NV_BUF_HANDLE);
-    var va     = load64(buf + NV_BUF_VA);
-    var addr   = load64(buf + NV_BUF_ADDR);
-    # Re-derive the bind span from the stored logical size, exactly as the
-    # create slot sized it (the AMD release idiom).
-    var span   = _nv_align64k(load64(buf + NV_BUF_SIZE));
-    if (handle != 0) {
-        native_nv_vm_unbind(fd, va, span);
-        native_nv_bo_release_host(fd, handle, addr, span);
-    }
-    memset(buf, 0, NV_BUF_STRUCT_SIZE);
-    return 0;
+    var oc = _nv_buf_owner_check(ctx, buf);
+    if (oc != 0) { return oc; }
+    return _nv_data_release(ctx, buf, NV_BUF_STRUCT_SIZE, _nv_buf_pool);
 }
 
 # Create a shader module from pre-compiled SM75 SASS bytes. `kind` should be
 # SHADER_SRC_SASS (the NVIDIA tag); v0 accepts the bytes verbatim into a host
-# BO VM_BIND'd at a fresh VA (the QMD's PROGRAM_ADDRESS). REGISTER_COUNT is
-# the proof-of-life default (the captured store_deadbeef kernel = 4 GPRs);
-# real per-shader regcount metadata arrives with the N9 SPIR-V->SASS compiler.
-# Returns an NV_SHMOD struct ptr or 0 on failure.
+# BO VM_BIND'd at a fresh VA (the QMD's PROGRAM_ADDRESS). SASS bytes carry no
+# launch metadata, so the module starts with the proof-of-life kernel's
+# (store_deadbeef: REGISTER_COUNT 4, nbind 0, a 1 x 1 x 1 block); since 4.5.3
+# gpu_shader_module_set_sass_info sets the program's own (audit #380: the render
+# tier's VS / FS need 24, and every gate poked NV_SHMOD_REGCOUNT). A compiled
+# module (N9, SPIR-V) carries its compile's. Returns an NV_SHMOD struct ptr or 0
+# on failure.
 fn _backend_nvidia_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
     # 4.4.0 (N9.4): SPIR-V is compiled to SM75 SASS (src/sm75_*.cyr).
     if (kind == SHADER_SRC_SPIRV) { return _nv_shader_compile_spirv(ctx, bytes_ptr, n); }
@@ -434,12 +767,17 @@ fn _backend_nvidia_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
     if (bytes_ptr == 0) { _gpu_set_last_shader_err(0 - SHMOD_ERR_NULL_WORDS); return 0; }
     if (n <= 0) { _gpu_set_last_shader_err(0 - SHMOD_ERR_TOO_SHORT); return 0; }
     if (n > NV_BO_MAX_SIZE) { _gpu_set_last_shader_err(0 - SHMOD_ERR_ISA_TOO_BIG); return 0; }
+    # 4.5.3: a pool record, taken before the program BO (the alloc was unchecked).
+    var shmod = _nv_shmod_record();
+    if (shmod == 0) { _gpu_set_last_shader_err(0 - SHMOD_ERR_OOM); return 0; }
     var bo[24];
-    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, n, &bo) != 0) { return 0; }
+    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, n, &bo) != 0) {
+        _recpool_give(_nv_shmod_pool, shmod);
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_BO_CREATE);
+        return 0;
+    }
     var addr = load64(&bo + 16);
     memcpy(addr, bytes_ptr, n);   # SASS program bytes -> the program BO
-    var shmod = alloc(NV_SHMOD_STRUCT_SIZE);
-    memset(shmod, 0, NV_SHMOD_STRUCT_SIZE);
     store64(shmod + NV_SHMOD_HANDLE,   load64(&bo + 0));
     store64(shmod + NV_SHMOD_VA,       load64(&bo + 8));
     store64(shmod + NV_SHMOD_ADDR,     addr);
@@ -449,6 +787,8 @@ fn _backend_nvidia_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
     store64(shmod + NV_SHMOD_LOCALX,   1);
     store64(shmod + NV_SHMOD_LOCALY,   1);
     store64(shmod + NV_SHMOD_LOCALZ,   1);
+    store64(shmod + NV_SHMOD_OWNER,    ctx);               # 4.5.3 (audit #382)
+    store64(shmod + NV_SHMOD_SRC,      SHADER_SRC_SASS);   # 4.5.3 (audit #380)
     _gpu_set_last_shader_err(0);
     return shmod;
 }
@@ -488,15 +828,25 @@ fn _nv_shader_compile_spirv(ctx, words, n): i64 {
     if (ly > NV_MAX_BLOCK_THREADS) { return 0; }
     if (lz > NV_MAX_BLOCK_Z) { return 0; }
     if (lx * ly * lz > NV_MAX_BLOCK_THREADS) { return 0; }
+    # 4.5.3 (audit #341 / #381): the compiled REGISTER_COUNT must fit one block of this
+    # LocalSize on the SM (_nv_regs_fit), checked before anything is allocated. It was
+    # stored unchecked: a kernel with more live values than its block allows (more than
+    # 62 at 1024 threads), or past R252, was made, and its dispatch failed on the GPU.
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_REG_BUDGET);
+    if (_nv_regs_fit(load64(&desc + SM75_DESC_REGS), lx * ly * lz) == false) { return 0; }
+    # 4.5.3: a pool record, taken before the program BO (a failed record alloc left the
+    # BO bound and mapped).
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_OOM);
+    var shmod = _nv_shmod_record();
+    if (shmod == 0) { return 0; }
     var bo[24];
     _gpu_set_last_shader_err(0 - SHMOD_ERR_BO_CREATE);
-    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, len, &bo) != 0) { return 0; }
+    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, len, &bo) != 0) {
+        _recpool_give(_nv_shmod_pool, shmod);
+        return 0;
+    }
     var addr = load64(&bo + 16);
     memcpy(addr, &sass, len);
-    _gpu_set_last_shader_err(0 - SHMOD_ERR_OOM);
-    var shmod = alloc(NV_SHMOD_STRUCT_SIZE);
-    if (shmod == 0) { return 0; }
-    memset(shmod, 0, NV_SHMOD_STRUCT_SIZE);
     store64(shmod + NV_SHMOD_HANDLE,   load64(&bo + 0));
     store64(shmod + NV_SHMOD_VA,       load64(&bo + 8));
     store64(shmod + NV_SHMOD_ADDR,     addr);
@@ -506,8 +856,67 @@ fn _nv_shader_compile_spirv(ctx, words, n): i64 {
     store64(shmod + NV_SHMOD_LOCALX,   lx);
     store64(shmod + NV_SHMOD_LOCALY,   ly);
     store64(shmod + NV_SHMOD_LOCALZ,   lz);
+    store64(shmod + NV_SHMOD_OWNER,    ctx);                # 4.5.3 (audit #382)
+    store64(shmod + NV_SHMOD_SRC,      SHADER_SRC_SPIRV);   # 4.5.3 (audit #380)
     _gpu_set_last_shader_err(0);
     return shmod;
+}
+
+# 4.5.3 (audit #380) — gpu_shader_module_set_sass_info's NVIDIA half: a SASS module's
+# launch metadata, which its bytes do not carry. `regcount` is the QMD's REGISTER_COUNT
+# and the draw's SET_PIPELINE_REGISTER_COUNT (the registers the program uses plus the 2
+# Volta+ reserves, at least 4, at most 255); `nbind` the buffer pointers it takes from
+# c[0x0][0x160] (0: the dispatch `bp` is one (handle, va) pair; 1..16: a count-prefixed
+# binding array, as native_nv_shmod_set_bindings); x, y, z the block a dispatch launches
+# (x and y 1..1024, z 1..64, at most 1024 threads, each able to hold `regcount`
+# registers: _nv_regs_fit). A render pipeline copies the register count when it is
+# made, so a module a live pipeline uses is refused: set it first. Also refused: another
+# context's module, a released one, and a compiled (SPIR-V) one, which carries its
+# compile's. Each refusal is GPU_ERR_SHADER (GPU_ERR_OTHER for another context's) with
+# the reason recorded, and changes nothing. Returns 0 once stored. (A ptxas kernel that
+# reads its block size, %ntid, from c[0x0][0x0] finds no block size there: the dispatch
+# writes only the binding pointers, from c[0x0][0x160].)
+fn native_nv_shmod_set_sass_info(ctx, shmod, regcount, nbind, x, y, z): i64 {
+    if (shmod == 0) { return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: no module"); }
+    var oc = _nv_owner_check(ctx, shmod, NV_SHMOD_OWNER, "set_sass_info: the module is another context's");
+    if (oc != 0) { return oc; }
+    if (_nv_shmod_is_live(shmod) == false) {
+        return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: the module was released");
+    }
+    if (load64(shmod + NV_SHMOD_SRC) != SHADER_SRC_SASS) {
+        return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: a compiled (SPIR-V) module carries its own");
+    }
+    if (load64(shmod + NV_SHMOD_REFS) > 0) {
+        return _native_fail_with(GPU_ERR_SHADER,
+          "set_sass_info: a render pipeline already took the module's register count (set it before)");
+    }
+    if (regcount < 4) { return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: regcount below 4"); }
+    if (regcount > NV_MAX_THREAD_REGS) { return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: regcount past 255"); }
+    if (nbind < 0) { return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: nbind is negative"); }
+    if (nbind > NV_MAX_BINDINGS) { return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: nbind past 16"); }
+    var shape = 1;
+    if (x < 1) { shape = 0; }
+    if (y < 1) { shape = 0; }
+    if (z < 1) { shape = 0; }
+    if (x > NV_MAX_BLOCK_THREADS) { shape = 0; }
+    if (y > NV_MAX_BLOCK_THREADS) { shape = 0; }
+    if (z > NV_MAX_BLOCK_Z) { shape = 0; }
+    if (shape == 1) {
+        if (x * y * z > NV_MAX_BLOCK_THREADS) { shape = 0; }
+    }
+    if (shape == 0) {
+        return _native_fail_with(GPU_ERR_SHADER, "set_sass_info: the block is past 1024 x 1024 x 64, 1024 threads");
+    }
+    if (_nv_regs_fit(regcount, x * y * z) == false) {
+        return _native_fail_with(GPU_ERR_SHADER,
+          "set_sass_info: the block's threads cannot all hold regcount registers");
+    }
+    store64(shmod + NV_SHMOD_REGCOUNT, regcount);
+    store64(shmod + NV_SHMOD_NBIND,    nbind);
+    store64(shmod + NV_SHMOD_LOCALX,   x);
+    store64(shmod + NV_SHMOD_LOCALY,   y);
+    store64(shmod + NV_SHMOD_LOCALZ,   z);
+    return 0;
 }
 
 # 4.4.0 (N9.4): the QMD's block — CTA_THREAD_DIMENSION0 in the high half of dw18 (+0x48, whose
@@ -527,10 +936,30 @@ fn _nv_shmod_dim(shmod, off): i64 {
     return v;
 }
 
-# Release a shader module: VM_UNBIND + BO release, zero the struct. Null-safe.
+# Release a shader module. Null-safe, and a second release is a no-op. 4.5.3 (audit
+# #375): a module that live render pipelines use is only marked released (+80): the
+# pipelines keep drawing its program, a dispatch refuses it, and the last of them to be
+# released frees it (_nv_shmod_unref). Otherwise it is freed now (_nv_shmod_teardown).
+# Another context's module is refused, nothing changed (audit #382).
 fn _backend_nvidia_shader_module_release(ctx, shmod): i64 {
     if (ctx == 0) { return 0; }
     if (shmod == 0) { return 0; }
+    var oc = _nv_owner_check(ctx, shmod, NV_SHMOD_OWNER, "native NVIDIA: the shader module is another context's");
+    if (oc != 0) { return oc; }
+    if (load64(shmod + NV_SHMOD_RELEASED) != 0) { return 0; }
+    if (load64(shmod + NV_SHMOD_REFS) > 0) {
+        store64(shmod + NV_SHMOD_RELEASED, 1);
+        return 0;
+    }
+    return _nv_shmod_teardown(ctx, shmod);
+}
+
+# Free a module: VM_UNBIND + BO release, zero the record and give it back to its pool.
+# Its VA is retired, never reused (see _nv_ctx_take_va: the instruction cache). Refused
+# (the GPU_ERR_*, nothing freed) while a pending job may still run its program.
+fn _nv_shmod_teardown(ctx, shmod): i64 {
+    var qr = _nv_quiesce_release(ctx);
+    if (qr != 0) { return qr; }
     var fd = nv_ctx_fd(ctx);
     var handle = load64(shmod + NV_SHMOD_HANDLE);
     var va     = load64(shmod + NV_SHMOD_VA);
@@ -541,7 +970,75 @@ fn _backend_nvidia_shader_module_release(ctx, shmod): i64 {
         native_nv_bo_release_host(fd, handle, addr, span);
     }
     memset(shmod, 0, NV_SHMOD_STRUCT_SIZE);
+    _recpool_give(_nv_shmod_pool, shmod);
     return 0;
+}
+
+# A module a dispatch can run or a pipeline can take: made (its program BO bound) and
+# not released.
+fn _nv_shmod_is_live(shmod): bool {
+    if (load64(shmod + NV_SHMOD_HANDLE) == 0) { return false; }
+    if (load64(shmod + NV_SHMOD_VA) == 0) { return false; }
+    return load64(shmod + NV_SHMOD_RELEASED) == 0;
+}
+
+# A render pipeline that used `shmod` is released: drop its reference, and free the
+# module when it was the last one and the module was released. Returns 0 or the
+# teardown's GPU_ERR_*.
+fn _nv_shmod_unref(ctx, shmod): i64 {
+    if (shmod == 0) { return 0; }
+    var refs = load64(shmod + NV_SHMOD_REFS);
+    if (refs <= 0) { return 0; }
+    store64(shmod + NV_SHMOD_REFS, refs - 1);
+    if (refs - 1 > 0) { return 0; }
+    if (load64(shmod + NV_SHMOD_RELEASED) == 0) { return 0; }
+    return _nv_shmod_teardown(ctx, shmod);
+}
+
+# Would dropping `held` references on `shmod` (that many _nv_shmod_unref calls) free it?
+# Only a released module whose count is 1..held: the unref that takes it to 0 frees it.
+fn _nv_shmod_unref_frees(shmod, held): bool {
+    if (shmod == 0) { return false; }
+    if (load64(shmod + NV_SHMOD_RELEASED) == 0) { return false; }
+    var refs = load64(shmod + NV_SHMOD_REFS);
+    if (refs <= 0) { return false; }
+    return refs <= held;
+}
+
+# 4.5.3 (audit #375) — every buffer pointer a dispatch would write into the param bank
+# (see _nv_write_params) must name a buffer: a VA of 0 is a released buffer's zeroed
+# record, or a pair that never named one, and the kernel's store through it faulted the
+# channel. Returns 0, or GPU_ERR_BUFFER with the reason recorded. (A pair copied before
+# its buffer was released still carries the old VA: that is not caught here.)
+fn _nv_bindings_check(nbind, bp): i64 {
+    var bad = 0;
+    if (nbind == 0) {
+        if (load64(bp + NV_BUF_VA) == 0) { bad = 1; }
+    }
+    for (var i = 0; i < nbind; i = i + 1) {
+        if (load64(bp + 8 + i * 16 + 8) == 0) { bad = 1; }
+    }
+    if (bad == 0) { return 0; }
+    return _native_fail_with(GPU_ERR_BUFFER, "nvidia dispatch: a bound buffer has no GPU VA (released?)");
+}
+
+# 4.5.3 (audit #476) — the shape of the `bp` a dispatch of a module takes (see
+# _backend_nvidia_compute_dispatch): none, the v0 single pair, or a count-prefixed array.
+const _NV_BIND_NONE  = 0;   # a compiled kernel with no bindings: bp 0 or a count-0 array
+const _NV_BIND_PAIR  = 1;   # a SASS kernel that declares no array: one (handle, va) pair
+const _NV_BIND_ARRAY = 2;   # count at +0, then count x (handle, va)
+
+# A compiled (SPIR-V) module always takes the count-prefixed array, as on AMD and wgpu,
+# whatever its count; a SASS module (or a caller's own record) the single pair while it
+# declares no array. A compiled kernel with no bindings was read as taking the pair: the
+# dispatch read bp+8, past the count-0 array gpu_compute_dispatch documents as the
+# portable form, and refused it when those 8 bytes were 0 (or wrote them into c[0x0]).
+fn _nv_bind_form(shmod): i64 {
+    var compiled = 0;
+    if (load64(shmod + NV_SHMOD_SRC) == SHADER_SRC_SPIRV) { compiled = 1; }
+    if (load64(shmod + NV_SHMOD_NBIND) != 0) { return _NV_BIND_ARRAY; }
+    if (compiled == 1) { return _NV_BIND_NONE; }
+    return _NV_BIND_PAIR;
 }
 
 # Write a dispatch's buffer pointers into the param bank at `param` (see
@@ -559,41 +1056,71 @@ fn _nv_write_params(param, nbind, bp): i64 {
 
 # Dispatch a compute grid (x,y,z workgroups) of `shmod`. `bp` binds the
 # kernel's buffer pointers into the param bank (the ptxas kernel-param ABI):
-#   - nbind 0 (the v0 kernels): `bp` is one NV_BUF / (handle, va) pair, its VA
-#     at c[0x0]+0x160;
-#   - nbind N (4.3.0, the AMD compiled-kernel shape): `bp` is a count-prefixed
-#     array, count at +0 then N x (handle, va); pointer i at c[0x0]+0x160+8*i. A
-#     count other than the module's N is refused (GPU_ERR_OTHER) before anything
-#     is written, as on AMD.
-# Builds
+#   - a SASS kernel with nbind 0 (the v0 kernels): `bp` is one NV_BUF /
+#     (handle, va) pair, its VA at c[0x0]+0x160;
+#   - nbind N (4.3.0, the AMD compiled-kernel shape), and since 4.5.3 every
+#     compiled (SPIR-V) kernel: `bp` is a count-prefixed array, count at +0 then
+#     N x (handle, va); pointer i at c[0x0]+0x160+8*i. A count other than the
+#     module's N is refused (GPU_ERR_OTHER, the reason recorded) before anything
+#     is written, as on AMD. A compiled kernel with no bindings (audit #476,
+#     _nv_bind_form) takes a count-0 array or bp 0, as on AMD and wgpu, and its
+#     dispatch writes no pointer; bp 0 for any other kernel is refused
+#     (GPU_ERR_OTHER, the reason recorded).
+# 4.5.3 (audit #375): a module that is not live (released, or a zeroed record) is
+# refused (GPU_ERR_PIPELINE) and so is a binding with no VA (GPU_ERR_BUFFER), each
+# with the reason and before anything is written: nouveau's EXEC has no BO list to
+# refuse them, so the GPU ran PROGRAM_ADDRESS 0 or stored through c[0x0]+0x160 = 0,
+# and the fault killed the channel. (4.5.3, #373) A job whose wait failed is waited
+# out first: it may still read the QMD, the param bank and the pushbuffer. (4.5.3,
+# #382) Another context's module is refused (GPU_ERR_OTHER): its program VA names
+# whatever this context has there. The bindings are the caller's (handle, VA) pairs,
+# which name no context, so they are not checked. Builds
 # the QMD + dispatch pushbuffer into the persistent context BOs, EXECs on the
-# channel, and waits on an ABSOLUTE syncobj deadline (the N4 blocker fix).
+# channel, and waits on an ABSOLUTE syncobj deadline (the N4 blocker fix; 15 s
+# since 4.5.3, _nv_submit).
 # Returns 0|GPU_ERR_*.
 fn _backend_nvidia_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     if (ctx == 0)   { return GPU_ERR_OTHER; }
     if (shmod == 0) { return GPU_ERR_OTHER; }
-    if (bp == 0)    { return GPU_ERR_OTHER; }
+    var form = _nv_bind_form(shmod);
+    if (bp == 0) {
+        if (form != _NV_BIND_NONE) {
+            return _native_fail_with(GPU_ERR_OTHER,
+              "nvidia dispatch: bp is 0, and the kernel reads its buffers from it");
+        }
+    }
     if (x <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
     if (y <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
     if (z <= 0) { return GPU_ERR_WORKGROUP_LIMIT; }
     if (validate_dispatch(x, y, z, MABDA_MAX_DISPATCH_DIM) != 0) {
         return GPU_ERR_WORKGROUP_LIMIT;
     }
+    var oc = _nv_owner_check(ctx, shmod, NV_SHMOD_OWNER, "nvidia dispatch: the shader module is another context's");
+    if (oc != 0) { return oc; }
 
-    var fd   = nv_ctx_fd(ctx);
-    var chid = nv_ctx_chid(ctx);
     var prog_va  = load64(shmod + NV_SHMOD_VA);
     var regcount = load64(shmod + NV_SHMOD_REGCOUNT);
     var nbind    = load64(shmod + NV_SHMOD_NBIND);
     if (nbind < 0) { return GPU_ERR_OTHER; }
     if (nbind > NV_MAX_BINDINGS) { return GPU_ERR_OTHER; }
-    if (nbind > 0) {
-        if (load64(bp) != nbind) {
-            _gpu_err_record(GPU_ERR_OTHER,
-              "nvidia dispatch: the binding array's count is not the module's binding count", 1);
-            return GPU_ERR_OTHER;
+    if (form != _NV_BIND_PAIR) {
+        if (bp != 0) {
+            if (load64(bp) != nbind) {
+                _gpu_err_record(GPU_ERR_OTHER,
+                  "nvidia dispatch: the binding array's count is not the module's binding count", 1);
+                return GPU_ERR_OTHER;
+            }
         }
     }
+    if (_nv_shmod_is_live(shmod) == false) {
+        return _native_fail_with(GPU_ERR_PIPELINE, "nvidia dispatch: the shader module was released");
+    }
+    if (form != _NV_BIND_NONE) {
+        var br = _nv_bindings_check(nbind, bp);
+        if (br != 0) { return br; }
+    }
+    var pr = _nv_pending_wait(ctx);
+    if (pr != 0) { return pr; }
     var qmd_addr   = load64(ctx + NV_CTX_QMD_ADDR);
     var qmd_va     = load64(ctx + NV_CTX_QMD_VA);
     var push_addr  = load64(ctx + NV_CTX_PUSH_ADDR);
@@ -601,8 +1128,9 @@ fn _backend_nvidia_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     var param_addr = load64(ctx + NV_CTX_PARAM_ADDR);
     var param_va   = load64(ctx + NV_CTX_PARAM_VA);
 
-    # Param bank: pointer(s) from c[0x0]+0x160 (ptxas sm_70+ kernel-param ABI).
-    _nv_write_params(param_addr, nbind, bp);
+    # Param bank: pointer(s) from c[0x0]+0x160 (ptxas sm_70+ kernel-param ABI); none
+    # for a compiled kernel with no bindings.
+    if (form != _NV_BIND_NONE) { _nv_write_params(param_addr, nbind, bp); }
     # QMD: program / regcount / const0 = the param bank (size 0x200).
     native_nv_qmd_build(qmd_addr, prog_va, regcount, param_va, 0x200);
     # Honor the requested grid (the builder defaults to 1,1,1):
@@ -613,22 +1141,7 @@ fn _backend_nvidia_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     _nv_qmd_set_block(qmd_addr, shmod);
     # Dispatch pushbuffer: SET_OBJECT + memory windows + SEND_PCAS.
     var push_len = native_nv_push_dispatch(push_addr, qmd_va);
-
-    var so[8];
-    memset(&so, 0, 8);
-    if (native_syncobj_create(fd, &so) != 0) { return GPU_ERR_OTHER; }
-    var sh = load32(&so);
-    # ABSOLUTE CLOCK_MONOTONIC deadline (now+1s) — native_syncobj_wait does
-    # NOT take a relative timeout. A bare 1e9 (=1s after boot) returns ETIME
-    # instantly, before nouveau's async EXEC fence signals. This was THE N4
-    # gate blocker.
-    var deadline = _time_now_ns() + 1000000000;
-
-    var rc = native_nv_exec_submit(fd, chid, push_va, push_len, sh);
-    if (rc != 0) { native_syncobj_destroy(fd, sh); return GPU_ERR_OTHER; }
-    rc = native_syncobj_wait_fence_checked(fd, sh, deadline);
-    native_syncobj_destroy(fd, sh);
-    return _nv_wait_rc_to_gpu_err(rc);
+    return _nv_submit(ctx, push_va, push_len);
 }
 
 # 4.1.4: a job nouveau finished with an error (a killed channel) is device-lost, like the
@@ -639,10 +1152,165 @@ fn _nv_wait_rc_to_gpu_err(rc): i64 {
     return GPU_ERR_OTHER;
 }
 
-# Native dispatch is synchronous (waits on the syncobj before returning), so
-# device_wait_idle is a no-op — matches the AMD slot.
+# ----------------------------------------------------------------
+# 4.5.3 (audit #373 / #424) — the submit and its wait
+# ----------------------------------------------------------------
+# Both NVIDIA submits (a dispatch, a draw) waited 1 s, the N4 bring-up value: AMD waits
+# 15 s, and nouveau's own job timeout is 10 s. A valid job that ran longer (f64 work at
+# the TU116's 1/32 rate, a large grid, a busy GR) was reported as failed while it ran
+# on, its syncobj destroyed, and the next dispatch or draw rewrote the QMD, c[0x0] param
+# bank and pushbuffer it was still reading (EXEC copies nothing: the GPU reads the push
+# BO by VA, and the CTAs read c[0x0] when they run), so it stored through the next
+# dispatch's pointers. device_wait_idle returned 0 at once, and a read saw half a result.
+# Now the wait is AMD's 15 s (_NATIVE_SUBMIT_WAIT_NS), past nouveau's timeout, so a
+# wait that returns has seen the job finish or nouveau kill its channel (DEVICE_LOST);
+# an interrupted wait waits again; and a job whose wait still failed stays the context's
+# pending job (NV_CTX_PENDING_SYNC), waited out before anything touches what it may use.
+const _NV_ERRNO_EINTR  = 4;
+const _NV_ERRNO_ENODEV = 19;
+
+# The absolute CLOCK_MONOTONIC deadline of an NVIDIA submit's wait, or -1 when the
+# clock read fails.
+fn _nv_submit_deadline(): i64 {
+    return _native_deadline_ns(_NATIVE_SUBMIT_WAIT_NS);
+}
+
+# Did a wait return because a signal interrupted it (a handler without SA_RESTART)?
+fn _nv_wait_is_interrupted(rc): bool {
+    return rc == 0 - _NV_ERRNO_EINTR;
+}
+
+# The wait _nv_job_wait makes, shaped (fd, syncobj, deadline) -> 0 or a negative errno:
+# 0 is native_syncobj_wait_fence_checked. Only the CPU tests set it, to a stand-in that
+# returns what a GPU's wait would (-EINTR, -ETIME, -ECANCELED, 0), so the retry and the
+# settling of a pending job run without a GPU (tests/tcyr/nvidia.tcyr).
+var _nv_job_wait_fn = 0;
+
+# One wait for job `sh` (see _nv_job_wait_fn).
+fn _nv_job_wait_once(fd, sh, deadline): i64 {
+    if (_nv_job_wait_fn != 0) { return fncall3(_nv_job_wait_fn, fd, sh, deadline); }
+    return native_syncobj_wait_fence_checked(fd, sh, deadline);
+}
+
+# Wait for job `sh` until `deadline` and read how it ended
+# (native_syncobj_wait_fence_checked). An interrupted wait waits again: the deadline
+# is absolute, so the retry keeps the budget (once it has passed, the kernel reports
+# -ETIME before it looks for a signal). Returns 0, -ECANCELED (the job ended with an
+# error), or the wait's own negative errno (the job may still run).
+fn _nv_job_wait(fd, sh, deadline): i64 {
+    var rc = _nv_job_wait_once(fd, sh, deadline);
+    while (_nv_wait_is_interrupted(rc)) {
+        rc = _nv_job_wait_once(fd, sh, deadline);
+    }
+    return rc;
+}
+
+# EXEC on a channel nouveau killed fails with -ENODEV: the context is lost, as when a
+# job ended with an error. Any other EXEC failure is GPU_ERR_OTHER.
+fn _nv_exec_rc_to_gpu_err(rc): i64 {
+    if (rc == 0) { return 0; }
+    if (rc == 0 - _NV_ERRNO_ENODEV) { return GPU_ERR_DEVICE_LOST; }
+    return GPU_ERR_OTHER;
+}
+
+# EXEC refused job `sh` with `rc` (not 0): its syncobj is destroyed, and the reason is
+# recorded with the code _nv_exec_rc_to_gpu_err gives (4.5.3, audit #424 review: the
+# code was returned bare, so gpu_last_error still showed an older, unrelated error).
+fn _nv_exec_refused(fd, sh, rc): i64 {
+    native_syncobj_destroy(fd, sh);
+    var code = _nv_exec_rc_to_gpu_err(rc);
+    if (code == GPU_ERR_DEVICE_LOST) {
+        return _native_fail_with(code, "native NVIDIA: EXEC refused the job: nouveau killed the channel (-ENODEV)");
+    }
+    return _native_fail_with(code, "native NVIDIA: EXEC refused the job");
+}
+
+# Settle job `sh` after its wait returned `rc`. A job that finished (0) or ended with an
+# error (-ECANCELED) is done with the context's memory: its syncobj is destroyed. Any
+# other result leaves the job possibly running: its syncobj becomes the context's
+# pending job, and the reason is recorded. Returns the result as a GPU_ERR_*.
+fn _nv_job_settle(ctx, sh, rc): i64 {
+    if (rc == 0) {
+        native_syncobj_destroy(nv_ctx_fd(ctx), sh);
+        return 0;
+    }
+    if (rc == 0 - _NATIVE_ERRNO_ECANCELED) {
+        native_syncobj_destroy(nv_ctx_fd(ctx), sh);
+        return _native_fail_with(GPU_ERR_DEVICE_LOST, "native NVIDIA: the job ended with an error (a killed channel)");
+    }
+    store64(ctx + NV_CTX_PENDING_SYNC, sh);
+    return _native_fail_with(_nv_wait_rc_to_gpu_err(rc),
+      "native NVIDIA: the wait for the job failed; it may still run, and the next call waits for it");
+}
+
+# EXEC `push_len` bytes of pushbuffer at `push_va` on the context's channel and wait
+# for the job. The caller has waited out any pending job (_nv_pending_wait). Returns
+# 0|GPU_ERR_*; every failure records its reason (gpu_last_error_message).
+fn _nv_submit(ctx, push_va, push_len): i64 {
+    var deadline = _nv_submit_deadline();
+    if (deadline < 0) {
+        return _native_fail_with(GPU_ERR_OTHER, "native NVIDIA: the clock read failed, so nothing was submitted");
+    }
+    var fd = nv_ctx_fd(ctx);
+    var so[8];
+    memset(&so, 0, 8);
+    if (native_syncobj_create(fd, &so) != 0) {
+        return _native_fail_with(GPU_ERR_OTHER, "native NVIDIA: no syncobj for the job, so nothing was submitted");
+    }
+    var sh = load32(&so);
+    var rc = native_nv_exec_submit(fd, nv_ctx_chid(ctx), push_va, push_len, sh);
+    if (rc != 0) { return _nv_exec_refused(fd, sh, rc); }
+    return _nv_job_settle(ctx, sh, _nv_job_wait(fd, sh, deadline));
+}
+
+# Wait out the context's pending job (a submit whose own wait failed). Returns 0 when
+# none is pending or it finished, GPU_ERR_DEVICE_LOST when it ended with an error (its
+# channel was killed); either way it is no longer pending. Otherwise the wait's
+# GPU_ERR_* with the reason recorded, and the job stays pending: it may still read the
+# QMD, the param bank and the pushbuffer, and write the buffers it was given.
+fn _nv_pending_wait(ctx): i64 {
+    var sh = load64(ctx + NV_CTX_PENDING_SYNC);
+    if (sh == 0) { return 0; }
+    var deadline = _nv_submit_deadline();
+    if (deadline < 0) {
+        return _native_fail_with(GPU_ERR_OTHER,
+          "native NVIDIA: the clock read failed, so the pending job was not waited for");
+    }
+    var rc = _nv_job_wait(nv_ctx_fd(ctx), sh, deadline);
+    if (rc == 0) {
+        native_syncobj_destroy(nv_ctx_fd(ctx), sh);
+        store64(ctx + NV_CTX_PENDING_SYNC, 0);
+        return 0;
+    }
+    if (rc == 0 - _NATIVE_ERRNO_ECANCELED) {
+        native_syncobj_destroy(nv_ctx_fd(ctx), sh);
+        store64(ctx + NV_CTX_PENDING_SYNC, 0);
+        return _native_fail_with(GPU_ERR_DEVICE_LOST,
+          "native NVIDIA: the pending job ended with an error (a killed channel)");
+    }
+    return _native_fail_with(_nv_wait_rc_to_gpu_err(rc),
+      "native NVIDIA: a job whose wait failed may still be running, so the call was refused");
+}
+
+# The CPU paths' and the release slots' wait (AMD's _native_quiesce_release): refuse
+# only while the pending job may still run. A job that ended with an error is done
+# with the memory, so the object is still read, written or freed.
+fn _nv_quiesce_release(ctx): i64 {
+    var r = _nv_pending_wait(ctx);
+    if (r == GPU_ERR_DEVICE_LOST) { return 0; }
+    return r;
+}
+
+# Every NVIDIA submit waits for its job before it returns, and the backend has no
+# queue slots, so only a pending job can still run (4.5.3: a submit whose wait failed,
+# _nv_pending_wait), and this waits it out, up to 15 s. Returns 0 when nothing is left
+# running, GPU_ERR_DEVICE_LOST when the pending job ended with an error (its channel
+# was killed), and GPU_ERR_OTHER while it may still run, a timeout included (AMD
+# reports a timeout as GPU_ERR_SURFACE_TIMEOUT; _nv_wait_rc_to_gpu_err), each with
+# the reason recorded.
 fn _backend_nvidia_device_wait_idle(ctx): i64 {
-    return 0;
+    if (ctx == 0) { return 0; }
+    return _nv_pending_wait(ctx);
 }
 
 # ================================================================
@@ -654,19 +1322,26 @@ fn _backend_nvidia_device_wait_idle(ctx): i64 {
 # (validate_dimensions, <=8192 per axis) so width*height*4 cannot overflow
 # and stays under NV_BO_MAX_SIZE (8192^2*4 = 256 MiB). SIZE stays logical;
 # release re-derives the span. Returns an NV_TEX struct ptr or 0 on bad
-# input / ioctl failure.
+# input / ioctl failure. 4.5.3: the VA may be a released data object's, and
+# the record is a pool record (as the buffer create).
 fn _backend_nvidia_texture_create_2d_rgba8(ctx, width, height): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
+    # 4.5.3 (audit #1028): a size out of range records why (GPU_ERR_TEXTURE_DIMENSION),
+    # as the AMD creates do; it was a bare 0, the same as a failed BO.
+    var dims = "native NVIDIA texture: width and height must be 1..8192";
+    if (width <= 0)  { return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims); }
+    if (height <= 0) { return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims); }
     if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
+        return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims);
     }
     var logical = width * height * 4;
+    var tex = _nv_tex_record();
+    if (tex == 0) { return _nv_refuse_no_record(); }
     var bo[24];
-    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, logical, &bo) != 0) { return 0; }
-    var tex = alloc(NV_TEX_STRUCT_SIZE);
-    memset(tex, 0, NV_TEX_STRUCT_SIZE);
+    if (_nv_ctx_bo_alloc_bind_reuse(ctx, NOUVEAU_GEM_DOMAIN_HOST, logical, &bo) != 0) {
+        _recpool_give(_nv_tex_pool, tex);
+        return 0;
+    }
     store64(tex + NV_TEX_HANDLE, load64(&bo + 0));
     store64(tex + NV_TEX_VA,     load64(&bo + 8));
     store64(tex + NV_TEX_ADDR,   load64(&bo + 16));
@@ -674,54 +1349,139 @@ fn _backend_nvidia_texture_create_2d_rgba8(ctx, width, height): i64 {
     store32(tex + NV_TEX_WIDTH,  width);
     store32(tex + NV_TEX_HEIGHT, height);
     store32(tex + NV_TEX_FMT,    MABDA_TEXFMT_RGBA8);
+    store64(tex + NV_TEX_OWNER,  ctx);   # 4.5.3 (audit #382)
     return tex;
 }
 
+# 4.5.3 (audit #382): a texture or render target (one owner offset) is `ctx`'s
+# (_nv_owner_check).
+fn _nv_image_owner_check(ctx, t): i64 {
+    return _nv_owner_check(ctx, t, NV_TEX_OWNER, "native NVIDIA: the texture or render target is another context's");
+}
+
+# 4.5.3 (audit #491) — the row pitch of an NVIDIA texture's or render target's RGBA8
+# pixels in its mapping: width * 4 for a texture (NV_TEX_SIZE = width * height * 4), or
+# a render target's 128-byte-aligned pitch (NV_RT_SIZE = native_nv_rt_pitch_bytes(width)
+# * height, the draw's stride). 0 for a record that is not RGBA8, has a side out of
+# range, or holds neither layout.
+fn _nv_image_pitch(t): i64 {
+    if (load32(t + NV_TEX_FMT) != MABDA_TEXFMT_RGBA8) { return 0; }
+    var w = load32(t + NV_TEX_WIDTH);
+    var h = load32(t + NV_TEX_HEIGHT);
+    if (w <= 0) { return 0; }
+    if (h <= 0) { return 0; }
+    if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return 0; }
+    var size = load64(t + NV_TEX_SIZE);
+    if (size == w * 4 * h) { return w * 4; }
+    var pitch = native_nv_rt_pitch_bytes(w);
+    if (size == pitch * h) { return pitch; }
+    return 0;
+}
+
+# Copy `h` rows of `row` bytes from `src` (rows `sp` bytes apart) to `dst` (rows `dp`
+# apart); one copy when both are tight.
+fn _nv_copy_rows(dst, dp, src, sp, row, h): i64 {
+    if (dp == row) {
+        if (sp == row) {
+            gpu_copy_bytes(dst, src, row * h);
+            return 0;
+        }
+    }
+    for (var y = 0; y < h; y = y + 1) {
+        gpu_copy_bytes(dst + y * dp, src + y * sp, row);
+    }
+    return 0;
+}
+
+# 4.5.3 (audit I3, AMD parity) — the texture write / read slots' refusals, shared below.
+# Each records its reason (gpu_last_error_message) as well as returning its code (the
+# codes are unchanged), in the words of AMD's (_native_tex_io_refuse_*): they returned
+# bare codes, so a loader passing one on left an older call's error on the channel.
+# Another context's texture (_nv_image_owner_check) and a failed wait for a pending job
+# (_nv_quiesce_release) record their own.
+fn _nv_tex_io_refuse_null(): i64 {
+    return _native_fail_with(GPU_ERR_OTHER, "texture copy (native NVIDIA): a null context or texture");
+}
+fn _nv_tex_io_refuse_data(): i64 {
+    return _native_fail_with(GPU_ERR_BUFFER, "texture copy (native NVIDIA): a null host buffer, or n of 0 or less");
+}
+fn _nv_tex_io_refuse_released(): i64 {
+    return _native_fail_with(GPU_ERR_BUFFER,
+      "texture copy (native NVIDIA): the texture was released (it has no mapping)");
+}
+fn _nv_tex_io_refuse_layout(): i64 {
+    return _native_fail_with(GPU_ERR_TEXTURE,
+      "texture copy (native NVIDIA): the record holds no RGBA8 image (its format or size is invalid)");
+}
+
 # Write `n` bytes of RGBA8 pixels from `src` into the texture (whole-image,
-# from offset 0). Bounds-checked memcpy on the coherent mapping. 0|GPU_ERR_*.
+# from offset 0). Bounds-checked copy on the coherent mapping. 0|GPU_ERR_*.
+# 4.5.3 (audit #491): AMD's and wgpu's contract and codes. `n` must be the image's
+# width * height * 4 (a render target's rows land at its 128-byte pitch); a short `n`
+# was taken (a partial upload that succeeded here and failed on AMD and wgpu), and a
+# target took its pitched size raw, so the `width * height * 4` a portable caller
+# passes (soorat writes its screenshot targets so) sheared into its first rows. A null
+# `src`, an `n` <= 0, a released texture or another `n` is GPU_ERR_BUFFER, as on AMD
+# (they were GPU_ERR_TEXTURE; wgpu reports a released texture as GPU_ERR_TEXTURE); a
+# record holding no RGBA8 layout is GPU_ERR_TEXTURE. Each refusal records its reason
+# (_nv_tex_io_refuse_*).
 fn _backend_nvidia_texture_write(ctx, tex, src, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (tex == 0) { return GPU_ERR_OTHER; }
-    if (src == 0) { return GPU_ERR_TEXTURE; }
-    if (n <= 0)   { return GPU_ERR_TEXTURE; }
-    var size = load64(tex + NV_TEX_SIZE);
+    if (ctx == 0) { return _nv_tex_io_refuse_null(); }
+    if (tex == 0) { return _nv_tex_io_refuse_null(); }
+    var oc = _nv_image_owner_check(ctx, tex);
+    if (oc != 0) { return oc; }
+    if (src == 0) { return _nv_tex_io_refuse_data(); }
+    if (n <= 0)   { return _nv_tex_io_refuse_data(); }
     var addr = load64(tex + NV_TEX_ADDR);
-    if (addr == 0) { return GPU_ERR_TEXTURE; }
-    if (n > size)  { return GPU_ERR_TEXTURE; }
-    memcpy(addr, src, n);
+    if (addr == 0) { return _nv_tex_io_refuse_released(); }
+    var pitch = _nv_image_pitch(tex);
+    if (pitch == 0) { return _nv_tex_io_refuse_layout(); }
+    var row = load32(tex + NV_TEX_WIDTH) * 4;
+    var h = load32(tex + NV_TEX_HEIGHT);
+    if (n != row * h) {
+        return _native_fail_with(GPU_ERR_BUFFER, "texture write (native NVIDIA): n is not level 0's data size");
+    }
+    var qr = _nv_quiesce_release(ctx);   # 4.5.3: no pending job still uses it
+    if (qr != 0) { return qr; }
+    _nv_copy_rows(addr, pitch, src, row, row, h);
     return 0;
 }
 
-# Read `n` bytes of RGBA8 pixels from the texture into `dst`. Symmetric
-# bounds-checked memcpy. 0|GPU_ERR_*.
+# Read the texture's `n` bytes of RGBA8 pixels into `dst`, tight: the write's
+# contract, codes and recorded reasons (4.5.3, audit #491: a short read was taken,
+# and a target's pitched rows were copied raw). 0|GPU_ERR_*.
 fn _backend_nvidia_texture_read(ctx, tex, dst, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (tex == 0) { return GPU_ERR_OTHER; }
-    if (dst == 0) { return GPU_ERR_TEXTURE; }
-    if (n <= 0)   { return GPU_ERR_TEXTURE; }
-    var size = load64(tex + NV_TEX_SIZE);
+    if (ctx == 0) { return _nv_tex_io_refuse_null(); }
+    if (tex == 0) { return _nv_tex_io_refuse_null(); }
+    var oc = _nv_image_owner_check(ctx, tex);
+    if (oc != 0) { return oc; }
+    if (dst == 0) { return _nv_tex_io_refuse_data(); }
+    if (n <= 0)   { return _nv_tex_io_refuse_data(); }
     var addr = load64(tex + NV_TEX_ADDR);
-    if (addr == 0) { return GPU_ERR_TEXTURE; }
-    if (n > size)  { return GPU_ERR_TEXTURE; }
-    memcpy(dst, addr, n);
+    if (addr == 0) { return _nv_tex_io_refuse_released(); }
+    var pitch = _nv_image_pitch(tex);
+    if (pitch == 0) { return _nv_tex_io_refuse_layout(); }
+    var row = load32(tex + NV_TEX_WIDTH) * 4;
+    var h = load32(tex + NV_TEX_HEIGHT);
+    if (n != row * h) {
+        return _native_fail_with(GPU_ERR_BUFFER, "texture read (native NVIDIA): n is not level 0's data size");
+    }
+    var qr = _nv_quiesce_release(ctx);   # 4.5.3: no pending job still writes it
+    if (qr != 0) { return qr; }
+    _nv_copy_rows(dst, row, addr, pitch, row, h);
     return 0;
 }
 
-# Release a texture: VM_UNBIND + BO release, zero the struct. Null-safe.
+# Release a texture: VM_UNBIND + BO release, zero the struct. Null-safe. 4.5.3:
+# as the buffer release (refused while a pending job may use it, and for another
+# context's texture; the VA reused once unbound; the record back to its pool:
+# _nv_data_release).
 fn _backend_nvidia_texture_release(ctx, tex): i64 {
     if (ctx == 0) { return 0; }
     if (tex == 0) { return 0; }
-    var fd = nv_ctx_fd(ctx);
-    var handle = load64(tex + NV_TEX_HANDLE);
-    var va     = load64(tex + NV_TEX_VA);
-    var addr   = load64(tex + NV_TEX_ADDR);
-    var span   = _nv_align64k(load64(tex + NV_TEX_SIZE));
-    if (handle != 0) {
-        native_nv_vm_unbind(fd, va, span);
-        native_nv_bo_release_host(fd, handle, addr, span);
-    }
-    memset(tex, 0, NV_TEX_STRUCT_SIZE);
-    return 0;
+    var oc = _nv_image_owner_check(ctx, tex);
+    if (oc != 0) { return oc; }
+    return _nv_data_release(ctx, tex, NV_TEX_STRUCT_SIZE, _nv_tex_pool);
 }
 
 # ================================================================
@@ -739,43 +1499,48 @@ fn _backend_nvidia_texture_release(ctx, tex): i64 {
 # (validate_dimensions, <=8192 per axis) so pitch * height cannot overflow
 # and stays under NV_BO_MAX_SIZE (32768 * 8192 = 256 MiB). NV_RT_SIZE holds
 # the padded size; release re-derives the span from it. Returns an NV_RT
-# struct ptr or 0 on bad input / ioctl failure.
+# struct ptr or 0 on bad input / ioctl failure. 4.5.3: the VA may be a released
+# data object's, and the record is a pool record (as the buffer create). Odd
+# sides are drawn whole (native_nv_push_draw's exact half-extent viewport).
+# 4.5.3 (audit R1-4): a refusal records why, as AMD's create does: a size out of
+# range (GPU_ERR_TEXTURE_DIMENSION) or a BO that could not be made, mapped or bound
+# (_nv_ctx_bo_bind records that). It returned a bare 0.
 fn _backend_nvidia_render_target_create_2d_rgba8(ctx, width, height): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
+    var dims = "native NVIDIA render target: width and height must be 1..8192";
+    if (width <= 0)  { return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims); }
+    if (height <= 0) { return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims); }
     if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return 0;
+        return _native_create_refuse(GPU_ERR_TEXTURE_DIMENSION, dims);
     }
     var padded = native_nv_rt_pitch_bytes(width) * height;
+    var rt = _nv_rt_record();
+    if (rt == 0) { return _nv_refuse_no_record(); }
     var bo[24];
-    if (_nv_ctx_bo_alloc_bind(ctx, NOUVEAU_GEM_DOMAIN_HOST, padded, &bo) != 0) { return 0; }
-    var rt = alloc(NV_RT_STRUCT_SIZE);
-    memset(rt, 0, NV_RT_STRUCT_SIZE);
+    if (_nv_ctx_bo_alloc_bind_reuse(ctx, NOUVEAU_GEM_DOMAIN_HOST, padded, &bo) != 0) {
+        _recpool_give(_nv_rt_pool, rt);   # the reason is recorded (_nv_ctx_bo_bind)
+        return 0;
+    }
     store64(rt + NV_RT_HANDLE, load64(&bo + 0));
     store64(rt + NV_RT_VA,     load64(&bo + 8));
     store64(rt + NV_RT_ADDR,   load64(&bo + 16));
     store64(rt + NV_RT_SIZE,   padded);
     store32(rt + NV_RT_WIDTH,  width);
     store32(rt + NV_RT_HEIGHT, height);
+    store64(rt + NV_RT_OWNER,  ctx);   # 4.5.3 (audit #382)
     return rt;
 }
 
 # Release a render target: VM_UNBIND + BO release, zero the struct. Null-safe.
+# 4.5.3: as the buffer release (refused while a pending job may draw into it, and
+# for another context's target; the VA reused once unbound; the record back to its
+# pool: _nv_data_release).
 fn _backend_nvidia_render_target_release(ctx, rt): i64 {
     if (ctx == 0) { return 0; }
     if (rt == 0)  { return 0; }
-    var fd = nv_ctx_fd(ctx);
-    var handle = load64(rt + NV_RT_HANDLE);
-    var va     = load64(rt + NV_RT_VA);
-    var addr   = load64(rt + NV_RT_ADDR);
-    var span   = _nv_align64k(load64(rt + NV_RT_SIZE));
-    if (handle != 0) {
-        native_nv_vm_unbind(fd, va, span);
-        native_nv_bo_release_host(fd, handle, addr, span);
-    }
-    memset(rt, 0, NV_RT_STRUCT_SIZE);
-    return 0;
+    var oc = _nv_image_owner_check(ctx, rt);
+    if (oc != 0) { return oc; }
+    return _nv_data_release(ctx, rt, NV_RT_STRUCT_SIZE, _nv_rt_pool);
 }
 
 # ================================================================
@@ -784,86 +1549,240 @@ fn _backend_nvidia_render_target_release(ctx, rt): i64 {
 # The public-API path to the HW-proven render mechanism (N7.4). Routes the
 # gpu_render_pipeline_* / gpu_render_pass_* calls through native_nv_push_draw.
 
-# NVIDIA render-pipeline struct (32 bytes): the VS/FS program VAs (each points
-# at its 128-byte SPH) + regcounts, pulled from the shader modules.
+# NVIDIA render-pipeline struct (56 bytes since 4.5.3, 32 before): the VS/FS
+# program VAs (each points at its 128-byte SPH) + regcounts, pulled from the shader
+# modules, and (4.5.3, audit #375) the two modules, which it holds a reference on
+# (NV_SHMOD_REFS) until its release: their program BOs stay bound while it lives.
+# +48 (4.5.3, audit #382) is its owner, the context that made it (_nv_owner_check).
+# The record comes from _nv_pipe_pool (a 16-byte pool trailer follows).
 const NV_PIPE_VS_VA     = 0;
 const NV_PIPE_FS_VA     = 8;
 const NV_PIPE_VS_REGCOUNT = 16;
 const NV_PIPE_FS_REGCOUNT = 24;
-const NV_PIPE_STRUCT_SIZE = 32;
+const NV_PIPE_VS_MOD    = 32;
+const NV_PIPE_FS_MOD    = 40;
+const NV_PIPE_OWNER     = 48;
+const NV_PIPE_STRUCT_SIZE = 56;
 
-# NVIDIA render-pass struct (24 bytes): ctx + the bound RT + the clear color
-# (stored for ABI parity; v2 skips the clear — a fullscreen triangle covers
-# every pixel — so clear_color is advisory).
+# NVIDIA render-pass struct (32 bytes; 24 until 4.3.0 added +24). Since 4.5.3 a pass
+# record comes from _nv_pass_pool (a 16-byte pool trailer follows the 32 bytes):
+#   +0   ctx          the context that began it (4.5.3, audit #382: the draw, the
+#                     pipeline bind and the end refuse another context's pass)
+#   +8   rt           the attachment: a render target, or an RGBA8 texture whose rows
+#                     fit the draw's 128-byte pitch (_native_nv_attachment_check)
+#   +16  clear_rgba8  4.5.3: bits 0..31 the clear colour packed as one RGBA8 texel, by
+#                     value; bit 32 (_NATIVE_PASS_CLEAR_PENDING) set from begin until
+#                     the first draw, or the end of a pass that drew nothing, fills the
+#                     target with it (_nv_pass_apply_clear). It was the caller's Color
+#                     pointer, stored and never read ("clear_color is advisory").
+#   +24  pipe         4.3.0: the pipeline gpu_render_pass_set_pipeline bound
 const NV_PASS_CTX       = 0;
 const NV_PASS_RT        = 8;
 const NV_PASS_CLEAR_COLOR = 16;
 const NV_PASS_PIPE      = 24;   # 4.3.0: the pipeline gpu_render_pass_set_pipeline bound
 const NV_PASS_STRUCT_SIZE = 32;
 
+# 4.5.3 (audit #41 / #376, the L41 class): pass records come from this pool and go
+# back at the pass's end. Every begin allocated a 32-byte record that nothing gave
+# back, so a frame loop grew the bump heap by one a frame (AMD's: _native_pass_pool).
+var _nv_pass_pool = 0;
+
 # Create a render pipeline from a VS + FS shader module (the shmod convention:
 # program VA @ +8 points at the SPH, regcount @ +24). color_fmt is accepted for
 # slot ABI parity but ignored (v2 = RGBA8 linear). Returns an NV_PIPE ptr or 0.
+# 4.5.3 (audit #375): a module that is not live (released, or never made) is refused
+# (GPU_ERR_PIPELINE, the reason recorded), and the pipeline holds a reference on both
+# modules (NV_SHMOD_REFS), so releasing them while it lives, the WebGPU idiom, keeps
+# their programs bound until the pipeline's release (as on wgpu). (4.5.3, audit #382)
+# Another context's module is refused too (GPU_ERR_OTHER, the reason recorded): the
+# draw would run whatever this context has at its program VA.
 fn _backend_nvidia_render_pipeline_create(ctx, vs_mod, fs_mod, color_fmt): i64 {
     if (ctx == 0)    { return 0; }
     if (vs_mod == 0) { return 0; }
     if (fs_mod == 0) { return 0; }
-    var pipe = alloc(NV_PIPE_STRUCT_SIZE);
-    memset(pipe, 0, NV_PIPE_STRUCT_SIZE);
+    var msg = "native NVIDIA render pipeline: a shader module is another context's";
+    if (_nv_owner_check(ctx, vs_mod, NV_SHMOD_OWNER, msg) != 0) { return 0; }
+    if (_nv_owner_check(ctx, fs_mod, NV_SHMOD_OWNER, msg) != 0) { return 0; }
+    var live = 1;
+    if (_nv_shmod_is_live(vs_mod) == false) { live = 0; }
+    if (_nv_shmod_is_live(fs_mod) == false) { live = 0; }
+    if (live == 0) {
+        return _native_create_refuse(GPU_ERR_PIPELINE, "native NVIDIA render pipeline: a shader module was released");
+    }
+    var pipe = _nv_pipe_record();
+    if (pipe == 0) { return _nv_refuse_no_record(); }
     store64(pipe + NV_PIPE_VS_VA,       load64(vs_mod + NV_SHMOD_VA));
     store64(pipe + NV_PIPE_FS_VA,       load64(fs_mod + NV_SHMOD_VA));
     store64(pipe + NV_PIPE_VS_REGCOUNT, load64(vs_mod + NV_SHMOD_REGCOUNT));
     store64(pipe + NV_PIPE_FS_REGCOUNT, load64(fs_mod + NV_SHMOD_REGCOUNT));
+    store64(pipe + NV_PIPE_VS_MOD,      vs_mod);
+    store64(pipe + NV_PIPE_FS_MOD,      fs_mod);
+    store64(pipe + NV_PIPE_OWNER,       ctx);   # 4.5.3 (audit #382)
+    store64(vs_mod + NV_SHMOD_REFS, load64(vs_mod + NV_SHMOD_REFS) + 1);
+    store64(fs_mod + NV_SHMOD_REFS, load64(fs_mod + NV_SHMOD_REFS) + 1);
     return pipe;
 }
 
-# Release a render pipeline: zero the struct. Null-safe.
+# Release a render pipeline: drop its references on its modules (freeing a module
+# released while the pipeline lived, _nv_shmod_unref), zero the record and give it
+# back to its pool. Null-safe; a second release finds a zeroed record and does
+# nothing. Refused (the GPU_ERR_*, nothing changed) while a pending job may still run
+# the programs a module it frees holds, and for another context's pipeline (#382). A
+# release that frees no module frees nothing the GPU reads (the record is the CPU's),
+# so it goes on while a job is pending (4.5.3, audit #375 review: every release of a
+# live pipeline was refused then, and one whose return was ignored kept its module
+# references, so a released module the pipelines shared was never freed).
 fn _backend_nvidia_render_pipeline_release(ctx, pipe): i64 {
     if (ctx == 0)  { return 0; }
     if (pipe == 0) { return 0; }
+    var oc = _nv_owner_check(ctx, pipe, NV_PIPE_OWNER, "native NVIDIA: the render pipeline is another context's");
+    if (oc != 0) { return oc; }
+    var vs_mod = load64(pipe + NV_PIPE_VS_MOD);
+    var fs_mod = load64(pipe + NV_PIPE_FS_MOD);
+    var held = 1;   # the references the pipeline holds on each module
+    if (vs_mod == fs_mod) { held = 2; }
+    var frees = _nv_shmod_unref_frees(vs_mod, held);
+    if (_nv_shmod_unref_frees(fs_mod, held)) { frees = true; }
+    if (frees) {
+        var qr = _nv_quiesce_release(ctx);
+        if (qr != 0) { return qr; }
+    }
     memset(pipe, 0, NV_PIPE_STRUCT_SIZE);
-    return 0;
+    _recpool_give(_nv_pipe_pool, pipe);
+    var rc = _nv_shmod_unref(ctx, vs_mod);
+    var rc2 = _nv_shmod_unref(ctx, fs_mod);
+    if (rc == 0) { rc = rc2; }
+    return rc;
 }
 
-# Begin a render pass on `rt` with a clear color. Returns an NV_PASS ptr or 0.
+# Are the pipeline's modules still the ones it was made from, with their programs
+# bound? They are while the pipeline holds its references: a pipeline record that is
+# neither (zeroed by its release, or not made by the create) is refused by the draw.
+# Returns 0, or GPU_ERR_PIPELINE with the reason recorded.
+fn _nv_pipe_modules_check(pipe): i64 {
+    var ok = 1;
+    var vs_mod = load64(pipe + NV_PIPE_VS_MOD);
+    var fs_mod = load64(pipe + NV_PIPE_FS_MOD);
+    if (vs_mod == 0) { ok = 0; }
+    if (fs_mod == 0) { ok = 0; }
+    if (ok == 1) {
+        if (load64(vs_mod + NV_SHMOD_HANDLE) == 0) { ok = 0; }
+        if (load64(fs_mod + NV_SHMOD_HANDLE) == 0) { ok = 0; }
+        if (load64(vs_mod + NV_SHMOD_VA) != load64(pipe + NV_PIPE_VS_VA)) { ok = 0; }
+        if (load64(fs_mod + NV_SHMOD_VA) != load64(pipe + NV_PIPE_FS_VA)) { ok = 0; }
+    }
+    if (ok == 1) { return 0; }
+    return _native_fail_with(GPU_ERR_PIPELINE, "native NVIDIA render pass: the pipeline's shader programs are gone");
+}
+
+# Begin a pass on `rt`, cleared to the mabda Color at `clear_color_ptr` (both public
+# begins land here: gpu_render_pass_begin, and gpu_render_pass_begin_desc through
+# _backend_native_rtier_pass_begin_desc). Returns an NV_PASS ptr, or 0 with the reason
+# recorded. 4.5.3 (audit R1-1, AMD's #41 / #199 / #42 fixes): the record comes from
+# _nv_pass_pool; the attachment is checked (_native_nv_attachment_check: an RGBA8
+# texture whose width is not a multiple of 32 took the draw's 128-byte-pitched rows
+# past its BO); and the clear colour is kept by value, pending, and applied when the
+# pass first runs: its first draw, or its end when it drew nothing (_nv_pass_apply_clear).
+# Nothing is written at begin. The colour was stored as the caller's pointer (on the
+# descriptor path, into a descriptor gpu_pass_desc_free may free) and never applied, so
+# a pass that drew nothing, or pixels a draw left uncovered, kept the target's previous
+# bytes where wgpu shows the clear colour. (4.5.3, audit #382) Another context's
+# attachment is refused: the draw would write its VA in this context's VM.
 fn _backend_nvidia_render_pass_begin(ctx, rt, clear_color_ptr): i64 {
     if (ctx == 0) { return 0; }
     if (rt == 0)  { return 0; }
     if (clear_color_ptr == 0) { return 0; }
-    var p = alloc(NV_PASS_STRUCT_SIZE);
-    memset(p, 0, NV_PASS_STRUCT_SIZE);
+    if (_nv_image_owner_check(ctx, rt) != 0) { return 0; }
+    if (_native_nv_attachment_check(rt) != 0) { return 0; }
+    if (_nv_pass_pool == 0) { _nv_pass_pool = _recpool_new(NV_PASS_STRUCT_SIZE); }
+    var p = _recpool_take(_nv_pass_pool);
+    if (p == 0) {
+        _native_fail_with(GPU_ERR_OUT_OF_MEMORY, "native NVIDIA render pass: no memory for the pass record");
+        return 0;
+    }
     store64(p + NV_PASS_CTX,         ctx);
     store64(p + NV_PASS_RT,          rt);
-    store64(p + NV_PASS_CLEAR_COLOR, clear_color_ptr);
+    store64(p + NV_PASS_CLEAR_COLOR, _native_clear_rgba8(clear_color_ptr) | _NATIVE_PASS_CLEAR_PENDING);
     return p;
+}
+
+# Apply `pass`'s clear if it is still pending: fill the target's CPU mapping with the
+# packed colour, row by row at the draw's 128-byte pitch (the row padding is left
+# alone), and mark the clear applied. A job whose wait failed may still draw into the
+# target, so it is waited out first (_nv_quiesce_release); if it cannot be, the target
+# is untouched, the clear stays pending, and the wait's GPU_ERR_* is returned with the
+# reason recorded. The caller has checked the attachment. Returns 0 (also when nothing
+# is pending).
+fn _nv_pass_apply_clear(ctx, pass): i64 {
+    var cc = load64(pass + NV_PASS_CLEAR_COLOR);
+    if ((cc & _NATIVE_PASS_CLEAR_PENDING) == 0) { return 0; }
+    var qr = _nv_quiesce_release(ctx);
+    if (qr != 0) {
+        return _native_fail_with(qr,
+          "native NVIDIA render pass: a running job may draw into the target, so it was not cleared");
+    }
+    var rt = load64(pass + NV_PASS_RT);
+    var w = load32(rt + NV_RT_WIDTH);
+    _native_fill_texels(load64(rt + NV_RT_ADDR), native_nv_rt_pitch_bytes(w), w,
+      load32(rt + NV_RT_HEIGHT), cc & 0xFFFFFFFF);
+    store64(pass + NV_PASS_CLEAR_COLOR, cc & 0xFFFFFFFF);
+    return 0;
 }
 
 # Draw `vc` vertices (instance count must be 1) of `pipe`'s VS/FS into the
 # pass's RT: assemble the draw params, build the clc597 draw pushbuffer into the
 # context's persistent push BO, EXEC on the channel, and wait on an absolute
-# syncobj deadline (mirrors compute_dispatch). v2: single draw per pass, no
-# clear (the fullscreen triangle covers the RT). Returns 0|GPU_ERR_*.
+# syncobj deadline (mirrors compute_dispatch; _nv_submit). Returns 0|GPU_ERR_*.
+# 4.5.3: the attachment is checked again where it is used (_native_nv_attachment_check:
+# the begin checked it, but the legacy draw slot did not, and the target may have
+# changed since); the pipeline's programs must still be bound (_nv_pipe_modules_check);
+# a job whose wait failed is waited out first (it may still read the pushbuffer); and
+# the pass's first draw applies its clear, after the refusals and before the stream
+# is built (the fullscreen triangle covers the target, but a draw that leaves pixels
+# uncovered shows the clear there, as on wgpu). (Audit #382) A pass begun on another
+# context, or ended, and another context's pipeline are refused first (GPU_ERR_OTHER,
+# the reason recorded): the draw combined this context's channel with the pass's target
+# VA and the pipeline's program VAs, which name what this context has there. (Audit
+# #429 / #474) The counts are the render tier's (_native_rtier_draw_counts), each
+# refusal with its reason: no vertex is GPU_ERR_OTHER, and an instance count other
+# than 1 GPU_ERR_NOT_IMPLEMENTED, as on AMD (it was GPU_ERR_OTHER, with no reason;   #skip-lint
+# the v2 gpu_render_pass_draw reaches this slot without the tier's check). (Audit
+# R1-17) A pass with no target, a released or zero-sized target and a released pipeline
+# (its program VAs zeroed) are GPU_ERR_OTHER with the reason recorded too; they
+# returned the bare code. (The null ctx, pass and pipe are the callers' checks.)
 fn _backend_nvidia_render_pass_draw(ctx, pass, pipe, vc, ic): i64 {
     if (ctx == 0)  { return GPU_ERR_OTHER; }
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (pipe == 0) { return GPU_ERR_OTHER; }
-    if (vc <= 0)   { return GPU_ERR_OTHER; }
-    if (ic != 1)   { return GPU_ERR_OTHER; }   # v2: single-instance only
+    var po = _nv_pass_owner_check(ctx, pass);
+    if (po != 0) { return po; }
+    var oc = _nv_owner_check(ctx, pipe, NV_PIPE_OWNER, "native NVIDIA render pass: the pipeline is another context's");
+    if (oc != 0) { return oc; }
+    var cr = _native_rtier_draw_counts(vc, ic);   # v2: at least one vertex, one instance
+    if (cr != 0) { return cr; }
     var rt = load64(pass + NV_PASS_RT);
-    if (rt == 0) { return GPU_ERR_OTHER; }
+    if (rt == 0) { return _native_fail_with(GPU_ERR_OTHER, "native NVIDIA render pass: the pass has no target"); }
     var rt_va  = load64(rt + NV_RT_VA);
     var width  = load32(rt + NV_RT_WIDTH);
     var height = load32(rt + NV_RT_HEIGHT);
-    if (rt_va == 0)  { return GPU_ERR_OTHER; }
-    if (width <= 0)  { return GPU_ERR_OTHER; }
-    if (height <= 0) { return GPU_ERR_OTHER; }
+    if (rt_va == 0)  { return _native_fail_with(GPU_ERR_OTHER, "native NVIDIA render pass: the target was released"); }
+    var sz = "native NVIDIA render pass: the target's size is out of range";
+    if (width <= 0)  { return _native_fail_with(GPU_ERR_OTHER, sz); }
+    if (height <= 0) { return _native_fail_with(GPU_ERR_OTHER, sz); }
+    var ac = _native_nv_attachment_check(rt);
+    if (ac != 0) { return ac; }
     var vs_va = load64(pipe + NV_PIPE_VS_VA);
     var fs_va = load64(pipe + NV_PIPE_FS_VA);
-    if (vs_va == 0) { return GPU_ERR_OTHER; }
-    if (fs_va == 0) { return GPU_ERR_OTHER; }
+    var gone = "native NVIDIA render pass: the pipeline was released (it names no program)";
+    if (vs_va == 0) { return _native_fail_with(GPU_ERR_OTHER, gone); }
+    if (fs_va == 0) { return _native_fail_with(GPU_ERR_OTHER, gone); }
+    var mr = _nv_pipe_modules_check(pipe);
+    if (mr != 0) { return mr; }
+    var pr = _nv_pending_wait(ctx);
+    if (pr != 0) { return pr; }
+    var clr = _nv_pass_apply_clear(ctx, pass);
+    if (clr != 0) { return clr; }
 
-    var fd   = nv_ctx_fd(ctx);
-    var chid = nv_ctx_chid(ctx);
     var push_addr = load64(ctx + NV_CTX_PUSH_ADDR);
     var push_va   = load64(ctx + NV_CTX_PUSH_VA);
 
@@ -877,25 +1796,36 @@ fn _backend_nvidia_render_pass_draw(ctx, pass, pipe, vc, ic): i64 {
     store64(&dp + NV_DRAW_VS_REGCOUNT, load64(pipe + NV_PIPE_VS_REGCOUNT));
     store64(&dp + NV_DRAW_FS_REGCOUNT, load64(pipe + NV_PIPE_FS_REGCOUNT));
     var push_len = native_nv_push_draw(push_addr, &dp, vc);
-
-    var so[8];
-    memset(&so, 0, 8);
-    if (native_syncobj_create(fd, &so) != 0) { return GPU_ERR_OTHER; }
-    var sh = load32(&so);
-    var deadline = _time_now_ns() + 1000000000;
-    var rc = native_nv_exec_submit(fd, chid, push_va, push_len, sh);
-    if (rc != 0) { native_syncobj_destroy(fd, sh); return GPU_ERR_OTHER; }
-    rc = native_syncobj_wait_fence_checked(fd, sh, deadline);
-    native_syncobj_destroy(fd, sh);
-    return _nv_wait_rc_to_gpu_err(rc);
+    return _nv_submit(ctx, push_va, push_len);
 }
 
-# End a render pass: zero the struct. Null-safe.
+# End a pass: apply its clear if no draw did (4.5.3: a pass that drew nothing ends
+# cleared, as on wgpu), then zero the record and give it back to its pool (4.5.3). A
+# second end, or a record no begin issued, is refused by the pool and stays zeroed.
+# Returns 0, or the clear's failure (the GPU_ERR_* with the reason recorded: a job
+# that may still draw into the target, or an attachment the draw could not render
+# into); the record goes back either way. A target released before the end is not
+# cleared: nothing is left to clear (its handle is 0). (4.5.3, audit #382) A pass
+# another context began is refused, GPU_ERR_OTHER with the reason, and kept: its clear
+# would wait on this context's job.
 fn _backend_nvidia_render_pass_end(ctx, pass): i64 {
     if (ctx == 0)  { return 0; }
     if (pass == 0) { return 0; }
+    var oc = _nv_owner_check(ctx, pass, NV_PASS_CTX, "native NVIDIA render pass: the pass is another context's");
+    if (oc != 0) { return oc; }
+    var rc = 0;
+    var rt = load64(pass + NV_PASS_RT);
+    var pending = load64(pass + NV_PASS_CLEAR_COLOR) & _NATIVE_PASS_CLEAR_PENDING;
+    if (rt == 0) { pending = 0; }
+    if (pending != 0) {
+        if (load64(rt + NV_RT_HANDLE) != 0) {
+            rc = _native_nv_attachment_check(rt);
+            if (rc == 0) { rc = _nv_pass_apply_clear(ctx, pass); }
+        }
+    }
     memset(pass, 0, NV_PASS_STRUCT_SIZE);
-    return 0;
+    _recpool_give(_nv_pass_pool, pass);
+    return rc;
 }
 
 # ================================================================
@@ -937,20 +1867,29 @@ fn _backend_nvidia_render_pass_end(ctx, pass): i64 {
 #   +32  width        u32   actual mode width
 #   +36  height       u32   actual mode height
 #   +40  pitch        u32   256-aligned bytes per row
-#   +44  (pad)        u32
+#   +44  flip_seq     u32   the flip count in the user_data of the newest flip present issued
+#                           (_native_kms_flip_ud; 4.5.3, was pad)
 #   +48  fb0          40B   scanout FB 0 (NV_SFB_* shape)
 #   +88  fb1          40B   scanout FB 1
 #   +128 saved        104B  DRM_MODE_CRTC blob (GETCRTC) -> restore on release
 #   +232 layout       u32   NV_SCANOUT_LINEAR / NV_SCANOUT_BLOCKLINEAR (4.4.0)
 #   +236 bl_h         u32   block height (log2 GOBs) when block-linear
 #   +240 bl_pitch     u32   the FBs' block-linear row pitch (64-byte multiple)
-#   +244 (pad)        u32
+#   +244 flip_pending u32   bits 0..15 nonzero: the kernel accepted that flip but its
+#                           FLIP_COMPLETE has not been read (its wait failed); acquire (linear)
+#                           and present wait for it first. The waits left, 0 = none pending
+#                           (_native_kms_drain_pending; 4.5.3, was pad). Bit 16
+#                           _NATIVE_KMS_FRAME_QUEUED: that present's frame is queued, and a
+#                           present before the next acquire flips nothing new
 #   +248 stage        40B   the pitch-linear staging buffer acquire hands out (NV_SFB_*
 #                           shape; render handle + mapping + size, no FB id) when block-linear
 #   +288 master_owned u32   1 = mabda owns card_fd (taken from logind through samvada):
 #                           release gives the device back and closes it. 0 = the kiosk
 #                           consumer's fd, left alone (4.4.0; the NativeSurface +108 analogue)
 #   +292 master_minor u32   the DRM minor samvada_session_release_device gets
+# Since 4.5.3 (audit R1-2) the record comes from _nv_surf_pool (a 16-byte pool trailer
+# follows the 296 bytes) and goes back at release, and when a configure fails after
+# taking it; each configure took 296 bytes from the bump heap that nothing gave back.
 const NV_SURFACE_CARD_FD   = 0;
 const NV_SURFACE_RENDER_FD = 4;
 const NV_SURFACE_STATE     = 8;
@@ -961,16 +1900,28 @@ const NV_SURFACE_HAVE_SAVED  = 28;
 const NV_SURFACE_WIDTH     = 32;
 const NV_SURFACE_HEIGHT    = 36;
 const NV_SURFACE_PITCH     = 40;
+const NV_SURFACE_FLIP_SEQ  = 44;
 const NV_SURFACE_FB0       = 48;
 const NV_SURFACE_FB1       = 88;
 const NV_SURFACE_SAVED     = 128;
 const NV_SURFACE_LAYOUT    = 232;
 const NV_SURFACE_BL_H      = 236;
 const NV_SURFACE_BL_PITCH  = 240;
+const NV_SURFACE_FLIP_PENDING = 244;
 const NV_SURFACE_STAGE     = 248;
 const NV_SURFACE_MASTER_OWNED = 288;
 const NV_SURFACE_MASTER_MINOR = 292;
 const NV_SURFACE_STRUCT_SIZE = 296;
+
+# The surface records' pool (4.5.3, audit R1-2; the other records': _nv_buf_pool ...).
+var _nv_surf_pool = 0;
+
+# A zeroed surface record (the pool is made on first use), or 0 when the allocator is
+# exhausted.
+fn _nv_surf_record(): i64 {
+    if (_nv_surf_pool == 0) { _nv_surf_pool = _recpool_new(NV_SURFACE_STRUCT_SIZE); }
+    return _recpool_take(_nv_surf_pool);
+}
 
 # Record that mabda, not the consumer, owns this surface's DRM master fd (the logind path's
 # success case in gpu_surface_configure_native_logind), so release returns the device to
@@ -1075,7 +2026,7 @@ fn _nv_surface_try_bl(card_fd, render_fd, fb_w, fb_h, pitch, ns): i64 {
     var size = native_nv_bl_size(fb_w * 4, fb_h, h);
     if (size <= 0) { return 0; }
     if (pitch < blp) { return 0; }
-    size = (size + 0xFFFF) / 0x10000 * 0x10000;
+    size = _nv_align64k(size);
     if (_nv_surface_alloc_fb_bl(card_fd, render_fd, size, fb_w, fb_h, blp, h, ns + NV_SURFACE_FB0) != 0) {
         return 0;
     }
@@ -1118,18 +2069,125 @@ fn _nv_surface_free_fb(card_fd, render_fd, fb): i64 {
     return 0;
 }
 
+# The configure's size check (4.5.3): 0 when the size asked for (aw x ah) is the
+# connector mode's (mw x mh), else GPU_ERR_SURFACE_CONFIG with both sizes recorded
+# (_native_surface_fail_size, the AMD slot's message).
+fn _nv_surface_size_check(mw, mh, aw, ah): i64 {
+    if (mw == aw) {
+        if (mh == ah) { return 0; }
+    }
+    _native_surface_fail_size(mw, mh, aw, ah);
+    return GPU_ERR_SURFACE_CONFIG;
+}
+
+# 4.5.3 (audit #247) — the CRTC for a connector no encoder drives (GETCONNECTOR's
+# encoder_id 0): the first CRTC of `crtc_ids` (`crtc_count` ids) whose bit is set in
+# `possible` (the connector's encoders' possible_crtcs, OR'd) and clear in `busy` (the
+# CRTCs scanning out a framebuffer). Returns its id, or 0 when no idle CRTC is usable.
+# The configure took crtc_ids[0] whatever it drove: on two heads, usually the other
+# monitor's CRTC, so the modeset moved it to this connector (that monitor went dark),
+# and the release put that monitor's console back on this connector (or, refused, left
+# both dark). The 4.4.0 L3 fix (native_kms_pick_crtc) covered only bound connectors.
+fn _nv_pick_idle_crtc(possible, busy, crtc_ids, crtc_count): i64 {
+    if (crtc_ids == 0) { return 0; }
+    var i = 0;
+    while (i < crtc_count) {
+        if (i >= 32) { return 0; }   # the masks are u32 (possible_crtcs)
+        var bit = 1 << i;
+        if ((possible & bit) != 0) {
+            if ((busy & bit) == 0) { return load32(crtc_ids + i * 4); }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The possible_crtcs of connector `conn_id`'s encoders, OR'd: GETCONNECTOR for its
+# encoder list (a connector has at most 32), then GETENCODER each. 0 when the list
+# cannot be read.
+fn _nv_conn_possible_crtcs(card_fd, conn_id): i64 {
+    var encs[128];
+    var meta[80];
+    memset(&meta, 0, DRM_MODE_GET_CONNECTOR_SIZE);
+    store32(&meta + DRM_MODE_GET_CONNECTOR_CONN_ID, conn_id);
+    store64(&meta + DRM_MODE_GET_CONNECTOR_ENCODERS_PTR, &encs);
+    store32(&meta + DRM_MODE_GET_CONNECTOR_COUNT_ENC, 32);
+    if (native_drm_mode_get_connector(card_fd, &meta) != 0) { return 0; }
+    var n = load32(&meta + DRM_MODE_GET_CONNECTOR_COUNT_ENC);
+    if (n > 32) { return 0; }   # more than the list holds: the kernel copied none
+    var mask = 0;
+    var enc[20];
+    for (var k = 0; k < n; k = k + 1) {
+        memset(&enc, 0, DRM_MODE_GET_ENCODER_SIZE);
+        store32(&enc + DRM_MODE_GET_ENCODER_ID, load32(&encs + k * 4));
+        if (native_drm_mode_get_encoder(card_fd, &enc) == 0) {
+            mask = mask | load32(&enc + DRM_MODE_GET_ENCODER_POSS_CRTCS);
+        }
+    }
+    return mask;
+}
+
+# The CRTCs of `crtc_ids` that scan out a framebuffer (GETCRTC fb_id != 0), as a mask
+# of their indices. A CRTC that cannot be read counts as busy.
+fn _nv_busy_crtcs(card_fd, crtc_ids, crtc_count): i64 {
+    var busy = 0;
+    var c[104];
+    for (var k = 0; k < crtc_count; k = k + 1) {
+        if (k >= 32) { break; }
+        if (native_kms_get_crtc(card_fd, load32(crtc_ids + k * 4), &c) != 0) {
+            busy = busy | (1 << k);
+        } else {
+            if (load32(&c + DRM_MODE_CRTC_FB_ID) != 0) { busy = busy | (1 << k); }
+        }
+    }
+    return busy;
+}
+
+# 4.5.3 (audit I1, AMD parity) — a refused configure: the discovery state `state` dropped
+# (native_kms_release; 0 before there is one), `msg` recorded as the reason
+# (GPU_ERR_SURFACE_CONFIG) and 0 returned, the configure's failure value.
+fn _nv_surface_refuse(state, msg): i64 {
+    native_kms_release(state);
+    _gpu_err_record(GPU_ERR_SURFACE_CONFIG, msg, 1);
+    return 0;
+}
+
+# A scanout FB of the configure failed (`rc`: _nv_surface_alloc_fb's stage code) and the
+# caller has unwound what was built: the discovery state dropped, and the stage recorded
+# (GPU_ERR_SURFACE_CONFIG), as AMD's configure records its second framebuffer's
+# (_native_surface_fb_b_failed). Returns 0.
+fn _nv_surface_fb_failed(state, rc): i64 {
+    native_kms_release(state);
+    var why = "native NVIDIA surface: a scanout framebuffer failed (-1 BO, -2 PRIME import, -3 ADDFB2), stage ";
+    return _native_surface_fail_rc(why, rc);
+}
+
 # BACKEND_SLOT_SURFACE_CONFIGURE (176): (ctx, width, height) -> NvSurface* | 0.
-# width/height are hints; the actual surface adopts the connector's preferred
-# mode. Needs DRM master (the consumer acquired it before stashing card_fd).
+# width/height must be the connector's preferred mode, as on AMD (the 2026-04-30
+# HIGH-1 contract: native surfaces do not scale). 4.5.3 (audit #422 / #469): any
+# other size is refused, GPU_ERR_SURFACE_CONFIG with both sizes recorded
+# (_nv_surface_size_check), before anything is allocated or modeset;
+# native_kms_first_connected_mode reads the size to ask for without master. The size
+# was a hint: the surface took the mode's, so a consumer that filled the size it
+# asked for wrote past the FB's (or the staging buffer's) mapping, and a smaller one
+# showed a sheared frame. Needs DRM master (the consumer acquired it before stashing
+# card_fd). 4.5.3 (audit I1, AMD parity): every refusal but a null ctx records its
+# reason, GPU_ERR_SURFACE_CONFIG (no surface record: GPU_ERR_OUT_OF_MEMORY), as AMD's
+# configure does: no card or render fd, KMS discovery, no connected connector, its
+# encoder, no CRTC, no modes (_nv_surface_refuse), a scanout FB (_nv_surface_fb_failed)
+# and the modeset returned a bare 0, so gpu_last_error_message() kept an older error.
 fn _backend_nvidia_surface_configure(ctx, width, height): i64 {
     if (ctx == 0) { return 0; }
     var card_fd = gpu_ctx_native_card_fd(ctx);
-    if (card_fd <= 0) { return 0; }
+    if (card_fd <= 0) { return _nv_surface_refuse(0, "native NVIDIA surface: no DRM card fd on the context"); }
     var render_fd = nv_ctx_fd(ctx);
-    if (render_fd <= 0) { return 0; }
+    if (render_fd <= 0) { return _nv_surface_refuse(0, "native NVIDIA surface: the context has no render node fd"); }
 
     var state = native_kms_init(card_fd);
-    if (state == 0) { return 0; }
+    if (state == 0) {
+        return _nv_surface_refuse(0,
+          "native NVIDIA surface: KMS discovery failed (MODE_GETRESOURCES refused: not a primary card node?)");
+    }
 
     # discovery: first CONNECTED connector -> encoder -> CRTC -> preferred mode
     var conn_count = kms_state_count_conn(state);
@@ -1153,39 +2211,71 @@ fn _backend_nvidia_surface_configure(ctx, width, height): i64 {
         }
         i = i + 1;
     }
-    if (conn_id == 0) { native_kms_release(state); return 0; }
+    if (conn_id == 0) { return _nv_surface_refuse(state, "native NVIDIA surface: no connected connector"); }
 
     # encoder_id == 0 when the connector is currently UNBOUND (e.g. after a prior
-    # teardown disabled the CRTC with no compositor to re-bind). Default to the
-    # first CRTC: SETCRTC re-binds an encoder, and every encoder on this GPU
-    # accepts any CRTC (possible_crtcs = 0x0F). Mirrors the N8.3 modeset fallback.
-    var crtc_id = if (crtc_count > 0) { load32(crtc_ids) } else { 0 };
+    # teardown disabled the CRTC with no compositor to re-bind; a non-desktop connector;
+    # a monitor hotplugged under a kiosk master). SETCRTC re-binds an encoder, so it
+    # takes an IDLE CRTC one of its encoders can drive (4.5.3, audit #247:
+    # _nv_pick_idle_crtc), and the configure is refused, with the reason, when none is
+    # idle (AMD's own: _kms_unbound_crtc_via). It took the first CRTC, whatever drove.
+    var crtc_id = 0;
     if (encoder_id != 0) {
         var enc[20];
         memset(&enc, 0, DRM_MODE_GET_ENCODER_SIZE);
         store32(&enc + DRM_MODE_GET_ENCODER_ID, encoder_id);
         if (native_drm_mode_get_encoder(card_fd, &enc) != 0) {
-            native_kms_release(state); return 0;
+            return _nv_surface_refuse(state, "native NVIDIA surface: GETENCODER failed for the connector's encoder");
         }
         # the CRTC already driving the connector, else the lowest it can use (4.4.0 audit L3)
         crtc_id = native_kms_pick_crtc(&enc, crtc_ids, crtc_count);
+        if (crtc_id == 0) {
+            return _nv_surface_refuse(state, "native NVIDIA surface: no CRTC the connector's encoder can use");
+        }
+    } else {
+        crtc_id = _nv_pick_idle_crtc(_nv_conn_possible_crtcs(card_fd, conn_id),
+          _nv_busy_crtcs(card_fd, crtc_ids, crtc_count), crtc_ids, crtc_count);
+        if (crtc_id == 0) {
+            return _nv_surface_refuse(state,
+              "native NVIDIA surface: the connector is not driven, and every CRTC it can use drives another output");
+        }
     }
-    if (crtc_id == 0) { native_kms_release(state); return 0; }
 
     var mc[4];
+    var mbuf[4352];   # _KMS_MODES_BUF modeinfos: the modes stay off the bump heap (4.5.3, audit #244)
     store32(&mc, 0);
-    var modes = native_kms_get_connector_modes(card_fd, conn_id, &mc);
+    var modes = _kms_get_connector_modes_into(card_fd, conn_id, &mbuf, _KMS_MODES_BUF, &mc,
+      &native_drm_mode_get_connector);
     var n_modes = load32(&mc);
-    if (modes == 0) { native_kms_release(state); return 0; }
-    if (n_modes == 0) { native_kms_release(state); return 0; }
+    var no_modes = "native NVIDIA surface: the connected connector lists no modes";
+    if (modes == 0) { return _nv_surface_refuse(state, no_modes); }
+    if (n_modes == 0) { return _nv_surface_refuse(state, no_modes); }
     var mode_idx = native_kms_pick_preferred_mode(modes, n_modes);
     var fb_w = native_kms_mode_hdisplay(modes, mode_idx);
     var fb_h = native_kms_mode_vdisplay(modes, mode_idx);
-    var pitch = (fb_w * 4 + 255) / 256 * 256;
-    var bo_size = pitch * fb_h;
+    if (_nv_surface_size_check(fb_w, fb_h, width, height) != 0) {
+        native_kms_release(state);
+        return 0;
+    }
+    # 4.5.3 (audit #261): the pitch and BO size come from audit MED-2's validator, as on AMD
+    # (its modeset's Step D), under the same caps (16384 a side, 2 GiB); this computed them itself.
+    var pb[8];
+    var sb[8];
+    if (_kms_validate_fb_dims(fb_w, fb_h, &pb, &sb) != 0) {
+        native_kms_release(state);
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG,
+          "native NVIDIA surface: the connector's mode is past the scanout limits (16384 a side)", 1);
+        return 0;
+    }
+    var pitch = load64(&pb);
+    var bo_size = load64(&sb);
 
-    var ns = alloc(NV_SURFACE_STRUCT_SIZE);
-    memset(ns, 0, NV_SURFACE_STRUCT_SIZE);
+    var ns = _nv_surf_record();   # 4.5.3 (audit R1-2): a zeroed pool record
+    if (ns == 0) {   # 4.5.3 (audit #383): the memset wrote through address 0
+        native_kms_release(state);
+        _gpu_err_record(GPU_ERR_OUT_OF_MEMORY, "native NVIDIA surface: no memory for the surface record", 1);
+        return 0;
+    }
     store32(ns + NV_SURFACE_CARD_FD,   card_fd);
     store32(ns + NV_SURFACE_RENDER_FD, render_fd);
     store64(ns + NV_SURFACE_STATE,     state);
@@ -1204,17 +2294,21 @@ fn _backend_nvidia_surface_configure(ctx, width, height): i64 {
     }
 
     # two VRAM scanout FBs (front + back): block-linear when the kernel takes it, else
-    # linear; on failure unwind everything built
+    # linear; on failure unwind everything built (the record back to its pool too)
     var bl = 0;
     if (_nv_scanout_force_linear == 0) { bl = _nv_surface_try_bl(card_fd, render_fd, fb_w, fb_h, pitch, ns); }
     if (bl == 0) {
         store32(ns + NV_SURFACE_LAYOUT, NV_SCANOUT_LINEAR);
-        if (_nv_surface_alloc_fb(card_fd, render_fd, bo_size, fb_w, fb_h, pitch, ns + NV_SURFACE_FB0) != 0) {
-            native_kms_release(state); return 0;
+        var frc = _nv_surface_alloc_fb(card_fd, render_fd, bo_size, fb_w, fb_h, pitch, ns + NV_SURFACE_FB0);
+        if (frc != 0) {
+            _recpool_give(_nv_surf_pool, ns);
+            return _nv_surface_fb_failed(state, frc);
         }
-        if (_nv_surface_alloc_fb(card_fd, render_fd, bo_size, fb_w, fb_h, pitch, ns + NV_SURFACE_FB1) != 0) {
+        frc = _nv_surface_alloc_fb(card_fd, render_fd, bo_size, fb_w, fb_h, pitch, ns + NV_SURFACE_FB1);
+        if (frc != 0) {
             _nv_surface_free_fb(card_fd, render_fd, ns + NV_SURFACE_FB0);
-            native_kms_release(state); return 0;
+            _recpool_give(_nv_surf_pool, ns);
+            return _nv_surface_fb_failed(state, frc);
         }
     }
 
@@ -1223,11 +2317,15 @@ fn _backend_nvidia_surface_configure(ctx, width, height): i64 {
     store32(&conn_list, conn_id);
     var mode_ptr = modes + mode_idx * DRM_MODE_MODEINFO_SIZE;
     var fb0_id = load64(ns + NV_SURFACE_FB0 + NV_SFB_FB_ID);
-    if (native_kms_set_crtc(card_fd, crtc_id, fb0_id, &conn_list, 1, mode_ptr) != 0) {
+    var mrc = native_kms_set_crtc(card_fd, crtc_id, fb0_id, &conn_list, 1, mode_ptr);
+    if (mrc != 0) {
         _nv_surface_free_fb(card_fd, render_fd, ns + NV_SURFACE_FB1);
         _nv_surface_free_fb(card_fd, render_fd, ns + NV_SURFACE_FB0);
         _nv_surface_free_stage(render_fd, ns);
-        native_kms_release(state); return 0;
+        native_kms_release(state);
+        _recpool_give(_nv_surf_pool, ns);
+        # SETCRTC's negative errno: -13 (EACCES) when card_fd is not the DRM master
+        return _native_surface_fail_rc("native NVIDIA surface: the modeset (SETCRTC) failed, rc ", mrc);
     }
     return ns;
 }
@@ -1245,64 +2343,138 @@ fn _nv_surface_free_stage(render_fd, ns): i64 {
 
 # BACKEND_SLOT_SURFACE_ACQUIRE (184): (ctx, surface) -> back-FB ptr | 0. The
 # consumer reads NV_SFB_MAPPED off the returned FB and CPU-fills the pixels.
+# 4.5.3 (audit): on a linear surface a flip that a present queued but did not see land is waited
+# for first (until it lands, the FB returned may still be on screen); when it still has not, 0
+# with the reason recorded (as on AMD). Block-linear hands out the staging buffer, which nothing
+# scans out: there present waits for the flip before it swizzles into the back FB. Either way a
+# frame handed out is the next present's to flip (_native_kms_frame_acquired).
 fn _backend_nvidia_surface_acquire(ctx, surface): i64 {
     if (surface == 0) { return 0; }
     # block-linear: the consumer fills the pitch-linear staging buffer; present swizzles it
+    if (load32(surface + NV_SURFACE_LAYOUT) == NV_SCANOUT_BLOCKLINEAR) {
+        _native_kms_frame_acquired(surface + NV_SURFACE_FLIP_PENDING);
+        return _nv_surface_back_record(surface);
+    }
+    var dr = _nv_surface_drain(surface);
+    if (dr != 0) { return _native_kms_acquire_refuse(dr); }
+    _native_kms_frame_acquired(surface + NV_SURFACE_FLIP_PENDING);
+    return _nv_surface_back_record(surface);
+}
+
+# The record acquire hands out: the pitch-linear staging buffer when the scanout is
+# block-linear (present swizzles it), else the FB that is NOT currently scanning out. Reads
+# the surface's state only: no wait and no ioctl (4.5.3: shared with the public
+# gpu_surface_frame_addr, which must not wait out a flip or mark a frame acquired).
+fn _nv_surface_back_record(surface): i64 {
     if (load32(surface + NV_SURFACE_LAYOUT) == NV_SCANOUT_BLOCKLINEAR) { return surface + NV_SURFACE_STAGE; }
-    # return the FB that is NOT currently scanning out
     if (load32(surface + NV_SURFACE_FRONT) == 0) { return surface + NV_SURFACE_FB1; }
     return surface + NV_SURFACE_FB0;
 }
 
+# 4.5.3 (audit) — the user_data of the surface's newest flip: its count (flip_seq) and the FB it
+# flipped to, which is front from the moment the kernel accepted it.
+fn _nv_surface_flip_ud(surface): i64 {
+    var fb = surface + NV_SURFACE_FB0;
+    if (load32(surface + NV_SURFACE_FRONT) != 0) { fb = surface + NV_SURFACE_FB1; }
+    return _native_kms_flip_ud(load32(surface + NV_SURFACE_FLIP_SEQ), load64(fb + NV_SFB_FB_ID));
+}
+
+# Wait for the surface's pending flip, if it has one (_native_kms_drain_pending): 0, or the
+# wait's negative code with the flip still pending.
+fn _nv_surface_drain(surface): i64 {
+    return _native_kms_drain_pending(load32(surface + NV_SURFACE_CARD_FD),
+      load32(surface + NV_SURFACE_CRTC_ID),
+      surface + NV_SURFACE_FLIP_PENDING, _nv_surface_flip_ud(surface));
+}
+
+# The kernel accepted the PAGE_FLIP of count `seq` to the back FB: that FB is front from now on,
+# and the flip pending until its FLIP_COMPLETE is read. Then wait for it: 0, or the wait's
+# negative code (the flip stays pending for the next acquire or present, and the frame stays
+# queued: a present before the next acquire flips nothing new, _NATIVE_KMS_FRAME_QUEUED).
+fn _nv_surface_flip_queued(surface, seq): i64 {
+    store32(surface + NV_SURFACE_FRONT, 1 - load32(surface + NV_SURFACE_FRONT));
+    store32(surface + NV_SURFACE_FLIP_SEQ, seq);
+    store32(surface + NV_SURFACE_FLIP_PENDING, _NATIVE_KMS_FLIP_WAITS);
+    return _native_kms_frame_queued(surface + NV_SURFACE_FLIP_PENDING, _nv_surface_drain(surface));
+}
+
 # BACKEND_SLOT_SURFACE_PRESENT (192): (ctx, surface) -> 0 | GPU_ERR_*. PAGE_FLIP
 # the back FB, block on the flip-complete vblank, then toggle which FB is front.
+# 4.5.3 (audit): front toggles once the kernel accepts the flip, also when the wait for it then
+# fails (the kernel completes it all the same), and a flip still pending from an earlier present
+# is waited for first, before the swizzle writes the back FB. Before, the next acquire (linear)
+# handed out the FB being flipped to, and a retried present swizzled into it and flipped it
+# again, taking the first flip's late event for its own (see _backend_native_surface_present).
+# A retry after a present whose wait failed flips nothing of its own (as on AMD): it waits for
+# that present's flip, 0 once it landed.
+# 4.5.3 (audit): a released or unconfigured surface (no card fd, CRTC or back FB id)
+# is refused before any ioctl, GPU_ERR_SURFACE_CONFIG as on AMD (the flip's own -1
+# for it read as -EPERM, GPU_ERR_ADAPTER_NOT_FOUND), and every failure records its
+# reason (_native_present_fail; they returned the code with nothing recorded).
 fn _backend_nvidia_surface_present(ctx, surface): i64 {
     if (surface == 0) { return GPU_ERR_OTHER; }
+    var dr = _nv_surface_drain(surface);
+    if (dr != 0) {   # no swizzle, no new flip
+        var dc = _native_present_rc_to_gpu_err(dr);
+        return _native_present_fail(dc, "native present: an earlier flip has not completed, rc ", dr);
+    }
+    # No acquire since a present whose wait failed: that present's frame is the one on screen now.
+    if ((load32(surface + NV_SURFACE_FLIP_PENDING) & _NATIVE_KMS_FRAME_QUEUED) != 0) { return 0; }
     var card_fd = load32(surface + NV_SURFACE_CARD_FD);
     var crtc_id = load32(surface + NV_SURFACE_CRTC_ID);
     var front   = load32(surface + NV_SURFACE_FRONT);
     var back = surface + NV_SURFACE_FB0;
     if (front == 0) { back = surface + NV_SURFACE_FB1; }
     var back_fb = load64(back + NV_SFB_FB_ID);
+    var live = 1;
+    if (card_fd <= 0) { live = 0; }
+    if (crtc_id == 0) { live = 0; }
+    if (back_fb == 0) { live = 0; }
+    if (live == 0) { return _native_present_refuse_released(); }
     if (load32(surface + NV_SURFACE_LAYOUT) == NV_SCANOUT_BLOCKLINEAR) {
         var sr = native_nv_bl_swizzle(load64(back + NV_SFB_MAPPED), load64(surface + NV_SURFACE_STAGE + NV_SFB_MAPPED),
           load32(surface + NV_SURFACE_PITCH), load32(surface + NV_SURFACE_BL_PITCH),
           load32(surface + NV_SURFACE_HEIGHT), load32(surface + NV_SURFACE_BL_H));
-        if (sr != 0) { return GPU_ERR_OTHER; }
+        if (sr != 0) {
+            return _native_present_fail(GPU_ERR_OTHER, "NVIDIA present: the block-linear swizzle failed, rc ", sr);
+        }
     }
-    # user_data = the FB id, as on AMD, so the wait takes only this flip's event (4.4.0 audit L1)
-    var rc = native_kms_page_flip(card_fd, crtc_id, back_fb, DRM_MODE_PAGE_FLIP_EVENT, back_fb);
-    if (rc != 0) { return _native_neg_rc_to_gpu_err(rc); }
+    # user_data: the flip's own, as on AMD, so the wait takes only this flip's event (4.4.0 audit
+    # L1). It was the FB id alone until 4.5.3 (_native_kms_flip_ud).
+    var seq = _native_kms_next_flip_seq();
+    var rc = native_kms_page_flip(card_fd, crtc_id, back_fb, DRM_MODE_PAGE_FLIP_EVENT,
+      _native_kms_flip_ud(seq, back_fb));
+    # 4.5.3 (audit): the present map, as on AMD (through the errno table a zeroed (released)
+    # record's -1 and a lost master's -EACCES read as "no adapter"), with the reason recorded.
+    if (rc != 0) {
+        var fc = _native_present_rc_to_gpu_err(rc);
+        return _native_present_fail(fc, "native present: the page flip failed, rc ", rc);
+    }
     # 4.4.0: wait for the flip to complete (poll, then read). The bare read this replaced
     # ignored its result, so on a non-blocking logind fd it returned at once and the next
-    # frame was written into a buffer still scanning out.
-    var wr = native_kms_wait_flip_for(card_fd, crtc_id, back_fb, 0);
-    # the drain's own -2 / -3 are a lost surface, as on AMD, not errnos (4.4.0 audit L2)
-    if (wr != 0) { return _native_present_rc_to_gpu_err(wr); }
-    store32(surface + NV_SURFACE_FRONT, 1 - front);
+    # frame was written into a buffer still scanning out. The drain's own -2 / -3 are a lost
+    # surface, as on AMD, not errnos (4.4.0 audit L2).
+    var wr = _nv_surface_flip_queued(surface, seq);
+    if (wr != 0) {
+        var wc = _native_present_rc_to_gpu_err(wr);
+        return _native_present_fail(wc, "native present: the flip never completed, rc ", wr);
+    }
     return 0;
 }
 
 # BACKEND_SLOT_SURFACE_RELEASE (200): (ctx, surface) -> 0. Restore the saved
 # console CRTC (re-bind original FB + mode) BEFORE freeing our FBs, then free
 # both FBs + the KMS state. Kiosk path: the consumer owns card_fd, so we don't
-# close it (the logind variant, which does, is future work).
+# close it; a logind-delegated fd (master_owned, since 4.4.0) is given back and
+# closed below. 4.5.3 (audit R1-2): the record then goes back to _nv_surf_pool, zeroed
+# (a second release finds it zeroed, and the pool refuses it).
 fn _backend_nvidia_surface_release(ctx, surface): i64 {
     if (surface == 0) { return 0; }
     var card_fd   = load32(surface + NV_SURFACE_CARD_FD);
     var render_fd = load32(surface + NV_SURFACE_RENDER_FD);
     var crtc_id   = load32(surface + NV_SURFACE_CRTC_ID);
     var state     = load64(surface + NV_SURFACE_STATE);
-    if (load32(surface + NV_SURFACE_HAVE_SAVED) == 1) {
-        var conn_list[4];
-        store32(&conn_list, load32(surface + NV_SURFACE_CONN_ID));
-        native_kms_set_crtc(card_fd, crtc_id,
-          load32(surface + NV_SURFACE_SAVED + DRM_MODE_CRTC_FB_ID),
-          &conn_list, 1, surface + NV_SURFACE_SAVED + DRM_MODE_CRTC_MODE);
-    }
-    if (load32(surface + NV_SURFACE_HAVE_SAVED) == 0) {
-        native_kms_disable_crtc(card_fd, crtc_id);
-    }
+    _nv_surface_restore_console(card_fd, crtc_id, surface);
     _nv_surface_free_fb(card_fd, render_fd, surface + NV_SURFACE_FB1);
     _nv_surface_free_fb(card_fd, render_fd, surface + NV_SURFACE_FB0);
     _nv_surface_free_stage(render_fd, surface);
@@ -1316,15 +2488,33 @@ fn _backend_nvidia_surface_release(ctx, surface): i64 {
         sys_close(card_fd);
     }
     memset(surface, 0, NV_SURFACE_STRUCT_SIZE);
+    _recpool_give(_nv_surf_pool, surface);   # refused for a record no configure made
     return 0;
 }
 
+# Give the CRTC back before the surface's FBs go: SETCRTC the saved console config (its
+# FB and mode, on this connector) when one was saved, and switch the CRTC off when none
+# was or the restore is refused (AMD's native_kms_release_scanout_restore). Returns 1
+# when the console was restored, else the disable's result (0 or a negative errno).
+# 4.5.3 (audit #247): a refused restore was ignored, so nothing switched the CRTC off and
+# the screen went dark only because removing the scanning-out FB disables its CRTC.
+fn _nv_surface_restore_console(card_fd, crtc_id, surface): i64 {
+    if (load32(surface + NV_SURFACE_HAVE_SAVED) == 1) {
+        var conn_list[4];
+        store32(&conn_list, load32(surface + NV_SURFACE_CONN_ID));
+        var rc = native_kms_set_crtc(card_fd, crtc_id, load32(surface + NV_SURFACE_SAVED + DRM_MODE_CRTC_FB_ID),
+          &conn_list, 1, surface + NV_SURFACE_SAVED + DRM_MODE_CRTC_MODE);
+        if (rc == 0) { return 1; }
+    }
+    return native_kms_disable_crtc(card_fd, crtc_id);
+}
+
 # ================================================================
-# Backend construction — v0 slot block + kind
+# Backend construction — the slots this backend fills + kind
 # ================================================================
-# Fills offsets 0..80 + kind. Higher ranges (texture/render/surface) are
-# left zero until N6/N7/N8; backend_is_complete reports incomplete past v0
-# for this backend by design (the slots are genuinely not implemented yet).
+# Fills v0 (0..80) + kind, the v1 texture, v2 render and v3 surface ranges (N6 /
+# N7 / N8) and the later slots named below. The slots from 208 to 328 stay zero (see
+# the file header), so backend_is_complete reads false for this backend.
 fn backend_nvidia_new(): i64 {
     var b = backend_new();
     backend_set_slot(b, BACKEND_SLOT_CTX_CREATE_FROM_PREINIT,
@@ -1357,16 +2547,13 @@ fn backend_nvidia_new(): i64 {
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_RELEASE,
       &_backend_nvidia_texture_release);
     # v2 render slots (120..176) — N7.1: render-target create/release (the
-    # CPU-side color-surface lifecycle). The pipeline/pass/draw slots
-    # (136..168) land in N7.2/N7.3/N7.4; backend_is_complete stays honestly
-    # incomplete past the RT slots until then.
+    # CPU-side color-surface lifecycle); the pipeline / pass / draw slots follow.
     backend_set_slot(b, BACKEND_SLOT_RENDER_TARGET_CREATE_2D_RGBA8,
       &_backend_nvidia_render_target_create_2d_rgba8);
     backend_set_slot(b, BACKEND_SLOT_RENDER_TARGET_RELEASE,
       &_backend_nvidia_render_target_release);
     # v2 render pipeline / pass / draw (136..168) — N7.5: the public-API path
-    # to the HW-proven render mechanism. This completes the v2 render range, so
-    # backend_is_complete now reports the NVIDIA backend complete through v2.
+    # to the HW-proven render mechanism. This completes the v2 render range.
     backend_set_slot(b, BACKEND_SLOT_RENDER_PIPELINE_CREATE,
       &_backend_nvidia_render_pipeline_create);
     backend_set_slot(b, BACKEND_SLOT_RENDER_PIPELINE_RELEASE,
@@ -1380,9 +2567,9 @@ fn backend_nvidia_new(): i64 {
     # v3 surface slots (176..208) — N8.5: nouveau double-buffered KMS present
     # via the public gpu_surface_* API (configure/acquire/present/release). The
     # kiosk public fn stashes the consumer's DRM-master card_fd at gpu_ctx +104.
-    # This fills the v3 surface range; backend_is_complete stays honestly 0
-    # because the mipmap / queue / texfmt / copy / sampleable ranges past v3
-    # surface are still unfilled on this backend.
+    # This fills the v3 surface range; backend_is_complete still reads false
+    # because the slots from 208 to 328 (mipmap, queue, texfmt, buffer copy,
+    # sample, ...) are not filled on this backend.
     backend_set_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE,
       &_backend_nvidia_surface_configure);
     backend_set_slot(b, BACKEND_SLOT_SURFACE_ACQUIRE,

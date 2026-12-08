@@ -14,7 +14,7 @@
 # explicit and prevents the compute path from accidentally pulling
 # in scanout state.
 #
-# Phase D sub-bullets (per docs/development/3-0-punchlist.md):
+# Phase D sub-bullets (per docs/archive/punchlists/3-0-punchlist.md):
 #   7.1(a) — GetResources + KmsState scaffold (THIS FILE, Step 7.1a)
 #   7.1(b) — per-connector enumeration (modes + props)
 #   7.1(c) — per-encoder enumeration + native_kms_state_summary
@@ -48,7 +48,7 @@ const DRM_IOCTL_MODE_GETRESOURCES = 0xC04064A0;
 # PageFlip, and other modesetting ioctls. Returns:
 #   0       — got master
 #   -EACCES — not allowed (e.g., not active vt, no CAP_SYS_ADMIN)
-#   -EINVAL — already master (also fine; treat as success)
+#   -EINVAL — returned unchanged (on some kernels already master; see native_drm_set_master, audit MED-5)
 #   -EBUSY  — another fd holds master; will fail until that fd
 #             closes or calls DROP_MASTER (typical when
 #             systemd-logind is keeping master for the
@@ -160,9 +160,13 @@ fn native_drm_mode_get_resources(fd, req): i64 {
 #   +72: subpixel            (u32) — OUT: subpixel layout
 #   +76: pad                 (u32) — kernel ≥ 4.x; ignore
 #
-# Same two-call protocol as drm_mode_card_res: pass-1 with count_*=0
-# and *_ptr=0 to discover sizes; pass-2 with caller-allocated arrays
-# and count_* = capacity to fill.
+# Same two-call protocol as drm_mode_card_res: a count pass, then a
+# fill pass with caller-allocated arrays and count_* = capacity. One
+# difference (the uapi): count_modes = 0 from the current DRM master
+# force-probes the connector (an EDID re-read: slow, can flicker); the
+# count without a probe is count_modes = 1 with a one-entry modeinfo
+# array. mabda's connector walks probe (count_modes 0, the startup
+# probe); native_kms_get_connector_modes' count pass does not (4.5.3).
 const DRM_MODE_GET_CONNECTOR_SIZE        = 80;
 const DRM_MODE_GET_CONNECTOR_ENCODERS_PTR  = 0;
 const DRM_MODE_GET_CONNECTOR_MODES_PTR   = 8;
@@ -231,7 +235,8 @@ fn native_drm_mode_get_connector(fd, req): i64 {
 #   +18: vsync_end     (u16)
 #   +20: vtotal        (u16)
 #   +22: vscan         (u16)
-#   +24: vrefresh      (u32) — Hz × 1000 (e.g., 59940 = 59.94 Hz)
+#   +24: vrefresh      (u32) — approximate refresh in whole Hz (the uapi's; 59.94 Hz is 60).
+#                              native_kms_mode_refresh_hz computes it from the timings.
 #   +28: flags         (u32)
 #   +32: type          (u32)
 #   +36: name[32]      (char) — DRM_DISPLAY_MODE_LEN = 32
@@ -257,26 +262,33 @@ const DRM_MODE_MODEINFO_NAME_LEN  = 32;
 # KmsState struct layout (96 bytes)
 # ================================================================
 # Owns the full output of two-pass MODE_GETRESOURCES discovery:
-# the kernel-reported counts, the four ID arrays (heap-allocated by
-# native_kms_init), and the framebuffer extent limits. The fd is
-# stashed at +0 so subsequent per-connector / per-encoder ioctls
-# don't need to be re-passed it.
+# the kernel-reported counts, the four ID arrays, and the
+# framebuffer extent limits. The fd is stashed at +0 so subsequent
+# per-connector / per-encoder ioctls don't need to be re-passed it.
 #
 #   +0:  fd                  (u64) — DRM card-node fd
 #   +8:  count_fbs           (u32)
 #   +12: count_crtcs         (u32)
 #   +16: count_connectors    (u32)
 #   +20: count_encoders      (u32)
-#   +24: fb_ids              (u64 ptr — heap, count_fbs × u32)
-#   +32: crtc_ids            (u64 ptr — heap, count_crtcs × u32)
-#   +40: connector_ids       (u64 ptr — heap, count_connectors × u32)
-#   +48: encoder_ids         (u64 ptr — heap, count_encoders × u32)
+#   +24: fb_ids              (u64 ptr — count_fbs × u32)
+#   +32: crtc_ids            (u64 ptr — count_crtcs × u32)
+#   +40: connector_ids       (u64 ptr — count_connectors × u32)
+#   +48: encoder_ids         (u64 ptr — count_encoders × u32)
 #   +56: min_width           (u32)
 #   +60: max_width           (u32)
 #   +64: min_height          (u32)
 #   +68: max_height          (u32)
-#   +72: reserved            (24 bytes — for 7.1(b/c) per-connector
-#                              + per-encoder summary tables)
+#   +72: pool mark           (u64) — _KMS_STATE_POOLED on a state native_kms_init made (4.5.3),
+#                              0 on a caller's own record: native_kms_release gives back only those
+#   +80: unused padding      (16 bytes, zeroed)
+#
+# 4.5.3 (audit #244): native_kms_init takes the state from _native_kms_state_pool, a record of
+# _KMS_STATE_POOL_SIZE bytes: the 96 above, then room for _KMS_STATE_INLINE_IDS ids of each kind
+# (+96 FBs, +224 CRTCs, +352 connectors, +480 encoders), which an id array uses when its count
+# fits (else the bump heap), then the pool's 16-byte trailer. native_kms_release gives it back,
+# zeroed with its inline arrays. The state and the arrays came from the bump heap and the release
+# zeroed the 96 bytes only, so every configure and native_kms_first_connected_mode grew the heap.
 const KMS_STATE_FIELD_FD           = 0;
 const KMS_STATE_FIELD_COUNT_FBS    = 8;
 const KMS_STATE_FIELD_COUNT_CRTCS  = 12;
@@ -290,9 +302,37 @@ const KMS_STATE_FIELD_MIN_WIDTH    = 56;
 const KMS_STATE_FIELD_MAX_WIDTH    = 60;
 const KMS_STATE_FIELD_MIN_HEIGHT   = 64;
 const KMS_STATE_FIELD_MAX_HEIGHT   = 68;
+const KMS_STATE_FIELD_POOL_MARK    = 72;
 const KMS_STATE_STRUCT_SIZE        = 96;
 
-# Two-pass discovery driver. Allocates a 96-byte KmsState, opens DRM
+# The pooled state (4.5.3, audit #244): the ids of each kind it holds inline, its payload size,
+# and the mark at +72 that tells native_kms_release the state is the pool's ("KMSSTATE").
+const _KMS_STATE_INLINE_IDS = 32;
+const _KMS_STATE_POOL_SIZE  = KMS_STATE_STRUCT_SIZE + 4 * _KMS_STATE_INLINE_IDS * 4;
+const _KMS_STATE_POOLED     = 0x4554415453534D4B;
+
+var _native_kms_state_pool = 0;
+
+# A zeroed state of _native_kms_state_pool (made on first use), marked as the pool's, or 0 when
+# the allocator is exhausted.
+fn _kms_state_take(): i64 {
+    if (_native_kms_state_pool == 0) { _native_kms_state_pool = _recpool_new(_KMS_STATE_POOL_SIZE); }
+    var s = _recpool_take(_native_kms_state_pool);
+    if (s == 0) { return 0; }
+    store64(s + KMS_STATE_FIELD_POOL_MARK, _KMS_STATE_POOLED);
+    return s;
+}
+
+# The array for `count` ids of kind `k` (0 FBs, 1 CRTCs, 2 connectors, 3 encoders) of pooled state
+# `s`: its inline room when the count fits, else the bump heap. 0 for a count of 0, or when the
+# heap is exhausted.
+fn _kms_state_ids(s, k, count): i64 {
+    if (count <= 0) { return 0; }
+    if (count <= _KMS_STATE_INLINE_IDS) { return s + KMS_STATE_STRUCT_SIZE + k * _KMS_STATE_INLINE_IDS * 4; }
+    return alloc(count * 4);
+}
+
+# Two-pass discovery driver. Takes a KmsState (from _native_kms_state_pool, 4.5.3), opens DRM
 # resources twice (count-only then array-fill), populates the state.
 # Caller frees the state with native_kms_release.
 #
@@ -300,21 +340,55 @@ const KMS_STATE_STRUCT_SIZE        = 96;
 # pass ioctl failed; either fd is not a DRM master node, or the
 # kernel doesn't support modesetting on this device).
 fn native_kms_init(fd): i64 {
+    return _native_kms_init_via(fd, &native_drm_mode_get_resources);
+}
+
+# 4.5.3 (audit) — a GETRESOURCES fill pass's count, clamped to the `capacity` its array was sized
+# for (pass 1's count). drm_mode_getresources copies at most `capacity` ids and reports the card's
+# count either way, so a resource that appeared between the two passes (a hot-added connector)
+# reports a count past the array, of which the first `capacity` ids were copied (audit 2026-04-30
+# MED-4). GETCONNECTOR's arrays differ: it copies nothing into a short one (_kms_fill_complete).
+fn _native_kms_clamp_count(actual, capacity): i64 {
+    if (actual > capacity) { return capacity; }
+    return actual;
+}
+
+# The four counts of a filled GETRESOURCES request `req`, each clamped to the capacity its array
+# was given (_native_kms_clamp_count), into KmsState `state`. Returns 0.
+fn _native_kms_store_counts(state, req, cap_fbs, cap_crtcs, cap_conn, cap_enc): i64 {
+    store32(state + KMS_STATE_FIELD_COUNT_FBS,
+      _native_kms_clamp_count(load32(req + DRM_MODE_CARD_RES_COUNT_FBS), cap_fbs));
+    store32(state + KMS_STATE_FIELD_COUNT_CRTCS,
+      _native_kms_clamp_count(load32(req + DRM_MODE_CARD_RES_COUNT_CRTCS), cap_crtcs));
+    store32(state + KMS_STATE_FIELD_COUNT_CONN,
+      _native_kms_clamp_count(load32(req + DRM_MODE_CARD_RES_COUNT_CONN), cap_conn));
+    store32(state + KMS_STATE_FIELD_COUNT_ENCODERS,
+      _native_kms_clamp_count(load32(req + DRM_MODE_CARD_RES_COUNT_ENC), cap_enc));
+    return 0;
+}
+
+# native_kms_init with the GETRESOURCES call passed in: `getres(fd, req)` is
+# native_drm_mode_get_resources there, a fake kernel in the tests (4.5.3: the clamps between the
+# two passes sat between two live ioctls, out of every test's reach).
+fn _native_kms_init_via(fd, getres): i64 {
     if (fd <= 0) { return 0; }
-    var state = alloc(KMS_STATE_STRUCT_SIZE);
-    memset(state, 0, KMS_STATE_STRUCT_SIZE);
-    store64(state + KMS_STATE_FIELD_FD, fd);
 
     # ---- Pass 1: count-only (all *_ptr = 0, count_* = 0) ----
+    # 4.5.3 (audit #244): into the stack request first, and the state is taken only once it
+    # succeeded: a refused discovery (not a card, not a KMS device) kept its state for good.
     var req[64];
     memset(&req, 0, DRM_MODE_CARD_RES_SIZE);
-    var rc = native_drm_mode_get_resources(fd, &req);
+    var rc = fncall2(getres, fd, &req);
     if (rc != 0) { return 0; }
 
     var count_fbs   = load32(&req + DRM_MODE_CARD_RES_COUNT_FBS);
     var count_crtcs = load32(&req + DRM_MODE_CARD_RES_COUNT_CRTCS);
     var count_conn  = load32(&req + DRM_MODE_CARD_RES_COUNT_CONN);
     var count_enc   = load32(&req + DRM_MODE_CARD_RES_COUNT_ENC);
+
+    var state = _kms_state_take();
+    if (state == 0) { return 0; }
+    store64(state + KMS_STATE_FIELD_FD, fd);
 
     # Stash the framebuffer extent limits (these come back from the
     # count-pass; no need for a fill-pass to read them).
@@ -328,18 +402,19 @@ fn native_kms_init(fd): i64 {
       load32(&req + DRM_MODE_CARD_RES_MAX_HEIGHT));
 
     # ---- Pass 2: array fill ----
-    # Heap-allocate four u32 arrays sized by the pass-1 counts. Skip
-    # the alloc + ioctl for any zero-count category (e.g., a
-    # freshly-booted card with no FBs yet has count_fbs = 0).
-    var fb_ids   = 0;
-    var crtc_ids = 0;
-    var conn_ids = 0;
-    var enc_ids  = 0;
-
-    if (count_fbs > 0)   { fb_ids   = alloc(count_fbs * 4); }
-    if (count_crtcs > 0) { crtc_ids = alloc(count_crtcs * 4); }
-    if (count_conn > 0)  { conn_ids = alloc(count_conn * 4); }
-    if (count_enc > 0)   { enc_ids  = alloc(count_enc * 4); }
+    # Four u32 arrays sized by the pass-1 counts: the state's own room when the count fits, else
+    # the bump heap (_kms_state_ids; 4.5.3). Skip the array + ioctl for any zero-count category
+    # (e.g., a freshly-booted card with no FBs yet has count_fbs = 0).
+    var fb_ids   = _kms_state_ids(state, 0, count_fbs);
+    var crtc_ids = _kms_state_ids(state, 1, count_crtcs);
+    var conn_ids = _kms_state_ids(state, 2, count_conn);
+    var enc_ids  = _kms_state_ids(state, 3, count_enc);
+    var nomem = 0;   # a count the heap had no array for (the kernel would fault on its null ptr)
+    if (count_fbs > 0)   { if (fb_ids == 0)   { nomem = 1; } }
+    if (count_crtcs > 0) { if (crtc_ids == 0) { nomem = 1; } }
+    if (count_conn > 0)  { if (conn_ids == 0) { nomem = 1; } }
+    if (count_enc > 0)   { if (enc_ids == 0)  { nomem = 1; } }
+    if (nomem == 1) { native_kms_release(state); return 0; }
 
     memset(&req, 0, DRM_MODE_CARD_RES_SIZE);
     store64(&req + DRM_MODE_CARD_RES_FB_PTR,    fb_ids);
@@ -351,30 +426,16 @@ fn native_kms_init(fd): i64 {
     store32(&req + DRM_MODE_CARD_RES_COUNT_CONN,  count_conn);
     store32(&req + DRM_MODE_CARD_RES_COUNT_ENC,   count_enc);
 
-    rc = native_drm_mode_get_resources(fd, &req);
-    if (rc != 0) { return 0; }
+    rc = fncall2(getres, fd, &req);
+    if (rc != 0) { native_kms_release(state); return 0; }
 
     # The kernel may report fewer than pass-1 counts if a connector
     # was hot-unplugged between calls. Use the post-fill counts as
-    # the source of truth — but defensively clamp against the
-    # pre-fill capacity (audit MED-4). The kernel SHOULD never
-    # return more than the cap we passed in, but the TOCTOU window
-    # between the two ioctls is wide enough that we don't want a
-    # future kernel quirk or hot-add race to trick downstream code
-    # into reading past the end of the heap arrays we sized off
-    # pass-1 counts.
-    var actual_fbs   = load32(&req + DRM_MODE_CARD_RES_COUNT_FBS);
-    var actual_crtcs = load32(&req + DRM_MODE_CARD_RES_COUNT_CRTCS);
-    var actual_conn  = load32(&req + DRM_MODE_CARD_RES_COUNT_CONN);
-    var actual_enc   = load32(&req + DRM_MODE_CARD_RES_COUNT_ENC);
-    if (actual_fbs   > count_fbs)   { actual_fbs   = count_fbs; }
-    if (actual_crtcs > count_crtcs) { actual_crtcs = count_crtcs; }
-    if (actual_conn  > count_conn)  { actual_conn  = count_conn; }
-    if (actual_enc   > count_enc)   { actual_enc   = count_enc; }
-    store32(state + KMS_STATE_FIELD_COUNT_FBS,      actual_fbs);
-    store32(state + KMS_STATE_FIELD_COUNT_CRTCS,    actual_crtcs);
-    store32(state + KMS_STATE_FIELD_COUNT_CONN,     actual_conn);
-    store32(state + KMS_STATE_FIELD_COUNT_ENCODERS, actual_enc);
+    # the source of truth — but clamp against the pre-fill capacity
+    # (audit MED-4): a resource hot-added between the two ioctls
+    # reports a count past the heap arrays we sized off pass-1
+    # counts, and downstream code must not read past their end.
+    _native_kms_store_counts(state, &req, count_fbs, count_crtcs, count_conn, count_enc);
     store64(state + KMS_STATE_FIELD_FB_IDS,   fb_ids);
     store64(state + KMS_STATE_FIELD_CRTC_IDS, crtc_ids);
     store64(state + KMS_STATE_FIELD_CONN_IDS, conn_ids);
@@ -383,13 +444,15 @@ fn native_kms_init(fd): i64 {
     return state;
 }
 
-# Release a KmsState. The bump-allocator pattern means the heap
-# allocations themselves are not freed (consistent with
-# native_compute_dispatch_cached and similar paths) — we just zero
-# the struct so subsequent loads of stale ptrs surface as null.
-# Returns 0.
+# Release a KmsState. One native_kms_init made goes back to its pool (4.5.3, audit #244), zeroed
+# with its inline id arrays (an array too big for them stays on the bump heap). A caller's own
+# record (no pool mark at +72) is only zeroed, as every state was before, so subsequent loads of
+# stale ptrs surface as null. A second release finds the mark cleared. Returns 0.
 fn native_kms_release(state): i64 {
     if (state == 0) { return 0; }
+    if (load64(state + KMS_STATE_FIELD_POOL_MARK) == _KMS_STATE_POOLED) {
+        if (_recpool_give(_native_kms_state_pool, state)) { return 0; }
+    }
     memset(state, 0, KMS_STATE_STRUCT_SIZE);
     return 0;
 }
@@ -500,7 +563,7 @@ fn native_drm_connection_status_name(c): i64 {
 # (Step 7.1(a)) and queries each via the per-resource ioctls
 # (7.1(b)/(c) wrappers). Prints one line per connector and one per
 # encoder to stdout. HW-gated (ioctl-driven); CPU tests cover the
-# data-structure surface in mabda_v3_phase_d.tcyr.
+# data-structure surface in tests/tcyr/kms.tcyr.
 #
 # Output shape (one example line per category):
 #   conn 95 eDP-1 connected enc 94
@@ -656,57 +719,112 @@ const DRM_MODE_TYPE_PREFERRED = 0x08;
 const DRM_MODE_TYPE_USERDEF = 0x20;
 const DRM_MODE_TYPE_DRIVER  = 0x40;
 
-# Two-call wrapper for the connector's modes array. Pass 1: count-
-# only ioctl with all *_ptr=0 to discover count_modes. Pass 2:
+# Two-call wrapper for the connector's modes array. Pass 1: the
+# count, read without a forced probe (count_modes = 1 and a one-entry
+# scratch modeinfo; 4.5.3, audit #248 / #253: it was count_modes 0,
+# which re-probed the connector on a master fd). Pass 2:
 # heap-allocate count_modes × DRM_MODE_MODEINFO_SIZE bytes, refill.
 # Returns the heap pointer to the modes array on success (caller
 # treats as `drm_mode_modeinfo[count_modes]`); returns 0 on failure.
-# The count is written to `count_out` (u32) on success.
+# The count is written to `count_out` (u32): the modes' count on
+# success, 0 on every failure (4.5.3; a failed first pass left it
+# unwritten).
 #
 # The connection-status check is the caller's responsibility — a
 # disconnected connector still succeeds at the ioctl, just returns
 # count_modes=0 (and possibly some old EDID modes the kernel cached).
 # Callers wanting "modes from a live connector" filter on
-# DRM_MODE_CONNECTED first via native_drm_mode_get_connector.
+# DRM_MODE_CONNECTED first via native_drm_mode_get_connector, whose
+# zeroed request (count_modes 0) is the probe: on a master fd it
+# refreshes the connector's status and mode list, which this reads.
 fn native_kms_get_connector_modes(fd, conn_id, count_out): i64 {
+    return _kms_get_connector_modes_via(fd, conn_id, count_out, &native_drm_mode_get_connector);
+}
+
+# 4.5.3 (audit) — true when a GETCONNECTOR fill pass filled the modes array: the count the kernel
+# wrote back (`reported`) fits the `cap` entries it was given. drm_mode_getconnector copies the
+# modes only when the array holds them all and reports the connector's count either way, so when
+# the list grew past the array between the passes (a hotplug, a reprobe) it copied NOTHING (the
+# uapi: "the kernel won't fill any array which doesn't have the expected length"). The audit
+# 2026-04-30 MED-4 clamp read that as "the first `cap` were copied", which holds for GETRESOURCES
+# only, and returned the unfilled (zeroed) array as `cap` modes: a 0x0 mode, taken for success.
+fn _kms_fill_complete(cap, reported): bool {
+    return reported <= cap;
+}
+
+# The fill pass's tries: the first, then retries while the mode list keeps growing. libdrm
+# retries until the count is stable; here each try past the caller's array takes a new one from
+# the bump heap.
+const _KMS_GETCONNECTOR_TRIES = 4;
+
+# The size, in modeinfos (4352 bytes), of the stack array the mabda readers that keep the modes
+# only for their call read them into: the modeset (so the AMD configure), the NVIDIA configure
+# and native_kms_first_connected_mode. A connector with more takes the bump heap (4.5.3, audit
+# #244: every read took count x 68 bytes of it for good, about 2.7 KB for a monitor's 40 modes).
+const _KMS_MODES_BUF = 64;
+
+# native_kms_get_connector_modes with the GETCONNECTOR call passed in: `getconn(fd, req)` is
+# native_drm_mode_get_connector there, a fake kernel in the tests.
+fn _kms_get_connector_modes_via(fd, conn_id, count_out, getconn): i64 {
+    return _kms_get_connector_modes_into(fd, conn_id, 0, 0, count_out, getconn);
+}
+
+# _kms_get_connector_modes_via that reads the modes into `buf`, the caller's array of `cap`
+# modeinfos, while they fit it, and into a new bump-heap array only past that (`buf` 0: always
+# the heap). Returns `buf`, the heap array or 0, and the count to `count_out` (4.5.3, audit #244).
+fn _kms_get_connector_modes_into(fd, conn_id, buf, cap, count_out, getconn): i64 {
+    if (count_out == 0) { return 0; }
+    store32(count_out, 0);
     if (fd <= 0)      { return 0; }
     if (conn_id == 0) { return 0; }
-    if (count_out == 0) { return 0; }
+    var room_cap = cap;
+    if (buf == 0) { room_cap = 0; }
 
-    # ---- Pass 1: count-only ----
+    # ---- Pass 1: the count, without a forced probe ----
+    # count_modes 1 and a one-entry scratch modeinfo, the uapi's form (4.5.3, audit #248 / #253):
+    # with count_modes 0 the kernel force-probes the connector when the caller is the DRM master
+    # ("can be slow, might cause flickering and the ioctl will block"), and every reader has just
+    # probed it with its connector walk's GETCONNECTOR. The kernel fills the scratch entry only
+    # when the connector has exactly one mode; the fill pass reads it either way.
     var req[80];
+    var one[68];
     memset(&req, 0, DRM_MODE_GET_CONNECTOR_SIZE);
     store32(&req + DRM_MODE_GET_CONNECTOR_CONN_ID, conn_id);
-    var rc = native_drm_mode_get_connector(fd, &req);
-    if (rc != 0) { return 0; }
-
+    store32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES, 1);
+    store64(&req + DRM_MODE_GET_CONNECTOR_MODES_PTR, &one);
+    if (fncall2(getconn, fd, &req) != 0) { return 0; }
     var count = load32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES);
-    if (count == 0) {
-        store32(count_out, 0);
-        return 0;   # no modes — connector probably disconnected
-    }
+    if (count == 0) { return 0; }   # no modes — connector probably disconnected
 
     # ---- Pass 2: fill modes (skip encoders / props for this fn) ----
-    var modes = alloc(count * DRM_MODE_MODEINFO_SIZE);
-    memset(&req, 0, DRM_MODE_GET_CONNECTOR_SIZE);
-    store32(&req + DRM_MODE_GET_CONNECTOR_CONN_ID,     conn_id);
-    store64(&req + DRM_MODE_GET_CONNECTOR_MODES_PTR,   modes);
-    store32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES, count);
-    rc = native_drm_mode_get_connector(fd, &req);
-    if (rc != 0) {
-        store32(count_out, 0);
-        return 0;
+    # Retried with the count it reported while that is past the array (_kms_fill_complete). Only
+    # the fill pass is retried, as libdrm does. `buf` goes in with its whole capacity, so a list
+    # that grew within it is filled on the first try.
+    var tries = 0;
+    while (tries < _KMS_GETCONNECTOR_TRIES) {
+        tries = tries + 1;
+        var modes = buf;
+        var room = room_cap;
+        if (count > room_cap) {
+            modes = alloc(count * DRM_MODE_MODEINFO_SIZE);   # count only grows between tries
+            room = count;
+        }
+        if (modes == 0) { return 0; }
+        memset(&req, 0, DRM_MODE_GET_CONNECTOR_SIZE);
+        store32(&req + DRM_MODE_GET_CONNECTOR_CONN_ID,     conn_id);
+        store64(&req + DRM_MODE_GET_CONNECTOR_MODES_PTR,   modes);
+        store32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES, room);
+        if (fncall2(getconn, fd, &req) != 0) { return 0; }
+        # The kernel may also report fewer modes than pass 1 (some went away): it copied those.
+        var actual = load32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES);
+        if (_kms_fill_complete(room, actual)) {
+            if (actual == 0) { return 0; }   # all of them went: as pass 1's "no modes"
+            store32(count_out, actual);
+            return modes;
+        }
+        count = actual;
     }
-
-    # Kernel may report fewer modes if state changed between calls.
-    # Truth is the post-fill count, clamped against the pre-fill
-    # capacity (audit MED-4 — same TOCTOU defense as
-    # native_kms_init: never expose a count larger than the buffer
-    # we sized off pass-1).
-    var actual = load32(&req + DRM_MODE_GET_CONNECTOR_COUNT_MODES);
-    if (actual > count) { actual = count; }
-    store32(count_out, actual);
-    return modes;
+    return 0;   # the list kept growing: no complete fill to return
 }
 
 # Pick the index of the first mode with the PREFERRED bit set.
@@ -733,7 +851,9 @@ fn native_kms_pick_preferred_mode(modes_ptr, count): i64 {
 
 # Read mode dimensions out of a modes_ptr[idx] entry. Useful both
 # for the diagnostic and for callers that want to size a
-# framebuffer to match (Step 7.3). Returns 0 on null / out-of-range.
+# framebuffer to match (Step 7.3). Returns 0 for a null modes_ptr.
+# `idx` is not range-checked (these take no count): keep it below
+# the count native_kms_get_connector_modes wrote.
 fn native_kms_mode_hdisplay(modes_ptr, idx): i64 {
     if (modes_ptr == 0) { return 0; }
     return load16(modes_ptr + idx * DRM_MODE_MODEINFO_SIZE
@@ -814,9 +934,12 @@ const DRM_IOCTL_MODE_RMFB = 0xC00464AF;
 # Mapping for mabda's wgpu-parity color formats:
 #   wgpu RGBA8_UNORM (memory: R G B A)  ↔  DRM_FORMAT_ABGR8888
 #   wgpu BGRA8_UNORM (memory: B G R A)  ↔  DRM_FORMAT_ARGB8888
-# v3 Phase D scans out from RGBA8 BOs (matches the render path's
-# RT format), so ABGR8888 is the working format. XRGB / XBGR are
-# also exposed for opaque scanout where alpha is don't-care.
+# Every scanout FB mabda adds (native_kms_fb_cmd2_pack, on AMD and
+# NVIDIA) is DRM_FORMAT_XRGB8888: bytes B, G, R, X in memory, so a
+# pixel is the u32 0x00RRGGBB (programs/native_present_e2e.cyr).
+# Filling a frame as RGBA8 bytes swaps red and blue. (4.5.3: this
+# said ABGR8888 was the working format.) mabda adds no FB in the
+# other three; they are defined for reference.
 const DRM_FORMAT_XRGB8888 = 0x34325258;   # 'X' 'R' '2' '4'
 const DRM_FORMAT_ARGB8888 = 0x34325241;   # 'A' 'R' '2' '4'
 const DRM_FORMAT_XBGR8888 = 0x34324258;   # 'X' 'B' '2' '4'
@@ -1161,6 +1284,152 @@ fn native_kms_pick_crtc(enc, crtc_ids, crtc_count): i64 {
     return load32(crtc_ids + idx * 4);
 }
 
+# The encoder ids the modeset's Step A GETCONNECTOR has room for (4.5.3). The kernel copies the
+# list only when it fits, so a connector with more lists none: the unbound fallback then finds
+# no encoder, the stage -3 it always was. amdgpu lists one encoder a connector, one a CRTC on
+# DP-MST.
+const _KMS_CONN_ENC_CAP = 16;
+
+# 4.5.3 (audit) — the CRTC for a CONNECTED connector no encoder is bound to (GETCONNECTOR's
+# encoder_id 0): its CRTC was switched off, by mabda's own release when it had no console config
+# to put back or the restore was refused, by native_kms_release_scanout / native_kms_disable_crtc,
+# or by an earlier DRM master. `encs` holds the encoder ids GETCONNECTOR listed for it and
+# `count` the number it reported; the kernel copies the list only when it fits the
+# _KMS_CONN_ENC_CAP entries it was given, so a count of 0 or past that finds nothing. Takes the
+# first listed encoder no other connector is using (GETENCODER crtc_id 0; amdgpu's DP-MST
+# encoders are shared) and, of the CRTCs in its possible_crtcs, the first that is idle (GETCRTC
+# mode_valid 0). A CRTC that drives a display is never taken: SETCRTC would switch that display
+# off, and the release would put its config back onto this connector. Returns the CRTC id, or 0
+# (the modeset's stage -3). `getenc(fd, req)` and `getcrtc(fd, crtc_id, out)` are
+# native_drm_mode_get_encoder and native_kms_get_crtc, a fake kernel in the tests.
+fn _kms_unbound_crtc_via(fd, state, encs, count, getenc, getcrtc): i64 {
+    if (count <= 0)                { return 0; }
+    if (count > _KMS_CONN_ENC_CAP) { return 0; }   # the kernel copied no list
+    var crtc_ids   = kms_state_crtc_ids(state);
+    var crtc_count = kms_state_count_crtcs(state);
+    if (crtc_ids == 0) { return 0; }
+    if (crtc_count > 32) { crtc_count = 32; }      # possible_crtcs is a u32 mask
+    var enc[20];
+    var crtc[104];
+    var e = 0;
+    while (e < count) {
+        memset(&enc, 0, DRM_MODE_GET_ENCODER_SIZE);
+        store32(&enc + DRM_MODE_GET_ENCODER_ID, load32(encs + e * 4));
+        var usable = 0;
+        if (fncall2(getenc, fd, &enc) == 0) {
+            if (load32(&enc + DRM_MODE_GET_ENCODER_CRTC_ID) == 0) { usable = 1; }   # no one's
+        }
+        if (usable == 1) {
+            var poss = load32(&enc + DRM_MODE_GET_ENCODER_POSS_CRTCS);
+            var k = 0;
+            while (k < crtc_count) {
+                if (((poss >> k) & 1) == 1) {
+                    var cid = load32(crtc_ids + k * 4);
+                    if (cid != 0) {
+                        if (fncall3(getcrtc, fd, cid, &crtc) == 0) {
+                            if (load32(&crtc + DRM_MODE_CRTC_MODE_VALID) == 0) { return cid; }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        e = e + 1;
+    }
+    return 0;
+}
+
+# Steps A and B of native_kms_modeset_first_connected_save (4.5.3: split out so a fake kernel can
+# drive them): the first CONNECTED connector of KmsState `state`, its id written to `conn_out`
+# (u32), and the CRTC to drive it through. Returns the CRTC id, or the modeset's stage code: -2 no
+# connected connector, -3 connected but unbound, with no free encoder and idle CRTC
+# (_kms_unbound_crtc_via), -4 its encoder's GETENCODER failed, -5 no CRTC that encoder can use.
+# `getconn(fd, req)`, `getenc(fd, req)` and `getcrtc(fd, crtc_id, out)` are
+# native_drm_mode_get_connector, native_drm_mode_get_encoder and native_kms_get_crtc there.
+fn _kms_pick_output_via(card_fd, state, conn_out, getconn, getenc, getcrtc): i64 {
+    store32(conn_out, 0);
+    var conn_count = kms_state_count_conn(state);
+    var conn_ids   = kms_state_conn_ids(state);
+
+    # ---- Step A: walk connectors, find first CONNECTED ----
+    # The connector's encoder list rides on this GETCONNECTOR (4.5.3) for Step B's unbound
+    # fallback: a second call without a modes array would probe the connector again on a master
+    # fd (an EDID re-read).
+    var i = 0;
+    var conn_id = 0;
+    var encoder_id = 0;
+    var enc_count = 0;
+    var meta[80];
+    var encs[64];   # _KMS_CONN_ENC_CAP u32 encoder ids
+    memset(&encs, 0, 64);
+    while (i < conn_count) {
+        var cid = load32(conn_ids + i * 4);
+        memset(&meta, 0, DRM_MODE_GET_CONNECTOR_SIZE);
+        store32(&meta + DRM_MODE_GET_CONNECTOR_CONN_ID, cid);
+        store64(&meta + DRM_MODE_GET_CONNECTOR_ENCODERS_PTR, &encs);
+        store32(&meta + DRM_MODE_GET_CONNECTOR_COUNT_ENC, _KMS_CONN_ENC_CAP);
+        if (fncall2(getconn, card_fd, &meta) == 0) {
+            var status = load32(&meta + DRM_MODE_GET_CONNECTOR_CONNECTION);
+            if (status == DRM_MODE_CONNECTED) {
+                conn_id = cid;
+                encoder_id = load32(&meta + DRM_MODE_GET_CONNECTOR_ENCODER_ID);
+                enc_count = load32(&meta + DRM_MODE_GET_CONNECTOR_COUNT_ENC);
+                i = conn_count;   # break
+            }
+        }
+        i = i + 1;
+    }
+    if (conn_id == 0) { return -2; }   # no connected connector
+    store32(conn_out, conn_id);
+
+    # ---- Step B: get encoder, pick CRTC from possible_crtcs ----
+    # encoder_id == 0: connected but bound to no encoder, its CRTC switched off. 4.5.3 (audit):
+    # an idle CRTC one of its free encoders can drive (_kms_unbound_crtc_via). This was always -3
+    # ("for v2-native simplicity"), so once a release had switched the CRTC off every later
+    # configure in the process failed. NVIDIA's configure has its own (_nv_pick_idle_crtc).
+    if (encoder_id == 0) {
+        var unbound = _kms_unbound_crtc_via(card_fd, state, &encs, enc_count, getenc, getcrtc);
+        if (unbound == 0) { return -3; }
+        return unbound;
+    }
+    var enc_req[20];
+    memset(&enc_req, 0, DRM_MODE_GET_ENCODER_SIZE);
+    store32(&enc_req + DRM_MODE_GET_ENCODER_ID, encoder_id);
+    if (fncall2(getenc, card_fd, &enc_req) != 0) { return -4; }
+    var crtc_id = native_kms_pick_crtc(&enc_req, kms_state_crtc_ids(state), kms_state_count_crtcs(state));
+    if (crtc_id == 0) { return -5; }
+    return crtc_id;
+}
+
+# Steps A to C of the modeset (4.5.3, audit #252: so a fake kernel can drive them, and so the
+# size check comes before the modeset allocates anything): the connector and CRTC of
+# _kms_pick_output_via (the connector's id to `conn_out`, u32), then that connector's preferred
+# mode, copied into `mode_out` (DRM_MODE_MODEINFO_SIZE bytes, zeroed first). With `want_w` > 0, a
+# preferred mode that is not want_w x want_h is refused, the mode left in `mode_out`. Returns the
+# CRTC id, or the modeset's stage code: -2 to -5 (_kms_pick_output_via), -6 no modes, -12 not the
+# size wanted. The modes go to a stack array (_KMS_MODES_BUF entries; audit #244).
+fn _kms_pick_mode_via(card_fd, state, conn_out, mode_out, want_w, want_h, getconn, getenc, getcrtc): i64 {
+    memset(mode_out, 0, DRM_MODE_MODEINFO_SIZE);
+    var crtc_id = _kms_pick_output_via(card_fd, state, conn_out, getconn, getenc, getcrtc);
+    if (crtc_id < 0) { return crtc_id; }
+
+    # ---- Step C: get connector modes, pick preferred ----
+    var modes_buf[4352];   # _KMS_MODES_BUF x DRM_MODE_MODEINFO_SIZE
+    var mc[4];
+    var modes = _kms_get_connector_modes_into(card_fd, load32(conn_out), &modes_buf, _KMS_MODES_BUF, &mc,
+      getconn);
+    var n_modes = load32(&mc);
+    if (modes == 0)   { return -6; }
+    if (n_modes == 0) { return -6; }
+    var mode_idx = native_kms_pick_preferred_mode(modes, n_modes);
+    memcpy(mode_out, modes + mode_idx * DRM_MODE_MODEINFO_SIZE, DRM_MODE_MODEINFO_SIZE);
+    if (want_w > 0) {
+        if (native_kms_mode_hdisplay(mode_out, 0) != want_w) { return -12; }
+        if (native_kms_mode_vdisplay(mode_out, 0) != want_h) { return -12; }
+    }
+    return crtc_id;
+}
+
 # High-level: bridge a BO from `render_fd`'s handle namespace into
 # `card_fd`'s. Returns the new card-fd handle on success, or 0 on
 # failure. The transient dmabuf fd is closed before return — the
@@ -1181,8 +1450,9 @@ fn native_kms_import_bo(card_fd, render_fd, render_handle): i64 {
     store32(&exp_req + DRM_PRIME_HANDLE_FLAGS,  DRM_CLOEXEC | DRM_RDWR);
     var rc = native_drm_prime_handle_to_fd(render_fd, &exp_req);
     if (rc != 0) { return 0; }
+    # The kernel writes the fd only when the ioctl succeeds. (4.5.3: a `dmabuf_fd < 0` check
+    # here could never fire, load32 zero-extending, and was dropped.)
     var dmabuf_fd = load32(&exp_req + DRM_PRIME_HANDLE_FD);
-    if (dmabuf_fd < 0) { return 0; }
 
     # ---- Step 2: FD_TO_HANDLE on card_fd ----
     var imp_req[12];
@@ -1216,8 +1486,10 @@ fn native_kms_import_bo(card_fd, render_fd, render_handle): i64 {
 #     systemd-logind will hand master to the new process via the
 #     vt-active mechanism.
 #   - SETCRTC returns -EINVAL → mode/CRTC/encoder mismatch. The
-#     algorithm picks "lowest bit of possible_crtcs", which always
-#     yields a valid CRTC for the encoder per kernel guarantees.
+#     CRTC comes from native_kms_pick_crtc: the one already driving
+#     the encoder when the card lists it, else the lowest bit of the
+#     encoder's possible_crtcs (4.4.0 L3; this said the lowest bit
+#     alone). Either is a CRTC the kernel lets that encoder use.
 #     If we still see EINVAL, suspect mode struct corruption
 #     (memcpy from the wrong offset, etc.).
 #   - SETCRTC returns -EBUSY → CRTC already in use. Disable the
@@ -1228,7 +1500,8 @@ fn native_kms_import_bo(card_fd, render_fd, render_handle): i64 {
 # for clean teardown after a successful modeset.
 #   +0:  conn_id        (u32) — bound connector
 #   +4:  crtc_id        (u32) — bound CRTC
-#   +8:  fb_id          (u32) — kernel framebuffer ID (master fd)
+#   +8:  fb_id          (u32) — kernel framebuffer ID (master fd) of this
+#                               record's BO; a flip does not change it (4.5.3)
 #   +12: card_handle    (u32) — BO's master-fd handle (PRIME-imported)
 #   +16: render_handle  (u32) — BO's render-fd handle (allocator-side)
 #   +20: width          (u32) — pixels
@@ -1249,8 +1522,10 @@ const NATIVE_KMS_SCANOUT_BO_SIZE    = 36;
 # The mode native_kms_modeset_first_connected would set, without setting it: the preferred mode of
 # the first CONNECTED connector on card node `fd` (a query: no DRM master needed). Writes the width
 # at out+0 and the height at out+8 (i64 each). Returns 0, or -1 (bad argument, no connected
-# connector, no modes). An AMD native surface must be configured with exactly this size
-# (_backend_native_surface_configure refuses any other); NVIDIA's takes the size as a hint. 4.4.0.
+# connector, no modes). A native surface must be configured with exactly this size: the AMD
+# configure (_backend_native_surface_configure) refuses any other, and NVIDIA's since 4.5.3
+# (it took the size as a hint). 4.4.0. 4.5.3 (audit #244): its state goes back to the pool and
+# the modes are read into a stack array, so a query leaves nothing on the bump heap.
 fn native_kms_first_connected_mode(fd, out): i64 {
     if (out == 0) { return 0 - 1; }
     store64(out, 0);
@@ -1261,6 +1536,7 @@ fn native_kms_first_connected_mode(fd, out): i64 {
     var conn_count = kms_state_count_conn(state);
     var conn_ids = kms_state_conn_ids(state);
     var meta[80];
+    var mbuf[4352];   # _KMS_MODES_BUF x DRM_MODE_MODEINFO_SIZE
     var i = 0;
     while (i < conn_count) {
         var cid = load32(conn_ids + i * 4);
@@ -1270,7 +1546,8 @@ fn native_kms_first_connected_mode(fd, out): i64 {
             if (load32(&meta + DRM_MODE_GET_CONNECTOR_CONNECTION) == DRM_MODE_CONNECTED) {
                 var mc[4];
                 store32(&mc, 0);
-                var modes = native_kms_get_connector_modes(fd, cid, &mc);
+                var modes = _kms_get_connector_modes_into(fd, cid, &mbuf, _KMS_MODES_BUF, &mc,
+                  &native_drm_mode_get_connector);
                 var n = load32(&mc);
                 if (modes == 0) { native_kms_release(state); return 0 - 1; }
                 if (n == 0) { native_kms_release(state); return 0 - 1; }
@@ -1306,61 +1583,45 @@ fn native_kms_modeset_first_connected(card_fd, render_fd, state, out): i64 {
 # `saved` is zeroed when the read fails or `saved` is 0-sized garbage. NVIDIA's surface has
 # done this since N8.3; AMD's left a black screen until the kernel's console took it back. 4.4.0.
 fn native_kms_modeset_first_connected_save(card_fd, render_fd, state, out, saved): i64 {
+    return _kms_modeset_want(card_fd, render_fd, state, out, saved, 0, 0);
+}
+
+# native_kms_modeset_first_connected_save that refuses, before it allocates anything, a preferred
+# mode other than want_w x want_h (0, 0: any): stage -12, the mode's width and height written to
+# `out` (+20, +32) and nothing else of it set. 4.5.3 (audit #252): the AMD configure compared the
+# sizes only after the whole modeset, so each refused size cost a full-screen BO, PRIME, ADDFB2
+# and two visible SETCRTCs (to an unfilled frame and back), on the path its message steers to.
+fn _kms_modeset_want(card_fd, render_fd, state, out, saved, want_w, want_h): i64 {
+    return _kms_modeset_want_via(card_fd, render_fd, state, out, saved, want_w, want_h,
+      &native_drm_mode_get_connector, &native_drm_mode_get_encoder, &native_kms_get_crtc);
+}
+
+# _kms_modeset_want with Steps A to C's GETCONNECTOR / GETENCODER / GETCRTC through `getconn`,
+# `getenc` and `getcrtc` (_kms_pick_mode_via), so a fake kernel can drive the stage -12 hand-off
+# to the configure (the mode's size in `out`, returned before Step D). Steps D to G stay on the
+# real ioctls. 4.5.3 (audit #252).
+fn _kms_modeset_want_via(card_fd, render_fd, state, out, saved, want_w, want_h, getconn, getenc, getcrtc): i64 {
     if (card_fd <= 0)   { return -1; }
     if (render_fd <= 0) { return -1; }
     if (state == 0)     { return -1; }
     if (out == 0)       { return -1; }
     memset(out, 0, NATIVE_KMS_SCANOUT_SIZE);
 
-    var conn_count = kms_state_count_conn(state);
-    var conn_ids   = kms_state_conn_ids(state);
-    var crtc_count = kms_state_count_crtcs(state);
-    var crtc_ids   = kms_state_crtc_ids(state);
-
-    # ---- Step A: walk connectors, find first CONNECTED ----
-    var i = 0;
-    var conn_id = 0;
-    var encoder_id = 0;
-    var meta[80];
-    while (i < conn_count) {
-        var cid = load32(conn_ids + i * 4);
-        memset(&meta, 0, DRM_MODE_GET_CONNECTOR_SIZE);
-        store32(&meta + DRM_MODE_GET_CONNECTOR_CONN_ID, cid);
-        if (native_drm_mode_get_connector(card_fd, &meta) == 0) {
-            var status = load32(&meta + DRM_MODE_GET_CONNECTOR_CONNECTION);
-            if (status == DRM_MODE_CONNECTED) {
-                conn_id = cid;
-                encoder_id = load32(&meta + DRM_MODE_GET_CONNECTOR_ENCODER_ID);
-                i = conn_count;   # break
-            }
-        }
-        i = i + 1;
+    # ---- Steps A to C: the first CONNECTED connector, the CRTC to drive it, its preferred mode ----
+    # (_kms_pick_mode_via: -2 no connected connector, -3 unbound with no free encoder and idle
+    # CRTC, -4 GETENCODER failed, -5 no CRTC the encoder can use, -6 no modes, -12 another size.)
+    var conn_box[4];
+    var mode[68];   # DRM_MODE_MODEINFO_SIZE: the preferred mode, the one Step G sets
+    var crtc_id = _kms_pick_mode_via(card_fd, state, &conn_box, &mode, want_w, want_h, getconn, getenc, getcrtc);
+    var width  = native_kms_mode_hdisplay(&mode, 0);
+    var height = native_kms_mode_vdisplay(&mode, 0);
+    if (crtc_id == 0 - 12) {
+        store32(out + NATIVE_KMS_SCANOUT_WIDTH,  width);
+        store32(out + NATIVE_KMS_SCANOUT_HEIGHT, height);
+        return crtc_id;
     }
-    if (conn_id == 0) { return -2; }   # no connected connector
-
-    # ---- Step B: get encoder, pick CRTC from possible_crtcs ----
-    # If the connector reports encoder_id == 0 (connected but not
-    # currently bound), fall back to the connector's first usable
-    # encoder via the encoders_ptr array — Step 7.1(c) coverage.
-    # For v2-native simplicity, require an existing encoder_id.
-    if (encoder_id == 0) { return -3; }
-    var enc_req[20];
-    memset(&enc_req, 0, DRM_MODE_GET_ENCODER_SIZE);
-    store32(&enc_req + DRM_MODE_GET_ENCODER_ID, encoder_id);
-    if (native_drm_mode_get_encoder(card_fd, &enc_req) != 0) { return -4; }
-    var crtc_id = native_kms_pick_crtc(&enc_req, crtc_ids, crtc_count);
-    if (crtc_id == 0) { return -5; }
-
-    # ---- Step C: get connector modes, pick preferred ----
-    var modes_count[4];
-    store32(&modes_count, 0);
-    var modes = native_kms_get_connector_modes(card_fd, conn_id, &modes_count);
-    if (modes == 0) { return -6; }
-    var n_modes = load32(&modes_count);
-    if (n_modes == 0) { return -6; }
-    var mode_idx = native_kms_pick_preferred_mode(modes, n_modes);
-    var width  = native_kms_mode_hdisplay(modes, mode_idx);
-    var height = native_kms_mode_vdisplay(modes, mode_idx);
+    if (crtc_id < 0) { return crtc_id; }
+    var conn_id = load32(&conn_box);
 
     # ---- Step D: allocate render-fd BO sized to mode ----
     # Pitch rounded up to 256-byte alignment (AMD scanout requires it
@@ -1400,18 +1661,16 @@ fn native_kms_modeset_first_connected_save(card_fd, render_fd, state, out, saved
     }
 
     # ---- Step G: SETCRTC ----
-    # Connector list is a single u32 holding `conn_id`. The mode
-    # ptr indexes into the modes array we got in Step C — the
-    # array sticks around until the modes pointer is freed (which
-    # we don't do here; the bump allocator outlives this call).
+    # Connector list is a single u32 holding `conn_id`. The mode is
+    # Step C's copy of the preferred entry (4.5.3: the modes array is
+    # gone by now, on _kms_pick_mode_via's stack).
     var conn_list[4];
     store32(&conn_list, conn_id);
-    var mode_ptr = modes + mode_idx * DRM_MODE_MODEINFO_SIZE;
     if (saved != 0) {
         if (native_kms_get_crtc(card_fd, crtc_id, saved) != 0) { memset(saved, 0, DRM_MODE_CRTC_SIZE); }
     }
     var rc = native_kms_set_crtc(card_fd, crtc_id, fb_id,
-      &conn_list, 1, mode_ptr);
+      &conn_list, 1, &mode);
     if (rc != 0) {
         if (saved != 0) { memset(saved, 0, DRM_MODE_CRTC_SIZE); }
         native_kms_rm_fb(card_fd, fb_id);
@@ -1542,8 +1801,10 @@ const DRM_MODE_PAGE_FLIP_USER_DATA = 16;
 #   -EBUSY    — a previous flip is still pending on this CRTC
 #               (haven't received the vblank event yet)
 #   -EINVAL   — fb dimensions don't match CRTC's current mode
-#   -EACCES   — not master (Phase D pre-requisite — see logind
-#               note in memory)
+#   -EACCES   — not master (Phase D pre-requisite). Run from a tty,
+#               or take master through logind:
+#               gpu_surface_configure_native_logind (samvada 1.0 or
+#               later; it passed the 4.4.0 seat closeout)
 fn native_drm_mode_page_flip(fd, req): i64 {
     return _mabda_ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, req);
 }
@@ -1601,8 +1862,10 @@ const DRM_EVENT_VBLANK_CRTC_ID = 28;
 # Read DRM events from the fd. `buf` should be at least 32 bytes
 # for a single drm_event_vblank; a larger buffer can hold multiple
 # queued events. Returns the number of bytes read (positive),
-# 0 if no events available (only with O_NONBLOCK), or negative
-# errno on failure. SYS_READ = 0 on x86_64.
+# -EAGAIN (-11) when nothing is queued on a non-blocking fd (4.5.3:
+# this said 0), -1 for a bad argument, or another negative errno.
+# A blocking fd waits; native_drm_wait_event polls first, with a
+# deadline. SYS_READ = 0 on x86_64.
 fn native_drm_read_event(fd, buf, n): i64 {
     if (fd <= 0)  { return -1; }
     if (buf == 0) { return -1; }
@@ -1619,6 +1882,8 @@ fn native_drm_read_event(fd, buf, n): i64 {
 # `timeout_ms` is a deadline for the whole call (4.4.0 audit L1): a poll interrupted by a signal
 # (-EINTR) polls again for the time that is left, and does not count as one of the 4 spurious
 # wakeups allowed. Each retry used to restart the full timeout, so four EINTRs made it 4 s.
+# A `timeout_ms` of 0 checks once without blocking, as poll(2)'s does (4.5.3, audit: the call
+# polls at least once; it returned -ETIME before polling, an event already queued or not).
 const NATIVE_DRM_EVENT_TIMEOUT_MS = 1000;
 fn native_drm_wait_event(fd, buf, n, timeout_ms): i64 {
     if (fd <= 0)  { return -1; }
@@ -1631,9 +1896,12 @@ fn native_drm_wait_event(fd, buf, n, timeout_ms): i64 {
     var loops = 0;
     while (loops < 1024) {
         loops = loops + 1;
+        # A spent deadline polls with 0 on the first pass and ends the wait on any later one.
+        # left_ms is never negative: poll(2) takes a negative timeout as "wait forever".
         var left_ns = deadline - _native_mono_ns();
-        if (left_ns <= 0) { return 0 - 62; }
-        var left_ms = (left_ns + 999999) / 1000000;
+        var left_ms = 0;
+        if (left_ns > 0) { left_ms = (left_ns + 999999) / 1000000; }
+        if (left_ns <= 0) { if (loops > 1) { return 0 - 62; } }
         memset(&pfd, 0, 8);
         store32(&pfd, fd);
         store16(&pfd + 4, 1);                     # events = POLLIN
@@ -1688,10 +1956,17 @@ fn _native_kms_wait_flip(card_fd, want, crtc_id, user_data, seq_out): i64 {
         if (n < DRM_EVENT_VBLANK_SIZE) { return 0 - 2; }
         var off = 0;
         while (off < n) {
+            # 4.5.3 (audit): every read stays inside the n bytes read. A header cut off by the
+            # read's end, a length shorter than a header (the next "header" overlapped this one)
+            # and a FLIP_COMPLETE too short for its user_data / sequence / CRTC id (read up to
+            # 31 bytes past buf) are malformed. drm_read returns whole 32-byte events, so this
+            # takes a malformed reply or a fd that is not a DRM card.
+            if (off + DRM_EVENT_HEADER_SIZE > n) { return 0 - 3; }   # header past read end
             var ev_len = drm_event_length(&buf + off);
-            if (ev_len <= 0) { return 0 - 3; }          # malformed header, can't advance
-            if (off + ev_len > n) { return 0 - 3; }     # length past read end
+            if (ev_len < DRM_EVENT_HEADER_SIZE) { return 0 - 3; }    # malformed, can't advance
+            if (off + ev_len > n) { return 0 - 3; }                  # length past read end
             if (drm_event_type(&buf + off) == DRM_EVENT_FLIP_COMPLETE) {
+                if (ev_len < DRM_EVENT_VBLANK_SIZE) { return 0 - 3; }   # no room for its payload
                 if (_native_kms_flip_matches(&buf + off, want, crtc_id, user_data) == 1) {
                     if (seq_out != 0) { store32(seq_out, drm_event_vblank_sequence(&buf + off)); }
                     return 0;
@@ -1706,12 +1981,97 @@ fn _native_kms_wait_flip(card_fd, want, crtc_id, user_data, seq_out): i64 {
 # A present's negative result as a GPU_ERR_*: the flip drain's own -2 (no flip-complete, or a
 # short read) and -3 (a malformed event) are a lost surface; anything else is a kernel errno.
 # Shared by the AMD and NVIDIA presents (4.4.0 audit L2: NVIDIA read -2 as ENOENT, "no
-# adapter"). 0 stays 0.
+# adapter"), for the page flip's result as well as the wait's. 0 stays 0.
+# 4.5.3 (audit): two more are not the errno table's ADAPTER_NOT_FOUND, which is about opening a
+# device. -1 is mabda's own bad-argument sentinel (no card fd, CRTC or FB: a released or never
+# configured surface; no present-path syscall returns -EPERM): GPU_ERR_SURFACE_CONFIG, as wgpu
+# answers a present on an unconfigured surface. -EACCES is PAGE_FLIP refused for want of DRM
+# master (a VT switch, a logind PauseDevice): the surface is lost, the device is not.
 fn _native_present_rc_to_gpu_err(rc): i64 {
     if (rc == 0)     { return 0; }
+    if (rc == 0 - 1) { return GPU_ERR_SURFACE_CONFIG; }
     if (rc == 0 - 2) { return GPU_ERR_SURFACE_LOST; }
     if (rc == 0 - 3) { return GPU_ERR_SURFACE_LOST; }
+    if (rc == 0 - 13) { return GPU_ERR_SURFACE_LOST; }   # -EACCES
     return _native_neg_rc_to_gpu_err(rc);
+}
+
+# 4.5.3 (audit) — the user_data of a page flip mabda issues: a process-wide flip count in the
+# high 32 bits and the FB id in the low 32. It was the FB id alone, so a present retried after
+# its wait timed out (the front never moved, so it flipped the same FB again) took the late
+# FLIP_COMPLETE of the first flip for its own: same user_data, same CRTC. A flip of an FB id the
+# kernel reused (a surface configured again) could take an old surface's late event the same
+# way. The count skips 0, so it never equals a bare FB id.
+var _native_kms_flip_count = 0;
+
+# The next flip's count, 1..0xFFFFFFFF, wrapping.
+fn _native_kms_next_flip_seq(): i64 {
+    _native_kms_flip_count = (_native_kms_flip_count + 1) & 0xFFFFFFFF;
+    if (_native_kms_flip_count == 0) { _native_kms_flip_count = 1; }
+    return _native_kms_flip_count;
+}
+
+fn _native_kms_flip_ud(seq, fb_id): i64 {
+    return ((seq & 0xFFFFFFFF) << 32) | (fb_id & 0xFFFFFFFF);
+}
+
+# 4.5.3 (audit) — a surface's pending flip: one whose PAGE_FLIP the kernel accepted while the
+# wait for its FLIP_COMPLETE failed (a timeout). The kernel completes it all the same, so the
+# surface's back FB became front when the flip was accepted, and the FB acquire hands out next
+# may stay on screen until it lands: the surface's acquire and present wait for it first. They
+# used to leave the front where it was, so the next acquire handed out the FB being flipped to.
+# `pending` points at the surface's u32 flip_pending word: bits 0..15 the waits left for the
+# flip, 0 when none is pending, and bit 16 _NATIVE_KMS_FRAME_QUEUED (below). The surface sets the
+# waits to _NATIVE_KMS_FLIP_WAITS when the kernel accepts a flip; they are cleared once the
+# flip's event is read. Returns 0 when nothing is pending or the flip landed, else the wait's
+# negative code (a present then flips nothing: a PAGE_FLIP before the pending one lands gets
+# -EBUSY, GPU_ERR_DEVICE_REQUEST). After the last wait fails (3 s in all, the present's own wait
+# included) the flip stops being pending, its event taken as lost (read off the fd by another
+# reader): the surface does not wait on it for good, and a flip that is in fact still queued
+# then refuses the next PAGE_FLIP (-EBUSY), a stuck display's answer.
+const _NATIVE_KMS_FLIP_WAITS = 3;
+const _NATIVE_KMS_FLIP_WAITS_MASK = 0xFFFF;
+
+# 4.5.3 (audit) — bit 16 of the flip_pending word: the frame acquired last is queued already, by
+# a present whose flip the kernel accepted but whose wait then failed (that present returned the
+# wait's error, GPU_ERR_SURFACE_TIMEOUT for a timeout, which is recoverable). A present before
+# the next acquire issues no flip of its own: it waits for that flip and returns 0 once it
+# landed, so a retried present shows its own frame. Without it the retry flipped the other FB,
+# which still held the frame before, back on screen. Acquire clears it.
+const _NATIVE_KMS_FRAME_QUEUED = 0x10000;
+
+fn _native_kms_drain_pending(card_fd, crtc_id, pending, user_data): i64 {
+    var word = load32(pending);
+    var left = word & _NATIVE_KMS_FLIP_WAITS_MASK;
+    if (left == 0) { return 0; }
+    var rc = native_kms_wait_flip_for(card_fd, crtc_id, user_data, 0);
+    if (rc == 0) { left = 0; } else { left = left - 1; }
+    store32(pending, (word & _NATIVE_KMS_FRAME_QUEUED) | left);
+    return rc;
+}
+
+# A present's wait for the flip it just queued returned `rc`: on a failure the frame stays
+# queued (the kernel completes the flip all the same), so mark it _NATIVE_KMS_FRAME_QUEUED and a
+# retried present only waits for it. Returns rc.
+fn _native_kms_frame_queued(pending, rc): i64 {
+    if (rc != 0) { store32(pending, load32(pending) | _NATIVE_KMS_FRAME_QUEUED); }
+    return rc;
+}
+
+# An acquire handed out the next frame: the present after it flips that one. Clears
+# _NATIVE_KMS_FRAME_QUEUED (writes only when it is set, so a zeroed record stays untouched).
+fn _native_kms_frame_acquired(pending): i64 {
+    var word = load32(pending);
+    if ((word & _NATIVE_KMS_FRAME_QUEUED) != 0) { store32(pending, word & _NATIVE_KMS_FLIP_WAITS_MASK); }
+    return 0;
+}
+
+# A surface acquire refused because its pending flip did not land (`rc`, the wait's code):
+# 0, with the reason recorded (GPU_ERR_SURFACE_TIMEOUT for a timeout: acquire again).
+fn _native_kms_acquire_refuse(rc): i64 {
+    _gpu_err_record(_native_present_rc_to_gpu_err(rc),
+      "native surface: the previous present's page flip has not completed", 1);
+    return 0;
 }
 
 # Convenience accessors for a freshly-read drm_event_vblank.
@@ -1733,11 +2093,14 @@ fn drm_event_vblank_crtc_id(buf): i64 { return load32(buf + DRM_EVENT_VBLANK_CRT
 # the bound CRTC to a new FB ID, wait for the flip-complete
 # vblank event, return the kernel's vblank sequence number.
 # Repeating with two FBs (rendering to whichever isn't currently
-# scanning out) is the v3.0 vsync-paced present loop.
+# scanning out) is the v3.0 vsync-paced present loop; the caller
+# tracks which FB is on screen (the scanout record keeps its own).
 #
 # Caveat (same as 7.2(d)): page-flip returns -EACCES if the fd
-# isn't master. See `project_phase_d_master_logind_blocker`
-# memory for workaround paths.
+# isn't master. Run from a tty, or take master through logind:
+# gpu_surface_configure_native_logind (`-D MABDA_LOGIND`, samvada
+# 1.0 or later, which passed the 4.4.0 seat closeout; see the
+# "samvada wiring" section of docs/guides/native-migration.md).
 
 # NativeKmsFb layout (32 bytes) — a self-contained "framebuffer +
 # its backing BO" bundle. Returned by native_kms_alloc_fb;
@@ -1879,29 +2242,35 @@ fn native_kms_release_fb(card_fd, render_fd, fb): i64 {
 }
 
 # Page-flip a scanout's CRTC to a new FB and block until the
-# kernel reports flip-complete. Updates scanout.fb_id to the new
-# value on success so subsequent presents target the right CRTC
-# state. If `sequence_out` is non-null, writes the kernel's
-# vblank sequence number there — useful for present-time
-# tracking and stutter detection.
+# kernel reports flip-complete. If `sequence_out` is non-null,
+# writes the kernel's vblank sequence number there — useful for
+# present-time tracking and stutter detection.
+# The scanout record is only read (its CRTC): it describes the FB
+# it owns, whose id native_kms_release_scanout removes, and which
+# FB is on screen is the caller's to track. 4.5.3 (audit): a
+# completed flip wrote new_fb_id into the record's fb_id, so after
+# an odd number of flips the release removed the other FB and
+# leaked the scanout's own (the 4.4.0 double-buffer bug's cause,
+# which the surface had to undo after every flip).
 #
 # Return codes:
-#    0  — flip completed, scanout updated
+#    0  — flip completed
 #   -1  — invalid args
-#   <0 — propagated kernel errno from page-flip ioctl OR from
-#        the read(2) on the event fd OR `-2` if read returned
-#        fewer bytes than a drm_event_vblank OR `-3` if the
-#        event we drained wasn't FLIP_COMPLETE (could happen
-#        if some other queued event lives in the read queue;
-#        v3.0 single-flip path doesn't expect that, but the
-#        diagnostic value is worth the rc).
+#   -2  — a short read, or no matching FLIP_COMPLETE within 16 reads
+#   -3  — a malformed event
+#   -62 — (-ETIME) the flip's event did not arrive within the wait (1 s). The
+#         kernel still completes a flip it accepted.
+#   <0  — any other: a kernel errno from the page flip, or from the poll or
+#         read of the event.
+# A failed wait does not say whether the kernel accepted the flip. The surface
+# presents (the AMD and NVIDIA slots) issue the flip and the wait themselves and
+# keep such a flip pending (_native_kms_drain_pending, 4.5.3).
 #
-# Caveat: this is the simplest possible single-flip + blocking-
-# read shape. A real present loop would either (a) use a
-# non-blocking read with poll/epoll on the fd, or (b) batch
-# multiple events. v3.0 keeps this simple; consumers needing
-# more sophisticated event handling can call native_kms_page_flip
-# + native_drm_read_event directly.
+# The flip carries its own user_data (_native_kms_flip_ud, 4.5.3), and the
+# wait polls the fd first (a logind fd is non-blocking) and takes only this
+# flip's FLIP_COMPLETE (native_kms_wait_flip_for, 4.4.0).
+# Consumers needing other event handling can call native_kms_page_flip +
+# native_drm_read_event directly.
 fn native_kms_present(card_fd, scanout, new_fb_id, sequence_out): i64 {
     if (card_fd <= 0)   { return -1; }
     if (scanout == 0)   { return -1; }
@@ -1910,11 +2279,13 @@ fn native_kms_present(card_fd, scanout, new_fb_id, sequence_out): i64 {
     var crtc_id = load32(scanout + NATIVE_KMS_SCANOUT_CRTC_ID);
     if (crtc_id == 0) { return -1; }
 
-    # User_data carries the new FB ID — convenient echo for any
-    # caller that wants to verify the event matches the flip.
+    # User_data carries the new FB ID in its low 32 bits, and since 4.5.3 (audit) a flip
+    # count in the high 32: the FB id alone was shared by a retry of the same FB and the
+    # late FLIP_COMPLETE of a flip whose wait timed out, which the retry took for its own.
+    var ud = _native_kms_flip_ud(_native_kms_next_flip_seq(), new_fb_id);
     var rc = native_kms_page_flip(card_fd, crtc_id, new_fb_id,
       DRM_MODE_PAGE_FLIP_EVENT,
-      new_fb_id);
+      ud);
     if (rc != 0) { return rc; }
 
     # Audit MED-6 (2026-04-30): drain events until FLIP_COMPLETE
@@ -1928,15 +2299,11 @@ fn native_kms_present(card_fd, scanout, new_fb_id, sequence_out): i64 {
     # any pathological event-spew from spinning the present loop
     # forever (16 * 8 events = 128 events drained before bail-out).
     # 4.4.0: the drain moved to native_kms_wait_flip_for, which polls first (a logind fd is
-    # non-blocking) and takes only this flip's event (its user_data, new_fb_id, and CRTC).
+    # non-blocking) and takes only this flip's event (its user_data and CRTC).
     var seq[4];
     store32(&seq, 0);
-    var wr = native_kms_wait_flip_for(card_fd, crtc_id, new_fb_id, &seq);
+    var wr = native_kms_wait_flip_for(card_fd, crtc_id, ud, &seq);
     if (wr != 0) { return wr; }
-
-    # Update scanout's bound FB so subsequent operations have the
-    # right state.
-    store32(scanout + NATIVE_KMS_SCANOUT_FB_ID, new_fb_id);
 
     if (sequence_out != 0) {
         store32(sequence_out, load32(&seq));

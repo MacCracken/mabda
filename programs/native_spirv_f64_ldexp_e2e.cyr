@@ -3,9 +3,20 @@
 # out[lid.x] = ldexp(a[lid.x], 3) = a * 2^3 = a*8  (OpExtInst GLSL.std.450 Ldexp, f64-valid). Exercises
 # the OpExtInst Ldexp wiring (-> MIR_OP_F64_LDEXP / v_ldexp_f64). The 2^k primitive a consumer needs to
 # reconstruct a hand-rolled exp. Result is BIT-EXACT (ldexp is exact: just an exponent add).
-# Linked native via `make test-native-spirv-f64-ldexp-e2e`. Exit: 0 pass; 2 compile; 9 dispatch; 11 mismatch.
+# Linked native via `make test-native-spirv-f64-ldexp-e2e`.
+#
+# 4.5.3 (audit #348 / #350) — two more phases, through the public gpu_* API:
+#   2. the same kernel with LITERAL exponents (-1 and 100: outside the inline range [-16, 64], so
+#      v_ldexp_f64 reads the exponent from the materialization scratch VGPR). Before 4.5.3 that
+#      scratch was v5, the HIGH HALF of a = v[4:5]: every lane came back NaN. Want a/2 and a*2^100.
+#   3. the scratch-grant kernel (tests/tcyr/spirv_audit_kernels.cyr): ldexp(a, -1) whose VGPR
+#      high-water is a single value at v7, so the scratch is v8, one past the 8 VGPRs RSRC1 used
+#      to grant (it did not count v_ldexp_f64). Want o = a/2 and q[i] = 15i + 365.
+# Prints one line per phase; "OK" at the end only if every lane of every phase is bit-exact.
+# Exit: 0 pass; 2 compile; 5 buffers; 9 dispatch; 11 phase-1 mismatch; 12 phase 2; 13 phase 3.
 
 include "src/lib.cyr"
+include "tests/tcyr/spirv_audit_kernels.cyr"
 
 fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
 fn print_i64(n): i64 { var b[32]; memset(&b, 0, 32); var l = fmt_int_buf(n, &b); syscall(1, 1, &b, l); return 0; }
@@ -197,6 +208,127 @@ fn build_kernel(buf): i64 {
     return 608;
 }
 
+# Phases 2 and 3: `nb` (<= 4) fresh 4 KiB GTT buffers, zeroed, mapped at vbase + k * 2 MiB (below
+# the texture VA region the module's ISA BO comes from), recorded in handles / maps / vas and in
+# the gpu_compute_dispatch binding record bp. Returns 0, or 5 if a BO or map failed.
+fn mk_bufs(fd, nb, vbase, handles, maps, vas, bp): i64 {
+    store64(bp + 0, nb);
+    var k = 0;
+    while (k < nb) {
+        var bo[16];
+        if (native_bo_create_gtt(fd, 4096, &bo) != 0) { return 5; }
+        var h = load64(&bo + 0);
+        var mp = load64(&bo + 8);
+        memset(mp, 0, 4096);
+        var va = vbase + k * 0x200000;
+        if (native_gem_va_map(fd, h, va, 4096, _NATIVE_PERM_DATA) != 0) { return 5; }
+        store64(handles + k * 8, h);
+        store64(maps + k * 8, mp);
+        store64(vas + k * 8, va);
+        store64(bp + 8 + k * 16, h);
+        store64(bp + 16 + k * 16, va);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn free_bufs(fd, nb, handles, maps, vas): i64 {
+    var k = 0;
+    while (k < nb) {
+        native_gem_va_unmap(fd, load64(handles + k * 8), load64(vas + k * 8), 4096);
+        native_bo_release_gtt(fd, load64(handles + k * 8), load64(maps + k * 8), 4096);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Phase 2: ldexp(a[i], e) for the literal exponent word `ew`; o[i] must be a[i]'s bits with
+# `delta` added to the exponent field (every input and result is a normal double). Returns the
+# number of wrong lanes, or a negative exit code.
+fn phase_literal(ctx, fd, ew, delta, av): i64 {
+    var spv[800];
+    var n = build_kernel(&spv);
+    store32(&spv + 380, ew);                     # %18 = OpConstant %int <ew>
+    var shmod = gpu_shader_module_create_spirv(ctx, &spv, n);
+    if (shmod == 0) {
+        print_cstr("FAIL: create, reason: "); print_cstr(gpu_shader_error_name(gpu_last_shader_error()));
+        print_cstr("\n");
+        return 0 - 2;
+    }
+    var hs[32]; var ms[32]; var vs[32]; var bp[72];
+    if (mk_bufs(fd, 2, 0xFFFF800100800000, &hs, &ms, &vs, &bp) != 0) { return 0 - 5; }
+    var am = load64(&ms + 0);
+    var om = load64(&ms + 8);
+    var i = 0;
+    while (i < N_LANES) { store64(am + i * 8, load64(av + i * 8)); i = i + 1; }
+    var rc = gpu_compute_dispatch(ctx, shmod, 1, 1, 1, &bp);
+    var bad = 0;
+    if (rc != 0) { print_cstr("FAIL: dispatch rc="); print_i64(rc); print_cstr("\n"); bad = 0 - 9; }
+    i = 0;
+    while (bad >= 0) {
+        if (i >= N_LANES) { break; }
+        var got = load64(om + i * 8);
+        var want = load64(av + i * 8) + delta;
+        if (got != want) {
+            print_cstr("    ["); print_i64(i); print_cstr("] got "); print_hex64(got);
+            print_cstr(" want "); print_hex64(want); print_cstr("\n");
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    free_bufs(fd, 2, &hs, &ms, &vs);
+    gpu_shader_module_release(ctx, shmod);
+    return bad;
+}
+
+# Phase 3: the scratch-grant kernel. Bindings a (f64), o (f64), u (u32), q (u32); u[k] = 3k + 1,
+# so q[i] = u[i+8] + u[i+16] + u[i+24] + u[i+32] + u[i+40] = 15i + 365. Returns wrong lanes or
+# a negative exit code.
+fn phase_grant(ctx, fd, av): i64 {
+    var spv[1400];
+    var n = _spv_build_f64_ldexp_grant(&spv);
+    var shmod = gpu_shader_module_create_spirv(ctx, &spv, n);
+    if (shmod == 0) {
+        print_cstr("FAIL: create, reason: "); print_cstr(gpu_shader_error_name(gpu_last_shader_error()));
+        print_cstr("\n");
+        return 0 - 2;
+    }
+    var hs[32]; var ms[32]; var vs[32]; var bp[72];
+    if (mk_bufs(fd, 4, 0xFFFF800100800000, &hs, &ms, &vs, &bp) != 0) { return 0 - 5; }
+    var am = load64(&ms + 0);
+    var om = load64(&ms + 8);
+    var um = load64(&ms + 16);
+    var qm = load64(&ms + 24);
+    var i = 0;
+    while (i < N_LANES) { store64(am + i * 8, load64(av + i * 8)); i = i + 1; }
+    i = 0;
+    while (i < 64) { store32(um + i * 4, 3 * i + 1); i = i + 1; }
+    var rc = gpu_compute_dispatch(ctx, shmod, 1, 1, 1, &bp);
+    var bad = 0;
+    if (rc != 0) { print_cstr("FAIL: dispatch rc="); print_i64(rc); print_cstr("\n"); bad = 0 - 9; }
+    i = 0;
+    while (bad >= 0) {
+        if (i >= N_LANES) { break; }
+        var go = load64(om + i * 8);
+        var wo = load64(av + i * 8) - 0x0010000000000000;
+        var gq = load32(qm + i * 4);
+        if (go != wo) {
+            print_cstr("    o["); print_i64(i); print_cstr("] got "); print_hex64(go);
+            print_cstr(" want "); print_hex64(wo); print_cstr("\n");
+            bad = bad + 1;
+        }
+        if (gq != 15 * i + 365) {
+            print_cstr("    q["); print_i64(i); print_cstr("] got "); print_i64(gq);
+            print_cstr(" want "); print_i64(15 * i + 365); print_cstr("\n");
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    free_bufs(fd, 4, &hs, &ms, &vs);
+    gpu_shader_module_release(ctx, shmod);
+    return bad;
+}
+
 fn main(): i64 {
     alloc_init();
     print_cstr("mabda native f64 Ldexp e2e (F.7f.10) — OpExtInst Ldexp on Cezanne\n");
@@ -254,8 +386,26 @@ fn main(): i64 {
         if (got != ref) { print_cstr("   <-- MISMATCH"); ok = 0; }
         print_cstr("\n"); i = i + 1;
     }
+    if (ok == 0) { gpu_context_release(ctx); print_cstr("\nFAIL: ldexp not bit-exact\n"); return 11; }
+    print_cstr("\nphase 1 OK — ldexp(a, 3) bit-exact\n\n");
+    # Phase 2 (4.5.3 #348): literal exponents, through the scratch VGPR.
+    var b1 = phase_literal(ctx, fd, 0xFFFFFFFF, 0 - 0x0010000000000000, &av);
+    if (b1 < 0) { gpu_context_release(ctx); return 0 - b1; }
+    print_cstr("phase 2: ldexp(a, -1)  -> "); print_i64(N_LANES - b1); print_cstr("/8 lanes bit-exact\n");
+    var b2 = phase_literal(ctx, fd, 100, 100 * 0x0010000000000000, &av);
+    if (b2 < 0) { gpu_context_release(ctx); return 0 - b2; }
+    print_cstr("phase 2: ldexp(a, 100) -> "); print_i64(N_LANES - b2); print_cstr("/8 lanes bit-exact\n");
+    if (b1 + b2 > 0) {
+        gpu_context_release(ctx);
+        print_cstr("\nFAIL: a literal ldexp exponent clobbered its operand (the scratch VGPR, #348)\n");
+        return 12;
+    }
+    # Phase 3 (4.5.3 #350): the scratch above a high-water that is a multiple of 4.
+    var b3 = phase_grant(ctx, fd, &av);
     gpu_context_release(ctx);
-    if (ok == 0) { print_cstr("\nFAIL: ldexp not bit-exact\n"); return 11; }
-    print_cstr("\nOK — f64 Ldexp correct on Cezanne (F.7f.10)\n");
+    if (b3 < 0) { return 0 - b3; }
+    print_cstr("phase 3: scratch-grant kernel -> "); print_i64(b3); print_cstr(" wrong values (o and q)\n");
+    if (b3 > 0) { print_cstr("\nFAIL: the scratch VGPR lies outside the RSRC1 grant (#350)\n"); return 13; }
+    print_cstr("\nOK — f64 Ldexp correct on Cezanne (F.7f.10; literal exponents + scratch grant, 4.5.3)\n");
     return 0;
 }

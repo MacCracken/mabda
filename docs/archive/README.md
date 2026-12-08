@@ -84,3 +84,7 @@ post-mortem value. `CHANGELOG.md` and the ADRs are the authoritative record.
 - `development/nvidia-n4/n6/n7-capture-notes.md` — decoded NVK Vulkan captures
   (compute / texture-sampling / triangle-draw) that seeded the v4.0 NVIDIA
   backend; `development/nvidia-bringup-hardware.md` — the TU116 HW ladder.
+- `scripts/` — the v3.0 AMD bring-up diagnostics (the session 23-25 spike
+  runners and `capture-tdr.sh`), moved out of `scripts/` in 4.5.3; their
+  outputs are in `issues/session24/`, `session25/` and `session25b/`. They
+  hang the GPU by design: never run them (`scripts/README.md` says why).

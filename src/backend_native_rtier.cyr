@@ -12,7 +12,9 @@
 # Entry-point names are not read: a pre-compiled module has one entry. Anything
 # else returns 0 / GPU_ERR_NOT_IMPLEMENTED with the reason recorded (gpu_error_  #skip-lint
 # message). gpu_render_pass_set_pipeline + gpu_render_pass_draw_vertices
-# (first_vertex 0, first_instance 0) map to the backend's existing draw. The rest
+# (first_vertex 0, first_instance 0, one instance, at least one vertex: a zero
+# vertex count is GPU_ERR_OTHER with the reason, as the backends' draws have
+# returned since audit LOW-4) map to the backend's existing draw. The rest
 # of the tier — layouts, groups, sampler objects, vertex / index buffers,
 # indexed draws, viewport, scissor, blend constant — needs a render-capable
 # native shader path (a WGSL front end or SPIR-V render lowering: soorat's
@@ -64,6 +66,30 @@ fn _native_rtier_draw_unsupported(fv, fi): i64 {
     return 0;
 }
 
+# 4.5.3 (audit) — the counts, checked once a pipeline is bound: at least one vertex
+# (GPU_ERR_OTHER, the draws' audit LOW-4 contract) and one instance (GPU_ERR_NOT_
+# IMPLEMENTED, on both backends: NVIDIA's draw returned GPU_ERR_OTHER for it, and
+# neither draw recorded why). Returns 0, or the GPU_ERR_* with the reason recorded.
+fn _native_rtier_draw_counts(vc, ic): i64 {
+    if (vc <= 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "native render tier: vertex_count must be at least 1", 1);
+        return GPU_ERR_OTHER;
+    }
+    if (ic != 1) {
+        _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED, "native render tier: instance_count must be 1", 1);   #skip-lint
+        return GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    }
+    return 0;
+}
+
+# 4.5.3 (audit R1-17) — the draw found no pipeline in the pass: none was bound
+# (gpu_render_pass_set_pipeline), or the pass ended (its record zeroed). GPU_ERR_PIPELINE
+# with the reason recorded; both native draws returned the bare code.
+fn _native_rtier_no_pipeline(): i64 {
+    return _native_fail_with(GPU_ERR_PIPELINE,
+      "native render tier: no pipeline is bound (gpu_render_pass_set_pipeline), or the pass ended");
+}
+
 # Native AMD: the bound pipeline lives in the pass record's +8 field.
 fn _backend_native_pass_set_pipeline(ctx, pass, pipe): i64 {
     if (pass == 0) { return GPU_ERR_OTHER; }
@@ -75,38 +101,143 @@ fn _backend_native_pass_draw(ctx, pass, vc, ic, fv, fi): i64 {
     if (pass == 0) { return GPU_ERR_OTHER; }
     if (_native_rtier_draw_unsupported(fv, fi) == 1) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
     var pipe = load64(pass + NATIVE_PASS_FIELD_PIPE);
-    if (pipe == 0) { return GPU_ERR_PIPELINE; }
+    if (pipe == 0) { return _native_rtier_no_pipeline(); }
+    var cr = _native_rtier_draw_counts(vc, ic);
+    if (cr != 0) { return cr; }
     return _backend_native_render_pass_draw(ctx, pass, pipe, vc, ic);
 }
 
-# NVIDIA: the bound pipeline lives at NV_PASS_PIPE.
+# NVIDIA: the bound pipeline lives at NV_PASS_PIPE. 4.5.3 (audit #382): a pass another
+# context began, or one that ended (its record zeroed, perhaps reissued), is refused,
+# GPU_ERR_OTHER with the reason, and nothing is stored (_nv_pass_owner_check).
 fn _backend_nvidia_pass_set_pipeline(ctx, pass, pipe): i64 {
     if (pass == 0) { return GPU_ERR_OTHER; }
+    var po = _nv_pass_owner_check(ctx, pass);
+    if (po != 0) { return po; }
     store64(pass + NV_PASS_PIPE, pipe);
+    return 0;
+}
+
+# 4.5.3 (audit) — what NVIDIA's draw renders into. It stores rows
+# native_nv_rt_pitch_bytes(width) apart (128-byte aligned), so the attachment must
+# hold pitch * height bytes: a render target does (its BO is sized so, 4.0.7), but
+# an RGBA8 texture holds width * height * 4, and one whose width is not a multiple
+# of 32 took the draw past its BO. Also live (handle, VA, and the CPU mapping the
+# pass clear fills) and RGBA8 (+40). Returns 0, or the GPU_ERR_* with the reason
+# recorded. The NVIDIA pass begin, its draw slot and its end check it (4.5.3,
+# backend_nvidia.cyr), and so does the render-tier draw below.
+fn _native_nv_attachment_check(rt): i64 {
+    var live = 1;
+    if (load64(rt + NV_RT_HANDLE) == 0) { live = 0; }
+    if (load64(rt + NV_RT_VA) == 0) { live = 0; }
+    if (load64(rt + NV_RT_ADDR) == 0) { live = 0; }
+    if (live == 0) { return _native_fail_with(GPU_ERR_TEXTURE, "native render pass: the attachment was released"); }
+    if (load32(rt + NV_RT_FMT) != MABDA_TEXFMT_RGBA8) {
+        return _native_fail_with(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "native render tier: the attachment must be RGBA8");
+    }
+    var w = load32(rt + NV_RT_WIDTH);
+    var h = load32(rt + NV_RT_HEIGHT);
+    var sized = 1;
+    if (w <= 0) { sized = 0; }
+    if (h <= 0) { sized = 0; }
+    if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { sized = 0; }
+    if (sized == 0) {
+        return _native_fail_with(GPU_ERR_TEXTURE_DIMENSION, "native render pass: the attachment size is out of range");
+    }
+    if (load64(rt + NV_RT_SIZE) < native_nv_rt_pitch_bytes(w) * h) {
+        return _native_fail_with(GPU_ERR_TEXTURE,
+          "native NVIDIA render pass: the attachment is short of its 128-byte-pitched rows (use a render target)");
+    }
     return 0;
 }
 
 fn _backend_nvidia_pass_draw(ctx, pass, vc, ic, fv, fi): i64 {
     if (pass == 0) { return GPU_ERR_OTHER; }
+    var po = _nv_pass_owner_check(ctx, pass);   # 4.5.3 (audit #382): another context's pass
+    if (po != 0) { return po; }
     if (_native_rtier_draw_unsupported(fv, fi) == 1) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
     var pipe = load64(pass + NV_PASS_PIPE);
-    if (pipe == 0) { return GPU_ERR_PIPELINE; }
+    if (pipe == 0) { return _native_rtier_no_pipeline(); }
+    var cr = _native_rtier_draw_counts(vc, ic);
+    if (cr != 0) { return cr; }
+    var rt = load64(pass + NV_PASS_RT);
+    if (rt != 0) {   # no target: the draw slot refuses it (GPU_ERR_OTHER)
+        var ac = _native_nv_attachment_check(rt);
+        if (ac != 0) { return ac; }
+    }
     return _backend_nvidia_render_pass_draw(ctx, pass, pipe, vc, ic);
 }
 
 # ================================================================
 # 4.3.1 — the target block (src/gpu_target.cyr) on the native backends
 # ================================================================
-# The native render path draws into a single-sample RGBA8 target that it clears
-# at pass begin. render_target_create serves exactly that target; the descriptor
-# pass serves one such colour attachment, cleared and stored, with no depth and
-# no resolve; readback copies the target's linear rows (pitched on NVIDIA).
-# Views, copies, the other formats, MSAA and depth need the native render tier
-# (roadmap, soorat's ledger L7): their slots stay empty and the public tier
+# The native render path draws into a single-sample RGBA8 target, cleared when
+# the pass first runs. render_target_create serves exactly that target; the
+# descriptor pass serves one such colour attachment, cleared and stored, with no
+# depth and no resolve; readback copies the target's linear rows out tight (they
+# are pitched on both: 256-byte rows on AMD since 4.5.3, 128-byte on NVIDIA).
+# Views, copies, the other formats, MSAA and depth need the native render
+# tier (roadmap, soorat's ledger L7): their slots stay empty and the public tier
 # reports GPU_ERR_NOT_IMPLEMENTED.  #skip-lint
+#
+# 4.5.3 (audit): the clear colour used to be stored and never applied, on both
+# backends. Both now apply it (the helpers below) at the pass's first draw, or at its
+# end when it drew nothing (_native_pass_apply_clear, backend_native.cyr;
+# _nv_pass_apply_clear, backend_nvidia.cyr, at the target's 128-byte row pitch); the
+# begin only keeps it.
 
 fn _native_rtier_refuse(msg): i64 {
     _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED, msg, 1);   #skip-lint
+    return 0;
+}
+
+# 4.5.3 — the pass clear's helpers. One colour component (an f64) as 8-bit UNORM:
+# round(clamp(c, 0, 1) * 255), the conversion a GPU clear of an RGBA8_UNORM target
+# makes. A NaN reads as 0.
+fn _native_unorm8(c): i64 {
+    if (f64_gt(c, F64_0) == 0) { return 0; }     # <= 0, or NaN
+    if (f64_lt(c, F64_1) == 0) { return 255; }   # >= 1
+    return f64_to(f64_add(f64_mul(c, F64_255), MABDA_F64_HALF)) & 0xFF;
+}
+
+# A mabda Color (four f64 at `color`) as one RGBA8_UNORM texel, R in byte 0.
+fn _native_clear_rgba8(color): i64 {
+    var r = _native_unorm8(load64(color + 0));
+    var g = _native_unorm8(load64(color + 8));
+    var b = _native_unorm8(load64(color + 16));
+    var a = _native_unorm8(load64(color + 24));
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+# Fill `h` rows of `w` RGBA8 texels, `pitch` bytes apart from `addr`, with `texel`.
+# A tight target (pitch = w * 4) is filled as one run; an AMD target passes its
+# 256-byte-aligned pitch (native_rt_pitch_bytes, 4.5.3) and an NVIDIA one its
+# 128-byte-aligned pitch (native_nv_rt_pitch_bytes), each keeping its row padding.
+fn _native_fill_texels(addr, pitch, w, h, texel): i64 {
+    var pair = (texel & 0xFFFFFFFF) | ((texel & 0xFFFFFFFF) << 32);
+    var row_bytes = w * 4;
+    var rows = h;
+    if (pitch == row_bytes) {
+        row_bytes = row_bytes * h;
+        rows = 1;
+    }
+    for (var y = 0; y < rows; y = y + 1) {
+        var row = addr + y * pitch;
+        var i = 0;
+        while (i + 32 <= row_bytes) {
+            store64(row + i, pair);
+            store64(row + i + 8, pair);
+            store64(row + i + 16, pair);
+            store64(row + i + 24, pair);
+            i = i + 32;
+        }
+        while (i + 8 <= row_bytes) {
+            store64(row + i, pair);
+            i = i + 8;
+        }
+        if (i < row_bytes) { store32(row + i, texel); }
+    }
     return 0;
 }
 
@@ -122,7 +253,10 @@ fn _backend_native_rtier_target_create(ctx, w, h, fmt, samples): i64 {
 
 # BACKEND_SLOT_RENDER_PASS_BEGIN_DESC, both native backends: the descriptor's one
 # colour attachment maps onto the backend's render_pass_begin (ctx, rt, clear).
-# The attachment's clear colour (four f64 at +32) is a mabda Color.
+# The attachment's clear colour (four f64 at +32) is a mabda Color. Both native
+# begins check the attachment and keep the colour by value (it lands at the pass's
+# first draw, or its end; NVIDIA's since 4.5.3), so the descriptor may change or be
+# freed (gpu_pass_desc_free) after the begin.
 fn _backend_native_rtier_pass_begin_desc(ctx, pd): i64 {
     if (ctx == 0) { return 0; }
     if (pd == 0) { return 0; }
@@ -150,7 +284,24 @@ fn _native_rtier_wait(ctx): i64 {
     return fncall1(slot, ctx);
 }
 
-# BACKEND_SLOT_RENDER_TARGET_READ, AMD: the target is linear, tight rows.
+# The target reads' refusals (4.5.3): gpu_target.cyr promises the reason with the
+# code, and these slots returned bare codes.
+fn _native_rtier_read_released(): i64 {
+    return _native_fail_with(GPU_ERR_TEXTURE, "render target read (native): the target was released");
+}
+fn _native_rtier_read_size(): i64 {
+    return _native_fail_with(GPU_ERR_TEXTURE, "render target read (native): the target size is out of range");
+}
+fn _native_rtier_read_n(): i64 {
+    return _native_fail_with(GPU_ERR_BUFFER, "render target read (native): n must be width x height x 4 (RGBA8)");
+}
+fn _native_rtier_read_not_rgba8(): i64 {
+    return _native_fail_with(GPU_ERR_TEXTURE, "render target read (native): reads back RGBA8 targets only");
+}
+
+# BACKEND_SLOT_RENDER_TARGET_READ, AMD: the target is linear, its rows padded to 256
+# bytes (native_tex_row_pitch; 4.5.3, #290), copied out tight. An RGBA8 texture
+# read here has its own pitch: padded when sampleable, tight when storage.
 fn _backend_native_rtier_target_read(ctx, rt, dst, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (rt == 0) { return GPU_ERR_TEXTURE; }
@@ -158,27 +309,62 @@ fn _backend_native_rtier_target_read(ctx, rt, dst, n): i64 {
     var w = load32(rt + NATIVE_RT_FIELD_WIDTH);
     var h = load32(rt + NATIVE_RT_FIELD_HEIGHT);
     var addr = load64(rt + NATIVE_RT_FIELD_ADDR);
-    if (addr == 0) { return GPU_ERR_TEXTURE; }
-    if (n != w * h * 4) { return GPU_ERR_BUFFER; }
-    _native_rtier_wait(ctx);
-    gpu_copy_bytes(dst, addr, n);
+    if (addr == 0) { return _native_rtier_read_released(); }
+    if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return _native_rtier_read_size(); }
+    if (n != w * h * 4) { return _native_rtier_read_n(); }
+    # 4.5.3 (audit): the copy reads w x h RGBA8 texels, so the object must be RGBA8
+    # and hold that many bytes. Any texture object reached here: an R8 one maps a
+    # quarter of them, and the copy read past its mapping.
+    if (load32(rt + NATIVE_RT_FIELD_FMT) != MABDA_TEXFMT_RGBA8) { return _native_rtier_read_not_rgba8(); }
+    # 4.5.3 (#290): the rows are read native_tex_row_pitch apart, so a record with no
+    # descriptor (a target or target view: SIZE is its span) must hold pitch * h bytes; a
+    # sampleable texture's SIZE is its tight size, its create having sized the padded span.
+    var need = n;
+    if (native_tex_t_va(rt) == 0) {
+        var span = native_tex_row_pitch(rt) * h;
+        if (span > need) { need = span; }
+    }
+    if (load64(rt + NATIVE_RT_FIELD_SIZE) < need) {
+        return _native_fail_with(GPU_ERR_TEXTURE,
+          "render target read (native AMD): the object holds less than its RGBA8 extent");
+    }
+    # 4.5.3: a failed wait (timeout, reset) is the read's error; it used to be
+    # dropped and a half-rendered target copied with 0.
+    var wr = _native_rtier_wait(ctx);
+    if (wr != 0) { return wr; }
+    var pitch = native_tex_row_pitch(rt);
+    if (pitch < w * 4) { pitch = w * 4; }
+    _native_copy_rows(dst, w * 4, addr, pitch, w * 4, h);
     return 0;
 }
 
 # BACKEND_SLOT_RENDER_TARGET_READ, NVIDIA: rows are pitched to 128 bytes
-# (native_nv_rt_pitch_bytes); copied out tight.
+# (native_nv_rt_pitch_bytes); copied out tight. 4.5.3 (audit #382): another context's
+# target is refused (its wait is that context's).
 fn _backend_nvidia_rtier_target_read(ctx, rt, dst, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (rt == 0) { return GPU_ERR_TEXTURE; }
     if (dst == 0) { return GPU_ERR_BUFFER; }
+    var oc = _nv_image_owner_check(ctx, rt);
+    if (oc != 0) { return oc; }
     var w = load32(rt + NV_RT_WIDTH);
     var h = load32(rt + NV_RT_HEIGHT);
     var addr = load64(rt + NV_RT_ADDR);
-    if (addr == 0) { return GPU_ERR_TEXTURE; }
+    if (addr == 0) { return _native_rtier_read_released(); }
+    if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return _native_rtier_read_size(); }
     var row = w * 4;
-    if (n != row * h) { return GPU_ERR_BUFFER; }
+    if (n != row * h) { return _native_rtier_read_n(); }
     var pitch = native_nv_rt_pitch_bytes(w);
-    _native_rtier_wait(ctx);
+    # 4.5.3 (audit): the rows are read `pitch` apart, so the object must hold pitch *
+    # h bytes. A render target does; an RGBA8 texture whose width is not a multiple
+    # of 32 holds w * h * 4, and the copy read past its mapping.
+    if (load32(rt + NV_RT_FMT) != MABDA_TEXFMT_RGBA8) { return _native_rtier_read_not_rgba8(); }
+    if (load64(rt + NV_RT_SIZE) < pitch * h) {
+        return _native_fail_with(GPU_ERR_TEXTURE,
+          "render target read (native NVIDIA): rows are 128-byte pitched; read a texture with gpu_texture_read");
+    }
+    var wr = _native_rtier_wait(ctx);
+    if (wr != 0) { return wr; }
     for (var y = 0; y < h; y = y + 1) {
         gpu_copy_bytes(dst + y * row, addr + y * pitch, row);
     }

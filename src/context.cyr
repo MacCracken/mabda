@@ -2,12 +2,14 @@
 # context.cyr — GPU device lifecycle
 # Ported from mabda/src/context.rs
 #
-# GpuContext struct layout (176 bytes — grew 48 → 96 at v3 Step
+# GpuContext struct layout (216 bytes — grew 48 → 96 at v3 Step
 # 4f.iv, 96 → 112 at v3 Step 7.7 for the surface API consumer-
 # stash slots, 112 → 120 at v3 rc.2 audit MED-7 to cache the per-
 # dispatch PM4 scratch buffer, → 128 (tex VA cursor, v3.1 M.1), →
 # 160 (queue table, v3.1 Q.1), → 168 (IB-slot cursor, v3.2.14 R.5),
-# → 176 (rt_va_next RT VA cursor, v3.4.2)):
+# → 176 (rt_va_next RT VA cursor, v3.4.2), → 184 (va_free VA free
+# list, 4.1.4), → 208 (error scopes and render state, 4.3.0), → 216
+# (IB slice owners, 4.5.3)):
 #   +0:  instance / fd          (wgpu: WGPUInstance | native: DRM fd)
 #   +8:  adapter  / ctx_id      (wgpu: WGPUAdapter  | native: amdgpu ctx id)
 #   +16: device   / stub_handle (wgpu: WGPUDevice   | native: stub BO handle)
@@ -29,19 +31,22 @@
 #   +112: pm4_scratch (8)       — native: _NATIVE_PM4_SCRATCH_BYTES
 #                                  (2048-byte) PM4 build buffer,
 #                                  allocated once at gpu_context_new_native,
-#                                  reused (memset on each entry) by
-#                                  _backend_native_compute_dispatch and
-#                                  _backend_native_render_pass_draw. Audit
+#                                  reused by _backend_native_compute_dispatch,
+#                                  _backend_native_render_pass_draw and the
+#                                  mip generation (not zeroed first since
+#                                  4.5.3: each composer writes every byte it
+#                                  returns, and only those are staged). Audit
 #                                  MED-7: replaces per-dispatch alloc(256)
 #                                  / alloc(1024) which leaked through the
 #                                  bump allocator. Zero on wgpu (the wgpu
 #                                  slots never read it). Lifetime contract:
 #                                  shared across compute + render slots,
-#                                  reset on each dispatch entry, NEVER
-#                                  reclaimed — Cyrius single-threaded
-#                                  execution model means a slot fn is the
-#                                  sole writer for the duration of its
-#                                  call.
+#                                  rebuilt on each dispatch entry, NEVER
+#                                  reclaimed (the context release zeroes
+#                                  the pointer, 4.5.3) — Cyrius single-
+#                                  threaded execution model means a slot fn
+#                                  is the sole writer for the duration of
+#                                  its call.
 #   +120: tex_va_next (8)       — native: bump cursor for the per-context
 #                                  texture VA sub-allocator (v3.1 M.1(c)).
 #                                  Zero-initialized by the ctx memset;
@@ -60,13 +65,14 @@
 #                                  ring. The queue table is deliberately
 #                                  OUTSIDE the +0..+24 dual-interpretation
 #                                  region — it is backend-agnostic state.
-#   +160: ib_slot_cursor (8)    — native: round-robin index of the active
-#                                  IB staging slice (v3.2.14 R.5). Zero-
-#                                  initialized by the ctx memset; the MQ
-#                                  render-graph executor advances it per
-#                                  node so concurrently-in-flight submits
-#                                  stage into distinct IB slices. Zero on
-#                                  wgpu / single-shot native paths.
+#   +160: ib_slot_cursor (8)    — native: the IB staging slice the next
+#                                  submit claims (v3.2.14 R.5). Zero-
+#                                  initialized by the ctx memset. Since
+#                                  4.5.3 every submit the kernel accepts
+#                                  moves it past its slice (_native_ib_commit),
+#                                  synchronous ones included. Zero on wgpu.
+#                                  NVIDIA (4.5.3): the syncobj of a submit whose
+#                                  wait failed (NV_CTX_PENDING_SYNC), or 0.
 #   +168: rt_va_next (8)        — native: bump cursor for the per-context
 #                                  render-target VA sub-allocator (v3.4.2).
 #                                  Mirrors +120 tex_va_next: zero on a fresh
@@ -74,10 +80,17 @@
 #                                  to _NATIVE_RT_VA_BASE and hands out 64 KiB-
 #                                  aligned VAs so multiple live render targets
 #                                  do not collide on one fixed VA. Zero on wgpu.
-#   +176: va_free (8)           — native: pointer to the per-context VA free list
-#                                  shared by the texture and RT regions (4.1.4),
-#                                  allocated on first use. Released ranges are
+#   +176: va_free (8)           — native: pointer to the per-context VA free lists
+#                                  (4.1.4; one per region, texture then RT, since
+#                                  4.5.3), allocated on first use. Native AMD's
+#                                  released ranges merge, a top one moves its
+#                                  cursor back, and an allocation takes the
+#                                  smallest range that holds it (4.5.3). Through
+#                                  _native_va_take / _native_va_give (the first
+#                                  list, under a caller's own cursor), released ranges are
 #                                  reused by same-span allocations. Zero on wgpu.
+#                                  NVIDIA (4.5.3): the same list over its UMD VA
+#                                  range (buffers, textures, targets).
 #   +184: error_scope_depth (8) — v4.3.0: how many gpu_error_scope_push calls
 #                                  are open on this context (every backend).
 #   +192: error_scope_pending (8) — v4.3.0: pointer to one GPU_ERR_* slot per
@@ -90,6 +103,15 @@
 #   +200: render_state (8)      — v4.3.0: pointer to the per-context render-tier
 #                                  scratch (reused pass record + descriptors),
 #                                  allocated on first use. 0 until then.
+#   +208: ib_owners (8)         — native AMD (4.5.3): pointer to the IB slice owner
+#                                  table (_NATIVE_IB_SYNC_BYTES), allocated on the
+#                                  first claim (_native_ib_claim): which submit may
+#                                  still read each IB slice, and the last point each
+#                                  queue kind is known to have retired. 0 until then.
+#                                  The same block holds the context's lost flag, a
+#                                  stranded staging BO and the device's compute
+#                                  topology (a compute dispatch's query can allocate
+#                                  it first); layout in backend_native.cyr.
 #
 # The dual interpretation of +0..+24 is documented in
 # src/backend_native.cyr; backend_kind(gpu_ctx_backend(ctx)) tells
@@ -97,16 +119,26 @@
 # src/backend_native.cyr (native_ctx_fd / _id / _stub_handle /
 # _stub_va). The +32 backend ptr is always a Backend struct.
 #
+# 4.5.3 (audit #214): the "native:" fields above are native AMD's. The NVIDIA
+# backend lays out its own (src/backend_nvidia.cyr: the NVIDIA GpuContext field
+# map and its NV_CTX_* offsets). +0..+127, all but the Backend* at +32 and the
+# surface stash at +96 / +104, hold its render-node fd, channel, NVIF object, VA
+# cursor and persistent QMD, pushbuffer and param-bank BOs (+112 / +120 are the
+# param bank's VA and mapping there, not the PM4 scratch and texture VA cursor). An
+# entry past +127 says when NVIDIA uses it. The queue table (+128..+152) and
+# +184..+200 mean the same on every backend.
+#
 # +96 / +104 are the consumer-stash fields the v3.0 surface API
 # uses to pass backend-specific resources into the
 # `surface_configure(ctx, w, h)` slot whose signature can't
 # carry them directly (see docs/archive/proposals/v3-surface-api-design.md
 # § "Why 'stash on ctx' rather than passing through every slot").
 
-const GPU_CONTEXT_SIZE = 208;
+const GPU_CONTEXT_SIZE = 216;
 const CTX_OFF_ERROR_SCOPE_DEPTH = 184;
 const CTX_OFF_ERROR_SCOPE_PENDING = 192;
 const CTX_OFF_RENDER_STATE      = 200;
+const CTX_OFF_IB_OWNERS         = 208;
 const _NATIVE_PM4_SCRATCH_BYTES = 2048;   # v3.2 TS.5: 1024->2048 (the textured
 # render draw then needed ~261 dwords). 4.1.3 owned render state grew the
 # pass_draw stream to 1388 bytes untextured / 1448 textured (347 / 362 dwords,
@@ -140,13 +172,19 @@ fn gpu_ctx_set_native_card_fd(ctx, fd): i64 {
 # sakshi event when observability is enabled. The success path emits
 # its own info-level event for the trace consumer (v2.4.1).
 #
-# Step 4e: branches on MABDA_BACKEND_KIND (set in src/lib.cyr).
-# Default = BACKEND_KIND_WGPU (v2.x behaviour preserved). Setting
-# the constant to BACKEND_KIND_AMD makes this fn route to
-# gpu_context_new_native() — preinit_ptr is ignored on that path
-# (the C launcher's preinit struct is wgpu-shaped). Programs that
-# want to opt into the native path explicitly without touching the
-# global default can call gpu_context_new_native() directly.
+# Step 4e: branches on MABDA_BACKEND_KIND, a runtime var defined in
+# src/backend.cyr (default BACKEND_KIND_WGPU, the v2.x behaviour). A
+# program that assigns it BACKEND_KIND_AMD before this call is routed to
+# gpu_context_new_native() — preinit_ptr is ignored on that path (the C
+# launcher's preinit struct is wgpu-shaped); BACKEND_KIND_NVIDIA, likewise,
+# to gpu_context_new_native_nvidia(). A -D define cannot set it. Programs
+# that want a native path without touching the global can call
+# gpu_context_new_native() or gpu_context_new_native_nvidia() directly.
+#
+# 4.5.3: the preinit is only read, during the call: mabda copies its four words and
+# neither keeps the pointer nor writes through it, so the preinit need not outlive the
+# call. Contexts made over the same handles share them (the share record below); once
+# the last of them is released, those handles are refused (GPU_ERR_ADAPTER_NOT_FOUND).
 
 # v4.0.1 — one-shot deprecation notice for AMD-on-wgpu. Written to stderr (fd 2)
 # ONCE per process, independent of the sakshi observability gate, so a consumer
@@ -155,7 +193,7 @@ var _amd_wgpu_dep_warned = 0;
 fn _wgpu_warn_amd_deprecated(): i64 {
     if (_amd_wgpu_dep_warned == 1) { return 0; }
     _amd_wgpu_dep_warned = 1;
-    var m1 = "mabda: DEPRECATION - AMD-on-wgpu is deprecated (v4.0.1); use BACKEND_KIND_AMD native.\n";
+    var m1 = "mabda: DEPRECATION - AMD-on-wgpu is deprecated (v4.0.1); use gpu_context_new_native().\n";
     var m2 = "  The AMD wgpu route retires in a future release; build -D MABDA_AMD_WGPU_STRICT to enforce now.\n";
     syscall(1, 2, m1, strlen(m1));
     syscall(1, 2, m2, strlen(m2));
@@ -166,7 +204,7 @@ fn gpu_context_from_preinit(preinit_ptr): i64 {
     if (MABDA_BACKEND_KIND == BACKEND_KIND_AMD) {
         return gpu_context_new_native();
     }
-    # NVIDIA (v4.0): compile-time MABDA_BACKEND_KIND==NVIDIA routes to the
+    # NVIDIA (v4.0): MABDA_BACKEND_KIND == BACKEND_KIND_NVIDIA routes to the
     # nouveau native path, preinit_ptr ignored (the C launcher's preinit
     # struct is wgpu-shaped), the same contract as the AMD branch above.
     # This branch and the NVIDIA modules in [lib].modules landed together at
@@ -182,9 +220,14 @@ fn gpu_context_from_preinit(preinit_ptr): i64 {
     var queue    = load64(preinit_ptr + 24);
     if (instance == 0) { return gpu_err_result(GPU_ERR_ADAPTER_NOT_FOUND); }
     if (adapter == 0)  { return gpu_err_result(GPU_ERR_ADAPTER_NOT_FOUND); }
+    # 4.5.3 (audit): handles whose contexts were all released are freed. Refused here,
+    # before the vendor query below asks the released adapter anything.
+    if (_wgpu_share_is_spent(instance, adapter, device)) {
+        return gpu_err_result(GPU_ERR_ADAPTER_NOT_FOUND);
+    }
     # v4.0.1: AMD on the wgpu path is DEPRECATED (not retired). An AMD adapter
     # (PCI 0x1002) reaches here only under MABDA_BACKEND_KIND == WGPU (the
-    # compile-time AMD branch above routes to native). DEFAULT: warn once and
+    # BACKEND_KIND_AMD branch above routes to native). DEFAULT: warn once and
     # ALLOW — the escape hatch stays open during the deprecation window so AMD
     # consumers keep working while they migrate to BACKEND_KIND_AMD native.
     # -D MABDA_AMD_WGPU_STRICT turns it into a hard reject for consumers ready
@@ -198,6 +241,12 @@ fn gpu_context_from_preinit(preinit_ptr): i64 {
         #endif
     }
     if (device == 0)   { return gpu_err_result(GPU_ERR_DEVICE_REQUEST); }
+    # 4.5.3 (audit): and the queue. A 0 one came back Ok, and the first submit or texture
+    # write handed wgpu-native a NULL WGPUQueue, which aborts the process. The stock
+    # launcher always fills it; a consumer's own launcher or a preinit built by hand may not.
+    if (queue == 0)    { return gpu_err_result(GPU_ERR_DEVICE_REQUEST); }
+    var share = _wgpu_share_of(instance, adapter, device);
+    if (share == 0) { return gpu_err_result(GPU_ERR_OUT_OF_MEMORY); }
     var ctx = alloc(GPU_CONTEXT_SIZE);
     memset(ctx, 0, GPU_CONTEXT_SIZE);
     store64(ctx,      instance);
@@ -205,8 +254,122 @@ fn gpu_context_from_preinit(preinit_ptr): i64 {
     store64(ctx + 16, device);
     store64(ctx + 24, queue);
     store64(ctx + 32, backend_wgpu_new());
+    store64(share + 16, load64(share + 16) + 1);
     _mabda_sk_info_cstr("mabda: gpu context created");
     return gpu_ok(ctx);
+}
+
+# 4.5.3 (audit) — the launcher's wgpu handles are shared, not copied. Every context
+# gpu_context_from_preinit makes over one preinit holds the same instance, adapter, device
+# and queue, and none of them takes a reference of its own (the launcher's table has no
+# AddRef). The context release released all three each time, so releasing one context
+# freed what its siblings and the preinit still named: the next gpu_context_from_preinit
+# on that preinit asked the freed adapter for its info, and a sibling's release released
+# freed handles again (use after free inside wgpu-native, both). Now a share record counts
+# the live contexts over each device. Releasing a context with live siblings lets go of
+# the handles without releasing them; the last one releases them, and the record is then
+# spent: gpu_context_from_preinit refuses any preinit that names its instance, adapter and
+# device (GPU_ERR_ADAPTER_NOT_FOUND), before asking the released adapter anything. mabda
+# never writes to a preinit: it is the launcher's, and one built by hand may be gone by
+# the time the last context goes. A launcher that makes a new device hands over new
+# handles, and a set no spent record names starts a new lifetime (one that reused all
+# three released addresses would be refused). The launcher's error-scope device (the
+# finish shim's, slot 29) is that device: it goes with the last context. The queue is
+# never released (the table has no wgpuQueueRelease): one a process.
+#
+# Share record (_WGPU_SHARE_SIZE = 40 bytes, bump-allocated, one per device, reused):
+#   +0:  instance (8) — the WGPUInstance of the record's current lifetime
+#   +8:  device   (8) — the WGPUDevice: the key
+#   +16: live     (8) — contexts over the device that are still unreleased; 0 = spent
+#   +24: next     (8) — the next record (_wgpu_shares heads the list)
+#   +32: adapter  (8) — the WGPUAdapter of the record's current lifetime
+var _wgpu_shares = 0;
+const _WGPU_SHARE_SIZE = 40;
+
+fn _wgpu_share_find(device): i64 {
+    var r = _wgpu_shares;
+    while (r != 0) {
+        if (load64(r + 8) == device) { return r; }
+        r = load64(r + 24);
+    }
+    return 0;
+}
+
+# The share record of `device`, made on first use. A spent record (live 0) starts a new
+# lifetime under the handles given: a launcher that made a new device at the old one's
+# address (gpu_context_from_preinit has already refused the spent set itself). 0 when
+# the allocator is exhausted.
+fn _wgpu_share_of(instance, adapter, device): i64 {
+    var r = _wgpu_share_find(device);
+    if (r != 0) {
+        if (load64(r + 16) == 0) {
+            store64(r, instance);
+            store64(r + 32, adapter);
+        }
+        return r;
+    }
+    r = alloc(_WGPU_SHARE_SIZE);
+    if (r == 0) { return 0; }
+    store64(r, instance);
+    store64(r + 8, device);
+    store64(r + 16, 0);
+    store64(r + 24, _wgpu_shares);
+    store64(r + 32, adapter);
+    _wgpu_shares = r;
+    return r;
+}
+
+# Are these the handles of a spent share record: a device whose contexts were all
+# released, under the instance and adapter it was released with? They are freed.
+fn _wgpu_share_is_spent(instance, adapter, device): bool {
+    var r = _wgpu_share_find(device);
+    if (r == 0) { return false; }
+    if (load64(r + 16) != 0) { return false; }
+    if (load64(r) != instance) { return false; }
+    return load64(r + 32) == adapter;
+}
+
+# The context no longer names the launcher's handles (+0..+24).
+fn _wgpu_ctx_clear_handles(ctx): i64 {
+    store64(ctx, 0);
+    store64(ctx + 8, 0);
+    store64(ctx + 16, 0);
+    store64(ctx + 24, 0);
+    return 0;
+}
+
+# A released wgpu context names nothing: its handles (+0..+24) and its backend (+32) are
+# zeroed. With no backend each dispatcher refuses the context (an error code, or 0) and a
+# second release does nothing. With the backend kept, a later call reached a wgpu slot
+# that handed wgpu-native the zeroed device, and wgpu-native aborts on a NULL one
+# (gpu_device_wait_idle's poll, gpu_buffer_create's error scope).
+fn _wgpu_ctx_forget(ctx): i64 {
+    _wgpu_ctx_clear_handles(ctx);
+    store64(ctx + 32, 0);
+    return 0;
+}
+
+# gpu_context_release's step before the release slot runs, for a wgpu context. One over a
+# share record with live siblings clears its handles now, so the slot releases only what
+# is its own (the render state); the last one keeps them for the slot to release, and its
+# record is spent. Returns 1 for a wgpu context (the caller forgets it after the slot,
+# _wgpu_ctx_forget), 0 for any other context, which keeps its backend.
+fn _wgpu_share_drop(ctx): i64 {
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return 0; }
+    if (backend_kind(b) != BACKEND_KIND_WGPU) { return 0; }
+    var device = gpu_ctx_device(ctx);
+    if (device == 0) { return 1; }
+    var r = _wgpu_share_find(device);
+    if (r == 0) { return 1; }
+    var live = load64(r + 16);
+    if (live != 1) {
+        if (live > 1) { store64(r + 16, live - 1); }
+        _wgpu_ctx_clear_handles(ctx);
+        return 1;
+    }
+    store64(r + 16, 0);
+    return 1;
 }
 
 # Bring up a native (AMD/amdgpu) GpuContext. Opens /dev/dri/renderD128,
@@ -215,17 +378,17 @@ fn gpu_context_from_preinit(preinit_ptr): i64 {
 # attaches a backend_native_new() at the backend slot. Returns
 # Result<ctx>.
 #
-# Stub BO note: the stub is owned by the GpuContext but its mmap
-# address is not stored. On gpu_context_release, _backend_native_ctx_release
-# closes the fd, which kicks the kernel into auto-releasing the BO.
-# This is acceptable for v3.0 (process-lifetime contexts); revisit if
-# long-lived create/destroy cycles ever surface.
+# Stub BO note: the stub is owned by the GpuContext (handle +16, VA +24,
+# CPU mapping +40). _backend_native_ctx_release unmaps and frees it with
+# the IB and fence BOs (4.5.3). Closing the fd alone never freed it: its
+# live mapping kept the DRM file, and with it the BO and the GPU VM, open
+# until the process exited.
 const _NATIVE_STUB_VA = 0xFFFF800100004000;
 const _NATIVE_STUB_SIZE = 4096;
 
 # Per-context cached IB + fence (Step 4f.iv). Allocated once in
-# gpu_context_new_native, reused across every dispatch through
-# native_compute_dispatch_simple. Released in
+# gpu_context_new_native, reused by every native submit
+# (native_compute_dispatch_cached and its siblings). Released in
 # _backend_native_ctx_release. Avoids ~7 syscalls of BO churn per
 # dispatch (alloc/va_map/munmap/va_unmap/close × 2 BOs + syncobj).
 const _NATIVE_IB_VA   = 0xFFFF800100200000;
@@ -236,16 +399,53 @@ const _NATIVE_IB_SIZE = 4096;
 # sibling's PM4 mid-flight. The whole BO is _NATIVE_IB_SIZE * _NATIVE_IB_SLOTS
 # bytes mapped at _NATIVE_IB_VA; slice i lives at base + i*_NATIVE_IB_SIZE.
 # 16 slices = 64 KiB, well inside the 4 MiB IB→FENCE VA gap (no collision).
-# The cursor (ctx +160) selects the active slice; the MQ executor (R.6)
-# advances it per node. Single-shot / synchronous paths stay on slice 0.
+# The cursor (ctx +160) names the slice the next submit claims. Since 4.5.3 every
+# submit, synchronous or queue-targeted, claims its slice through _native_ib_claim
+# (backend_native.cyr), which waits out the slice's previous owner first.
 const _NATIVE_IB_SLOTS  = 16;
 const _NATIVE_FENCE_VA  = 0xFFFF800100600000;
 const _NATIVE_FENCE_SIZE = 4096;
+
+# 4.5.3 (audit): the render node must be amdgpu's. DRM_RENDER_NODE_PATH (renderD128
+# unless the consumer points it elsewhere) can belong to another driver on a box with
+# more than one GPU, and the amdgpu ioctls then reached that driver (AMDGPU_CTX, the
+# first, is nouveau's CHANNEL_ALLOC). A node whose DRM_IOCTL_VERSION names another
+# driver is closed before any amdgpu ioctl, and the create fails with
+# GPU_ERR_ADAPTER_NOT_FOUND; set DRM_RENDER_NODE_PATH to the GPU's node
+# (/dev/dri/renderD129, ...) to reach a GPU that is not renderD128.
+#
+# Is the DRM file `fd` driven by `driver` ("amdgpu", "nouveau")? Asks DRM_IOCTL_VERSION
+# for the driver name into a stack buffer, in one pass: the kernel copies at most the
+# buffer's capacity and reports the name's full length. false for an fd it cannot ask
+# (not a DRM file, or a closed one).
+fn _native_fd_is_driver(fd, driver): bool {
+    var ver[64];
+    var name[32];
+    memset(&ver, 0, DRM_VERSION_SIZE);
+    memset(&name, 0, 32);
+    store64(&ver + 16, 31);      # name_len in: the capacity (one byte stays NUL)
+    store64(&ver + 24, &name);   # name_ptr
+    if (_mabda_ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0) { return false; }
+    return _native_version_is_driver(&ver, driver);
+}
+
+# Does a filled drm_version struct (name_len +16, name_ptr +24) name `driver`? Null-safe.
+fn _native_version_is_driver(ver, driver): bool {
+    var p = load64(ver + 24);
+    if (p == 0) { return false; }
+    var n = load64(ver + 16);
+    if (n != strlen(driver)) { return false; }
+    return memeq(p, driver, n) != 0;
+}
 
 fn gpu_context_new_native(): i64 {
     var fd = native_open_render_node();
     if (fd < 0) {
         return gpu_err_result(_native_neg_rc_to_gpu_err(fd));
+    }
+    if (_native_fd_is_driver(fd, "amdgpu") == 0) {
+        sys_close(fd);
+        return gpu_err_result(GPU_ERR_ADAPTER_NOT_FOUND);
     }
 
     var ctx_req[16];
@@ -362,24 +562,51 @@ fn gpu_context_new_native(): i64 {
 
 # Step 3b: dispatches through ctx->backend->ctx_release. The slot
 # wrapper in src/backend_wgpu.cyr does the wgpu_*_release calls;
-# the native counterpart in src/backend_native.cyr frees ctx_id and
-# closes the DRM fd (which kicks the kernel into auto-releasing the
-# stub BO). Public callers see the same behaviour as v2.x, but the
-# per-backend release path is now under the abstraction.
+# the native AMD one in src/backend_native.cyr waits out queued work, unmaps
+# and closes the stub, IB and fence BOs, destroys the queue syncobjs, frees
+# ctx_id and closes the DRM fd; the NVIDIA one (src/backend_nvidia.cyr) frees
+# the channel and its three BOs and closes the fd. Public callers see the same
+# behaviour as v2.x, but the per-backend release path is now under the
+# abstraction. 4.5.3: a context with no backend (or no release slot) releases
+# nothing; it called address 0.
+#
+# 4.5.3 (audit): a released context holds nothing to release again, so a second
+# release frees nothing. A wgpu context releases the launcher's handles only as
+# the last context over them (_wgpu_share_drop), and is then forgotten: its
+# handles and its backend are zeroed (_wgpu_ctx_forget), so every later call on
+# it refuses at its dispatcher instead of handing wgpu-native the released
+# device. The native AMD and NVIDIA slots zero the fields they release and keep
+# the backend. Release what a context made (buffers, textures, pipelines,
+# surfaces) before the context: a release through a released wgpu context does
+# nothing.
 fn gpu_context_release(ctx): i64 {
     if (ctx == 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_CTX_RELEASE);
-    fncall1(slot, ctx);
+    if (slot != 0) {
+        var wgpu = _wgpu_share_drop(ctx);
+        fncall1(slot, ctx);
+        if (wgpu == 1) { _wgpu_ctx_forget(ctx); }
+    }
     _mabda_sk_info_cstr("mabda: gpu context released");
     return 0;
 }
 
-# Block until all submitted GPU work has completed. Returns 0.
-# Step 3f: dispatches through ctx->backend->device_wait_idle.
-# On wgpu the slot wrapper calls wgpu_device_poll(device, wait=1).
+# Block until all submitted GPU work has completed. Returns 0, or a GPU_ERR_* when
+# a wait fails, by backend. Step 3f: dispatches through ctx->backend->device_wait_idle.
+# On wgpu the slot wrapper calls wgpu_device_poll(device, wait=1) and returns 0. On
+# native AMD (4.5.3) it waits out every logical queue's timeline and any synchronous
+# submit whose own wait failed: GPU_ERR_SURFACE_TIMEOUT when work is still running
+# after 15 s, GPU_ERR_DEVICE_LOST when a reset hit the context's work. On NVIDIA (4.5.3)
+# every submit waits for its job, but one whose own wait failed stays pending, and this
+# waits it out, up to 15 s: 0 when it finished, GPU_ERR_DEVICE_LOST when it ended with
+# an error (its channel was killed), GPU_ERR_OTHER while it may still run (NVIDIA
+# reports a timeout as GPU_ERR_OTHER, not GPU_ERR_SURFACE_TIMEOUT).
+# A context with no backend, a released wgpu context among them, has nothing to wait
+# for: 0 (4.5.3; it called address 0).
 fn gpu_device_wait_idle(ctx): i64 {
     if (ctx == 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_DEVICE_WAIT_IDLE);
+    if (slot == 0) { return 0; }
     return fncall1(slot, ctx);
 }

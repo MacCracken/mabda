@@ -4,17 +4,23 @@
 # stays in tree as the wgpu-side mechanism the wgpu wrappers
 # delegate to) and BELOW the consumer's window/master-fd code.
 #
-# Six public fns total:
-#   - 3 backend-specific configure entries:
-#       gpu_surface_configure_wgpu          (wgpu, full)
+# The calls, by section below (4.5.3: this index replaces the v3.0 "six public fns" list):
+#   - v3.0 (Step 7.7), every backend: 3 backend-specific configure entries
+#       gpu_surface_configure_wgpu          (wgpu, the older path: RGBA8, FIFO)
 #       gpu_surface_configure_native_kiosk  (native, full)
 #       gpu_surface_configure_native_logind (native, samvada 1.1.2, -D MABDA_LOGIND)
-#   - 3 generic per-frame ops:
-#       gpu_surface_acquire
-#       gpu_surface_present
-#       gpu_surface_release
+#     and 3 generic per-frame ops, which serve the wgpu surfaces below too:
+#       gpu_surface_acquire, gpu_surface_present, gpu_surface_release
+#     and (4.5.3, native AMD and NVIDIA) the frame they hand out:
+#       gpu_surface_frame_addr, gpu_surface_frame_pitch
+#   - v4.3.1 (the render tier's MB5), wgpu only: the context's Wayland window surface
+#     (gpu_surface_create_wayland, _capabilities, _configure, _acquire_target), the
+#     capabilities record (gpu_surface_caps_new, its accessors, gpu_surface_caps_free since
+#     4.5.2) and gpu_surface_resolve_present_mode
+#   - v4.5.1, wgpu only: window surfaces of their own (gpu_surface_wayland_new,
+#     _capabilities_of, _configure_of) and gpu_surface_resize
 #
-# Configure entries stash backend-specific resources (WGPUSurface
+# The v3.0 configure entries stash backend-specific resources (WGPUSurface
 # handle or DRM master card_fd) on the GpuContext via
 # `gpu_ctx_set_*` accessors, then dispatch through
 # `ctx->backend->surface_configure` slot. The slot impl reads the
@@ -27,29 +33,118 @@
 # `docs/archive/proposals/v3-surface-api-design.md`.
 
 # ================================================================
+# The checks the dispatchers share (4.5.3, the audit's 67)
+# ================================================================
+# gpu_surface_configure, _configure_of, _resize and _configure_wgpu each carried a copy;
+# gpu_surface_resize's recorded nothing, so gpu_last_error_message after a refused resize
+# described some earlier error.
+
+# A size of 1..8192 a side (MABDA_MAX_TEXTURE_DIM_2D, the device's default
+# maxTextureDimension2D): 0, or GPU_ERR_SURFACE_CONFIG with the reason recorded. wgpu refuses
+# a larger surface, and the pinned wgpu-native aborts on that refusal; a side of 2^32 or more
+# would also be cut to its low 32 bits by the configuration's u32 fields.
+fn _gpu_surface_check_size(width, height): i64 {
+    if (width <= 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: width must be positive", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    if (height <= 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: height must be positive", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: a dimension is past 8192", 1);
+        return GPU_ERR_SURFACE_CONFIG;
+    }
+    return 0;
+}
+
+# A colour render format (a MABDA_TEXFMT_*): 0, or GPU_ERR_FORMAT_UNSUPPORTED (recorded).
+fn _gpu_surface_check_fmt(fmt): i64 {
+    if (mabda_texfmt_is_color_target(fmt) == 0) {
+        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "surface: not a colour render format", 1);
+        return GPU_ERR_FORMAT_UNSUPPORTED;
+    }
+    return 0;
+}
+
+# ================================================================
 # Backend-specific configure entries
 # ================================================================
 
 # Wgpu: caller pre-creates a WGPUSurface from their window using
 # wgpu_instance_create_surface (or whatever windowing-library
-# binding they're using). mabda doesn't touch windows; it just
-# wraps the resulting surface handle with format / size / present
-# config and returns an opaque surface ptr.
+# binding they're using). mabda doesn't touch windows; it
+# configures that surface handle in RGBA8Unorm, FIFO, alpha mode
+# AUTO, at `width` x `height`, and returns an opaque surface ptr.
 #
 # Returns the surface_ptr on success, 0 on failure (typically:
-# null ctx, zero dimensions, no backend, surface_state_new
-# returning null).
+# null ctx or surface, no backend, a size or surface refused).
+# 4.5.3 (the audit's 54 / 63): the pinned wgpu-native aborts the process on a configuration
+# wgpu refuses, so mabda refuses first, with the reason recorded: a side outside 1..8192
+# (GPU_ERR_SURFACE_CONFIG), and a WGPUSurface that does not list RGBA8Unorm
+# (GPU_ERR_FORMAT_UNSUPPORTED), FIFO, or Opaque / Inherit for AUTO alpha (GPU_ERR_SURFACE_CONFIG).
+# The surface's list is read through launcher slot 79; a launcher older than 4.3.0 lacks
+# it, and there the surface is configured unchecked, as before. Also refused (recorded): a
+# 17th WGPUSurface with a live record on the context (GPU_ERR_SURFACE_CONFIG; release one
+# first), and no memory for the context's render state (GPU_ERR_OUT_OF_MEMORY). A refusal
+# leaves the context's WGPUSurface as it was.
+# 4.5.3 audit (finding 242, the mirror of 254): a context that is not wgpu is refused
+# (GPU_ERR_SURFACE_CONFIG recorded) before anything is stashed. On a native context the
+# configure slot is the native modeset: it ran on the card fd a live kiosk or logind
+# surface left on the context, a second modeset on that card, and its native surface came
+# back as this call's, with the WGPUSurface left on the context.
+#
+# The WGPUSurface becomes mabda's (it always did; documented 4.5.3): gpu_surface_release
+# of the record releases it, so don't release it yourself. A later call on the same
+# WGPUSurface supersedes the record (see gpu_surface_release), whichever surface the
+# context held in between. The context holds one WGPUSurface: don't hand this another
+# while it holds the one gpu_surface_create_wayland made, which nothing would release then
+# (gpu_surface_release its record first).
 fn gpu_surface_configure_wgpu(ctx, wgpu_surface, width, height): i64 {
     if (ctx == 0)          { return 0; }
     if (wgpu_surface == 0) { return 0; }
-    if (width <= 0)        { return 0; }
-    if (height <= 0)       { return 0; }
+    if (_gpu_surface_check_size(width, height) != 0) { return 0; }   # 4.5.3: capped, recorded
     var b = gpu_ctx_backend(ctx);
     if (b == 0) { return 0; }
+    if (backend_kind(b) != BACKEND_KIND_WGPU) {   # 4.5.3 (finding 242): see above
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: gpu_surface_configure_wgpu needs a wgpu context", 1);
+        return 0;
+    }
     var slot = backend_get_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE);
     if (slot == 0) { return 0; }
+    # The slot reads the handle from the context. 4.5.3: a refusal puts back the handle the
+    # context had. A refused one stayed there with no record on it: the owner's release then
+    # kept the owner's WGPUSurface, and gpu_surface_create_wayland was refused.
+    var prev = gpu_ctx_wgpu_surface_handle(ctx);
     gpu_ctx_set_wgpu_surface_handle(ctx, wgpu_surface);
-    return fncall3(slot, ctx, width, height);
+    var s = fncall3(slot, ctx, width, height);
+    if (s == 0) { gpu_ctx_set_wgpu_surface_handle(ctx, prev); }
+    return s;
+}
+
+# 4.5.3 audit (finding 254): the configure slot of a native context, or 0 with the reason
+# recorded: no backend (GPU_ERR_OTHER), no configure slot (GPU_ERR_NOT_IMPLEMENTED), or a  #skip-lint
+# backend that is not native AMD or NVIDIA (wgpu: GPU_ERR_SURFACE_CONFIG). Both native entries below
+# dispatched the slot whatever the backend. On wgpu it is gpu_surface_configure_wgpu's:
+# it ignored the card fd, reconfigured the context's own WGPUSurface in RGBA8 and handed
+# back a wgpu record as a native surface; on the logind path neither master-owned mark
+# ran, so the device taken from logind and its fd were never given back. A native kind
+# added later joins the list here and in the logind entry's marking.
+fn _gpu_surface_native_slot(ctx): i64 {
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return _gpu_surface_no_backend(); }
+    var slot = backend_get_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE);
+    if (slot == 0) { return _gpu_surface_no_configure(); }
+    var k = backend_kind(b);
+    if (k != BACKEND_KIND_AMD) {
+        if (k != BACKEND_KIND_NVIDIA) {
+            _gpu_err_record(GPU_ERR_SURFACE_CONFIG,
+              "surface: a native surface needs a native (AMD or NVIDIA) context", 1);
+            return 0;
+        }
+    }
+    return slot;
 }
 
 # Native (TTY/kiosk): caller has already opened /dev/dri/cardN and
@@ -62,26 +157,70 @@ fn gpu_surface_configure_wgpu(ctx, wgpu_surface, width, height): i64 {
 # remains the caller's responsibility — release_scanout / rm_fb /
 # gem_close run on `release`, but the master fd close + drop_master
 # stay with the caller.
+#
+# The size (both native entries; documented 4.5.3): the surface takes
+# the first connected connector's preferred mode. Neither backend scales,
+# so `width` x `height` must be exactly that mode, or the configure
+# fails (0, GPU_ERR_SURFACE_CONFIG recorded with both sizes): ask
+# native_kms_first_connected_mode(card_fd, &out) first, which needs no
+# DRM master (NVIDIA took the size as a hint before 4.5.3). On
+# both, the frames are DRM_FORMAT_XRGB8888 (bytes B, G, R, X), rows
+# native_surface_frame_pitch (AMD) / NV_SURFACE_PITCH (NVIDIA) apart.
+# 4.5.3 (audit): every failure but a null ctx records its reason (read it with
+# gpu_last_error_message): the guards here, and the backend's configure records its
+# own. They returned a bare 0, so the message was whatever an earlier call left.
+# 4.5.3 (audit finding 254): a context that is not native AMD or NVIDIA is refused
+# (GPU_ERR_SURFACE_CONFIG recorded) before the fd is stashed (_gpu_surface_native_slot).
+# 4.5.3 (audit finding 242): a configure the slot refuses leaves no fd stashed on the
+# context, as the logind entry's does; the caller's fd stayed there.
 fn gpu_surface_configure_native_kiosk(ctx, card_fd, width, height): i64 {
     if (ctx == 0)     { return 0; }
-    if (card_fd <= 0) { return 0; }
-    if (width <= 0)   { return 0; }
-    if (height <= 0)  { return 0; }
-    var b = gpu_ctx_backend(ctx);
-    if (b == 0) { return 0; }
-    var slot = backend_get_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE);
+    if (card_fd <= 0) {
+        return _gpu_surface_native_refuse("surface: the kiosk path needs the caller's open DRM card fd");
+    }
+    if (width <= 0)   { return _gpu_surface_native_refuse("surface: width must be positive"); }
+    if (height <= 0)  { return _gpu_surface_native_refuse("surface: height must be positive"); }
+    var slot = _gpu_surface_native_slot(ctx);
     if (slot == 0) { return 0; }
     gpu_ctx_set_native_card_fd(ctx, card_fd);
-    return fncall3(slot, ctx, width, height);
+    var s = fncall3(slot, ctx, width, height);
+    if (s == 0) { gpu_ctx_set_native_card_fd(ctx, 0); }
+    return s;
+}
+
+# 4.5.3 (audit) — the v3.0 configure entries' refusals: record the reason and return 0,
+# the entries' failure value. A bare 0 left a consumer unable to tell "no card" from
+# "logind not built in" from "no connected output" (the backends record their own).
+fn _gpu_surface_native_refuse(msg): i64 {
+    _gpu_err_record(GPU_ERR_SURFACE_CONFIG, msg, 1);
+    return 0;
+}
+fn _gpu_surface_no_backend(): i64 {
+    _gpu_err_record(GPU_ERR_OTHER, "surface: the context has no backend", 1);
+    return 0;
+}
+fn _gpu_surface_no_configure(): i64 {
+    _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED, "surface: this backend has no surface configure", 1);   #skip-lint
+    return 0;
 }
 
 # Native (logind): asks systemd-logind via dbus TakeDevice() to
 # delegate DRM master from the caller's session. The `samvada`
 # package (`[deps.samvada]` tag 1.1.2) provides the dbus client;
 # this dispatcher composes:
+#   0. (4.5.3, audit finding 254) The context must be native (AMD or NVIDIA) with a
+#      configure slot (_gpu_surface_native_slot); otherwise 0 before logind is asked for
+#      anything (a wgpu context: GPU_ERR_SURFACE_CONFIG recorded).
 #   1. samvada_session_take_device(major, minor) on each candidate
-#      card (minors 0..1 — most systems have AMD on card0 or card1;
-#      multi-GPU disambiguation is a v3.x extension).
+#      card: minor 0, then minor 1 when logind refuses minor 0 (the
+#      GPU, AMD or NVIDIA, is card0 or card1 on a one-GPU box). Only
+#      the first card logind grants is tried: when it is not this
+#      context's GPU (another GPU, a KMS-only device) the configure
+#      fails and card1 is not tried. Choosing the card by device
+#      identity (the one whose PCI device is the render node's) is
+#      open work (docs/development/roadmap.md, "native multi-GPU
+#      device selection"); the kiosk path takes the card the
+#      consumer opens.
 #   2. First card that returns a positive fd → stash via
 #      gpu_ctx_set_native_card_fd + dispatch through the slot.
 #
@@ -96,47 +235,53 @@ fn gpu_surface_configure_native_kiosk(ctx, card_fd, width, height): i64 {
 # dispatcher falls through to "logind path unavailable"
 # (returns 0 — consumer can fall back to _native_kiosk).
 #
+# The size follows the kiosk entry's rule (above): on both native
+# backends `width` x `height` must be the connector's preferred mode,
+# which native_kms_first_connected_mode reads from the card node
+# without DRM master (NVIDIA took it as a hint before 4.5.3).
+#
 # DRM major is 226 on Linux (drivers/gpu/drm/drm_drv.c); minors
 # 0..15 cover card0..card15 (primary nodes). Render nodes start
 # at minor 128 and aren't relevant here — TakeDevice operates on
 # the master/primary node.
 const _DRM_MAJOR = 226;
 
+# 4.5.3 (audit): every failure but a null ctx records its reason, as the kiosk entry's
+# do: the size guards, no card from logind (with take_device's rc: -22 is samvada not
+# initialised), no backend or configure slot, and a build without -D MABDA_LOGIND
+# (GPU_ERR_NOT_IMPLEMENTED: logind is opt-in by design). A refusal by the backend's  #skip-lint
+# configure keeps the reason the backend recorded: nothing is recorded after it.
 fn gpu_surface_configure_native_logind(ctx, width, height): i64 {
     if (ctx == 0)    { return 0; }
-    if (width <= 0)  { return 0; }
-    if (height <= 0) { return 0; }
+    if (width <= 0)  { return _gpu_surface_native_refuse("surface: width must be positive"); }
+    if (height <= 0) { return _gpu_surface_native_refuse("surface: height must be positive"); }
     #ifdef MABDA_LOGIND
 
-    # Try minors 0 + 1 — covers the typical AMD-on-card0 and
-    # AMD-on-card1 setups (split-GPU machines often have integrated
-    # on card0 and discrete on card1, or vice versa). Multi-card
-    # disambiguation is v3.x scope.
+    # 4.5.3 (audit finding 254): the backend, its kind and its slot first, before logind is
+    # asked for anything. The device was taken (and with it session control, which mutes the
+    # console) before they were looked up: a context with no backend or slot paid a take and
+    # a release for nothing, and a wgpu context's surface kept the device and its fd.
+    var slot = _gpu_surface_native_slot(ctx);
+    if (slot == 0) { return 0; }
+
+    # Minor 0, then minor 1 when logind refuses minor 0 (step 1 above: the card is not
+    # matched to this context's GPU; the roadmap item named there).
     var minor = 0;
     var fd = samvada_session_take_device(_DRM_MAJOR, 0);
     if (fd < 0) {
         minor = 1;
         fd = samvada_session_take_device(_DRM_MAJOR, 1);
     }
-    if (fd < 0) { return 0; }   # samvada uninit'd OR no card available
+    if (fd < 0) {   # samvada uninit'd OR no card available
+        var why = "surface: logind gave no DRM card on card0 or card1 (-22: samvada not initialised), rc ";
+        _native_surface_fail_rc(why, fd);
+        return 0;
+    }
 
-    # Audit HIGH-2 (2026-04-30): every failure path between here and
-    # the slot dispatch must release the fd back to logind + close.
-    # Otherwise the consumer's fallback "try logind, then kiosk" loop
-    # accumulates leaked master fds (RLIMIT_NOFILE pressure + DRM
-    # master held until process exit).
-    var b = gpu_ctx_backend(ctx);
-    if (b == 0) {
-        samvada_session_release_device(_DRM_MAJOR, minor);
-        sys_close(fd);
-        return 0;
-    }
-    var slot = backend_get_slot(b, BACKEND_SLOT_SURFACE_CONFIGURE);
-    if (slot == 0) {
-        samvada_session_release_device(_DRM_MAJOR, minor);
-        sys_close(fd);
-        return 0;
-    }
+    # Audit HIGH-2 (2026-04-30): every failure path after the take must release the fd back
+    # to logind + close. Otherwise the consumer's fallback "try logind, then kiosk" loop
+    # accumulates leaked master fds (RLIMIT_NOFILE pressure + DRM master held until process
+    # exit). Since 4.5.3 the slot's own refusal is the only one left (the checks run first).
     gpu_ctx_set_native_card_fd(ctx, fd);
     var surf = fncall3(slot, ctx, width, height);
     if (surf == 0) {
@@ -151,14 +296,15 @@ fn gpu_surface_configure_native_logind(ctx, width, height): i64 {
     # only in the surface). Record provenance so gpu_surface_release gives
     # master back to logind + closes the fd; without this the fd and DRM
     # master leak for the process lifetime. Native-only: marking writes
-    # into the NativeSurface tail, so guard on the backend kind (this path
-    # is always native in practice, but never corrupt a wgpu surface_state).
+    # into the native surface record's tail, whose layout the backend kind
+    # picks (4.5.3: any other kind is refused before the take, above).
     if (surf != 0) {
-        if (backend_kind(b) == BACKEND_KIND_AMD) {
+        var k = backend_kind(gpu_ctx_backend(ctx));
+        if (k == BACKEND_KIND_AMD) {
             native_surface_mark_master_owned(surf, minor);
         }
         # 4.4.0: NVIDIA too (NvSurface +288); before, its release kept the device and the fd.
-        if (backend_kind(b) == BACKEND_KIND_NVIDIA) {
+        if (k == BACKEND_KIND_NVIDIA) {
             native_nv_surface_mark_master_owned(surf, minor);
         }
     }
@@ -170,6 +316,9 @@ fn gpu_surface_configure_native_logind(ctx, width, height): i64 {
     # compiled, so a fold/consumer that doesn't pull samvada has no
     # undefined-fn reference. Behaves exactly as "no card available" (the fd<0
     # path above): returns 0, so the consumer can fall back to _native_kiosk.
+    # 4.5.3 (audit): with the reason recorded, so the build is no longer silent about it.
+    _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "surface: the logind path needs mabda built with -D MABDA_LOGIND (the kiosk entry needs no flag)", 1);
     return 0;
     #endif
 }
@@ -179,13 +328,28 @@ fn gpu_surface_configure_native_logind(ctx, width, height): i64 {
 # ================================================================
 
 # Returns a backend-specific buffer pointer the caller renders
-# into. wgpu: a WGPUTexture handle. native: a NativeKmsFb pointer
-# (consumer reads `mapped_addr` field for CPU-direct access).
+# into. wgpu: a WGPUTexture handle. native: the back frame's record,
+# whose shape is the backend's (AMD alternates frame by frame between
+# FB B's NativeKmsFb and FB A's NativeKmsScanout; NVIDIA hands out an
+# NV_SFB_* record, the staging buffer's when the scanout is
+# block-linear). Read no field off it (4.5.3: a NativeKmsFb read of FB
+# A's record gave (width << 32) | its render handle as the address):
+# write the frame at gpu_surface_frame_addr(ctx, surface), rows
+# gpu_surface_frame_pitch(ctx, surface) bytes apart, as XRGB8888 (each
+# pixel B, G, R, X in memory) — see the frame accessors below.
 # Returns 0 on failure (typically: null inputs, slot rejected,
 # stale surface).
 # wgpu (4.4.0): the texture stays the surface's. Present, resize and release free it, so
 # don't release it yourself and don't use it after the present. A second acquire before
-# the present returns the same texture.
+# the present returns the same texture. A frame wgpu does not give records the reason:
+# GPU_ERR_SURFACE_TIMEOUT or _OUTDATED (both recoverable: on OUTDATED gpu_surface_resize,
+# then acquire again) or _LOST. 4.5.3: an older-path surface reported Outdated as LOST.
+# native (4.5.3): when a present's wait for its page flip failed (see gpu_surface_present),
+# the next acquire on AMD, or on NVIDIA's linear scanout, waits for that flip first: until it
+# lands, the frame it would hand out may still be on screen. While the flip has not landed it
+# returns 0 with the wait's reason recorded: GPU_ERR_SURFACE_TIMEOUT (recoverable: acquire
+# again), or GPU_ERR_SURFACE_LOST for a missing or malformed event. NVIDIA's block-linear
+# scanout hands out its staging buffer at once; its present waits instead.
 fn gpu_surface_acquire(ctx, surface): i64 {
     if (ctx == 0)     { return 0; }
     if (surface == 0) { return 0; }
@@ -196,10 +360,83 @@ fn gpu_surface_acquire(ctx, surface): i64 {
     return fncall2(slot, ctx, surface);
 }
 
-# Submit the back-buffer for display. wgpu: queue submit + the
-# library's swapchain present semantics. native: page-flip the
-# CRTC, block on vblank event, swap front/back. Returns 0 on
-# success, GPU_ERR_* on failure.
+# 4.5.3 (audit) — the native frame, read from the surface's own state on native AMD and
+# NVIDIA, so a consumer needs no record offsets: gpu_surface_frame_addr is the CPU
+# address of the frame gpu_surface_acquire hands out (the one the next
+# gpu_surface_present shows), gpu_surface_frame_pitch its bytes per row. Both only read
+# the surface's state (no wait, no ioctl): call them after gpu_surface_acquire, which
+# waits out a flip still landing before it hands that frame out. The frame is
+# XRGB8888: four bytes a pixel, B, G, R, X in memory (X is ignored), so a pixel is the u32
+# 0x00RRGGBB. Before these the only way to the frame was a backend's record offsets, and
+# the documented one gave a wild address on every other AMD frame and on every NVIDIA one.
+# A released (or never configured) native surface has no frame: 0, GPU_ERR_SURFACE_CONFIG
+# recorded. wgpu's frame is a texture, not CPU memory (gpu_surface_acquire_target): 0,
+# recorded as GPU_ERR_NOT_IMPLEMENTED, as for a context with no backend.  #skip-lint
+# A null ctx or surface is 0, unrecorded.
+fn gpu_surface_frame_addr(ctx, surface): i64 {
+    if (ctx == 0)     { return 0; }
+    if (surface == 0) { return 0; }
+    var k = _gpu_surface_frame_kind(ctx);
+    var addr = 0;
+    if (k == BACKEND_KIND_AMD) {
+        addr = native_surface_frame_addr(surface, _native_surface_back_record(surface));
+    }
+    if (k == BACKEND_KIND_NVIDIA) {
+        addr = load64(_nv_surface_back_record(surface) + NV_SFB_MAPPED);
+    }
+    if (k == 0) { return 0; }
+    if (addr == 0) {
+        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: no frame (released, or never configured)", 1);
+    }
+    return addr;
+}
+
+# The frame's bytes per row: the 256-byte-aligned pitch of every frame acquire hands out
+# (AMD's two FBs; NVIDIA's linear FBs, or its staging buffer when the scanout is
+# block-linear). 0 for a released surface, a null ctx or surface, and a backend with no
+# CPU frame (recorded, as for the address).
+fn gpu_surface_frame_pitch(ctx, surface): i64 {
+    if (ctx == 0)     { return 0; }
+    if (surface == 0) { return 0; }
+    var k = _gpu_surface_frame_kind(ctx);
+    if (k == BACKEND_KIND_AMD) { return native_surface_frame_pitch(surface); }
+    if (k == BACKEND_KIND_NVIDIA) { return load32(surface + NV_SURFACE_PITCH); }
+    return 0;
+}
+
+# The context's backend kind when it is native AMD or NVIDIA (the backends whose surface
+# frames are CPU memory), else 0 with GPU_ERR_NOT_IMPLEMENTED recorded.  #skip-lint
+fn _gpu_surface_frame_kind(ctx): i64 {
+    var b = gpu_ctx_backend(ctx);
+    if (b != 0) {
+        var k = backend_kind(b);
+        if (k == BACKEND_KIND_AMD) { return k; }
+        if (k == BACKEND_KIND_NVIDIA) { return k; }
+    }
+    _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "surface: no CPU frame on this backend (wgpu's frame is a texture: gpu_surface_acquire_target)", 1);
+    return 0;
+}
+
+# Submit the back-buffer for display. wgpu: wgpuSurfacePresent
+# (launcher slot 56) on the acquired frame, then the frame's texture
+# reference (and view) released; it submits no work: a pass submits
+# its own when it ends (4.5.3: this said "queue submit"). native:
+# page-flip the back FB (NVIDIA block-linear swizzles its staging
+# buffer into it first), swap front/back as soon as the kernel accepts
+# the flip, then block until the flip completes.
+# Returns 0 on success, GPU_ERR_* on failure.
+# native (4.5.3): a flip the kernel refused queued nothing, and
+# presenting again retries it. A wait that fails after the kernel
+# accepted the flip (GPU_ERR_SURFACE_TIMEOUT, or another wait error)
+# leaves the frame queued and front/back already swapped: the frame
+# goes on screen when the flip lands. Presenting again before the next
+# acquire then flips nothing new: it waits for that flip and returns 0
+# once it landed (the wait's error while it has not), so a retried
+# present shows its own frame. The next acquire waits for the flip too
+# (AMD, NVIDIA linear; see gpu_surface_acquire). A present also waits
+# first for a flip an earlier present left in flight, and returns the
+# wait's error without flipping while it has not landed.
 fn gpu_surface_present(ctx, surface): i64 {
     if (ctx == 0)     { return GPU_ERR_OTHER; }
     if (surface == 0) { return GPU_ERR_OTHER; }
@@ -211,8 +448,22 @@ fn gpu_surface_present(ctx, surface): i64 {
 }
 
 # Release the surface and any backend-owned resources (FBs, CRTC
-# disable, BO close). Does NOT close consumer-supplied fds (master
-# card_fd, wgpu surface handle); those stay with the caller.
+# disable, BO close). Does NOT close a consumer-supplied master
+# card_fd; that stays with the caller.
+# wgpu (4.5.3, one rule): the context's WGPUSurface, made by gpu_surface_create_wayland or
+# handed to gpu_surface_configure_wgpu, is mabda's, and its owner releases it: the newest
+# record gpu_surface_configure / gpu_surface_configure_wgpu made on it. A later
+# configuration of the same WGPUSurface supersedes the older record, whichever surface the
+# context held in between; every call then refuses it, and its release frees only its
+# record (release it all the same). A record whose WGPUSurface the context no longer has
+# (gpu_surface_configure_wgpu was handed another since) releases nothing either: that
+# surface is the caller's again. Present or release such a record before you release
+# that WGPUSurface yourself: its unpresented frame is dropped at its release (or when a
+# surface at the same address is configured), and dropping it after the surface is gone
+# aborts inside wgpu-native. Until it is released or superseded, a record counts
+# toward the 16 WGPUSurfaces a context keeps live records on. Before 4.5.3 any record on
+# it released it, and the others kept the freed surface. A gpu_surface_wayland_new
+# surface releases its own WGPUSurface.
 fn gpu_surface_release(ctx, surface): i64 {
     if (ctx == 0)     { return 0; }
     if (surface == 0) { return 0; }
@@ -249,6 +500,17 @@ fn gpu_surface_release(ctx, surface): i64 {
 #   on a window resize (or GPU_ERR_SURFACE_OUTDATED): gpu_surface_resize(ctx, s, w, h);
 #   gpu_surface_release(ctx, s);
 #
+# The frame is the surface's: present, resize and release drop it, and
+# gpu_texture_release / gpu_render_target_release refuse it (4.5.3). A second
+# gpu_surface_configure supersedes `s` (gpu_surface_release); gpu_surface_configure_of
+# reconfigures `s` in place.
+#
+# The pinned wgpu-native treats a surface refusal as fatal (an abort, not an error).
+# mabda checks a configuration, and the state an acquire, present or resize needs, before
+# it calls wgpu, so those refusals are codes. A surface wgpu-native cannot create aborts
+# gpu_surface_create_wayland and gpu_surface_wayland_new, which mabda cannot check first
+# (4.5.3 audit, finding 1025: a Vulkan stack without Wayland support).
+#
 # Backends: wgpu (launcher slots 78-79). Native KMS surfaces keep
 # gpu_surface_configure_native_*; these calls are GPU_ERR_NOT_IMPLEMENTED there.  #skip-lint
 
@@ -261,8 +523,9 @@ const GPU_PRESENT_AUTO_VSYNC  = 16;   # FifoRelaxed when the surface has it, els
 const GPU_PRESENT_AUTO_NO_VSYNC = 17;   # Immediate, else Mailbox, else Fifo
 
 # Composite alpha modes (4.5.1; WebGPU's WGPUCompositeAlphaMode numbers): how the
-# compositor treats a frame's alpha. AUTO lets wgpu pick Opaque, else Inherit;
-# gpu_surface_configure always configures AUTO, gpu_surface_configure_of takes one.
+# compositor treats a frame's alpha. AUTO lets wgpu pick Opaque, else Inherit (4.5.3: with
+# neither listed, mabda refuses AUTO); gpu_surface_configure always configures AUTO,
+# gpu_surface_configure_of takes one.
 const GPU_ALPHA_AUTO            = 0;
 const GPU_ALPHA_OPAQUE          = 1;    # alpha ignored, as if 1.0
 const GPU_ALPHA_PREMULTIPLIED   = 2;    # colour already multiplied by alpha
@@ -284,8 +547,8 @@ fn gpu_surface_caps_new(): i64 {
 }
 
 # 4.5.2 (soorat's L41): give a capabilities record back. 0, or GPU_ERR_OTHER
-# (recorded) for one freed already or not made by gpu_surface_caps_new. A null
-# record is ignored.
+# (recorded) for one freed already or made by another gpu_*_new. A null record is
+# ignored. Give it nothing else: the check reads past the pointer.
 fn gpu_surface_caps_free(c): i64 {
     if (c == 0) { return 0; }
     if (_recpool_give(_gpu_surface_caps_pool, c) == 0) {
@@ -388,7 +651,11 @@ fn _gpu_surfx_missing(): i64 {
 
 # Make the context's window surface from a Wayland client's wl_display* and
 # wl_surface* (they stay the caller's; the surface must outlive mabda's use).
-# Returns 0 or a GPU_ERR_* (the reason recorded).
+# Returns 0 or a GPU_ERR_* (the reason recorded). 4.5.3 audit (finding 1025): the pinned
+# wgpu-native does not return a refused surface. Without VK_KHR_wayland_surface in the
+# Vulkan stack, or when vkCreateWaylandSurfaceKHR fails, wgpuInstanceCreateSurface panics
+# and the process aborts (exit 134), so the GPU_ERR_SURFACE_CONFIG this documented for
+# "wgpu made no surface" comes only from a wgpu-native build that returns NULL instead.
 fn gpu_surface_create_wayland(ctx, wl_display, wl_surface): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (wl_display == 0) {
@@ -415,19 +682,15 @@ fn gpu_surface_capabilities(ctx, caps): i64 {
 
 # Configure the context's surface: `width` x `height`, `fmt` a MABDA_TEXFMT_* the
 # surface lists (BGRA8 / BGRA8_SRGB on most Wayland compositors), `present_mode`
-# a GPU_PRESENT_*. Returns the surface, or 0 (reason recorded).
+# a GPU_PRESENT_*, the alpha mode AUTO (the surface must list Opaque or Inherit).
+# Returns the surface, or 0 (reason recorded). 4.5.3: the record owns the context's
+# WGPUSurface, and a later call supersedes it (gpu_surface_release): its unpresented
+# frame is dropped, and every call refuses it. gpu_surface_configure_of changes a
+# surface's configuration in place.
 fn gpu_surface_configure(ctx, width, height, fmt, present_mode): i64 {
     if (ctx == 0) { return 0; }
-    if (width <= 0) { _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: width must be positive", 1); return 0; }
-    if (height <= 0) { _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: height must be positive", 1); return 0; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: a dimension is past 8192", 1);
-        return 0;
-    }
-    if (mabda_texfmt_is_color_target(fmt) == 0) {
-        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "surface: not a colour render format", 1);
-        return 0;
-    }
+    if (_gpu_surface_check_size(width, height) != 0) { return 0; }
+    if (_gpu_surface_check_fmt(fmt) != 0) { return 0; }
     var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_CONFIGURE_EX);
     if (slot == 0) { _gpu_surfx_missing(); return 0; }
     return fncall5(slot, ctx, width, height, fmt, present_mode);
@@ -436,6 +699,8 @@ fn gpu_surface_configure(ctx, width, height, fmt, present_mode): i64 {
 # This frame's surface texture as a texture object (attach it, or resolve into
 # it), or 0 with GPU_ERR_SURFACE_TIMEOUT / _OUTDATED (resize, then acquire again) /
 # _LOST recorded. Calling it again before gpu_surface_present returns the same frame.
+# The frame stays the surface's: present, resize and release drop it, so don't release
+# it yourself (gpu_texture_release / gpu_render_target_release refuse it, 4.5.3).
 fn gpu_surface_acquire_target(ctx, surface): i64 {
     if (ctx == 0) { return 0; }
     if (surface == 0) { return 0; }
@@ -463,7 +728,9 @@ fn gpu_surface_acquire_target(ctx, surface): i64 {
 # wgpu only, as the calls above.
 
 # A window surface of its own from a Wayland client's wl_display* and wl_surface*
-# (they stay the caller's). The surface (unconfigured), or 0 (reason recorded).
+# (they stay the caller's). The surface (unconfigured), or 0 (reason recorded). A surface
+# the pinned wgpu-native cannot make aborts the process instead, as for
+# gpu_surface_create_wayland (4.5.3 audit, finding 1025).
 fn gpu_surface_wayland_new(ctx, wl_display, wl_surface): i64 {
     if (ctx == 0) { return 0; }
     if (wl_display == 0) {
@@ -491,28 +758,21 @@ fn gpu_surface_capabilities_of(ctx, surface, caps): i64 {
 
 # Configure `surface` (gpu_surface_wayland_new's, or reconfigure gpu_surface_configure's)
 # in place: `width` x `height`, `fmt` a MABDA_TEXFMT_* the surface lists, `present_mode`
-# a GPU_PRESENT_*, `alpha_mode` GPU_ALPHA_AUTO or one the surface lists. An unpresented
-# frame is dropped first. 0, or a GPU_ERR_* (reason recorded; a gpu_surface_wayland_new
-# surface is then unconfigured).
+# a GPU_PRESENT_*, `alpha_mode` one the surface lists, or GPU_ALPHA_AUTO when it lists
+# Opaque or Inherit (4.5.3: otherwise GPU_ERR_SURFACE_CONFIG; wgpu-native aborted there).
+# 0, or a GPU_ERR_* (reason recorded). A configuration that passes the checks drops an
+# unpresented frame first. 4.5.3 (audit finding 407): a refusal (a size, format, present
+# mode or alpha mode the checks or the surface's capabilities reject) leaves the surface
+# as it was, its configuration and any unpresented frame kept; this said a
+# gpu_surface_wayland_new surface was then unconfigured. The pinned wgpu-native aborts on
+# a configuration it refuses rather than report it, which is why mabda checks first.
 fn gpu_surface_configure_of(ctx, surface, width, height, fmt, present_mode, alpha_mode): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (surface == 0) { return GPU_ERR_OTHER; }
-    if (width <= 0) {
-        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: width must be positive", 1);
-        return GPU_ERR_SURFACE_CONFIG;
-    }
-    if (height <= 0) {
-        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: height must be positive", 1);
-        return GPU_ERR_SURFACE_CONFIG;
-    }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: a dimension is past 8192", 1);
-        return GPU_ERR_SURFACE_CONFIG;
-    }
-    if (mabda_texfmt_is_color_target(fmt) == 0) {
-        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "surface: not a colour render format", 1);
-        return GPU_ERR_FORMAT_UNSUPPORTED;
-    }
+    var rc = _gpu_surface_check_size(width, height);
+    if (rc != 0) { return rc; }
+    rc = _gpu_surface_check_fmt(fmt);
+    if (rc != 0) { return rc; }
     if (alpha_mode < GPU_ALPHA_AUTO || alpha_mode > GPU_ALPHA_INHERIT) {
         _gpu_err_record(GPU_ERR_SURFACE_CONFIG, "surface: not a GPU_ALPHA_* mode", 1);
         return GPU_ERR_SURFACE_CONFIG;
@@ -522,13 +782,13 @@ fn gpu_surface_configure_of(ctx, surface, width, height, fmt, present_mode, alph
     return fncall7(slot, ctx, surface, width, height, fmt, present_mode, alpha_mode);
 }
 
-# Reconfigure `surface` at a new size (an unpresented frame is dropped first).
+# Reconfigure `surface` at a new size (an unpresented frame is dropped first). 0, or a
+# GPU_ERR_* (reason recorded; 4.5.3: a refused size recorded none).
 fn gpu_surface_resize(ctx, surface, width, height): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (surface == 0) { return GPU_ERR_OTHER; }
-    if (width <= 0) { return GPU_ERR_SURFACE_CONFIG; }
-    if (height <= 0) { return GPU_ERR_SURFACE_CONFIG; }
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return GPU_ERR_SURFACE_CONFIG; }
+    var rc = _gpu_surface_check_size(width, height);
+    if (rc != 0) { return rc; }
     var slot = _gpu_surfx_slot(ctx, BACKEND_SLOT_SURFACE_RESIZE);
     if (slot == 0) { return _gpu_surfx_missing(); }
     return fncall4(slot, ctx, surface, width, height);

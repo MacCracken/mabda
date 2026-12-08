@@ -67,6 +67,10 @@ catch a pure-toolchain staleness. Mitigation: `rm -f build/<soak
 binaries>` (or `make clean`) when bumping the `cyrius.cyml` pin, then
 let the soak rebuild fresh. This was done for the 6.0.27 relaunch.
 
+Closed in 4.5.3: every program rule depends on `PROG_DEPS` (`src/*.cyr`,
+`lib/*.cyr`, `cyrius.cyml` and the pinned cycc), so a pin bump or a deps
+refresh rebuilds the soak binaries; `make check-build-rules` (CI) keeps it so.
+
 ## Relaunch
 
 Killed the invalid run, bumped the pin `6.0.16 → 6.0.27` (latest),

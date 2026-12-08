@@ -4,6 +4,11 @@
 # the 4.3.0 public calls: gpu_render_pipeline_create_desc + set_pipeline +
 # draw_vertices. Reads back 0xFF996633 like nvidia_render_api; then an
 # outside-the-subset descriptor and an indexed draw answer GPU_ERR_NOT_IMPLEMENTED.  #skip-lint
+# 4.5.3 (audit): a clear-only pass reads back its clear colour, a short-pitched
+# RGBA8 texture is refused as an attachment, a 101 x 99 target is drawn whole, and a
+# pipeline whose modules were released right after it was made still draws. The
+# modules' register counts are set through gpu_shader_module_set_sass_info (#380),
+# and each refusal's recorded reason is checked (R1-26), not only its code.
 #
 # Not in CI (hardware-dependent). Run via `make test-nvidia-render-tier-e2e`.
 include "src/lib.cyr"
@@ -29,8 +34,17 @@ fn main(): i64 {
     var fs_mod = gpu_shader_module_create(ctx, &fs_bytes, NV_SASS_RENDER_FS_BYTES);
     if (vs_mod == 0) { return fail("VS module"); }
     if (fs_mod == 0) { return fail("FS module"); }
-    store64(vs_mod + NV_SHMOD_REGCOUNT, NV_SASS_RENDER_VS_REGCOUNT);
-    store64(fs_mod + NV_SHMOD_REGCOUNT, NV_SASS_RENDER_FS_REGCOUNT);
+    # 4.5.3 (audit #380): SASS carries no register count; the public call sets the
+    # render shaders' 24 (this gate wrote the module record's field before).
+    if (gpu_shader_module_set_sass_info(ctx, vs_mod, NV_SASS_RENDER_VS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        out("  "); out(gpu_last_error_message()); out("\n");
+        return fail("4.5.3: the VS register count");
+    }
+    if (gpu_shader_module_set_sass_info(ctx, fs_mod, NV_SASS_RENDER_FS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        out("  "); out(gpu_last_error_message()); out("\n");
+        return fail("4.5.3: the FS register count");
+    }
+    pass("4.5.3: gpu_shader_module_set_sass_info: the render VS / FS register counts (24)");
 
     var d = gpu_pipeline_desc_new(vs_mod, "vs_main");
     gpu_pipeline_desc_fragment(d, fs_mod, "fs_main");
@@ -65,9 +79,14 @@ fn main(): i64 {
     out(gpu_last_error_message());
     out("\n");
     var p2 = gpu_render_pass_begin(ctx, rt, &clear);
+    gpu_error_clear();   # 4.5.3 (R1-26): the refusal's recorded reason is checked, not only its code
     if (gpu_render_pass_draw_indexed(ctx, p2, 3, 1, 0, 0, 0) != GPU_ERR_NOT_IMPLEMENTED) {   #skip-lint
         return fail("an indexed draw was not refused");
     }
+    if (gpu_last_error() != GPU_ERR_NOT_IMPLEMENTED) { return fail("indexed draw: no reason recorded"); }  #skip-lint
+    out("    ");
+    out(gpu_last_error_message());
+    out("\n");
     gpu_render_pass_end(ctx, p2);
     pass("outside the subset: blending, indexed draws -> GPU_ERR_NOT_IMPLEMENTED + reason");  #skip-lint
 
@@ -87,6 +106,84 @@ fn main(): i64 {
     if (gpu_render_target_read(ctx, rt2, rb, 50 * 40 * 4) != 0) { return fail("gpu_render_target_read"); }
     if (load32(rb + (20 * 50 + 25) * 4) != 0xFF996633) { return fail("readback (25,20) is not 0xFF996633"); }
     pass("4.3.1: render_target_create + begin_desc + render_target_read (50 x 40, pitch un-padded)");
+    # 4.5.3 (audit R1-1): the NVIDIA pass applies its clear (it was stored and ignored).
+    # (0.25, 0.5, 0.75, 1) is (64, 128, 191, 255) in RGBA8; the pass draws nothing, so
+    # every pixel read back is the clear colour (it used to read the triangle above).
+    var c4 = color_new(f64_div(F64_1, f64_from(4)), MABDA_F64_HALF,
+      f64_div(f64_from(3), f64_from(4)), F64_1);
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_color(pd, rt2, GPU_LOAD_CLEAR, c4);
+    var p4 = gpu_render_pass_begin_desc(ctx, pd);
+    if (p4 == 0) { return fail("4.5.3: clear-only descriptor pass"); }
+    gpu_render_pass_end(ctx, p4);
+    if (gpu_render_target_read(ctx, rt2, rb, 50 * 40 * 4) != 0) { return fail("4.5.3: readback after a clear"); }
+    var off = 0;
+    for (var i = 0; i < 50 * 40; i = i + 1) {
+        if (load32(rb + i * 4) != 0xFFBF8040) { off = off + 1; }
+    }
+    if (off != 0) { return fail("4.5.3: a clear-only pass left pixels that are not (64, 128, 191, 255)"); }
+    pass("4.5.3: a clear-only descriptor pass reads back (64, 128, 191, 255) everywhere");
+    # 4.5.3 (audit #199): an RGBA8 texture whose rows are shorter than the draw's
+    # 128-byte pitch (50 texels: 200 of 256 bytes) is refused at begin, with the reason
+    # (the draw wrote its pitched rows past the texture's BO).
+    var t50 = gpu_texture_create_2d_rgba8(ctx, 50, 40);
+    if (t50 == 0) { return fail("4.5.3: a 50 x 40 RGBA8 texture"); }
+    gpu_error_clear();
+    if (gpu_render_pass_begin(ctx, t50, c4) != 0) {
+        return fail("4.5.3: a short-pitched texture attachment was taken");
+    }
+    if (gpu_last_error() != GPU_ERR_TEXTURE) { return fail("4.5.3: the short texture: not GPU_ERR_TEXTURE"); }
+    gpu_texture_release(ctx, t50);
+    pass("4.5.3: an RGBA8 texture short of the draw's pitched rows refused at begin, with the reason");
+    # 4.5.3 (audit #374): an odd-sized target is drawn whole. The viewport is the exact
+    # half extent; the integer width / 2 left the last column and row undrawn (they
+    # read back as the clear, 0).
+    var rt3 = gpu_render_target_create(ctx, 101, 99, MABDA_TEXFMT_RGBA8, 1);
+    if (rt3 == 0) { return fail("4.5.3: a 101 x 99 target"); }
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_color(pd, rt3, GPU_LOAD_CLEAR, &clear);
+    var p5 = gpu_render_pass_begin_desc(ctx, pd);
+    if (p5 == 0) { return fail("4.5.3: the 101 x 99 pass"); }
+    if (gpu_render_pass_set_pipeline(ctx, p5, pipe) != 0) { return fail("4.5.3: set_pipeline (101 x 99)"); }
+    if (gpu_render_pass_draw_vertices(ctx, p5, 3, 1, 0, 0) != 0) { return fail("4.5.3: draw (101 x 99)"); }
+    gpu_render_pass_end(ctx, p5);
+    var rb3 = alloc(101 * 99 * 4);
+    if (gpu_render_target_read(ctx, rt3, rb3, 101 * 99 * 4) != 0) { return fail("4.5.3: readback (101 x 99)"); }
+    var undrawn = 0;
+    for (var j = 0; j < 101 * 99; j = j + 1) {
+        if (load32(rb3 + j * 4) != 0xFF996633) { undrawn = undrawn + 1; }
+    }
+    if (undrawn != 0) { return fail("4.5.3: an odd-sized target left texels undrawn (the last column / row?)"); }
+    gpu_render_target_release(ctx, rt3);
+    pass("4.5.3: a 101 x 99 target is drawn whole (exact half-extent viewport)");
+    # 4.5.3 (audit #375): modules released right after their pipeline is made (the
+    # WebGPU idiom). The pipeline keeps their programs bound and still draws; its
+    # release frees them. (The release used to unbind them at once: the next draw
+    # faulted and nouveau killed the channel.)
+    var vs2 = gpu_shader_module_create(ctx, &vs_bytes, NV_SASS_RENDER_VS_BYTES);
+    var fs2 = gpu_shader_module_create(ctx, &fs_bytes, NV_SASS_RENDER_FS_BYTES);
+    if (vs2 == 0) { return fail("4.5.3: VS module 2"); }
+    if (fs2 == 0) { return fail("4.5.3: FS module 2"); }
+    if (gpu_shader_module_set_sass_info(ctx, vs2, NV_SASS_RENDER_VS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        return fail("4.5.3: the VS 2 register count");
+    }
+    if (gpu_shader_module_set_sass_info(ctx, fs2, NV_SASS_RENDER_FS_REGCOUNT, 0, 1, 1, 1) != 0) {
+        return fail("4.5.3: the FS 2 register count");
+    }
+    var pipe2 = gpu_render_pipeline_create(ctx, vs2, fs2, 0);
+    if (pipe2 == 0) { return fail("4.5.3: pipeline 2"); }
+    gpu_shader_module_release(ctx, vs2);
+    gpu_shader_module_release(ctx, fs2);
+    memset(rt_addr, 0, 64 * 256);
+    var p6 = gpu_render_pass_begin(ctx, rt, &clear);
+    if (p6 == 0) { return fail("4.5.3: pass for pipeline 2"); }
+    if (gpu_render_pass_draw(ctx, p6, pipe2, 3, 1) != 0) {
+        return fail("4.5.3: a draw after its modules were released");
+    }
+    gpu_render_pass_end(ctx, p6);
+    if (load32(rt_addr + 8320) != 0xFF996633) { return fail("4.5.3: pipeline 2's centre pixel is not 0xFF996633"); }
+    gpu_render_pipeline_release(ctx, pipe2);
+    pass("4.5.3: modules released after the pipeline was made: it still draws 0xFF996633");
     gpu_error_clear();
     if (gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA16F, 1) != 0) { return fail("a native RGBA16F target"); }
     if (gpu_last_error() != GPU_ERR_NOT_IMPLEMENTED) { return fail("RGBA16F: not NOT_IMPLEMENTED"); }   #skip-lint

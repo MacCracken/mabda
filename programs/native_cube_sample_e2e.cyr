@@ -63,7 +63,9 @@ fn _cube_test_dir(ctx, vs_mod, fs_handle, fs_addr, fs_va, tex, samp, sx, sy, sz,
     if (rt == 0) { return 6; }
     var rt_addr = load64(rt + NATIVE_RT_FIELD_ADDR);
     memset(rt_addr, 0x55, W * H * 4);
-    var clear = color_new(F64_0, F64_0, F64_0, F64_1);
+    # Clear to the 0x55 sentinel (4.5.3): the clear now lands at the first draw, so the
+    # opaque black it was made an undrawn texel read 0xFF000000 and could match a texel.
+    var clear = color_from_rgba8(0x55, 0x55, 0x55, 0x55);
     var pass = gpu_render_pass_begin(ctx, rt, clear);
     if (pass == 0) { return 6; }
     # AA.5d: bind with a real sampler — the cube-aware bind auto-selects unnorm=0
@@ -84,6 +86,39 @@ fn _cube_test_dir(ctx, vs_mod, fs_handle, fs_addr, fs_va, tex, samp, sx, sy, sz,
         print_cstr("\n");
         return 9;
     }
+    return 0;
+}
+
+# A cube of S x S faces, face k solid _face_color(k), uploaded with write_layer_level and
+# sampled at faceid 4 (+Z) and 0 (+X). Returns 0, or an exit code.
+fn _cube_size(ctx, vs_mod, fs_handle, fs_addr, fs_va, samp, S): i64 {
+    var FACES = 6;
+    var per_face = S * S * 4;
+    var tex = gpu_texture_create_cube(ctx, S, MABDA_TEXFMT_RGBA8, 1);
+    if (tex == 0) { print_cstr("FAIL: create_cube\n"); return 3; }
+    var src = alloc(per_face);
+    var k = 0;
+    while (k < FACES) {
+        var c = _face_color(k);
+        var i = 0;
+        while (i < S * S) { store32(src + i * 4, c); i = i + 1; }
+        if (gpu_texture_write_layer_level(ctx, tex, k, 0, src, per_face) != 0) {
+            print_cstr("FAIL: write face\n"); return 4;
+        }
+        k = k + 1;
+    }
+    print_cstr("PASS: "); print_i64(S); print_cstr(" x "); print_i64(S);
+    print_cstr(" 6-face cube uploaded (distinct R per face)\n");
+    # (s, t, faceid) = (0, 0, 4) -> face 4 (+Z). s/t any (solid face); faceid selects.
+    var r4 = _cube_test_dir(ctx, vs_mod, fs_handle, fs_addr, fs_va, tex, samp,
+      GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_4_0, 4);
+    if (r4 != 0) { print_cstr("FAIL: face 4 sample\n"); return r4; }
+    # (s, t, faceid) = (0, 0, 0) -> face 0 (+X).
+    var r0 = _cube_test_dir(ctx, vs_mod, fs_handle, fs_addr, fs_va, tex, samp,
+      GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, 0);
+    if (r0 != 0) { print_cstr("FAIL: face 0 sample\n"); return r0; }
+    print_cstr("PASS: RT == face color for faceid 4 (+Z) and faceid 0 (+X)\n");
+    gpu_texture_release(ctx, tex);
     return 0;
 }
 
@@ -119,37 +154,14 @@ fn main(): i64 {
         print_cstr("FAIL: fs va\n"); return 2; }
     print_cstr("PASS: VS + cube FS BOs\n");
 
-    var S = 64;
-    var FACES = 6;
-    var per_face = S * S * 4;
-    var tex = gpu_texture_create_cube(ctx, S, MABDA_TEXFMT_RGBA8, 1);
-    if (tex == 0) { print_cstr("FAIL: create_cube\n"); return 3; }
-    var src = alloc(per_face);
-    var k = 0;
-    while (k < FACES) {
-        var c = _face_color(k);
-        var i = 0;
-        while (i < S * S) { store32(src + i * 4, c); i = i + 1; }
-        if (gpu_texture_write_layer_level(ctx, tex, k, 0, src, per_face) != 0) {
-            print_cstr("FAIL: write face\n"); return 4;
-        }
-        k = k + 1;
-    }
-    print_cstr("PASS: 6-face cube uploaded (distinct R per face)\n");
-
     var samp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_POINT, NATIVE_SAMP_ADDR_CLAMP);
     if (samp == 0) { print_cstr("FAIL: sampler\n"); return 5; }
-    # (s, t, faceid) = (0, 0, 4) -> face 4 (+Z). s/t any (solid face); faceid selects.
-    var r4 = _cube_test_dir(ctx, &vs_mod, fs_handle, fs_addr, fs_va, tex, samp,
-      GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_4_0, 4);
-    if (r4 != 0) { print_cstr("FAIL: face 4 sample\n"); return r4; }
-    # (s, t, faceid) = (0, 0, 0) -> face 0 (+X).
-    var r0 = _cube_test_dir(ctx, &vs_mod, fs_handle, fs_addr, fs_va, tex, samp,
-      GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, GFX9_INLINE_F32_0_0, 0);
-    if (r0 != 0) { print_cstr("FAIL: face 0 sample\n"); return r0; }
-    print_cstr("PASS: RT == face color for faceid 4 (+Z) and faceid 0 (+X)\n");
+    var rc = _cube_size(ctx, &vs_mod, fs_handle, fs_addr, fs_va, samp, 64);
+    # 4.5.3 (audit #290): 36 x 36 faces, rows padded to 256 bytes and faces pitch * 36
+    # apart: a face stride the TA and the upload did not agree on samples another face.
+    if (rc == 0) { rc = _cube_size(ctx, &vs_mod, fs_handle, fs_addr, fs_va, samp, 36); }
+    if (rc != 0) { return rc; }
 
-    gpu_texture_release(ctx, tex);
     native_gem_va_unmap(fd, fs_handle, fs_va, 4096);
     native_bo_release_gtt(fd, fs_handle, fs_addr, 4096);
     native_gem_va_unmap(fd, vs_handle, vs_va, 4096);

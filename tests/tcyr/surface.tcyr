@@ -152,11 +152,13 @@ fn test_native_surface_struct_field_offsets() {
     assert_eq(NATIVE_SURFACE_SCANOUT,    16,  "scanout");
     assert_eq(NATIVE_SURFACE_FB_B,       56,  "fb_b");
     assert_eq(NATIVE_SURFACE_FRONT_IS_B, 88,  "front_is_b");
+    assert_eq(NATIVE_SURFACE_FLIP_SEQ,   92,  "flip_seq (4.5.3, the pad after front_is_b)");
+    assert_eq(NATIVE_SURFACE_FLIP_PENDING, 116, "flip_pending (4.5.3, the pad after master_minor)");
     assert_eq(NATIVE_SURFACE_WIDTH,      96,  "width");
     assert_eq(NATIVE_SURFACE_HEIGHT,     100, "height");
     assert_eq(NATIVE_SURFACE_PITCH,        104, "pitch");
-    # Audit 2026-06-14 [HIGH-2 NEW]: master-fd provenance fields live in
-    # the free tail of the 120-byte struct (master_minor ends at +116).
+    # Audit 2026-06-14 [HIGH-2 NEW]: master-fd provenance fields live in what was
+    # the free tail of the 120-byte (pre-4.4.0) struct (master_minor ends at +116).
     assert_eq(NATIVE_SURFACE_MASTER_OWNED, 108, "master_owned");
     assert_eq(NATIVE_SURFACE_MASTER_MINOR, 112, "master_minor");
     assert_eq(NATIVE_SURFACE_HAVE_SAVED,   120, "have_saved (4.4.0)");
@@ -181,8 +183,8 @@ fn test_native_surface_struct_field_offsets() {
 # native_surface_mark_master_owned records the provenance the release
 # path reads; the kiosk path leaves it 0 (consumer owns the fd).
 fn test_native_surface_mark_master_owned() {
-    var surf[120];
-    memset(&surf, 0, 120);
+    var surf[232];   # NATIVE_SURFACE_SIZE (120 before 4.4.0)
+    memset(&surf, 0, NATIVE_SURFACE_SIZE);
     assert_eq(load32(&surf + NATIVE_SURFACE_MASTER_OWNED), 0, "default: not mabda-owned");
     assert_eq(load32(&surf + NATIVE_SURFACE_MASTER_MINOR), 0, "default minor 0");
     native_surface_mark_master_owned(&surf, 1);
@@ -198,10 +200,62 @@ fn test_gpu_surface_configure_wgpu_null_safe() {
     memset(&ctx, 0, 112);
     assert_eq(gpu_surface_configure_wgpu(0,    0xCAFE, 256, 256), 0, "null ctx");
     assert_eq(gpu_surface_configure_wgpu(&ctx, 0,      256, 256), 0, "null surface");
+    gpu_error_clear();
     assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 0,   256), 0, "zero w");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "zero w: the reason recorded (4.5.3)");
     assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256,   0), 0, "zero h");
+    # 4.5.3 (the audit's 54 / 63): past 8192, as gpu_surface_configure; wgpu-native aborts there
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 8193, 256), 0, "w past 8192");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "recorded");
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 0x100000100), 0, "h of 2^32 + 256: not cut to 256");
     # No backend = no slot = 0.
     assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0, "no backend");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0, "nothing stashed on the context");
+    return 0;
+}
+
+# 4.5.3 (the audit's 67): the size and colour-format checks the surface dispatchers share,
+# each refusal with its reason.
+fn test_surface_shared_checks() {
+    gpu_error_clear();
+    assert_eq(_gpu_surface_check_size(1, 1), 0, "1 x 1");
+    assert_eq(_gpu_surface_check_size(8192, 8192), 0, "8192 x 8192");
+    assert_eq(gpu_last_error(), 0, "nothing recorded for a size that fits");
+    assert_eq(_gpu_surface_check_size(0, 1), GPU_ERR_SURFACE_CONFIG, "a zero width");
+    assert_eq(memeq(gpu_last_error_message(), "surface: width must be positive", 32), 1, "its reason");
+    assert_eq(_gpu_surface_check_size(1, 0 - 1), GPU_ERR_SURFACE_CONFIG, "a negative height");
+    assert_eq(memeq(gpu_last_error_message(), "surface: height must be positive", 33), 1, "its reason");
+    assert_eq(_gpu_surface_check_size(8193, 1), GPU_ERR_SURFACE_CONFIG, "8193 wide");
+    assert_eq(memeq(gpu_last_error_message(), "surface: a dimension is past 8192", 34), 1, "its reason");
+    assert_eq(_gpu_surface_check_size(1, 0x100000000), GPU_ERR_SURFACE_CONFIG, "2^32 high");
+    gpu_error_clear();
+    assert_eq(_gpu_surface_check_fmt(MABDA_TEXFMT_BGRA8_SRGB), 0, "BGRA8 sRGB: a colour render format");
+    assert_eq(_gpu_surface_check_fmt(MABDA_TEXFMT_RGBA8), 0, "RGBA8 too");
+    assert_eq(gpu_last_error(), 0, "nothing recorded");
+    assert_eq(_gpu_surface_check_fmt(MABDA_TEXFMT_DEPTH32F), GPU_ERR_FORMAT_UNSUPPORTED, "a depth format refused");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "recorded");
+    assert_eq(memeq(gpu_last_error_message(), "surface: not a colour render format", 36), 1, "its reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (the audit's 60): WGPUSurfaceGetCurrentTextureStatus as webgpu.h v29 numbers it, and
+# the one mapping both acquire paths use (the older one read every status but Timeout as LOST).
+fn test_surface_status_mapping() {
+    assert_eq(WGPU_SURFACE_STATUS_SUCCESS_OPTIMAL, 1, "SuccessOptimal=1");
+    assert_eq(WGPU_SURFACE_STATUS_SUCCESS_SUBOPTIMAL, 2, "SuccessSuboptimal=2");
+    assert_eq(WGPU_SURFACE_STATUS_TIMEOUT, 3, "Timeout=3");
+    assert_eq(WGPU_SURFACE_STATUS_OUTDATED, 4, "Outdated=4");
+    assert_eq(WGPU_SURFACE_STATUS_LOST, 5, "Lost=5");
+    assert_eq(WGPU_SURFACE_STATUS_ERROR, 6, "Error=6");
+    assert_eq(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_TIMEOUT), GPU_ERR_SURFACE_TIMEOUT, "Timeout");
+    assert_eq(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_OUTDATED), GPU_ERR_SURFACE_OUTDATED, "Outdated");
+    assert_eq(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_LOST), GPU_ERR_SURFACE_LOST, "Lost");
+    assert_eq(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_ERROR), GPU_ERR_SURFACE_LOST, "Error: LOST");
+    assert_eq(gpu_err_is_recoverable(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_OUTDATED)), 1,
+      "Outdated is recoverable");
+    assert_eq(gpu_err_is_recoverable(_wgpu_surface_status_err(WGPU_SURFACE_STATUS_ERROR)), 0, "Error is not");
     return 0;
 }
 
@@ -213,6 +267,97 @@ fn test_gpu_surface_configure_native_kiosk_null_safe() {
     assert_eq(gpu_surface_configure_native_kiosk(&ctx, -1, 256, 256), 0, "card_fd<0");
     assert_eq(gpu_surface_configure_native_kiosk(&ctx,  7,   0, 256), 0, "zero w");
     assert_eq(gpu_surface_configure_native_kiosk(&ctx,  7, 256,   0), 0, "zero h");
+    return 0;
+}
+
+# 4.5.3 audit (finding 254): the native configure entry takes a native context only. On a
+# wgpu context the configure slot is gpu_surface_configure_wgpu's: kiosk stashed the card fd
+# there, the slot ignored it and reconfigured the context's WGPUSurface, and the wgpu record
+# it made came back as a native surface. Refused now, with the reason, before the stash.
+var _sf_cfg_calls = 0;
+fn _sf_configure(ctx, w, h): i64 {
+    _sf_cfg_calls = _sf_cfg_calls + 1;
+    return 0x5E;
+}
+
+fn test_gpu_surface_configure_native_kiosk_needs_native() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_CONFIGURE, &_sf_configure);
+    store64(&ctx + 32, &be);
+    _sf_cfg_calls = 0;
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0, "a wgpu context: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "the reason recorded");
+    assert_eq(_sf_cfg_calls, 0, "the configure slot never ran");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "the card fd not stashed");
+    backend_set_kind(&be, BACKEND_KIND_NULL);
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0, "a backend of no kind: refused too");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "recorded");
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0x5E, "AMD: the slot's surface");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 7, "the card fd stashed for it");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 8, 256, 256), 0x5E, "NVIDIA too");
+    assert_eq(_sf_cfg_calls, 2, "the slot ran for the two native kinds only");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 audit (finding 242, the mirror of 254): gpu_surface_configure_wgpu dispatched the
+# configure slot whatever the backend. On a native context that slot is the native modeset:
+# it ran on the card fd a live kiosk or logind surface left on the context (a second modeset
+# on that card) and its surface came back as the wgpu one, with the WGPUSurface left at +96,
+# nothing recorded. And a kiosk configure the slot refused left the caller's fd stashed
+# (the logind entry scrubs it).
+var _sf_fail_calls = 0;
+var _sf_fail_fd = 0;
+fn _sf_configure_fails(ctx, w, h): i64 {
+    _sf_fail_calls = _sf_fail_calls + 1;
+    _sf_fail_fd = gpu_ctx_native_card_fd(ctx);
+    return 0;
+}
+
+fn test_gpu_surface_configure_wgpu_needs_wgpu() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_CONFIGURE, &_sf_configure);
+    store64(&ctx + 32, &be);
+    gpu_ctx_set_native_card_fd(&ctx, 7);   # a live kiosk surface's card
+    _sf_cfg_calls = 0;
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0, "an AMD context: refused");
+    assert_eq(_sf_cfg_calls, 0, "  the native configure (a second modeset) never ran");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "  the reason recorded");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0, "  no WGPUSurface stashed");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 7, "  the live surface's card fd left alone");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0, "an NVIDIA context: refused");
+    backend_set_kind(&be, BACKEND_KIND_NULL);
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0, "a backend of no kind: refused");
+    assert_eq(_sf_cfg_calls, 0, "  no slot call for either");
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0x5E, "a wgpu context: the slot's surface");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0xCAFE, "  its WGPUSurface stashed for the slot");
+    assert_eq(_sf_cfg_calls, 1, "  one slot call");
+    # The kiosk entry: a configure the slot refuses leaves no fd stashed.
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_CONFIGURE, &_sf_configure_fails);
+    gpu_ctx_set_native_card_fd(&ctx, 0);
+    _sf_fail_calls = 0;
+    _sf_fail_fd = 0;
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 9, 256, 256), 0, "kiosk: the slot refuses");
+    assert_eq(_sf_fail_calls, 1, "  the slot ran");
+    assert_eq(_sf_fail_fd, 9, "  with the caller's fd stashed for it");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "  and the fd not left stashed after");
+    gpu_error_clear();
     return 0;
 }
 
@@ -250,10 +395,156 @@ fn test_gpu_surface_per_frame_ops_null_safe() {
     return 0;
 }
 
-# 4.4.0 — the AMD double buffer. native_kms_present writes the FB it flipped to into the scanout
+# 4.5.3 audit (finding 1032): the dispatchers' input checks, on a context whose backend
+# fills the four surface slots. The null-safe tests above run on a context with no backend,
+# whose "no backend" return is what each input check returns too, so deleting a check (a
+# null surface, a size of 0, a card fd of 0 or less) left them passing; on NVIDIA, whose
+# configure slot reads no size, the kiosk entry's is the only size check. A bad input comes
+# back refused with no slot called; good input reaches each slot, its result returned.
+var _sf_calls = 0;
+fn _sf_cfg_mock(ctx, w, h): i64 { _sf_calls = _sf_calls + 1; return 0x5E; }
+fn _sf_acq_mock(ctx, s): i64 { _sf_calls = _sf_calls + 1; return 0xF8; }
+fn _sf_pre_mock(ctx, s): i64 { _sf_calls = _sf_calls + 1; return 0x77; }
+fn _sf_rel_mock(ctx, s): i64 { _sf_calls = _sf_calls + 1; return 0x66; }
+
+fn test_surface_dispatchers_check_before_the_slot() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_CONFIGURE, &_sf_cfg_mock);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_ACQUIRE, &_sf_acq_mock);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_PRESENT, &_sf_pre_mock);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_RELEASE, &_sf_rel_mock);
+    store64(&ctx + 32, &be);
+    _sf_calls = 0;
+    # the kiosk entry, on a native context
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 0, 256, 256), 0, "kiosk: card_fd 0");
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 0 - 1, 256, 256), 0, "kiosk: card_fd < 0");
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 0, 256), 0, "kiosk: zero width");
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 0), 0, "kiosk: zero height");
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 0 - 4, 0 - 4), 0, "kiosk: negative sides");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "kiosk: no card fd stashed");
+    # the per-frame ops
+    assert_eq(gpu_surface_acquire(&ctx, 0), 0, "acquire: null surface");
+    assert_eq(gpu_surface_present(&ctx, 0), GPU_ERR_OTHER, "present: null surface");
+    assert_eq(gpu_surface_release(&ctx, 0), 0, "release: null surface");
+    # the wgpu entry: the same configure slot, on a wgpu context
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0, 256, 256), 0, "wgpu: null surface");
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 0, 256), 0, "wgpu: zero width");
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 0), 0, "wgpu: zero height");
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 8193, 256), 0, "wgpu: a width past 8192");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0, "wgpu: no WGPUSurface stashed");
+    assert_eq(_sf_calls, 0, "no slot call on bad input");
+    # good input reaches each slot
+    assert_eq(gpu_surface_configure_wgpu(&ctx, 0xCAFE, 256, 256), 0x5E, "wgpu: valid input reaches the slot");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0x5E, "kiosk: valid input reaches the slot");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 7, "  the card fd stashed for it");
+    assert_eq(gpu_surface_acquire(&ctx, 0x5E), 0xF8, "acquire reaches the slot");
+    assert_eq(gpu_surface_present(&ctx, 0x5E), 0x77, "present reaches the slot");
+    assert_eq(gpu_surface_release(&ctx, 0x5E), 0x66, "release reaches the slot");
+    assert_eq(_sf_calls, 5, "one slot call each");
+    gpu_error_clear();
+    return 0;
+}
+
+# Audit 2026-04-30 LOW-6 (4.5.3 audit RG-13): after the release slot, gpu_surface_release
+# clears the context's native card fd on every backend, and its WGPUSurface on a backend that
+# is not wgpu (the wgpu backend clears its own, when the surface it releases is the context's).
+var _sf_rel_calls = 0;
+fn _sf_release(ctx, s): i64 {
+    _sf_rel_calls = _sf_rel_calls + 1;
+    return 0;
+}
+
+fn test_gpu_surface_release_clears_stash() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    backend_set_slot(&be, BACKEND_SLOT_SURFACE_RELEASE, &_sf_release);
+    store64(&ctx + 32, &be);
+    gpu_ctx_set_native_card_fd(&ctx, 42);
+    gpu_ctx_set_wgpu_surface_handle(&ctx, 0x77);
+    _sf_rel_calls = 0;
+    assert_eq(gpu_surface_release(&ctx, 0x5E), 0, "AMD: released");
+    assert_eq(_sf_rel_calls, 1, "through the release slot, once");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "the card fd stash cleared");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0, "the WGPUSurface stash cleared");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    gpu_ctx_set_native_card_fd(&ctx, 43);
+    gpu_ctx_set_wgpu_surface_handle(&ctx, 0x78);
+    assert_eq(gpu_surface_release(&ctx, 0x5E), 0, "NVIDIA: released");
+    assert(gpu_ctx_native_card_fd(&ctx) == 0 && gpu_ctx_wgpu_surface_handle(&ctx) == 0, "both stashes cleared");
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    gpu_ctx_set_native_card_fd(&ctx, 44);
+    gpu_ctx_set_wgpu_surface_handle(&ctx, 0x79);
+    assert_eq(gpu_surface_release(&ctx, 0x5E), 0, "wgpu: released");
+    assert_eq(_sf_rel_calls, 3, "each through the slot");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "the card fd stash cleared on wgpu too");
+    assert_eq(gpu_ctx_wgpu_surface_handle(&ctx), 0x79, "the WGPUSurface left to the wgpu backend");
+    return 0;
+}
+
+# Audit 2026-06-14 [HIGH-2 NEW] (4.5.3 audit 259): the release side of the logind fd contract
+# on AMD. A master fd mabda took (master_owned) is closed at release; a kiosk fd is the
+# consumer's and stays open; the record is zeroed, so a second release closes nothing (the
+# number may hold another descriptor by then). The fds are /dev/null; every KMS handle is 0,
+# so the teardown issues no ioctl. NVIDIA's first release is nvidia.tcyr's
+# test_nv_surface_logind_ownership; its second release is checked here.
+fn _sf_reopen_on(fd): i64 {
+    var again = syscall(2, "/dev/null", 0, 0);
+    if (again != fd) {
+        syscall(33, again, fd);   # dup2 onto the number
+        syscall(3, again);
+    }
+    return 0;
+}
+
+fn test_native_surface_release_fd_ownership() {
+    var s[232];   # NATIVE_SURFACE_SIZE
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    var fd = syscall(2, "/dev/null", 0, 0);
+    assert(fd > 2, "a /dev/null fd stands in for the card");
+    if (fd <= 2) { return 0; }
+    store32(&s + NATIVE_SURFACE_CARD_FD, fd);
+    native_surface_mark_master_owned(&s, 0);
+    assert_eq(_backend_native_surface_release(1, &s), 0, "a mabda-owned surface released");
+    assert_eq(syscall(72, fd, 1, 0), 0 - 9, "its fd closed (F_GETFD: EBADF)");
+    assert_eq(load32(&s + NATIVE_SURFACE_CARD_FD), 0, "the record's card fd cleared");
+    assert_eq(load32(&s + NATIVE_SURFACE_MASTER_OWNED), 0, "and its ownership");
+    _sf_reopen_on(fd);
+    assert(syscall(72, fd, 1, 0) >= 0, "another descriptor on the same number");
+    assert_eq(_backend_native_surface_release(1, &s), 0, "the zeroed record released again");
+    assert(syscall(72, fd, 1, 0) >= 0, "it closed nothing: the new descriptor stays open");
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    store32(&s + NATIVE_SURFACE_CARD_FD, fd);   # kiosk: master_owned 0
+    assert_eq(_backend_native_surface_release(1, &s), 0, "a kiosk surface released");
+    assert(syscall(72, fd, 1, 0) >= 0, "its fd stays open (the consumer's)");
+    var ns[296];   # NV_SURFACE_STRUCT_SIZE
+    memset(&ns, 0, 296);
+    store32(&ns + NV_SURFACE_CARD_FD, fd);
+    store32(&ns + NV_SURFACE_RENDER_FD, 0 - 1);
+    native_nv_surface_mark_master_owned(&ns, 0);
+    assert_eq(_backend_nvidia_surface_release(0, &ns), 0, "NVIDIA: a mabda-owned surface released");
+    assert_eq(syscall(72, fd, 1, 0), 0 - 9, "its fd closed");
+    _sf_reopen_on(fd);
+    assert_eq(_backend_nvidia_surface_release(0, &ns), 0, "the zeroed record released again");
+    assert(syscall(72, fd, 1, 0) >= 0, "it closed nothing");
+    syscall(3, fd);
+    return 0;
+}
+
+# 4.4.0 — the AMD double buffer. native_kms_present wrote the FB it flipped to into the scanout
 # record; present used to read FB A's id from there, so after one flip every present targeted B
 # (A's frames never shown, every other frame drawn into the on-screen B). Now the back FB comes
-# from the two stable ids and the scanout record is put back to A after each flip.
+# from the two stable ids. 4.5.3 (audit): nothing writes the scanout record after configure (its
+# fb_id is what the release removes): native_kms_present no longer does, and the bookkeeping
+# after a flip, which put A's id back into it every frame, toggles front_is_b and nothing else.
 fn test_native_surface_flip_alternates() {
     var s[232];
     memset(&s, 0, 232);
@@ -271,14 +562,29 @@ fn test_native_surface_flip_alternates() {
         var acq_id = load32(&s + NATIVE_SURFACE_FB_A_ID);
         if (acq == &s + NATIVE_SURFACE_FB_B) { acq_id = 22; }
         if (acq_id != back) { bad = bad + 1; }
-        # what native_kms_present does to the record, then the bookkeeping after the flip
-        store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_FB_ID, back);
+        # the bookkeeping once the kernel accepted the flip; the record stays FB A's
         _native_surface_after_flip(&s);
         if (load32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_FB_ID) != 11) { bad = bad + 1; }
         want = 33 - want;
         f = f + 1;
     }
     assert_eq(bad, 0, "8 frames: the flips alternate B, A, B, A, the acquired FB is the one flipped to");
+    # after_flip writes front_is_b and nothing else: every other byte of a patterned record
+    # (fb_a_id 0x7F7E7D7C, the scanout's fb_id 0x1B1A1918) is as it was.
+    var p[232];
+    var q[232];
+    for (var i = 0; i < 232; i = i + 1) { store8(&p + i, i & 0xFF); }
+    store32(&p + NATIVE_SURFACE_FRONT_IS_B, 0);
+    memcpy(&q, &p, 232);
+    _native_surface_after_flip(&p);
+    var diff = 0;
+    for (var j = 0; j < 232; j = j + 1) {
+        var in_front = 0;
+        if (j >= NATIVE_SURFACE_FRONT_IS_B) { if (j < NATIVE_SURFACE_FRONT_IS_B + 4) { in_front = 1; } }
+        if (in_front == 0) { if (load8(&p + j) != load8(&q + j)) { diff = diff + 1; } }
+    }
+    assert_eq(diff, 0, "4.5.3: after a flip the scanout record (and the rest) is left alone");
+    assert_eq(load32(&p + NATIVE_SURFACE_FRONT_IS_B), 1, "after a flip front_is_b toggles");
     return 0;
 }
 
@@ -294,14 +600,244 @@ fn test_native_release_scanout_restore() {
     assert_eq(native_kms_release_scanout_restore(0 - 1, 0 - 1, &scan, &saved), 0, "a saved config with no FB");
     var fd = syscall(2, "/dev/null", 2, 0);
     store32(&scan + NATIVE_KMS_SCANOUT_CRTC_ID, 5);
+    store32(&scan + NATIVE_KMS_SCANOUT_FB_ID, 6);   # its RMFB on /dev/null is refused too
     store32(&saved + DRM_MODE_CRTC_FB_ID, 9);
     assert_eq(native_kms_release_scanout_restore(fd, 0 - 1, &scan, &saved), 0,
       "a refused SETCRTC (not a card): falls back to the plain release");
+    # 4.5.3 audit (finding 1034): the result is 0 with or without the fallback; the record
+    # the plain release zeroes shows it ran (else the FB, its handles and mapping leak).
+    assert_eq(load32(&scan + NATIVE_KMS_SCANOUT_CRTC_ID), 0, "the plain release ran (the scanout record is zeroed)");
+    assert_eq(load32(&scan + NATIVE_KMS_SCANOUT_FB_ID), 0, "  its FB id too");
     syscall(3, fd);
     var dummy[64];
     memset(&dummy, 0, 64);
     assert_eq(native_kms_modeset_first_connected_save(0, 7, &dummy, &scan, &saved), 0 - 1, "card_fd=0");
     assert_eq(native_kms_modeset_first_connected_save(7, 7, &dummy, 0, &saved), 0 - 1, "out=0");
+    return 0;
+}
+
+# 4.5.3 (audit #245 / #251 / #269) — the AMD configure records why it failed past its size
+# guards (GPU_ERR_SURFACE_CONFIG), as the modeset and the size refusal have since 4.4.0: no
+# card fd, no render fd, KMS discovery (here /dev/null, not a card: MODE_GETRESOURCES gets
+# ENOTTY) and the second framebuffer. Each returned a bare 0, and the message stayed an
+# older error's.
+fn test_native_configure_records_reasons() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_configure(&ctx, 256, 256), 0, "no card fd: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "no card fd: recorded");
+    var fd = syscall(2, "/dev/null", 2, 0);
+    assert(fd > 0, "/dev/null opened");
+    gpu_ctx_set_native_card_fd(&ctx, fd);
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_configure(&ctx, 256, 256), 0, "no render fd: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "no render fd: recorded");
+    store64(&ctx + 0, fd);   # the render fd (native_ctx_fd)
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_configure(&ctx, 256, 256), 0, "not a card: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "KMS discovery: GPU_ERR_SURFACE_CONFIG recorded");
+    assert_eq(memeq(gpu_last_error_message(), "native surface: KMS discovery failed", 36), 1, "with its reason");
+    syscall(3, fd);
+    # The second framebuffer's failure comes after a modeset (hardware only), so through its
+    # helper: the console restore and the state release meet zeroed records, and the stage
+    # code is recorded.
+    var ns[232];
+    memset(&ns, 0, NATIVE_SURFACE_SIZE);
+    gpu_error_clear();
+    assert_eq(_native_surface_fb_b_failed(0 - 1, 0 - 1, &ns, 0, 0 - 10), 0, "second FB refused: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "second FB: recorded");
+    var m = gpu_last_error_message();
+    assert_eq(memeq(m, "native surface: the second framebuffer failed", 45), 1, "with its reason");
+    assert_eq(memeq(m + strlen(m) - 3, "-10", 3), 1, "and the stage, -10 (ADDFB2)");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #251) — the v3.0 native configure entries record why they refuse: the kiosk
+# guards, no backend, no configure slot, and a build without -D MABDA_LOGIND (this suite's).
+# A null ctx stays unrecorded.
+fn test_native_configure_entries_record_reasons() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 0, 256, 256), 0, "kiosk: no card fd");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "kiosk: no card fd recorded");
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 0, 256), 0, "kiosk: zero w");
+    assert_eq(memeq(gpu_last_error_message(), "surface: width must be positive", 32), 1, "kiosk: zero w recorded");
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 0), 0, "kiosk: zero h");
+    assert_eq(memeq(gpu_last_error_message(), "surface: height must be positive", 33), 1, "kiosk: zero h recorded");
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0, "kiosk: no backend");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "kiosk: no backend recorded");
+    assert_eq(gpu_ctx_native_card_fd(&ctx), 0, "kiosk: nothing stashed");
+    var be[1024];
+    memset(&be, 0, BACKEND_SIZE);
+    store64(&ctx + 32, &be);
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, 7, 256, 256), 0, "kiosk: no configure slot");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "kiosk: no slot recorded");   #skip-lint
+    store64(&ctx + 32, 0);
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_kiosk(0, 7, 256, 256), 0, "kiosk: null ctx");
+    assert_eq(gpu_last_error(), 0, "a null ctx records nothing");
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 256, 256), 0, "logind: not built in");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "logind: recorded");   #skip-lint
+    assert(load8(gpu_last_error_message()) != 0, "logind: with the reason");
+    gpu_error_clear();
+    assert_eq(gpu_surface_configure_native_logind(&ctx, 0, 256), 0, "logind: zero w");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "logind: zero w recorded");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #251) — a present on a released (zeroed) or never-configured surface is
+# refused before any ioctl with its reason, GPU_ERR_SURFACE_CONFIG as wgpu's: the flip's
+# own -1 for it read as -EPERM, GPU_ERR_ADAPTER_NOT_FOUND. A failed flip records its reason
+# with the code it returns. Both native backends.
+fn test_native_present_records_reasons() {
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    gpu_error_clear();
+    assert_eq(_backend_native_surface_present(1, &s), GPU_ERR_SURFACE_CONFIG, "AMD: a released surface");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "AMD: recorded");
+    assert(load8(gpu_last_error_message()) != 0, "AMD: with the reason");
+    var n[296];
+    memset(&n, 0, NV_SURFACE_STRUCT_SIZE);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_surface_present(0, &n), GPU_ERR_SURFACE_CONFIG, "NVIDIA: a released surface");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "NVIDIA: recorded");
+    # A configured-looking surface on a fd that is not a card: the flip ioctl fails (ENOTTY).
+    var fd = syscall(2, "/dev/null", 2, 0);
+    store32(&s + NATIVE_SURFACE_CARD_FD, fd);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_CRTC_ID, 5);
+    store32(&s + NATIVE_SURFACE_FB_A_ID, 11);
+    store32(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_FB_ID, 22);
+    gpu_error_clear();
+    var rc = _backend_native_surface_present(1, &s);
+    assert(rc != 0, "AMD: the flip fails");
+    assert_eq(gpu_last_error(), rc, "AMD: the code recorded is the one returned");
+    assert_eq(memeq(gpu_last_error_message(), "native present: the page flip", 29), 1, "AMD: its reason");
+    assert_eq(load32(&s + NATIVE_SURFACE_FRONT_IS_B), 0, "AMD: nothing flipped");
+    store32(&n + NV_SURFACE_CARD_FD, fd);
+    store32(&n + NV_SURFACE_CRTC_ID, 5);
+    store64(&n + NV_SURFACE_FB1 + NV_SFB_FB_ID, 22);   # front 0: the back FB is FB1
+    gpu_error_clear();
+    rc = _backend_nvidia_surface_present(0, &n);
+    assert(rc != 0, "NVIDIA: the flip fails");
+    assert_eq(gpu_last_error(), rc, "NVIDIA: the code recorded is the one returned");
+    assert_eq(memeq(gpu_last_error_message(), "native present: the page flip failed", 36), 1, "NVIDIA: its reason");
+    # Block-linear with no mappings: the swizzle refuses the frame, recorded.
+    store32(&n + NV_SURFACE_LAYOUT, NV_SCANOUT_BLOCKLINEAR);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_surface_present(0, &n), GPU_ERR_OTHER, "NVIDIA: the swizzle refused");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "NVIDIA: the swizzle recorded");
+    assert(load8(gpu_last_error_message()) != 0, "NVIDIA: with the reason");
+    syscall(3, fd);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #250) — the public frame accessors. AMD's acquire alternates between two
+# record shapes (FB B's NativeKmsFb, mapping at +16; FB A's NativeKmsScanout, mapping at
+# +24, its +16 the render handle and +20 the width), and the address follows the back frame
+# over 8 frames. NVIDIA: FB1 or FB0 by the front, the staging buffer when block-linear.
+# wgpu has no CPU frame: 0, recorded.
+fn test_gpu_surface_frame_accessors() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    store64(&ctx + 32, &be);
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_RENDER_HANDLE, 3);
+    store32(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_WIDTH, 2560);
+    store64(&s + NATIVE_SURFACE_SCANOUT + NATIVE_KMS_SCANOUT_MAPPED_ADDR, 0xA000);
+    store64(&s + NATIVE_SURFACE_FB_B + NATIVE_KMS_FB_MAPPED_ADDR, 0xB000);
+    store32(&s + NATIVE_SURFACE_PITCH, 10240);
+    var bad = 0;
+    for (var f = 0; f < 8; f = f + 1) {
+        var want = 0xB000;
+        if (load32(&s + NATIVE_SURFACE_FRONT_IS_B) != 0) { want = 0xA000; }
+        if (gpu_surface_frame_addr(&ctx, &s) != want) { bad = bad + 1; }
+        if (gpu_surface_frame_pitch(&ctx, &s) != 10240) { bad = bad + 1; }
+        store32(&s + NATIVE_SURFACE_FRONT_IS_B, 1 - load32(&s + NATIVE_SURFACE_FRONT_IS_B));
+    }
+    assert_eq(bad, 0, "AMD: 8 frames: B, A, B, A, ..., each at the pitch");
+    store32(&s + NATIVE_SURFACE_FRONT_IS_B, 1);
+    assert_eq(load64(_backend_native_surface_acquire(1, &s) + NATIVE_KMS_FB_MAPPED_ADDR), (2560 << 32) | 3,
+      "what the 4.5.2 doc's NativeKmsFb read of FB A gave: (width << 32) | render handle");
+    # The accessors only read the surface: a frame a failed present left queued stays queued
+    # (acquire would mark it handed out, and the next present would flip a new frame).
+    store32(&s + NATIVE_SURFACE_FLIP_PENDING, _NATIVE_KMS_FRAME_QUEUED);
+    assert_eq(gpu_surface_frame_addr(&ctx, &s), 0xA000, "AMD: read with a frame queued");
+    assert_eq(load32(&s + NATIVE_SURFACE_FLIP_PENDING), _NATIVE_KMS_FRAME_QUEUED,
+      "AMD: frame_addr marks no frame acquired");
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    gpu_error_clear();
+    assert_eq(gpu_surface_frame_addr(&ctx, &s), 0, "AMD: a released surface has no frame");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "AMD: recorded");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    var n[296];
+    memset(&n, 0, NV_SURFACE_STRUCT_SIZE);
+    store64(&n + NV_SURFACE_FB0 + NV_SFB_FB_ID, 41);
+    store64(&n + NV_SURFACE_FB0 + NV_SFB_MAPPED, 0xC000);
+    store64(&n + NV_SURFACE_FB1 + NV_SFB_FB_ID, 42);
+    store64(&n + NV_SURFACE_FB1 + NV_SFB_MAPPED, 0xD000);
+    store64(&n + NV_SURFACE_STAGE + NV_SFB_MAPPED, 0xE000);
+    store32(&n + NV_SURFACE_PITCH, 7680);
+    assert_eq(gpu_surface_frame_addr(&ctx, &n), 0xD000, "NVIDIA: FB0 in front -> FB1");
+    store32(&n + NV_SURFACE_FRONT, 1);
+    assert_eq(gpu_surface_frame_addr(&ctx, &n), 0xC000, "NVIDIA: FB1 in front -> FB0");
+    store32(&n + NV_SURFACE_FLIP_PENDING, _NATIVE_KMS_FRAME_QUEUED);
+    assert_eq(gpu_surface_frame_addr(&ctx, &n), 0xC000, "NVIDIA: read with a frame queued");
+    assert_eq(load32(&n + NV_SURFACE_FLIP_PENDING), _NATIVE_KMS_FRAME_QUEUED,
+      "NVIDIA: frame_addr marks no frame acquired");
+    store32(&n + NV_SURFACE_FLIP_PENDING, 0);
+    store32(&n + NV_SURFACE_LAYOUT, NV_SCANOUT_BLOCKLINEAR);
+    assert_eq(gpu_surface_frame_addr(&ctx, &n), 0xE000, "NVIDIA block-linear: the staging buffer");
+    assert_eq(gpu_surface_frame_pitch(&ctx, &n), 7680, "NVIDIA: the pitch");
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    gpu_error_clear();
+    assert_eq(gpu_surface_frame_addr(&ctx, &n), 0, "wgpu: no CPU frame");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "wgpu: recorded");   #skip-lint
+    assert_eq(gpu_surface_frame_pitch(&ctx, &n), 0, "wgpu: no pitch");
+    gpu_error_clear();
+    assert_eq(gpu_surface_frame_addr(0, &n), 0, "null ctx");
+    assert_eq(gpu_surface_frame_addr(&ctx, 0), 0, "null surface");
+    assert_eq(gpu_last_error(), 0, "null inputs record nothing");
+    return 0;
+}
+
+# 4.5.3 (audit #273) — the AMD surface release closes a mabda-owned (logind) master fd: the
+# 2026-06-14 HIGH-2 fix, which no test reached (NVIDIA's twin is pinned in nvidia.tcyr). A
+# kiosk fd stays the consumer's, and a second release of the zeroed record closes nothing.
+fn test_native_surface_release_master_fd() {
+    var s[232];
+    memset(&s, 0, NATIVE_SURFACE_SIZE);
+    var ofd = syscall(2, "/dev/null", 0, 0);
+    assert(ofd > 2, "an fd to own");
+    store32(&s + NATIVE_SURFACE_CARD_FD, ofd);
+    store32(&s + NATIVE_SURFACE_RENDER_FD, 0 - 1);
+    native_surface_mark_master_owned(&s, 0);
+    assert_eq(_backend_native_surface_release(1, &s), 0, "owned: released");
+    assert_eq(syscall(72, ofd, 1, 0), 0 - 9, "the owned fd is closed (F_GETFD: EBADF)");
+    assert_eq(load32(&s + NATIVE_SURFACE_CARD_FD), 0, "the record is zeroed");
+    assert_eq(load32(&s + NATIVE_SURFACE_MASTER_OWNED), 0, "and its ownership");
+    var fd0 = syscall(72, 0, 1, 0);
+    assert_eq(_backend_native_surface_release(1, &s), 0, "a second release");
+    assert_eq(syscall(72, 0, 1, 0), fd0, "closes nothing (fd 0 as it was)");
+    var kfd = syscall(2, "/dev/null", 0, 0);
+    store32(&s + NATIVE_SURFACE_CARD_FD, kfd);
+    store32(&s + NATIVE_SURFACE_RENDER_FD, 0 - 1);
+    assert_eq(_backend_native_surface_release(1, &s), 0, "kiosk: released");
+    assert(syscall(72, kfd, 1, 0) >= 0, "a kiosk fd stays open (it is the consumer's)");
+    syscall(3, kfd);
     return 0;
 }
 
@@ -323,8 +859,20 @@ fn main() {
     test_native_surface_struct_field_offsets();
     test_native_surface_mark_master_owned();
     test_gpu_surface_configure_wgpu_null_safe();
+    test_surface_shared_checks();
+    test_surface_status_mapping();
     test_gpu_surface_configure_native_kiosk_null_safe();
+    test_gpu_surface_configure_native_kiosk_needs_native();
+    test_gpu_surface_configure_wgpu_needs_wgpu();
     test_gpu_surface_configure_native_logind_uninit_samvada();
     test_gpu_surface_per_frame_ops_null_safe();
+    test_native_configure_records_reasons();
+    test_native_configure_entries_record_reasons();
+    test_native_present_records_reasons();
+    test_gpu_surface_frame_accessors();
+    test_native_surface_release_master_fd();
+    test_surface_dispatchers_check_before_the_slot();
+    test_gpu_surface_release_clears_stash();
+    test_native_surface_release_fd_ownership();
     return assert_summary();
 }

@@ -2,12 +2,13 @@
 # profiler.cyr — CPU frame profiling
 # Ported from mabda/src/profiler.rs
 #
-# FrameProfiler: EMA smoothing, frame timing, history ring buffer, pass timing
+# FrameProfiler: EMA smoothing, frame timing, a capped frame history, pass timing
 # No RAII ProfileScope — use explicit profile_begin/profile_end instead
 #
 # FrameProfiler struct layout (PROFILER_SIZE = 104 bytes):
 #   +0:  frame_start_ns   (i64 — monotonic nanoseconds; valid while +96 is 1)
-#   +8:  reserved         (was documented as frame_start_nsec; never used)
+#   +8:  span_open        (i64 — 1 while this profiler's sakshi "frame" span is on
+#                          sakshi's stack; 4.5.3, a reserved word before)
 #   +16: cpu_frame_ms     (f64)
 #   +24: avg_frame_ms     (f64)
 #   +32: fps              (f64)
@@ -34,6 +35,16 @@
 #     (the monotonic clock's whole uptime) or from a stale start;
 #   - best_frame_ms on an empty history is f64::MAX, as 1.0 folds from it;
 #   - profiler_frame_history and the two exports (export_json, export_history_csv).
+#
+# 4.5.3 (audit):
+#   - end_frame exits only the sakshi span its own begin_frame entered (+8), so an
+#     end_frame with no begin_frame, a second begin_frame or observability switched
+#     mid-frame no longer pops the consumer's span or leaves one on the stack;
+#   - profiler_record_pass refuses a label_len outside 0..1 MiB, or a null label with
+#     a length, and export_json sizes and writes the same clamped lengths;
+#   - a full history drops its oldest frame with the stdlib's vec_remove (one raw move;
+#     a private copy made two bounds-checked calls per entry, every frame), and reset
+#     clears it with vec_truncate. Same contents, oldest first.
 const PROFILER_SIZE = 104;
 const PROFILER_PASS_SIZE = 24;
 const _PROFILER_F64_MAX = 0x7FEFFFFFFFFFFFFF;
@@ -82,7 +93,7 @@ fn profiler_with_alpha_and_history(alpha, history_cap): i64 {
     if (p == 0) { return 0; }
     memset(p, 0, PROFILER_SIZE);
     store64(p, 0);           # frame_start_ns
-    store64(p + 8, 0);       # reserved
+    store64(p + 8, 0);       # span_open: no sakshi span entered
     store64(p + 16, F64_0);  # cpu_frame_ms
     # avg_frame_ms = 16.67
     store64(p + 24, f64_div(f64_from(1667), f64_from(100)));
@@ -113,10 +124,24 @@ fn profiler_frame_count(p): i64 { return load64(p + 40); }
 # begin/end_frame when mabda observability is enabled — gives sakshi
 # trace consumers per-frame timing for free without changing the
 # profiler's existing timing math.
+#
+# sakshi's span stack is the process's (16 deep), and its exit pops whatever is on
+# top. 4.5.3 (audit): before, begin_frame entered a span on every call and end_frame
+# exited one whenever observability was on, so an end_frame with no begin_frame (a
+# supported 0 ms frame since 4.3.0) popped the consumer's open span, and each frame
+# begun twice left one entry behind until the stack filled and sakshi dropped every
+# span in the process. Now begin_frame enters one only when observability is on, none
+# of this profiler's is open and sakshi took the push (+8 records it), and end_frame
+# exits exactly that one, whether observability is still on or not.
 var _MABDA_FRAME_SPAN = "frame";
 
 fn profiler_begin_frame(p): i64 {
-    if (_mabda_obs_enabled == 1) { sakshi_span_enter(_MABDA_FRAME_SPAN, 5); }
+    if (_mabda_obs_enabled == 1) {
+        if (load64(p + 8) == 0) {
+            # sakshi_span_enter returns non-zero, having pushed nothing, on a full stack.
+            if (sakshi_span_enter(_MABDA_FRAME_SPAN, 5) == 0) { store64(p + 8, 1); }
+        }
+    }
     var now = _time_now_ns();
     store64(p, now);
     store64(p + 96, 1);
@@ -154,31 +179,22 @@ fn profiler_end_frame(p): i64 {
     # frame_count++
     store64(p + 40, load64(p + 40) + 1);
 
-    # Record in history ring buffer
+    # Record in the history, oldest first, capped at history_cap: a full one drops its
+    # oldest frame. Still O(n) (profiler_frame_history hands out the vec, oldest first),
+    # but one raw move (4.5.3; _vec_shift_left made 2 bounds-checked calls an entry).
     var history = load64(p + 56);
     var cap = load64(p + 64);
     if (vec_len(history) >= cap) {
-        # Remove oldest (shift left — simple but O(n))
-        _vec_shift_left(history);
+        vec_remove(history, 0);   # -1, nothing moved, on an empty history (cap <= 0)
     }
     vec_push(history, elapsed_ms);
 
-    if (_mabda_obs_enabled == 1) { sakshi_span_exit(); }
+    # Only the span begin_frame entered; with none open, pop nothing (see above).
+    if (load64(p + 8) == 1) {
+        sakshi_span_exit();
+        store64(p + 8, 0);
+    }
     return elapsed_ms;
-}
-
-# Shift all elements left by 1, drop index 0
-fn _vec_shift_left(v): i64 {
-    var len = vec_len(v);
-    if (len <= 1) {
-        if (len == 1) { vec_pop(v); }
-        return 0;
-    }
-    for (var i = 0; i < len - 1; i = i + 1) {
-        vec_set(v, i, vec_get(v, i + 1));
-    }
-    vec_pop(v);
-    return 0;
 }
 
 fn profiler_reset(p): i64 {
@@ -187,9 +203,7 @@ fn profiler_reset(p): i64 {
     store64(p + 32, f64_from(60));
     store64(p + 40, 0);
     store64(p + 80, 0);          # passes cleared (1.0: pass_times.clear())
-    var history = load64(p + 56);
-    # Clear history
-    while (vec_len(history) > 0) { vec_pop(history); }
+    vec_truncate(load64(p + 56), 0);   # history cleared (4.5.3: it popped one entry a call)
     return 0;
 }
 
@@ -228,16 +242,36 @@ fn profiler_frame_history(p): i64 { return load64(p + 56); }
 # (it doubles when a frame records more passes than ever before), so recording
 # allocates nothing in steady state. The label pointer is the caller's: it must
 # stay valid while the profiler reports it (string literals do).
+#
+# label_len is the label's byte count, 0.._PROF_LABEL_MAX (1 MiB); a null label must
+# have length 0. 4.5.3 (audit): any other length is refused (GPU_ERR_OTHER, returned
+# and recorded, nothing stored). Before, it was stored as given, and export_json
+# reserves 2 * label_len per pass, so a negative length shrank its buffer below the
+# bytes it writes (2^62 wrapped the sum the same way), and a null label was read.
+# 0 on success (and for p == 0, as before).
+const _PROF_LABEL_MAX = 1048576;   # 1 << 20
 
 fn profiler_record_pass(p, label, label_len, duration_ms): i64 {
     if (p == 0) { return 0; }
+    var bad = 0;
+    if (label_len < 0) { bad = 1; }
+    if (label_len > _PROF_LABEL_MAX) { bad = 1; }
+    if (label == 0) { if (label_len != 0) { bad = 1; } }
+    if (bad == 1) {
+        _gpu_err_record(GPU_ERR_OTHER, "profiler_record_pass: label_len outside 0..1 MiB, or a null label", 1);
+        return GPU_ERR_OTHER;
+    }
     var n = load64(p + 80);
     var cap = load64(p + 88);
     if (n >= cap) {
         var ncap = cap * 2;
         if (ncap < 8) { ncap = 8; }
         var nb = alloc(ncap * PROFILER_PASS_SIZE);
-        if (nb == 0) { return 0; }
+        if (nb == 0) {
+            # 4.5.3: the pass is dropped; this reported success before.
+            _gpu_err_record(GPU_ERR_OTHER, "profiler_record_pass: no memory to grow the pass buffer", 1);
+            return GPU_ERR_OTHER;
+        }
         if (n > 0) { memcpy(nb, load64(p + 72), n * PROFILER_PASS_SIZE); }
         store64(p + 72, nb);
         store64(p + 88, ncap);
@@ -303,11 +337,23 @@ const _PROF_JSON_FIXED  = 256;
 const _PROF_JSON_PER_PASS = 96;
 const _PROF_CSV_PER_LINE  = 72;    # i64 (20) + ',' + float (43) + '\n' = 65
 
+# A pass's label length as export_json both sizes and writes it: clamped to
+# 0.._PROF_LABEL_MAX, and 0 for a null label (4.5.3). profiler_record_pass refuses
+# anything else, but profiler_pass hands out a writable record, so the export does not
+# trust what it reads back: the reservation and the writer always agree.
+fn _prof_label_len(t): i64 {
+    if (pass_timing_label(t) == 0) { return 0; }
+    var ll = pass_timing_label_len(t);
+    if (ll < 0) { return 0; }
+    if (ll > _PROF_LABEL_MAX) { return _PROF_LABEL_MAX; }
+    return ll;
+}
+
 fn profiler_export_json(p): i64 {
     var n = load64(p + 80);
     var cap = _PROF_JSON_FIXED;
     for (var i = 0; i < n; i = i + 1) {
-        cap = cap + _PROF_JSON_PER_PASS + 2 * pass_timing_label_len(profiler_pass(p, i));
+        cap = cap + _PROF_JSON_PER_PASS + 2 * _prof_label_len(profiler_pass(p, i));
     }
     var buf = alloc(cap);
     if (buf == 0) { return 0; }
@@ -325,7 +371,7 @@ fn profiler_export_json(p): i64 {
         if (k > 0) { pos = _prof_put_str(buf, pos, ","); }
         pos = _prof_put_str(buf, pos, "{\"label\":\"");
         var lab = pass_timing_label(t);
-        var ll = pass_timing_label_len(t);
+        var ll = _prof_label_len(t);
         for (var c = 0; c < ll; c = c + 1) {
             var ch = load8(lab + c);
             if (ch == 92) { pos = _prof_put_str(buf, pos, "\\\\"); }
@@ -377,7 +423,8 @@ fn profile_end(start_ns): i64 {
 }
 
 # End timing a pass AND record it on `p` under `label` (1.0's ProfileScope, which
-# records on drop). Returns the duration in f64 ms.
+# records on drop). Returns the duration in f64 ms; a label profiler_record_pass
+# refuses is not recorded (4.5.3), the reason in gpu_last_error_message().
 fn profile_end_record(p, start_ns, label, label_len): i64 {
     var ms = profile_end(start_ns);
     profiler_record_pass(p, label, label_len, ms);

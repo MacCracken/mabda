@@ -1,0 +1,358 @@
+# tests/tcyr/spirv_nv_probes.cyr — NVIDIA (SM75) codegen probes outside the shared control-flow
+# corpus: kernels for paths SM75 learned in 4.5.3, or that no NVIDIA gate ran before (4.5.3
+# audit). Include tests/tcyr/spirv_cf_kernels.cyr first: each kernel is one of the corpus's heads
+# (binding 0 = a[64] seeded a[i] = i, binding 1 = o[64], one 64-lane block) with its own body.
+# The CPU suites compile them (sm75_isel.tcyr, sm75_compile.tcyr); the NVIDIA gate
+# (programs/nvidia_spirv_compute_e2e.cyr, on chew) runs them and checks all 64 lanes.
+#
+# On the f64 head (_cfk_head_f64: the prologue leaves a[i] in %46 and &o[i] in %47; body from
+# word 249):
+#   0 if_f64_cmp — if/else on OpFOrdLessThan of doubles, (double)i < (double)32: SM75 branches
+#     on the compare's 0/-1 mask, ISETP.NE on its register (refused before 4.5.3, item 339).
+#     want: 111 if i < 32 else 222.
+#   1 loop_phi_f64_const_latch — a do-while whose CONDITIONAL latch feeds an f64 phi the
+#     constant 2.0, so an F64_CONST sits among the back-edge copies (refused before 4.5.3,
+#     item 340): x = phi(1.5, 2.0), y = x + 1.5, k counts to i & 3. want: 6 if (i & 3) < 2 else 7.
+# On the u32 head (_cfk_head: a[i] in %42, &o[i] in %43; body from word 229), the signed paths
+# (item 1021: until then only the AMD gates ran them) on n = 16 - i, 16 down to -47, so both
+# signs: the sign-magnitude division macros (SHF.R.S32.HI sign masks) and a signed ISETP —
+#   2 sdiv_neg: n sdiv -3 (toward zero);  3 srem_neg: n srem 5 (the dividend's sign);
+#   4 smod_neg: n smod -3 (the divisor's sign);  5 slt_if: if (n <s 0) 111 else 222.
+# Also on the u32 head:
+#   6 shift_const_oob — shifts by the CONSTANTS 1000 and 333, reduced mod 32 as GFX9 and the
+#     constant folder do (items 343 / 365; before 4.5.3 SM75 clamped an immediate amount and both
+#     shifts gave 0): (i << 1000) + ((i << 16) >> 333). want: 264 * i (i << 8 plus i << 3).
+#   7 sqrt_f32 — GLSL.std.450 Sqrt on f32, MUFU.SQRT (item 367: no kernel ran it before), on the
+#     u32 head with a GLSL.std.450 import (%44), an f32 type (%45) and 0.5f (%46) spliced in, body
+#     from word 242: (int)(sqrt((float)(i * i)) + 0.5). want: i (MUFU.SQRT is an approximation
+#     within a few ulp; the + 0.5 and the truncation absorb it).
+#
+# Every builder writes at most NVP_MAX_BYTES (the f64 head alone is 1256 of them).
+#
+# The bodies are SPIR-V words assembled by hand: a row holds word count << 16 | opcode, then the
+# operands; the comments name the instructions, `spirv-dis` of nvp_build's output shows a probe
+# whole, and all eight pass `spirv-val --target-env vulkan1.1`. They name ids the cf heads define,
+# and spirv-as numbers those in order of first appearance, so an edit to
+# tests/spirv/control_flow/head*.spvasm, once regenerated, renumbers them: a probe would still
+# compile but compute something else, seen first as wrong lanes on chew. nvp_head_drift checks
+# every head id a body names (4.5.3, review of item 340), so a renumbered head fails the CPU suite
+# (sm75_compile.tcyr) and nvp_build refuses it (0) instead.
+
+const NVP_COUNT = 8;
+const NVP_MAX_BYTES = 1276;
+
+# [0] if_f64_cmp — want: 111 if i < 32 else 222
+fn _nvp_if_f64_cmp(b): i64 {
+    _cfk_head_f64(b);
+    store32(b + 12, 54);   # id_bound
+    _cfk_w4(b, 249, 4, 0x0004006F, 0x0000000E, 0x00000030, 0x0000002E);   # %48 = SToF %46
+    _cfk_w4(b, 253, 4, 0x0004006F, 0x0000000E, 0x00000031, 0x0000001A);   # %49 = SToF 32
+    _cfk_w4(b, 257, 4, 0x000500B8, 0x0000000D, 0x00000032, 0x00000030);   # %50 = %48 < %49
+    _cfk_w4(b, 261, 4, 0x00000031, 0x000300F7, 0x00000035, 0x00000000);
+    _cfk_w4(b, 265, 4, 0x000400FA, 0x00000032, 0x00000033, 0x00000034);   # br %50 %51 %52
+    _cfk_w4(b, 269, 4, 0x000200F8, 0x00000033, 0x0003003E, 0x0000002F);
+    _cfk_w4(b, 273, 4, 0x0000001C, 0x000200F9, 0x00000035, 0x000200F8);
+    _cfk_w4(b, 277, 4, 0x00000034, 0x0003003E, 0x0000002F, 0x0000001D);
+    _cfk_w4(b, 281, 4, 0x000200F9, 0x00000035, 0x000200F8, 0x00000035);
+    _cfk_w4(b, 285, 2, 0x000100FD, 0x00010038, 0x00000000, 0x00000000);
+    return 1148;
+}
+
+# [1] loop_phi_f64_const_latch — want: 6 if (i & 3) < 2 else 7
+fn _nvp_loop_phi_f64_const_latch(b): i64 {
+    _cfk_head_f64(b);
+    store32(b + 12, 60);   # id_bound
+    _cfk_w4(b, 249, 4, 0x000500C7, 0x0000000A, 0x00000030, 0x0000002E);   # %48 = %46 & 3
+    _cfk_w4(b, 253, 4, 0x00000022, 0x000200F9, 0x00000031, 0x000200F8);
+    _cfk_w4(b, 257, 4, 0x00000031, 0x000700F5, 0x0000000A, 0x00000032);   # %50 = phi(0, %51)
+    _cfk_w4(b, 261, 4, 0x00000014, 0x00000028, 0x00000033, 0x00000034);
+    _cfk_w4(b, 265, 4, 0x000700F5, 0x0000000E, 0x00000035, 0x00000010);   # %53 = phi(1.5, 2.0)
+    _cfk_w4(b, 269, 4, 0x00000028, 0x00000011, 0x00000034, 0x000400F6);
+    _cfk_w4(b, 273, 4, 0x00000036, 0x00000034, 0x00000000, 0x000200F9);
+    _cfk_w4(b, 277, 4, 0x00000037, 0x000200F8, 0x00000037, 0x00050080);   # %51 = %50 + 1
+    _cfk_w4(b, 281, 4, 0x0000000A, 0x00000033, 0x00000032, 0x00000015);
+    _cfk_w4(b, 285, 4, 0x00050081, 0x0000000E, 0x00000038, 0x00000035);   # %56 = %53 + 1.5
+    _cfk_w4(b, 289, 4, 0x00000010, 0x000200F9, 0x00000034, 0x000200F8);
+    _cfk_w4(b, 293, 4, 0x00000034, 0x000500B0, 0x0000000D, 0x00000039);   # %57 = %51 < %48
+    _cfk_w4(b, 297, 4, 0x00000033, 0x00000030, 0x000400FA, 0x00000039);   # br %57 %49 %54
+    _cfk_w4(b, 301, 4, 0x00000031, 0x00000036, 0x000200F8, 0x00000036);
+    _cfk_w4(b, 305, 4, 0x00050085, 0x0000000E, 0x0000003A, 0x00000038);   # %58 = %56 * 2.0
+    _cfk_w4(b, 309, 4, 0x00000011, 0x0004006E, 0x0000000A, 0x0000003B);   # %59 = FToS %58
+    _cfk_w4(b, 313, 4, 0x0000003A, 0x0003003E, 0x0000002F, 0x0000003B);
+    _cfk_w4(b, 317, 2, 0x000100FD, 0x00010038, 0x00000000, 0x00000000);
+    return 1276;
+}
+
+# [2] sdiv_neg — want: (16 - i) sdiv -3
+fn _nvp_sdiv_neg(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 47);   # id_bound
+    _cfk_w4(b, 229, 4, 0x00050082, 0x0000000A, 0x0000002C, 0x00000015);   # %44 = 16 - %42
+    _cfk_w4(b, 233, 4, 0x0000002A, 0x00050082, 0x0000000A, 0x0000002D);   # %45 = 0 - 3 (folded)
+    _cfk_w4(b, 237, 4, 0x00000010, 0x0000001E, 0x00050087, 0x0000000A);   # %46 = %44 sdiv %45
+    _cfk_w4(b, 241, 4, 0x0000002E, 0x0000002C, 0x0000002D, 0x0003003E);
+    _cfk_w4(b, 245, 4, 0x0000002B, 0x0000002E, 0x000100FD, 0x00010038);
+    return 996;
+}
+
+# [3] srem_neg — want: (16 - i) srem 5
+fn _nvp_srem_neg(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 46);   # id_bound
+    _cfk_w4(b, 229, 4, 0x00050082, 0x0000000A, 0x0000002C, 0x00000015);   # %44 = 16 - %42
+    _cfk_w4(b, 233, 4, 0x0000002A, 0x0005008A, 0x0000000A, 0x0000002D);   # %45 = %44 srem 5
+    _cfk_w4(b, 237, 4, 0x0000002C, 0x0000001F, 0x0003003E, 0x0000002B);
+    _cfk_w4(b, 241, 3, 0x0000002D, 0x000100FD, 0x00010038, 0x00000000);
+    return 976;
+}
+
+# [4] smod_neg — want: (16 - i) smod -3
+fn _nvp_smod_neg(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 47);   # id_bound
+    _cfk_w4(b, 229, 4, 0x00050082, 0x0000000A, 0x0000002C, 0x00000015);   # %44 = 16 - %42
+    _cfk_w4(b, 233, 4, 0x0000002A, 0x00050082, 0x0000000A, 0x0000002D);   # %45 = 0 - 3 (folded)
+    _cfk_w4(b, 237, 4, 0x00000010, 0x0000001E, 0x0005008B, 0x0000000A);   # %46 = %44 smod %45
+    _cfk_w4(b, 241, 4, 0x0000002E, 0x0000002C, 0x0000002D, 0x0003003E);
+    _cfk_w4(b, 245, 4, 0x0000002B, 0x0000002E, 0x000100FD, 0x00010038);
+    return 996;
+}
+
+# [5] slt_if — want: 111 if 16 - i <s 0 else 222
+fn _nvp_slt_if(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 49);   # id_bound
+    _cfk_w4(b, 229, 4, 0x00050082, 0x0000000A, 0x0000002C, 0x00000015);   # %44 = 16 - %42
+    _cfk_w4(b, 233, 4, 0x0000002A, 0x000500B1, 0x0000000D, 0x0000002D);   # %45 = %44 <s 0
+    _cfk_w4(b, 237, 4, 0x0000002C, 0x00000010, 0x000300F7, 0x00000030);
+    _cfk_w4(b, 241, 4, 0x00000000, 0x000400FA, 0x0000002D, 0x0000002E);   # br %45 %46 %47
+    _cfk_w4(b, 245, 4, 0x0000002F, 0x000200F8, 0x0000002E, 0x0003003E);
+    _cfk_w4(b, 249, 4, 0x0000002B, 0x00000018, 0x000200F9, 0x00000030);
+    _cfk_w4(b, 253, 4, 0x000200F8, 0x0000002F, 0x0003003E, 0x0000002B);
+    _cfk_w4(b, 257, 4, 0x00000019, 0x000200F9, 0x00000030, 0x000200F8);
+    _cfk_w4(b, 261, 3, 0x00000030, 0x000100FD, 0x00010038, 0x00000000);
+    return 1056;
+}
+
+# [6] shift_const_oob — want: (i << 8) + (i << 3)
+fn _nvp_shift_const_oob(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 48);   # id_bound
+    _cfk_w4(b, 229, 4, 0x000500C4, 0x0000000A, 0x0000002C, 0x0000002A);   # %44 = %42 << 1000
+    _cfk_w4(b, 233, 4, 0x0000001C, 0x000500C4, 0x0000000A, 0x0000002D);   # %45 = %42 << 16
+    _cfk_w4(b, 237, 4, 0x0000002A, 0x00000015, 0x000500C2, 0x0000000A);   # %46 = %45 >> 333
+    _cfk_w4(b, 241, 4, 0x0000002E, 0x0000002D, 0x0000001A, 0x00050080);   # %47 = %44 + %46
+    _cfk_w4(b, 245, 4, 0x0000000A, 0x0000002F, 0x0000002C, 0x0000002E);
+    _cfk_w4(b, 249, 4, 0x0003003E, 0x0000002B, 0x0000002F, 0x000100FD);
+    _cfk_w4(b, 253, 1, 0x00010038, 0x00000000, 0x00000000, 0x00000000);
+    return 1016;
+}
+
+# Open k words at word `at` of the `total`-word module in b (the rest moves up). Returns total + k.
+fn _nvp_open(b, at, k, total): i64 {
+    var w = total - 1;
+    while (w >= at) {
+        store32(b + (w + k) * 4, load32(b + w * 4));
+        w = w - 1;
+    }
+    return total + k;
+}
+
+# [7] sqrt_f32 — want: i
+fn _nvp_sqrt_f32(b): i64 {
+    _cfk_head(b);
+    store32(b + 12, 52);   # id_bound
+    var t = _nvp_open(b, 188, 7, 229);                                       # before OpFunction:
+    _cfk_w4(b, 188, 4, 0x00030016, 0x0000002D, 0x00000020, 0x0004002B);   # %45 = OpTypeFloat 32
+    _cfk_w4(b, 192, 3, 0x0000002D, 0x0000002E, 0x3F000000, 0x00000000);   # %46 = 0.5
+    t = _nvp_open(b, 7, 6, t);                                               # after OpCapability:
+    _cfk_w4(b, 7, 4, 0x0006000B, 0x0000002C, 0x4C534C47, 0x6474732E);     # %44 = "GLSL.std.450"
+    _cfk_w4(b, 11, 2, 0x3035342E, 0x00000000, 0x00000000, 0x00000000);
+    _cfk_w4(b, 242, 4, 0x00050084, 0x0000000A, 0x0000002F, 0x0000002A);   # %47 = i * i
+    _cfk_w4(b, 246, 4, 0x0000002A, 0x0004006F, 0x0000002D, 0x00000030);   # %48 = (float) %47
+    _cfk_w4(b, 250, 4, 0x0000002F, 0x0006000C, 0x0000002D, 0x00000031);   # %49 = Sqrt %48
+    _cfk_w4(b, 254, 4, 0x0000002C, 0x0000001F, 0x00000030, 0x00050081);   # %50 = %49 + 0.5
+    _cfk_w4(b, 258, 4, 0x0000002D, 0x00000032, 0x00000031, 0x0000002E);
+    _cfk_w4(b, 262, 4, 0x0004006E, 0x0000000A, 0x00000033, 0x00000032);   # %51 = (int) %50
+    _cfk_w4(b, 266, 4, 0x0003003E, 0x0000002B, 0x00000033, 0x000100FD);
+    _cfk_w4(b, 270, 1, 0x00010038, 0x00000000, 0x00000000, 0x00000000);
+    return (t + 29) * 4;   # the 242-word head and the 29-word body: 1084 bytes
+}
+
+# ---- The head ids the bodies name (see the header) ----
+
+# Word index of the first instruction in words [5, end) of b whose opcode is `op` and whose word
+# `at` is v, or -1.
+fn _nvp_at(b, end, op, at, v): i64 {
+    var i = 5;
+    while (i < end) {
+        var w = load32(b + i * 4);
+        var wc = w >> 16;
+        if (wc == 0) { return 0 - 1; }
+        if ((w & 0xFFFF) == op) {
+            if (at < wc) {
+                if (load32(b + (i + at) * 4) == v) { return i; }
+            }
+        }
+        i = i + wc;
+    }
+    return 0 - 1;
+}
+
+# 1 when words [5, end) of b hold the instruction w0 w1 .. (w0 >> 16 words, at most 5). A result
+# <id> is defined once in a valid module, so matching a defining instruction pins that id.
+fn _nvp_has(b, end, w0, w1, w2, w3, w4): i64 {
+    var n = w0 >> 16;
+    var i = 5;
+    while (i < end) {
+        var wc = load32(b + i * 4) >> 16;
+        if (wc == 0) { return 0; }
+        if (load32(b + i * 4) == w0) {
+            var same = 1;
+            if (n > 1) { if (load32(b + i * 4 + 4) != w1) { same = 0; } }
+            if (n > 2) { if (load32(b + i * 4 + 8) != w2) { same = 0; } }
+            if (n > 3) { if (load32(b + i * 4 + 12) != w3) { same = 0; } }
+            if (n > 4) { if (load32(b + i * 4 + 16) != w4) { same = 0; } }
+            if (same == 1) { return 1; }
+        }
+        i = i + wc;
+    }
+    return 0;
+}
+
+# 1 when `%id = OpLoad %10 %p` is in words [5, end) of b and %p is an OpAccessChain into the
+# buffer decorated Binding `bind`.
+fn _nvp_load(b, end, id, bind): i64 {
+    var i = _nvp_at(b, end, 61, 2, id);                       # OpLoad: type, result, pointer
+    if (i < 0) { return 0; }
+    if (load32(b + i * 4 + 4) != 10) { return 0; }
+    var c = _nvp_at(b, end, 65, 2, load32(b + i * 4 + 12));   # OpAccessChain: type, result, base
+    if (c < 0) { return 0; }
+    return _nvp_has(b, end, 0x00040047, load32(b + c * 4 + 12), 33, bind, 0);   # OpDecorate Binding
+}
+
+# 1 when `%id = OpAccessChain` into the buffer decorated Binding `bind` is the instruction that
+# ends at word `end`: the prologue's last, so the bodies start right after it.
+fn _nvp_chain_last(b, end, id, bind): i64 {
+    var c = _nvp_at(b, end, 65, 2, id);
+    if (c < 0) { return 0; }
+    if (c + (load32(b + c * 4) >> 16) != end) { return 0; }
+    return _nvp_has(b, end, 0x00040047, load32(b + c * 4 + 12), 33, bind, 0);
+}
+
+# What the bodies take from the u32 head (in b), fact by fact: 0, or the first that no longer
+# holds. Its prologue ends at word 229, and the bodies define ids from %44.
+fn _nvp_u32_facts(b): i64 {
+    var e = 229;
+    # 1: one capability (Shader), so OpMemoryModel is word 7, where sqrt_f32 splices its import
+    if (load32(b + 20) != 0x00020011) { return 1; }
+    if (load32(b + 24) != 1) { return 1; }
+    if (load32(b + 28) != 0x0003000E) { return 1; }
+    if (load32(b + 752) != 0x00050036) { return 2; }   # 2: OpFunction at word 188 (its f32 type, 0.5)
+    if (_nvp_has(b, e, 0x00040015, 10, 32, 0, 0) == 0) { return 3; }       # %10 = OpTypeInt 32 0
+    if (_nvp_has(b, e, 0x00020014, 13, 0, 0, 0) == 0) { return 4; }        # %13 = OpTypeBool
+    if (_nvp_has(b, e, 0x0004002B, 10, 16, 0, 0) == 0) { return 5; }       # %16 = 0
+    if (_nvp_has(b, e, 0x0004002B, 10, 21, 16, 0) == 0) { return 6; }      # %21 = 16
+    if (_nvp_has(b, e, 0x0004002B, 10, 24, 111, 0) == 0) { return 7; }     # %24 = 111
+    if (_nvp_has(b, e, 0x0004002B, 10, 25, 222, 0) == 0) { return 8; }     # %25 = 222
+    if (_nvp_has(b, e, 0x0004002B, 10, 26, 333, 0) == 0) { return 9; }     # %26 = 333
+    if (_nvp_has(b, e, 0x0004002B, 10, 28, 1000, 0) == 0) { return 10; }   # %28 = 1000
+    if (_nvp_has(b, e, 0x0004002B, 10, 30, 3, 0) == 0) { return 11; }      # %30 = 3
+    if (_nvp_has(b, e, 0x0004002B, 10, 31, 5, 0) == 0) { return 12; }      # %31 = 5
+    if (_nvp_load(b, e, 42, 0) == 0) { return 13; }          # %42 = a[i] (binding 0)
+    if (_nvp_chain_last(b, e, 43, 1) == 0) { return 14; }    # %43 = &o[i] (binding 1), ends at 229
+    return 0;
+}
+
+# The same for the f64 head (in b): its prologue ends at word 249, and the bodies define ids from %48.
+fn _nvp_f64_facts(b): i64 {
+    var e = 249;
+    if (_nvp_has(b, e, 0x00040015, 10, 32, 0, 0) == 0) { return 15; }             # %10 = OpTypeInt 32 0
+    if (_nvp_has(b, e, 0x00020014, 13, 0, 0, 0) == 0) { return 16; }              # %13 = OpTypeBool
+    if (_nvp_has(b, e, 0x00030016, 14, 64, 0, 0) == 0) { return 17; }             # %14 = OpTypeFloat 64
+    if (_nvp_has(b, e, 0x0005002B, 14, 16, 0, 0x3FF80000) == 0) { return 18; }   # %16 = 1.5
+    if (_nvp_has(b, e, 0x0005002B, 14, 17, 0, 0x40000000) == 0) { return 19; }   # %17 = 2.0
+    if (_nvp_has(b, e, 0x0004002B, 10, 20, 0, 0) == 0) { return 20; }             # %20 = 0
+    if (_nvp_has(b, e, 0x0004002B, 10, 21, 1, 0) == 0) { return 21; }             # %21 = 1
+    if (_nvp_has(b, e, 0x0004002B, 10, 26, 32, 0) == 0) { return 22; }            # %26 = 32
+    if (_nvp_has(b, e, 0x0004002B, 10, 28, 111, 0) == 0) { return 23; }           # %28 = 111
+    if (_nvp_has(b, e, 0x0004002B, 10, 29, 222, 0) == 0) { return 24; }           # %29 = 222
+    if (_nvp_has(b, e, 0x0004002B, 10, 34, 3, 0) == 0) { return 25; }             # %34 = 3
+    if (_nvp_has(b, e, 0x000200F8, 40, 0, 0, 0) == 0) { return 26; }    # %40 = the entry block's label
+    if (_nvp_load(b, e, 46, 0) == 0) { return 27; }          # %46 = a[i] (binding 0)
+    if (_nvp_chain_last(b, e, 47, 1) == 0) { return 28; }    # %47 = &o[i] (binding 1), ends at 249
+    return 0;
+}
+
+# 0 when the generated cf heads still define every id the probes name as the bodies were assembled
+# against, else the first fact that no longer holds (1-14 the u32 head, 15-28 the f64 head, above).
+# b is scratch of at least NVP_MAX_BYTES: each head is built into it.
+fn nvp_head_drift(b): i64 {
+    _cfk_head(b);
+    var d = _nvp_u32_facts(b);
+    if (d != 0) { return d; }
+    _cfk_head_f64(b);
+    return _nvp_f64_facts(b);
+}
+
+# Write probe k's SPIR-V into b (>= NVP_MAX_BYTES) and return its byte length: 0 for no such probe,
+# or when the cf heads no longer define the ids the probes name (nvp_head_drift).
+fn nvp_build(k, b): i64 {
+    if (nvp_head_drift(b) != 0) { return 0; }
+    if (k == 0) { return _nvp_if_f64_cmp(b); }
+    if (k == 1) { return _nvp_loop_phi_f64_const_latch(b); }
+    if (k == 2) { return _nvp_sdiv_neg(b); }
+    if (k == 3) { return _nvp_srem_neg(b); }
+    if (k == 4) { return _nvp_smod_neg(b); }
+    if (k == 5) { return _nvp_slt_if(b); }
+    if (k == 6) { return _nvp_shift_const_oob(b); }
+    if (k == 7) { return _nvp_sqrt_f32(b); }
+    return 0;
+}
+
+fn nvp_name(k): i64 {
+    if (k == 0) { return "if_f64_cmp"; }
+    if (k == 1) { return "loop_phi_f64_const_latch"; }
+    if (k == 2) { return "sdiv_neg"; }
+    if (k == 3) { return "srem_neg"; }
+    if (k == 4) { return "smod_neg"; }
+    if (k == 5) { return "slt_if"; }
+    if (k == 6) { return "shift_const_oob"; }
+    if (k == 7) { return "sqrt_f32"; }
+    return "?";
+}
+
+# The 64 lane values probe k must produce, into out[64] (u32). Returns 1, or 0 for no such probe.
+# The signed ones are computed on magnitudes (no signed `/` or `%`): n = 16 - i, |n| = an.
+fn nvp_want(k, out): i64 {
+    if (k < 0) { return 0; }
+    if (k >= NVP_COUNT) { return 0; }
+    var i = 0;
+    while (i < 64) {
+        var w = 0;
+        var n = 16 - i;
+        var an = n;
+        if (n < 0) { an = 0 - n; }
+        if (k == 0) { w = if (i < 32) { 111 } else { 222 }; }
+        if (k == 1) { w = if ((i & 3) < 2) { 6 } else { 7 }; }
+        if (k == 2) {                       # toward zero; negative when n > 0 (the divisor is)
+            w = an / 3;
+            if (n > 0) { w = 0 - w; }
+        }
+        if (k == 3) {                       # the dividend's sign
+            w = an % 5;
+            if (n < 0) { w = 0 - w; }
+        }
+        if (k == 4) {                       # the divisor's sign: srem, then + -3 when the signs differ
+            w = an % 3;
+            if (n < 0) { w = 0 - w; }
+            if (w > 0) { w = w - 3; }
+        }
+        if (k == 5) { w = if (n < 0) { 111 } else { 222 }; }
+        if (k == 6) { w = (i << 8) + (i << 3); }    # the amounts 1000 and 333 mod 32: 8 and 13
+        if (k == 7) { w = i; }
+        store32(out + i * 4, w & 0xFFFFFFFF);
+        i = i + 1;
+    }
+    return 1;
+}

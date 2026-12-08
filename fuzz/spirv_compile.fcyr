@@ -1,0 +1,257 @@
+# Fuzz: the native SPIR-V compilers on mutated modules (4.5.3)
+#
+# Consumer SPIR-V is untrusted input: gpu_shader_module_create_spirv hands it to the in-tree
+# compilers, SPIR-V -> GFX9 (native AMD) and SPIR-V -> SM75 SASS (native NVIDIA). Their
+# memory-safety bugs on bad modules were found by review, never by CI: an OpLabel id past the
+# bound stored off the stack (4.4.0 HIGH), an id read before its bound check (2026-09-16
+# MED-1), an id_bound past the tables (N-HARDEN.1). This harness mutates the in-tree kernels
+# (the control-flow set and the ranga set, tests/tcyr/spirv_*_kernels.cyr) with a seeded LCG
+# and compiles every mutant through both production frames: _native_compile_spirv_isa (what
+# native AMD's module create calls, with its 8192-byte ISA buffer) and sm75_compile_spirv.
+#
+# Invariants, per mutant and per compiler:
+#   (1) the call returns: a crash fails the run, and the fuzz recipe's timeout stops a hang;
+#   (2) the module sits at the end of a mapping whose next page is PROT_NONE, so a read past
+#       its last byte faults, and no compiler writes to it;
+#   (3) the guard bytes after each output buffer (the ISA, the SASS, both descriptors) are
+#       intact: no write past the length the compiler was given;
+#   (4) a compile that returns 0 reports a program length within its buffer.
+# Every buffer is allocated once, before the loop (the bump allocator never frees).
+#
+# Exit codes:
+#   0 — every mutant holds every invariant
+#   1 — the guarded input mapping could not be made
+#   2 — GFX9: a guard byte after the ISA or the descriptor changed
+#   3 — GFX9: a compile returned 0 with an ISA length past its buffer
+#   4 — SM75: a guard byte after the SASS or the descriptor changed
+#   5 — SM75: a compile returned 0 with a SASS length past its buffer
+#   6 — a compiler wrote to the module
+#   7 — an unmutated kernel was refused, or no mutant compiled (the run tested nothing)
+
+include "src/lib.cyr"
+include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/spirv_ranga_kernels.cyr"
+
+alloc_init();
+
+var _rng = 1;
+fn rng_seed(s) { _rng = s; return 0; }
+fn rng_next() {
+    _rng = _rng * 6364136223846793005 + 1442695040888963407;
+    return _rng;
+}
+# A value in [0, n): the high bits of the state (the LCG's low bits have short periods).
+fn rng_below(n) {
+    if (n <= 0) { return 0; }
+    return ((rng_next() >> 33) & 0x7FFFFFFF) % n;
+}
+
+const FZ_SPV_CAP     = 8192;    # a module's room: the largest kernel plus the inserted words
+const FZ_ISA_LEN     = 8192;    # what _native_shader_compile_spirv gives the GFX9 compile
+const FZ_GFX9_DESC   = 40;      # DESC_ISA_LEN .. DESC_NUM_BINDINGS (src/gfx9_compile.cyr)
+const FZ_SASS_LEN    = 16384;
+const FZ_GUARD       = 64;      # guard bytes after each output buffer
+const FZ_GUARD_BYTE  = 0xA5;
+
+# The module mapping: two pages of room, then one PROT_NONE page. A mutant of n bytes is
+# copied to end - n, so its last byte is the last byte before the guard page.
+var fz_map_base = mmap_anon(FZ_SPV_CAP + 4096);
+if (fz_map_base == 0) { syscall(60, 1); }
+if (cyr_mprotect(fz_map_base + FZ_SPV_CAP, 4096, PROT_NONE) != 0) { syscall(60, 1); }
+var fz_map_end = fz_map_base + FZ_SPV_CAP;
+
+var fz_work  = alloc(FZ_SPV_CAP);                  # the mutant being built
+var fz_keep  = alloc(FZ_SPV_CAP);                  # its pristine copy, for invariant (2)
+var fz_isa   = alloc(FZ_ISA_LEN + FZ_GUARD);
+var fz_gdesc = alloc(FZ_GFX9_DESC + FZ_GUARD);
+var fz_sass  = alloc(FZ_SASS_LEN + FZ_GUARD);
+var fz_sdesc = alloc(SM75_DESC_SIZE + FZ_GUARD);
+
+fn guards_set() {
+    memset(fz_isa + FZ_ISA_LEN, FZ_GUARD_BYTE, FZ_GUARD);
+    memset(fz_gdesc + FZ_GFX9_DESC, FZ_GUARD_BYTE, FZ_GUARD);
+    memset(fz_sass + FZ_SASS_LEN, FZ_GUARD_BYTE, FZ_GUARD);
+    memset(fz_sdesc + SM75_DESC_SIZE, FZ_GUARD_BYTE, FZ_GUARD);
+    return 0;
+}
+fn guard_ok(p) {
+    var i = 0;
+    while (i < FZ_GUARD) {
+        if ((load8(p + i) & 0xFF) != FZ_GUARD_BYTE) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Kernel k of the combined set: the control-flow kernels, then the ranga ones.
+fn kernel_count() { return CFK_COUNT + RK_COUNT; }
+fn kernel_build(k, buf) {
+    if (k < CFK_COUNT) { return cfk_build(k, buf); }
+    return rk_build(k - CFK_COUNT, buf);
+}
+
+var fz_gfx9_ok = 0;
+var fz_sm75_ok = 0;
+
+# Compile the n bytes at `work` through both frames and check every invariant. Exits on a
+# violation; returns 0.
+fn compile_both(n) {
+    var spv = fz_map_end - n;
+    memcpy(spv, fz_work, n);
+    memcpy(fz_keep, fz_work, n);
+    guards_set();
+    var rc = _native_compile_spirv_isa(spv, n, fz_isa, FZ_ISA_LEN, fz_gdesc);
+    if (guard_ok(fz_isa + FZ_ISA_LEN) == 0) { syscall(60, 2); }
+    if (guard_ok(fz_gdesc + FZ_GFX9_DESC) == 0) { syscall(60, 2); }
+    if (rc == 0) {
+        var il = load64(fz_gdesc + DESC_ISA_LEN);
+        if (il <= 0) { syscall(60, 3); }
+        if (il > FZ_ISA_LEN) { syscall(60, 3); }
+        fz_gfx9_ok = fz_gfx9_ok + 1;
+    }
+    var sr = sm75_compile_spirv(spv, n, fz_sass, FZ_SASS_LEN, fz_sdesc);
+    if (guard_ok(fz_sass + FZ_SASS_LEN) == 0) { syscall(60, 4); }
+    if (guard_ok(fz_sdesc + SM75_DESC_SIZE) == 0) { syscall(60, 4); }
+    if (sr == 0) {
+        var sl = load64(fz_sdesc + SM75_DESC_LEN);
+        if (sl <= 0) { syscall(60, 5); }
+        if (sl > FZ_SASS_LEN) { syscall(60, 5); }
+        fz_sm75_ok = fz_sm75_ok + 1;
+    }
+    if (memeq(spv, fz_keep, n) != 1) { syscall(60, 6); }
+    return 0;
+}
+
+# A random OPERAND word of the n-byte module at fz_work (not an instruction's opcode / word
+# count word), so the mutant keeps its instruction structure and passes the stream validator;
+# any word when the stream is already malformed.
+fn operand_word(n) {
+    var nw = n / 4;
+    var count = 0;
+    var off = 5;
+    while (off < nw) {
+        var wc = (load32(fz_work + off * 4) >> 16) & 0xFFFF;
+        if (wc == 0) { return rng_below(nw); }
+        if (wc > 1) { count = count + 1; }
+        off = off + wc;
+    }
+    if (count == 0) { return rng_below(nw); }
+    var pick = rng_below(count);
+    off = 5;
+    while (off < nw) {
+        var wc2 = (load32(fz_work + off * 4) >> 16) & 0xFFFF;
+        if (wc2 > 1) {
+            if (pick == 0) {
+                var w = off + 1 + rng_below(wc2 - 1);
+                if (w >= nw) { return rng_below(nw); }
+                return w;
+            }
+            pick = pick - 1;
+        }
+        off = off + wc2;
+    }
+    return rng_below(nw);
+}
+
+# One mutation of the n-byte module at fz_work; returns its new length. About half keep the
+# instruction structure (an operand changed: deeper stages see them); the rest break it.
+fn mutate(n) {
+    var nw = n / 4;
+    if (nw < 1) { return n; }
+    var op = rng_below(12);
+    var w = rng_below(nw);
+    if (op < 6) { if (op > 1) { w = operand_word(n); } }
+    if (op < 2) {   # flip one bit, anywhere
+        store32(fz_work + w * 4, load32(fz_work + w * 4) ^ (1 << rng_below(32)));
+    } elif (op < 4) {   # an operand: a boundary value
+        var pick = rng_below(8);
+        var idb = load32(fz_work + 12);
+        var v = 0;
+        if (pick == 1) { v = 1; }
+        if (pick == 2) { v = 0xFFFFFFFF; }
+        if (pick == 3) { v = 0x7FFFFFFF; }
+        if (pick == 4) { v = idb - 1; }
+        if (pick == 5) { v = idb; }
+        if (pick == 6) { v = idb + rng_below(2048); }
+        if (pick == 7) { v = 0x80000000 | rng_below(0x10000); }
+        store32(fz_work + w * 4, v & 0xFFFFFFFF);
+    } elif (op == 4) {   # an operand: a small number, as most ids and literals are
+        store32(fz_work + w * 4, rng_below(300));
+    } elif (op == 5) {   # an operand: a random word
+        store32(fz_work + w * 4, rng_next() & 0xFFFFFFFF);
+    } elif (op == 6) {   # an instruction word count (the high half)
+        var lo = load32(fz_work + w * 4) & 0xFFFF;
+        store32(fz_work + w * 4, (rng_below(10) << 16) | lo);
+    } elif (op == 7) {   # delete a word
+        if (nw > 1) {
+            memcpy(fz_work + w * 4, fz_work + w * 4 + 4, n - w * 4 - 4);
+            return n - 4;
+        }
+    } elif (op == 8) {   # duplicate a word
+        if (n + 4 <= FZ_SPV_CAP) {
+            var i = nw;
+            while (i > w) {
+                store32(fz_work + i * 4, load32(fz_work + i * 4 - 4));
+                i = i - 1;
+            }
+            return n + 4;
+        }
+    } elif (op < 11) {   # the header's id_bound
+        store32(fz_work + 12, rng_below(1200));
+    } else {   # truncate, to any byte length
+        return rng_below(n + 1);
+    }
+    return n;
+}
+
+# Every kernel unmutated: compiled, or refused as its fixture says (invariant 7's first half).
+var k = 0;
+while (k < kernel_count()) {
+    var n0 = kernel_build(k, fz_work);
+    if (n0 <= 0) { syscall(60, 7); }
+    if (n0 > FZ_SPV_CAP) { syscall(60, 7); }
+    var before = fz_gfx9_ok;
+    compile_both(n0);
+    var want_ok = 1;
+    if (k < CFK_COUNT) { if (cfk_refuse(k) != 0) { want_ok = 0; } }
+    if (k >= CFK_COUNT) { if (rk_gfx9_refuse(k - CFK_COUNT) != 0) { want_ok = 0; } }
+    if (want_ok == 1) { if (fz_gfx9_ok == before) { syscall(60, 7); } }
+    k = k + 1;
+}
+
+var seeds[32];
+store64(&seeds +  0,    1);
+store64(&seeds +  8,   42);
+store64(&seeds + 16,  137);
+store64(&seeds + 24, 9001);
+var mutants_per_seed = 5000;
+
+fz_gfx9_ok = 0;
+fz_sm75_ok = 0;
+var seed_i = 0;
+while (seed_i < 4) {
+    rng_seed(load64(&seeds + seed_i * 8));
+    var m = 0;
+    while (m < mutants_per_seed) {
+        var n = kernel_build(rng_below(kernel_count()), fz_work);
+        var edits = 1 + rng_below(3);
+        while (edits > 0) {
+            n = mutate(n);
+            edits = edits - 1;
+        }
+        compile_both(n);
+        m = m + 1;
+    }
+    seed_i = seed_i + 1;
+}
+# What the run covered, for the fuzz log.
+println("spirv_compile: mutants compiled by GFX9 / by SM75 (the rest refused):");
+print_num(fz_gfx9_ok);
+println("");
+print_num(fz_sm75_ok);
+println("");
+# A mutant that still compiles reaches every stage; none would mean the mutations only ever
+# hit the validator.
+if (fz_gfx9_ok == 0) { syscall(60, 7); }
+if (fz_sm75_ok == 0) { syscall(60, 7); }
+syscall(60, 0);

@@ -8,18 +8,22 @@
 #   +8:  buffers  (vec ptr — opaque u64 buffer handles)
 #   +16: textures (vec ptr — opaque u64 texture handles)
 #
-# Storage is backend-agnostic: u64 handles fit both wgpu (WGPUBuffer/
-# WGPUTexture) and native (KMS handles for amdgpu BOs). Cleanup is
-# the part that needs backend dispatch — frame_resources_release_buffers
-# routes through gpu_buffer_release(ctx, h), which goes through
-# ctx->backend->buffer_release. Texture cleanup stays caller-managed
-# until the texture slot lands in the Backend interface (Phase C work).
+# Storage is backend-agnostic: a handle is the opaque value gpu_buffer_create /
+# gpu_texture_create_* returned (on wgpu a WGPUBuffer or a mabda texture record, on
+# native AMD / NVIDIA a backend record). Cleanup is the part that needs backend
+# dispatch: frame_resources_release_buffers calls gpu_buffer_release(ctx, h) and
+# frame_resources_release_textures (4.5.3) gpu_texture_release(ctx, h) for each
+# tracked handle, through ctx->backend's buffer_release / texture_release slots
+# (filled on wgpu, native AMD and NVIDIA).
 #
 # Two construction paths:
 #   frame_resources_new()        — legacy, no ctx; cleanup is caller's
 #                                  responsibility
-#   frame_resources_new_for(ctx) — v3-shape; release_buffers dispatches
+#   frame_resources_new_for(ctx) — v3-shape; the release_* calls dispatch
 #                                  through ctx->backend
+#
+# A null tracker (4.5.3): the counts, ctx, clear and release_* calls return 0; the
+# track_* calls return GPU_ERR_OTHER (recorded), since that handle is not tracked.
 
 fn frame_resources_new(): i64 {
     var fr = alloc(24);
@@ -39,23 +43,35 @@ fn frame_resources_new_for(ctx): i64 {
     return fr;
 }
 
-fn frame_resources_ctx(fr): i64 { return load64(fr); }
+fn frame_resources_ctx(fr): i64 {
+    if (fr == 0) { return 0; }
+    return load64(fr);
+}
+
+fn _frame_resources_null(): i64 {
+    _gpu_err_record(GPU_ERR_OTHER, "frame resources: null tracker (the handle is not tracked)", 1);
+    return GPU_ERR_OTHER;
+}
 
 fn frame_resources_track_buffer(fr, buffer): i64 {
+    if (fr == 0) { return _frame_resources_null(); }
     vec_push(load64(fr + 8), buffer);
     return 0;
 }
 
 fn frame_resources_track_texture(fr, texture): i64 {
+    if (fr == 0) { return _frame_resources_null(); }
     vec_push(load64(fr + 16), texture);
     return 0;
 }
 
 fn frame_resources_buffer_count(fr): i64 {
+    if (fr == 0) { return 0; }
     return vec_len(load64(fr + 8));
 }
 
 fn frame_resources_texture_count(fr): i64 {
+    if (fr == 0) { return 0; }
     return vec_len(load64(fr + 16));
 }
 
@@ -64,35 +80,52 @@ fn frame_resources_texture_count(fr): i64 {
 # to reset the tracker. Identical to the v2.x behaviour; preserved
 # for legacy callers that managed release manually.
 fn frame_resources_clear(fr): i64 {
-    var bufs = load64(fr + 8);
-    while (vec_len(bufs) > 0) { vec_pop(bufs); }
-    var texs = load64(fr + 16);
-    while (vec_len(texs) > 0) { vec_pop(texs); }
+    if (fr == 0) { return 0; }
+    vec_truncate(load64(fr + 8), 0);
+    vec_truncate(load64(fr + 16), 0);
     return 0;
 }
 
 # Pop every tracked buffer handle and dispatch
 # gpu_buffer_release(ctx, h) for each. Routes through
 # ctx->backend->buffer_release, so it works for both wgpu and
-# native backends. Returns the number of buffers released.
+# native backends. Returns the number of release calls made (a
+# handle is popped whatever its release returns).
 #
 # Requires that the FrameResources was created with
 # frame_resources_new_for(ctx); on a legacy frame_resources_new()
 # instance (ctx == 0) this is a no-op that returns 0 — caller is
 # expected to handle release themselves in that case.
-#
-# Texture release is not yet dispatchable (see docs/development/roadmap.md)
-# through the Backend interface (the texture slot lands in Phase C);
-# textures stay tracked but caller-released until then.
 fn frame_resources_release_buffers(fr): i64 {
+    if (fr == 0) { return 0; }
     var ctx = load64(fr);
     if (ctx == 0) { return 0; }
     var bufs = load64(fr + 8);
-    var n = vec_len(bufs);
     var i = 0;
     while (vec_len(bufs) > 0) {
         var h = vec_pop(bufs);
         gpu_buffer_release(ctx, h);
+        i = i + 1;
+    }
+    return i;
+}
+
+# 4.5.3: the textures' counterpart. Pop every tracked texture handle and dispatch
+# gpu_texture_release(ctx, h) for each (ctx->backend->texture_release, on every
+# backend). Returns the number of release calls made, and is a no-op returning 0 on a
+# legacy frame_resources_new() tracker (no ctx), as release_buffers is. Track only
+# textures from gpu_texture_create_* / gpu_texture_create_cube here: a render target,
+# a texture view and a render-graph texture are different records with their own
+# release (gpu_render_target_release, gpu_texture_view_release, rg_release).
+fn frame_resources_release_textures(fr): i64 {
+    if (fr == 0) { return 0; }
+    var ctx = load64(fr);
+    if (ctx == 0) { return 0; }
+    var texs = load64(fr + 16);
+    var i = 0;
+    while (vec_len(texs) > 0) {
+        var h = vec_pop(texs);
+        gpu_texture_release(ctx, h);
         i = i + 1;
     }
     return i;
@@ -120,10 +153,17 @@ fn frame_resources_release_buffers(fr): i64 {
 #   +16: queued (count)
 #   +24: payload size (bytes)
 # Record: the payload [0, size), then a 16-byte trailer the payload never covers:
-#   +size:     the queue link (the next queued record)
-#   +size + 8: the state, _RECPOOL_LIVE (taken) or _RECPOOL_FREE (queued)
-# Only a LIVE record is taken back: a record given twice, or one no pool issued
-# (a caller's stack record), is refused rather than queued.
+#   +size:     the queue link (the next queued record; 0 while taken)
+#   +size + 8: the state, tagged with the record's pool p: _RECPOOL_LIVE ^ p (taken)
+#              or _RECPOOL_FREE ^ p (queued)
+# Only a record of this pool that is taken comes back: one given twice, one of another
+# pool, and one no pool issued (a caller's stack record) are refused rather than queued.
+# 4.5.3: the tag carries the pool. With one tag for all pools, a pool handed a shorter
+# record of another pool read past it, and took the trailer of a live neighbour that
+# ended there for the record's own: it zeroed that neighbour and queued a record over
+# it. The check reads the word size + 8 past the pointer (where this pool's trailer
+# would be), past the end of anything shorter than size + 16 bytes: give a pool only
+# pointers mabda made, or a zeroed record of size + 16 bytes (the tests' stack records).
 const _RECPOOL_SIZE       = 32;
 const _RECPOOL_QUARANTINE = 16;
 const _RECPOOL_LIVE = 0x4556494C4C4F4F50;   # "POOLLIVE"
@@ -160,19 +200,18 @@ fn _recpool_take(p): i64 {
         if (r == 0) { return 0; }
     }
     memset(r, 0, size + 8);
-    store64(r + size + 8, _RECPOOL_LIVE);
+    store64(r + size + 8, _RECPOOL_LIVE ^ p);
     return r;
 }
 
 # Give a record back. true when it was queued; false when refused (a null pool or
-# record, or a record that is not LIVE: given already, or never taken from a pool).
+# record, or one that is not a taken record of this pool: given already, another
+# pool's, or never taken from a pool).
 fn _recpool_give(p, r): bool {
-    if (p == 0) { return false; }
-    if (r == 0) { return false; }
+    if (_recpool_is_live(p, r) == 0) { return false; }
     var size = load64(p + 24);
-    if (load64(r + size + 8) != _RECPOOL_LIVE) { return false; }
     memset(r, 0, size + 8);
-    store64(r + size + 8, _RECPOOL_FREE);
+    store64(r + size + 8, _RECPOOL_FREE ^ p);
     var tail = load64(p + 8);
     if (tail == 0) { store64(p, r); } else { store64(tail + size, r); }
     store64(p + 8, r);
@@ -180,9 +219,10 @@ fn _recpool_give(p, r): bool {
     return true;
 }
 
-# true when `r` is a record of `p` that is taken (not queued, not foreign).
+# true when `r` is a record of `p` that is taken (not queued, not another pool's,
+# not foreign).
 fn _recpool_is_live(p, r): bool {
     if (p == 0) { return false; }
     if (r == 0) { return false; }
-    return load64(r + load64(p + 24) + 8) == _RECPOOL_LIVE;
+    return load64(r + load64(p + 24) + 8) == (_RECPOOL_LIVE ^ p);
 }

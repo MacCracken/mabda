@@ -5,10 +5,10 @@
 >
 > mabda ships **three backends** behind one public API: wgpu-native
 > (cross-vendor default), native AMD (amdgpu DRM/GFX9), and native
-> NVIDIA (nouveau DRM/SM75). The backend is picked at compile time via
-> `MABDA_BACKEND_KIND`. The C-launcher wiring in **this** guide is the
-> **wgpu path**; the native backends need no C launcher (see the note
-> under "GPU access").
+> NVIDIA (nouveau DRM/SM75). The context constructor a program calls
+> picks the backend; no build flag does. The C-launcher wiring in
+> **this** guide is the **wgpu path**; the native backends need no C
+> launcher (see the note under "GPU access").
 
 ## How to Depend on Mabda
 
@@ -21,7 +21,7 @@ tag = "4.5.3"
 modules = ["dist/mabda.cyr"]
 ```
 
-`chitra` (PNG + baseline JPEG decode, opt-in under `-D MABDA_PNG` /
+`chitra` (PNG + JPEG decode, baseline and progressive, opt-in under `-D MABDA_PNG` /
 `-D MABDA_JPEG`) and `samvada` (logind master delegation, opt-in under
 `-D MABDA_LOGIND`) are **not** unconditional deps — add them only when
 you enable the corresponding flag. KTX2 Zstandard / ZLIB levels (4.5.0) need no flag: include
@@ -49,14 +49,23 @@ backend. Your project needs:
    (linking). Use the `cycc` of the version your `cyrius.cyml` pins
    (`~/.cyrius/versions/<pin>/bin/cycc`): a bare `cycc` from `PATH` is the
    `current` toolchain, which may be older than the pin.
+4. `include "lib/thread_local.cyr"` before `include "lib/mabda.cyr"`, and
+   `"thread_local"` in your `[deps].stdlib`. The launcher's `main()` calls
+   `thread_local_use_foreign_tls()`, which only that module defines and
+   nothing on the Cyrius side calls: without it the object compiles clean
+   and the `gcc` link fails with an undefined reference. The bundle does
+   not pull it in (it is not in `dist/mabda.deps`).
 
 **Take the current launcher: 84 slots since 4.5.2.** If your project keeps a copy
 of `deps/wgpu_main.c`, replace it with the release's and rebuild its object. The
 4.3.0 copy (81 slots) added the render tier's slots (vertex / index buffers,
 indexed draws, viewport, scissor, error scopes, texture-to-texture copy, the
 Wayland surface and debug groups), creates the device with an error callback so a
-validation error is reported instead of aborting your process, and releases every
-command buffer it submits. 4.3.1 (83) added the compute tier's two; 4.5.2 (84) adds
+validation error at create or finish is reported instead of aborting your process,
+and releases every command buffer it submits. Two things still abort on wgpu-native
+v29, out of mabda's reach: a lost device (a GPU reset) at the next submit or poll,
+and a validation error wgpu raises at submit rather than finish (a buffer still
+mapped, a destroyed resource). 4.3.1 (83) added the compute tier's two; 4.5.2 (84) adds
 `wgpuDeviceGetLimits`, which `gpu_caps_from_device` reads. The launcher reports its
 slot count to mabda (`mabda_wgpu_launcher_slots`, a weak symbol, so it also links
 against older mabda). An old copy keeps working for everything it already did; a
@@ -64,10 +73,12 @@ call that needs a slot it lacks returns `GPU_ERR_FFI_SYMBOL` with the reason rec
 
 The two **native** backends (AMD amdgpu/GFX9, NVIDIA nouveau/SM75)
 do **not** use the C launcher or wgpu-native at all — they drive DRM
-ioctls directly from pure Cyrius. Select them at compile time with
-`MABDA_BACKEND_KIND` and enter through
+ioctls directly from pure Cyrius. Enter them through
 `gpu_context_new_native()` / `gpu_context_new_native_nvidia()`
-instead of the wgpu `gpu_context_from_preinit(preinit_ptr)` entry.
+instead of the wgpu `gpu_context_from_preinit(preinit_ptr)` entry: the
+constructor picks the backend, and no build flag is involved
+(`MABDA_BACKEND_KIND` in `src/backend.cyr` is a runtime variable that
+only `gpu_context_from_preinit` reads, and a `-D` define cannot set it).
 The public API surface (buffers, compute, textures, render, present)
 is identical across all three. **AMD-on-wgpu is deprecated as of
 4.0.1** (warn-and-allow by default; `-D MABDA_AMD_WGPU_STRICT`
@@ -102,8 +113,13 @@ fn run_simulation(ctx, input_data, size) {
     # Upload input
     var gpu_buf = create_storage_buffer(device, queue, input_data, size, "sim-input");
 
-    # Create compute pipeline
+    # Create compute pipeline: 0 when wgpu refuses the module or the pipeline
     var cp = compute_pipeline_new(device, wgsl_source, "main", 1);
+    if (cp == 0) {
+        # gpu_last_error_message() says why, and for a WGSL error
+        # gpu_shader_error_name(gpu_last_shader_error()) too
+        return 0;
+    }
 
     # Dispatch — compute_dispatch takes a pointer to 12 bytes holding
     # three packed u32 workgroup counts (x@+0, y@+4, z@+8).
@@ -155,7 +171,8 @@ if (is_err_result(res_tag) == 1) {
     if (gpu_err_is_recoverable(code) == 1) {
         # Retry (surface timeout, outdated)
     } else {
-        # Fatal (no adapter, device lost)
+        # Fatal (no adapter; GPU_ERR_DEVICE_LOST on a native backend; a lost
+        # device on wgpu-native v29 aborts the process instead of returning)
     }
 }
 ```

@@ -1,0 +1,199 @@
+# programs/native_queue_burst_e2e.cyr — 4.5.3 audit HIGH-1 hardware gate
+#
+# Queue-targeted submits outside the render-graph executor (gpu_ctx_set_current_queue,
+# public since 3.1.1) used to stage into ONE IB slice, and synchronous submits into slice 0,
+# whether or not the CP had fetched the earlier job's stream: amdgpu runs an IB in place, by
+# VA, when the job is scheduled. Since 4.5.3 every submit claims a slice and waits out the
+# slice's previous owner, and gpu_device_wait_idle waits for every queue.
+#
+# Each round, with NO wait between submits:
+#   - 24 deadbeef dispatches on the COMPUTE queue, one per buffer (the 16 slices wrap, so
+#     later claims must wait out live owners);
+#   - a COMPUTE -> GRAPHICS barrier and 2 dispatches on the GRAPHICS queue;
+#   - one synchronous dispatch (no current queue);
+#   - a COMPUTE -> TRANSFER barrier and an SDMA gpu_buffer_copy of buffer 0 into buffer 27;
+# then ONE gpu_device_wait_idle, and every buffer must read 0xDEADBEEF. 40 rounds; the
+# buffers are re-poisoned through gpu_buffer_write between rounds.
+#
+# Do NOT run this against a tree older than 4.5.3: there the overlapping submits can hand
+# the CP a half-overwritten stream and reset the ring.
+#
+# Exit codes:
+#   0  — every round, every buffer 0xDEADBEEF
+#   1  — gpu_context_new_native failed
+#   2  — shader BO setup failed
+#   3  — buffer setup failed
+#   5  — gpu_queue_get failed
+#   9  — a dispatch or barrier failed
+#   10 — the SDMA copy failed
+#   11 — gpu_device_wait_idle failed
+#   12 — a readback mismatch
+#   13 — the IB slice owner table was not as expected (owners recorded / freed)
+
+include "src/lib.cyr"
+
+const BURST_BUFS   = 28;
+const BURST_ROUNDS = 40;
+const BURST_COMPUTE = 24;
+
+fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
+fn print_i64(n): i64 {
+    var buf[32];
+    memset(&buf, 0, 32);
+    var len = fmt_int_buf(n, &buf);
+    syscall(1, 1, &buf, len);
+    return 0;
+}
+
+fn fail(ctx, msg, rc, code): i64 {
+    print_cstr("FAIL: ");
+    print_cstr(msg);
+    print_cstr(" rc=");
+    print_i64(rc);
+    print_cstr("\n");
+    gpu_context_release(ctx);
+    return code;
+}
+
+fn poison_all(ctx, bufs): i64 {
+    var junk[16];
+    for (var i = 0; i < 4; i = i + 1) { store32(&junk + i * 4, 0xBAADF00D); }
+    for (var b = 0; b < BURST_BUFS; b = b + 1) {
+        var rc = gpu_buffer_write(ctx, load64(bufs + b * 8), 0, &junk, 16);
+        if (rc != 0) { return rc; }
+    }
+    return 0;
+}
+
+# Dispatch the deadbeef shader into buffer b (its (handle, va) pair).
+fn dispatch_into(ctx, shmod, bufs, b): i64 {
+    var nb = load64(bufs + b * 8);
+    var bp[16];
+    native_buf_pair_write(&bp, load64(nb + NATIVE_BUF_FIELD_HANDLE), load64(nb + NATIVE_BUF_FIELD_VA));
+    return gpu_compute_dispatch(ctx, shmod, 1, 1, 1, &bp);
+}
+
+fn main(): i64 {
+    alloc_init();
+    print_cstr("mabda native QUEUE BURST e2e (4.5.3 audit HIGH-1: IB slice ownership)\n");
+    print_cstr("----------------------------------------------------------------------\n");
+
+    var ctx_res_tag, ctx_res = gpu_context_new_native();
+    if (is_err_result(ctx_res_tag) == 1) { print_cstr("FAIL: ctx\n"); return 1; }
+    var ctx = ctx_res;
+    var fd = native_ctx_fd(ctx);
+
+    var shader_bo[16];
+    var rc = native_bo_create_gtt(fd, 4096, &shader_bo);
+    if (rc != 0) { return fail(ctx, "shader bo", rc, 2); }
+    var shader_handle = load64(&shader_bo + 0);
+    var shader_map    = load64(&shader_bo + 8);
+    memset(shader_map, 0, 4096);
+    native_gfx9_shader_store_deadbeef(shader_map, 0);
+    var shader_va = 0xFFFF800100000000;
+    rc = native_gem_va_map(fd, shader_handle, shader_va, 4096, _NATIVE_PERM_SHADER);
+    if (rc != 0) { return fail(ctx, "shader va", rc, 2); }
+    var shmod[16];
+    native_buf_pair_write(&shmod, shader_handle, shader_va);
+
+    var bufs[224];   # BURST_BUFS pointers
+    var usage = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+    for (var b = 0; b < BURST_BUFS; b = b + 1) {
+        var nb = gpu_buffer_create(ctx, 4096, usage);
+        if (nb == 0) { return fail(ctx, "buffer create", b, 3); }
+        store64(&bufs + b * 8, nb);
+    }
+
+    var qc = gpu_queue_get(ctx, QUEUE_KIND_COMPUTE);
+    var qg = gpu_queue_get(ctx, QUEUE_KIND_GRAPHICS);
+    var qt = gpu_queue_get(ctx, QUEUE_KIND_TRANSFER);
+    if (qc == 0) { return fail(ctx, "COMPUTE queue", 0, 5); }
+    if (qg == 0) { return fail(ctx, "GRAPHICS queue", 0, 5); }
+    if (qt == 0) { return fail(ctx, "TRANSFER queue", 0, 5); }
+
+    var t0 = _native_mono_ns();
+    for (var r = 0; r < BURST_ROUNDS; r = r + 1) {
+        rc = poison_all(ctx, &bufs);
+        if (rc != 0) { return fail(ctx, "poison (gpu_buffer_write)", rc, 12); }
+
+        gpu_ctx_set_current_queue(ctx, qc);
+        for (var k = 0; k < BURST_COMPUTE; k = k + 1) {
+            rc = dispatch_into(ctx, &shmod, &bufs, k);
+            if (rc != 0) { return fail(ctx, "compute dispatch", rc, 9); }
+        }
+        # Every slice now has a live owner from the COMPUTE queue (24 submits > 16 slices,
+        # and no wait has run): the owner records are what make reuse wait.
+        var owned = 0;
+        for (var s = 0; s < _NATIVE_IB_SLOTS; s = s + 1) {
+            if (native_ctx_ib_owner_syncobj(ctx, s) == queue_syncobj(qc)) {
+                if (native_ctx_ib_owner_point(ctx, s) > 0) { owned = owned + 1; }
+            }
+        }
+        if (owned != _NATIVE_IB_SLOTS) { return fail(ctx, "slices owned after the burst (want 16)", owned, 13); }
+
+        rc = gpu_queue_barrier(ctx, qc, qg);
+        if (rc != 0) { return fail(ctx, "barrier compute->graphics", rc, 9); }
+        gpu_ctx_set_current_queue(ctx, qg);
+        rc = dispatch_into(ctx, &shmod, &bufs, 24);
+        if (rc != 0) { return fail(ctx, "graphics dispatch 24", rc, 9); }
+        rc = dispatch_into(ctx, &shmod, &bufs, 25);
+        if (rc != 0) { return fail(ctx, "graphics dispatch 25", rc, 9); }
+
+        gpu_ctx_set_current_queue(ctx, 0);
+        rc = dispatch_into(ctx, &shmod, &bufs, 26);
+        if (rc != 0) { return fail(ctx, "synchronous dispatch 26", rc, 9); }
+
+        rc = gpu_queue_barrier(ctx, qc, qt);
+        if (rc != 0) { return fail(ctx, "barrier compute->transfer", rc, 9); }
+        rc = gpu_buffer_copy(ctx, load64(&bufs + 0), load64(&bufs + 27 * 8), 4096);
+        if (rc != 0) { return fail(ctx, "SDMA copy 0 -> 27", rc, 10); }
+
+        rc = gpu_device_wait_idle(ctx);
+        if (rc != 0) { return fail(ctx, "gpu_device_wait_idle", rc, 11); }
+        # The wait proved every point reached, so it freed every slice.
+        for (var s = 0; s < _NATIVE_IB_SLOTS; s = s + 1) {
+            if (native_ctx_ib_owner_syncobj(ctx, s) != 0) {
+                return fail(ctx, "a slice still owned after the wait", s, 13);
+            }
+        }
+
+        for (var b = 0; b < BURST_BUFS; b = b + 1) {
+            var got[8];
+            store64(&got, 0);
+            rc = gpu_buffer_read(ctx, load64(&bufs + b * 8), 0, &got, 4);
+            if (rc != 0) { return fail(ctx, "readback", rc, 12); }
+            if (load32(&got) != 0xDEADBEEF) {
+                print_cstr("FAIL: round ");
+                print_i64(r);
+                print_cstr(" buffer ");
+                print_i64(b);
+                print_cstr(" never written\n");
+                gpu_context_release(ctx);
+                return 12;
+            }
+        }
+    }
+    var t1 = _native_mono_ns();
+
+    print_cstr("rounds: ");
+    print_i64(BURST_ROUNDS);
+    print_cstr(" x (24 compute + 2 graphics + 1 sync + 1 SDMA copy) with no wait between submits\n");
+    print_cstr("compute point ");
+    print_i64(queue_point(qc));
+    print_cstr(", graphics point ");
+    print_i64(queue_point(qg));
+    print_cstr(", transfer point ");
+    print_i64(queue_point(qt));
+    print_cstr(", IB cursor ");
+    print_i64(native_ctx_ib_slot_cursor(ctx));
+    print_cstr(", ");
+    print_i64((t1 - t0) / 1000000);
+    print_cstr(" ms\n");
+    for (var b = 0; b < BURST_BUFS; b = b + 1) { gpu_buffer_release(ctx, load64(&bufs + b * 8)); }
+    gpu_context_release(ctx);
+    print_cstr("OK — every buffer 0xDEADBEEF in every round\n");
+    return 0;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

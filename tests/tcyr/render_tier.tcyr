@@ -16,8 +16,11 @@ var _mr_create_desc = 0;
 var _mr_create_ret = 0x4242;
 var _mr_release_calls = 0;
 var _mr_pop_ret = 1;
+var _mr_buf_size_ret = 1024;   # 4.5.3: what wgpuBufferGetSize (slot 13) answers
+var _mr_buf_size_n = 0;
 
 fn _mr_trap(a, b, c, d, e, f): i64 { _mr_wrong = _mr_wrong + 1; return 0; }
+fn _mr_buf_size(b): i64 { _mr_buf_size_n = _mr_buf_size_n + 1; return _mr_buf_size_ret; }
 fn _mr_create(device, desc): i64 {
     _mr_create_calls = _mr_create_calls + 1;
     _mr_create_desc = desc;
@@ -40,12 +43,15 @@ fn _mr_install(table): i64 {
     store64(table + 51 * 8, &_mr_release);  # sampler release
     store64(table + 73 * 8, &_mr_push);
     store64(table + 74 * 8, &_mr_pop);
+    store64(table + 13 * 8, &_mr_buf_size);   # buffer get size (4.5.3: a bind group's buffer range)
     _mr_wrong = 0;
     _mr_create_calls = 0;
     _mr_create_desc = 0;
     _mr_create_ret = 0x4242;
     _mr_release_calls = 0;
     _mr_pop_ret = 1;
+    _mr_buf_size_ret = 1024;
+    _mr_buf_size_n = 0;
     wgpu_ffi_init_table(table);
     mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
     gpu_error_clear();
@@ -215,8 +221,14 @@ fn test_bg_builder() {
     assert_eq(gpu_bg_buffer(g, 3, 0, 0, 0), GPU_ERR_PIPELINE, "null resource");
     assert_eq(gpu_bg_buffer(g, 3, 0x100, 0 - 1, 0), GPU_ERR_BUFFER, "negative offset");
     assert_eq(gpu_bg_buffer(g, 3, 0x100, 0, 0 - 1), GPU_ERR_BUFFER, "negative size");
+    # 4.5.3 audit (finding 1007): a static offset is a multiple of 256, as a dynamic one is
+    gpu_error_clear();
+    assert_eq(gpu_bg_buffer(g, 3, 0x100, 100, 0), GPU_ERR_BUFFER, "an offset of 100 refused");
+    assert_streq(gpu_last_error_message(), "bg_buffer: offset is not a multiple of 256", "its reason");
+    assert_eq(gpu_bg_buffer(g, 3, 0x100, 260, 64), GPU_ERR_BUFFER, "260 refused");
     assert_eq(gpu_bg_texture(0, 0, 0x200), GPU_ERR_PIPELINE, "null builder");
     assert_eq(gpu_bg_entry_count(g), 3, "no rejected entry added");
+    assert_eq(gpu_bg_buffer(g, 3, 0x100, 512, 64), 0, "512 taken");
     gpu_error_clear();
     return 0;
 }
@@ -227,7 +239,7 @@ fn test_bg_builder() {
 
 fn test_wgpu_bgl_bytes() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _mr_install(&table);
     _mr_ctx(&ctx, &be);
@@ -276,7 +288,7 @@ fn test_wgpu_bgl_bytes() {
 
 fn test_wgpu_bg_bytes() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     var tex[32];
     _mr_install(&table);
@@ -296,7 +308,10 @@ fn test_wgpu_bg_bytes() {
     assert_eq(load32(e + 8), 5, "e0 binding @+8");
     assert_eq(load64(e + 16), 0x100, "e0 buffer @+16");
     assert_eq(load64(e + 24), 256, "e0 offset @+24");
-    assert_eq(load64(e + 32), WGPU_WHOLE_SIZE, "e0 size 0 -> WGPU_WHOLE_SIZE @+32");
+    # 4.5.3 audit (finding 1007): size 0 is resolved against the buffer's size (slot 13),
+    # never WGPU_WHOLE_SIZE (a VK_WHOLE_SIZE range over the padding wgpu adds to a VkBuffer)
+    assert_eq(load64(e + 32), 768, "e0 size 0 -> the buffer's 1024 less the offset @+32");
+    assert_eq(_mr_buf_size_n, 1, "the buffer's size read once (slot 13)");
     assert_eq(load64(e + 56 + 48), 0xBB, "e1 textureView @+48 = the texture's view");
     assert_eq(load64(e + 56 + 16), 0, "e1 buffer NULL");
     assert_eq(load64(e + 112 + 40), 0x300, "e2 sampler @+40");
@@ -306,6 +321,33 @@ fn test_wgpu_bg_bytes() {
     var nolayout = gpu_bind_group_new(0);
     gpu_bg_sampler(nolayout, 0, 0x300);
     assert_eq(gpu_bind_group_create(&ctx, nolayout), 0, "a group without a layout -> 0");
+    # An explicit range is passed through; one at or past the buffer's end is refused before
+    # wgpu (GPU_ERR_BUFFER, recorded), and so is one written past gpu_bg_buffer's checks.
+    var r = gpu_bind_group_new(0x99);
+    gpu_bg_buffer(r, 0, 0x100, 512, 256);
+    _mr_create_calls = 0;
+    assert_eq(gpu_bind_group_create(&ctx, r), 0x4242, "[512, 768) of 1024: created");
+    assert_eq(load64(load64(_mr_create_desc + 40) + 32), 256, "its size kept @+32");
+    var e0 = gpu_bg_entry(r, 0);
+    store64(e0 + 16, 1024);
+    store64(e0 + 24, 0);
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_create(&ctx, r), 0, "an offset at the buffer's end refused");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_streq(gpu_last_error_message(), "bind group: a buffer offset at or past the buffer's end", "its reason");
+    store64(e0 + 16, 768);
+    store64(e0 + 24, 512);
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_create(&ctx, r), 0, "[768, 1280) of 1024 refused");
+    assert_streq(gpu_last_error_message(), "bind group: a buffer range past the buffer's end", "its reason");
+    store64(e0 + 16, 0 - 256);
+    store64(e0 + 24, 0);
+    assert_eq(gpu_bind_group_create(&ctx, r), 0, "a negative offset written directly refused");
+    store64(e0 + 16, 0);
+    store64(e0 + 24, 0 - 4);
+    assert_eq(gpu_bind_group_create(&ctx, r), 0, "a negative size written directly refused");
+    assert_eq(_mr_create_calls, 1, "no refused group reached wgpu (slot 20)");
+    gpu_bind_group_free(r);
     assert_eq(_mr_wrong, 0, "no wrong slot");
     _mr_uninstall();
     return 0;
@@ -313,7 +355,7 @@ fn test_wgpu_bg_bytes() {
 
 fn test_wgpu_sampler_object_bytes() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _mr_install(&table);
     _mr_ctx(&ctx, &be);
@@ -341,8 +383,8 @@ fn test_wgpu_sampler_object_bytes() {
 
 # The render state is allocated once per context and reused.
 fn test_render_state_reused() {
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     var a = _wgpu_render_state(&ctx);
     assert_neq(a, 0, "render state allocated");
     assert_eq(load64(&ctx + CTX_OFF_RENDER_STATE), a, "stored at ctx+200");
@@ -353,9 +395,9 @@ fn test_render_state_reused() {
 
 # A backend without the render tier: 0, and the missing-slot reason recorded.
 fn test_rtier_missing_slot() {
-    var ctx[208];
+    var ctx[216];
     var be[1024];
-    memset(&ctx, 0, 208);
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     memset(&be, 0, BACKEND_SIZE);
     backend_set_kind(&be, BACKEND_KIND_AMD);
     store64(&ctx + 32, &be);
@@ -368,6 +410,53 @@ fn test_rtier_missing_slot() {
     assert_eq(gpu_bind_group_layout_release(&ctx, 0x5), 0, "release without a slot is a no-op");
     assert_eq(gpu_bind_group_layout_create(0, l), 0, "null ctx -> 0");
     gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3: each render-tier release reaches its own wgpu entry point. _mr_install points
+# slots 23, 24 and 51 at one shared release, which cannot tell them apart; this installs
+# a capture per slot.
+var _mrr_bg = 0;
+var _mrr_bgl = 0;
+var _mrr_smp = 0;
+var _mrr_calls = 0;
+fn _mrr_bg_release(h): i64 { _mrr_bg = h; _mrr_calls = _mrr_calls + 1; return 0; }
+fn _mrr_bgl_release(h): i64 { _mrr_bgl = h; _mrr_calls = _mrr_calls + 1; return 0; }
+fn _mrr_smp_release(h): i64 { _mrr_smp = h; _mrr_calls = _mrr_calls + 1; return 0; }
+
+fn test_rtier_releases_reach_their_slots() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mr_install(&table);
+    store64(&table + 23 * 8, &_mrr_bg_release);    # wgpuBindGroupRelease
+    store64(&table + 24 * 8, &_mrr_bgl_release);   # wgpuBindGroupLayoutRelease
+    store64(&table + 51 * 8, &_mrr_smp_release);   # wgpuSamplerRelease
+    _mrr_bg = 0;
+    _mrr_bgl = 0;
+    _mrr_smp = 0;
+    _mrr_calls = 0;
+    _mr_ctx(&ctx, &be);
+    assert_eq(backend_get_slot(&be, BACKEND_SLOT_BIND_GROUP_RELEASE), &_backend_wgpu_bind_group_release,
+      "the group release slot holds the group wrapper");
+    assert_eq(backend_get_slot(&be, BACKEND_SLOT_BIND_GROUP_LAYOUT_RELEASE), &_backend_wgpu_bind_group_layout_release,
+      "the layout release slot holds the layout wrapper");
+    assert_eq(backend_get_slot(&be, BACKEND_SLOT_SAMPLER_OBJECT_RELEASE), &_backend_wgpu_sampler_object_release,
+      "the sampler release slot holds the sampler wrapper");
+    assert_eq(gpu_bind_group_release(&ctx, 0xB6), 0, "a bind group released");
+    assert_eq(_mrr_bg, 0xB6, "through wgpuBindGroupRelease (slot 23)");
+    assert_eq(gpu_sampler_object_release(&ctx, 0x5A), 0, "a sampler released");
+    assert_eq(_mrr_smp, 0x5A, "through wgpuSamplerRelease (slot 51)");
+    assert_eq(gpu_bind_group_layout_release(&ctx, 0xB7), 0, "a layout released");
+    assert_eq(_mrr_bgl, 0xB7, "through wgpuBindGroupLayoutRelease (slot 24)");
+    assert_eq(_mrr_calls, 3, "one call each");
+    assert_eq(gpu_bind_group_release(&ctx, 0), 0, "a null group");
+    assert_eq(gpu_sampler_object_release(&ctx, 0), 0, "a null sampler");
+    assert_eq(gpu_bind_group_layout_release(&ctx, 0), 0, "a null layout");
+    assert_eq(gpu_bind_group_release(0, 0xB6), 0, "a null ctx");
+    assert_eq(_mrr_calls, 3, "null handles and a null ctx dispatch nothing");
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
     return 0;
 }
 
@@ -490,8 +579,161 @@ fn test_pipeline_desc_attribute_cap() {
     }
     assert_eq(_gpu_pipe_attr_total(d), 16, "16 attributes across 2 buffers");
     gpu_pipeline_desc_vertex_buffer(d, 64, GPU_STEP_VERTEX);
+    gpu_error_clear();
     assert_eq(gpu_pipeline_desc_vertex_attribute(d, 2, GPU_VERTEX_FLOAT32, 0, 0), GPU_ERR_PIPELINE,
       "a 17th attribute is refused");
+    # 4.5.3 (audit finding 1050): the 16 attributes hold every location (0 .. 15), so the
+    # duplicate-location check refuses any 17th too, with the same code: the cap is
+    # redundant while GPU_PIPE_MAX_LOCATION <= GPU_PIPE_MAX_ATTRIBUTES, and only the reason
+    # tells which check fired. Pin the cap by it, so the cap still stands if locations grow.
+    assert_streq(gpu_last_error_message(), "pipeline desc: more than 16 vertex attributes",
+      "  by the 16-attribute cap, not the location check");
+    assert_eq(_gpu_pipe_attr_total(d), 16, "  nothing added");
+    assert_eq(load64(d + GPU_PIPE_OFF_VB + 2 * GPU_PIPE_VB_SIZE + 16), 0, "  buffer 2 has no attribute");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit finding 401): the guards that keep a builder's writes inside its pooled
+# record had no assertion; the tests pinned the upper index only (group 4, a target on a
+# descriptor without one, buffer 1). Without them: a 9th vertex buffer's memset runs over
+# the colour targets, a 9th colour target's covers +4080 .. +4160 (past the 4112-byte
+# record, over its pool trailer and into the next allocation), a 17th group entry's covers
+# +656 .. +696 (past the 656-byte record), and a negative buffer / target / group index
+# writes before or inside the record at a consumer-chosen place. Each refusal leaves the
+# count where it was and the pool trailer intact: the free returns 0 (_recpool_give
+# refuses a record that is not LIVE).
+fn test_builder_index_guards() {
+    gpu_error_clear();
+    var d = gpu_pipeline_desc_new(0x10, "vs_main");
+    for (var i = 0; i < 8; i = i + 1) {
+        assert_eq(gpu_pipeline_desc_vertex_buffer(d, 16, GPU_STEP_VERTEX), 0, "vertex buffers 1 .. 8");
+        assert_eq(gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL), 0,
+          "colour targets 1 .. 8");
+    }
+    assert_eq(gpu_pipeline_desc_vertex_buffer(d, 16, GPU_STEP_VERTEX), GPU_ERR_PIPELINE,
+      "a 9th vertex buffer refused");
+    assert_eq(load64(d + 64), 8, "  the vertex buffer count stays 8");
+    assert_eq(gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL), GPU_ERR_PIPELINE,
+      "a 9th colour target refused");
+    assert_eq(load64(d + 72), 8, "  the colour target count stays 8");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(d, 0 - 1, GPU_VERTEX_FLOAT32, 0, 0), GPU_ERR_PIPELINE,
+      "an attribute on vertex buffer -1 refused");
+    assert_eq(_gpu_pipe_attr_total(d), 0, "  no attribute added");
+    # ADD and ZERO are 1, so the blend arguments are valid: only the index is wrong.
+    assert_eq(gpu_pipeline_desc_target_blend(d, 0 - 1, 1, 1, 1, 1, 1, 1), GPU_ERR_PIPELINE,
+      "a blend on colour target -1 refused");
+    assert_eq(gpu_pipeline_desc_bind_group_layout(d, 0 - 1, 0x55), GPU_ERR_PIPELINE, "group -1 refused");
+    assert_eq(load64(d + 80), 0, "  no group counted");
+    assert_eq(_recpool_is_live(_gpu_pipe_desc_pool, d), 1, "the descriptor's pool trailer intact");
+    assert_eq(gpu_pipeline_desc_free(d), 0, "  so it frees");
+    var g = gpu_bind_group_new(0x77);
+    for (var b = 0; b < 16; b = b + 1) {
+        assert_eq(gpu_bg_sampler(g, b, 0x300), 0, "group entries 1 .. 16");
+    }
+    assert_eq(gpu_bg_sampler(g, 16, 0x300), GPU_ERR_PIPELINE, "a 17th group entry refused");
+    assert_eq(gpu_bg_entry_count(g), 16, "  the entry count stays 16");
+    assert_eq(_recpool_is_live(_gpu_bg_pool, g), 1, "the group builder's pool trailer intact");
+    assert_eq(gpu_bind_group_free(g), 0, "  so it frees");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3: attribute offsets follow WebGPU (a multiple of min(4, the format's size)), a
+# stride-0 buffer's attributes end inside 2048, and an offset near 2^63 cannot wrap past
+# the stride check.
+fn test_pipeline_desc_attribute_bounds() {
+    gpu_error_clear();
+    var p = gpu_pipeline_desc_new(0x10, "vs_main");
+    gpu_pipeline_desc_vertex_buffer(p, 16, GPU_STEP_VERTEX);
+    # Each call uses a location of its own, so a refusal is never the duplicate-location one.
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_UNORM8X2, 14, 0), 0,
+      "a 2-byte attribute at offset 14");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_UINT8X2, 13, 1), GPU_ERR_PIPELINE,
+      "a 2-byte attribute at an odd offset");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_FLOAT32, 2, 2), GPU_ERR_PIPELINE,
+      "a 4-byte attribute at offset 2");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_UNORM16X2, 6, 3), GPU_ERR_PIPELINE,
+      "a 4-byte 16x2 attribute at offset 6");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_FLOAT32X2, 12, 4), GPU_ERR_PIPELINE,
+      "an attribute running past the stride");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 0, GPU_VERTEX_FLOAT32X4, 0x7FFFFFFFFFFFFFF0, 5),
+      GPU_ERR_PIPELINE, "an offset near 2^63 does not wrap past the stride");
+    gpu_pipeline_desc_vertex_buffer(p, 0, GPU_STEP_INSTANCE);
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 1, GPU_VERTEX_FLOAT32X4, 2048, 6), GPU_ERR_PIPELINE,
+      "stride 0: an attribute at 2048");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 1, GPU_VERTEX_FLOAT32X4, 2036, 7), GPU_ERR_PIPELINE,
+      "stride 0: an attribute ending at 2052");
+    assert_eq(gpu_pipeline_desc_vertex_attribute(p, 1, GPU_VERTEX_FLOAT32X4, 2032, 8), 0,
+      "stride 0: an attribute ending at 2048");
+    assert_eq(_gpu_pipe_attr_total(p), 2, "only the two accepted attributes were added");
+    assert_eq(gpu_pipeline_desc_validate(p), 0, "the descriptor validates");
+    assert_eq(gpu_pipeline_desc_free(p), 0, "freed");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3: a vertex preset is all or nothing. One of its locations already taken by an
+# earlier buffer fails the preset with that refusal and leaves no buffer behind (before,
+# the call returned 0 with the attribute missing, and a later location read the other
+# buffer).
+fn test_pipeline_desc_preset_all_or_nothing() {
+    gpu_error_clear();
+    var d = gpu_pipeline_desc_new(0x10, "vs_main");
+    gpu_pipeline_desc_vertex_buffer(d, 16, GPU_STEP_INSTANCE);
+    gpu_pipeline_desc_vertex_attribute(d, 0, GPU_VERTEX_FLOAT32X4, 0, 1);
+    assert_eq(gpu_pipeline_desc_vertex_preset(d, GPU_VERTEX_LAYOUT_3D), GPU_ERR_PIPELINE,
+      "location 1 taken: the 3D preset fails");
+    assert_neq(strlen(gpu_last_error_message()), 0, "with the reason recorded");
+    assert_eq(load64(d + 64), 1, "and adds no buffer");
+    assert_eq(_gpu_pipe_attr_total(d), 1, "nor any attribute");
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "the descriptor is as it was");
+    var s = gpu_pipeline_desc_new(0x10, "vs_main");
+    gpu_pipeline_desc_vertex_buffer(s, 16, GPU_STEP_INSTANCE);
+    gpu_pipeline_desc_vertex_attribute(s, 0, GPU_VERTEX_FLOAT32X4, 0, 3);
+    assert_eq(gpu_pipeline_desc_vertex_preset(s, GPU_VERTEX_LAYOUT_SKINNED_3D), GPU_ERR_PIPELINE,
+      "location 3 taken: the skinned preset fails");
+    assert_eq(load64(s + 64), 1, "and adds no buffer");
+    var l = gpu_pipeline_desc_new(0x10, "vs_main");
+    assert_eq(gpu_pipeline_desc_vertex_preset(l, GPU_VERTEX_LAYOUT_LINE), 0, "a line preset");
+    assert_eq(gpu_pipeline_desc_vertex_preset(l, GPU_VERTEX_LAYOUT_3D), GPU_ERR_PIPELINE,
+      "a 3D preset over its locations 0 and 1 fails");
+    assert_eq(load64(l + 64), 1, "the line buffer alone");
+    assert_eq(_gpu_pipe_attr_total(l), 2, "with its two attributes");
+    assert_eq(gpu_pipeline_desc_vertex_buffer(l, 8, GPU_STEP_INSTANCE), 0, "another buffer");
+    assert_eq(load64(l + 64), 2, "takes index 1");
+    assert_eq(load64(l + GPU_PIPE_OFF_VB + GPU_PIPE_VB_SIZE + 16), 0, "with no attributes left from the preset");
+    gpu_pipeline_desc_free(d);
+    gpu_pipeline_desc_free(s);
+    gpu_pipeline_desc_free(l);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3: the strip index format (+160) has a setter; a list topology with one fails
+# validation, and a strip without one stays valid (non-indexed draws need none).
+fn test_pipeline_desc_strip_index_format() {
+    gpu_error_clear();
+    var d = gpu_pipeline_desc_new(0x10, "vs_main");
+    assert_eq(load64(d + 160), 0, "none by default");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, GPU_INDEX_UINT16), 0, "Uint16 on a triangle strip");
+    assert_eq(load64(d + 160), GPU_INDEX_UINT16, "stored at +160");
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "a strip with a strip index format validates");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 3), GPU_ERR_PIPELINE, "a bad format");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 0 - 1), GPU_ERR_PIPELINE, "a negative format");
+    assert_eq(load64(d + 160), GPU_INDEX_UINT16, "a refusal leaves the format");
+    assert_eq(gpu_pipeline_desc_strip_index_format(0, GPU_INDEX_UINT16), GPU_ERR_PIPELINE, "a null descriptor");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_LINE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, GPU_INDEX_UINT32), 0, "Uint32 on a line strip");
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "validates");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "a list topology with a strip index format");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 0), 0, "0 clears it");
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "and the list validates again");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "a strip without one validates");
+    gpu_pipeline_desc_free(d);
     gpu_error_clear();
     return 0;
 }
@@ -506,7 +748,7 @@ fn _mp_release_pl(h): i64 { _mp_layout_release = _mp_layout_release + 1; return 
 
 fn test_wgpu_pipeline_desc_bytes() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     _mr_install(&table);
     store64(&table + 19 * 8, &_mp_create_pl);
@@ -557,6 +799,7 @@ fn test_wgpu_pipeline_desc_bytes() {
     assert_eq(load32(at + 96 + 24), 3, "attr3 location @+24");
     # primitive @+96
     assert_eq(load32(pd + 96 + 8), 2, "topology LineList");
+    assert_eq(load32(pd + 96 + 12), 0, "stripIndexFormat Undefined (a list)");
     assert_eq(load32(pd + 96 + 16), 2, "frontFace CW");
     assert_eq(load32(pd + 96 + 20), 3, "cullMode Back");
     # depth @+128
@@ -599,6 +842,16 @@ fn test_wgpu_pipeline_desc_bytes() {
     assert_eq(load64(_mp_pipe_desc + 160), 0, "no fragment state");
     assert_eq(load64(_mp_pipe_desc + 24), 0, "no groups -> automatic layout (NULL)");
     assert_eq(_mp_pl_calls, 0, "no pipeline layout created");
+    # 4.5.3: a strip pipeline's strip index format reaches WGPUPrimitiveState.stripIndexFormat
+    # (read straight after the create: the next create reuses the descriptor scratch).
+    var st = gpu_pipeline_desc_new(0x11, "vs_main");
+    gpu_pipeline_desc_vertex_preset(st, GPU_VERTEX_LAYOUT_3D);
+    gpu_pipeline_desc_primitive(st, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    gpu_pipeline_desc_strip_index_format(st, GPU_INDEX_UINT32);
+    assert_neq(gpu_render_pipeline_create_desc(&ctx, st), 0, "a strip pipeline");
+    assert_eq(load32(_mp_pipe_desc + 96 + 8), 5, "topology TriangleStrip");
+    assert_eq(load32(_mp_pipe_desc + 96 + 12), 2, "stripIndexFormat Uint32 @+12");
+    gpu_pipeline_desc_free(st);
     # Rejected by wgpu.
     _mr_pop_ret = WGPU_ERROR_TYPE_VALIDATION;
     _mr_release_calls = 0;
@@ -656,13 +909,14 @@ fn _md_install(table): i64 {
 
 fn test_draw_calls_reach_their_slots() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     var pass[48];
-    var pipe[16];
+    var pipe[24];                 # a pipeline record: 24 B since 4.5.3 (its kind at +16)
     _md_install(&table);
     _mr_ctx(&ctx, &be);
     memset(&pass, 0, 48);
+    memset(&pipe, 0, 24);
     store64(&pass + 8, 0xE2);     # the pass encoder
     store64(&pipe, 0x9A);
     assert_eq(gpu_render_pass_set_pipeline(&ctx, &pass, &pipe), 0, "set_pipeline");
@@ -720,7 +974,7 @@ fn test_draw_calls_reach_their_slots() {
 
 fn test_draw_calls_reject() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     var pass[48];
     _md_install(&table);
@@ -764,6 +1018,365 @@ fn test_draw_calls_reject() {
     return 0;
 }
 
+# 4.5.3: a draw-time refusal records its reason, the code it returns and a message
+# naming the call. Before, none recorded: gpu_last_error_message() kept an earlier
+# call's reason (on native, a view's refusal read as an indexed draw's), or nothing.
+fn _md_refused(rc, code, msg, what): i64 {
+    assert_eq(rc, code, what);
+    assert_eq(gpu_last_error(), code, "  its code recorded");
+    assert_streq(gpu_last_error_message(), msg, "  with the call's reason");
+    gpu_error_clear();
+    return 0;
+}
+
+fn test_draw_refusals_record() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var pass[48];
+    var offs[8];
+    _md_install(&table);
+    _mr_ctx(&ctx, &be);
+    memset(&pass, 0, 48);
+    store64(&pass + 8, 0xE2);
+    store32(&offs, 100);
+    _md_slot = 0;
+    gpu_error_clear();
+    _md_refused(gpu_render_pass_set_pipeline(&ctx, &pass, 0), GPU_ERR_PIPELINE,
+      "set_pipeline: null pipeline (did its create fail?)", "null pipeline");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 2, 0), GPU_ERR_BUFFER,
+      "set_vertex_buffer: offset not a multiple of 4", "vertex offset not 4-aligned");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 8, 0xB0, 0, 0), GPU_ERR_BUFFER,
+      "set_vertex_buffer: slot must be 0 .. 7", "vertex slot 8");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, 3, 0, 0), GPU_ERR_BUFFER,
+      "set_index_buffer: format must be GPU_INDEX_UINT16 or _UINT32", "bad index format");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT32, 2, 0), GPU_ERR_BUFFER,
+      "set_index_buffer: offset not a multiple of the index size", "u32 index offset not 4-aligned");
+    _md_refused(gpu_render_pass_set_bind_group(&ctx, &pass, 0, 0xB6, 1, &offs), GPU_ERR_BUFFER,
+      "set_bind_group: a dynamic offset is not a multiple of 256", "dynamic offset not 256-aligned");
+    _md_refused(gpu_render_pass_set_bind_group(&ctx, &pass, 0, 0, 0, 0), GPU_ERR_PIPELINE,
+      "set_bind_group: null bind group (did its create fail?)", "null bind group");
+    _md_refused(gpu_render_pass_set_bind_group(&ctx, &pass, 0, 0xB6, 1, 0), GPU_ERR_PIPELINE,
+      "set_bind_group: null dynamic offsets", "offsets missing");
+    _md_refused(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 0 - 1, 0, 0), GPU_ERR_OTHER,
+      "draw_vertices: instance_count is negative or past a u32", "negative instances");
+    _md_refused(gpu_render_pass_draw_indexed(&ctx, &pass, 3, 1, 0, 2147483648, 0), GPU_ERR_OTHER,
+      "draw_indexed: base_vertex past an i32", "base vertex past an i32");
+    _md_refused(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_0, F64_1, F64_0, F64_1), GPU_ERR_OTHER,
+      "set_viewport: width must be positive", "zero-width viewport");
+    _md_refused(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_1, F64_0), GPU_ERR_OTHER,
+      "set_viewport: min depth above max depth", "min depth > max depth");
+    _md_refused(gpu_render_pass_set_scissor(&ctx, &pass, 0 - 1, 0, 4, 4), GPU_ERR_OTHER,
+      "set_scissor: x is negative or past a u32", "negative scissor x");
+    _md_refused(gpu_render_pass_set_blend_constant(&ctx, &pass, 0), GPU_ERR_OTHER,
+      "set_blend_constant: null colour", "null blend colour");
+    _md_refused(gpu_render_pass_draw_vertices(&ctx, 0, 3, 1, 0, 0), GPU_ERR_OTHER,
+      "draw: null pass (did the pass fail to begin?)", "null pass");
+    _md_refused(gpu_render_pass_set_viewport(0, &pass, F64_0, F64_0, F64_1, F64_1, F64_0, F64_1), GPU_ERR_OTHER,
+      "draw: null ctx", "null ctx");
+    assert_eq(_md_slot, 0, "no refused call reached wgpu");
+    # A backend without the calls: each is GPU_ERR_NOT_IMPLEMENTED with its own reason.  #skip-lint
+    # The native backends lack all but set_pipeline and draw_vertices.
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    var be2[1024];
+    memset(&be2, 0, BACKEND_SIZE);
+    store64(&ctx + 32, &be2);
+    var c = color_new(F64_1, F64_0, F64_0, F64_1);
+    _md_refused(gpu_render_pass_set_pipeline(&ctx, &pass, 0x9A), ni,
+      "set_pipeline: this backend has no draw-time calls", "no set_pipeline slot");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 0, 0), ni,
+      "set_vertex_buffer: this backend has no vertex buffers", "no set_vertex_buffer slot");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT16, 0, 0), ni,
+      "set_index_buffer: this backend has no index buffers", "no set_index_buffer slot");
+    _md_refused(gpu_render_pass_set_bind_group(&ctx, &pass, 0, 0xB6, 0, 0), ni,
+      "set_bind_group: this backend has no bind groups", "no set_bind_group slot");
+    _md_refused(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0, 0), ni,
+      "draw_vertices: this backend has no draws", "no draw slot");
+    _md_refused(gpu_render_pass_draw_indexed(&ctx, &pass, 36, 1, 0, 0, 0), ni,
+      "draw_indexed: this backend has no indexed draws", "no draw_indexed slot");
+    _md_refused(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_0, F64_1), ni,
+      "set_viewport: this backend has no viewport", "no set_viewport slot");
+    _md_refused(gpu_render_pass_set_scissor(&ctx, &pass, 0, 0, 4, 4), ni,
+      "set_scissor: this backend has no scissor", "no set_scissor slot");
+    _md_refused(gpu_render_pass_set_blend_constant(&ctx, &pass, c), ni,
+      "set_blend_constant: this backend has no blend constant", "no set_blend_constant slot");
+    # The native gates' sequence: a refused create's reason, then a draw with no slot.
+    # The message is the draw's.
+    _gpu_err_record(ni, "texture view: this backend has no views", 1);
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 36, 1, 0, 0, 0), ni, "an indexed draw after a refused view");
+    assert_streq(gpu_last_error_message(), "draw_indexed: this backend has no indexed draws",
+      "  the draw's reason, not the view's");
+    gpu_error_clear();
+    # A context without a backend.
+    store64(&ctx + 32, 0);
+    _md_refused(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0, 0), GPU_ERR_OTHER,
+      "draw: the context has no backend", "no backend");
+    _mr_uninstall();
+    return 0;
+}
+
+# 4.5.3 (audit R1-17) — the backends' own draw-time refusals record their reason, as the
+# public calls' do. wgpu: a pass that is not open (no encoder at +8: ended), a released
+# pipeline, a launcher that predates 4.3.0. Native: no pipeline bound, and the legacy
+# draw's counts and state (gpu_render_pass_draw reaches it without the tier). They
+# returned the bare code, so gpu_last_error_message() still held an earlier call's.
+fn test_backend_draw_refusals_record() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var pass[48];
+    _md_install(&table);
+    _mr_ctx(&ctx, &be);
+    memset(&pass, 0, 48);   # what an end leaves: no encoder at +8
+    var c = color_new(F64_1, F64_0, F64_0, F64_1);
+    var closed = "render pass call: the pass is not open (ended, or never begun)";
+    _md_slot = 0;
+    _gpu_err_record(GPU_ERR_SHADER, "an earlier call's error", 1);
+    _md_refused(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0, 0), GPU_ERR_OTHER, closed,
+      "a draw on an ended pass");
+    _md_refused(gpu_render_pass_set_pipeline(&ctx, &pass, 0x9A), GPU_ERR_OTHER, closed, "set_pipeline on it");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 0, 0), GPU_ERR_OTHER, closed,
+      "set_vertex_buffer on it");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT16, 0, 0), GPU_ERR_OTHER, closed,
+      "set_index_buffer on it");
+    _md_refused(gpu_render_pass_set_bind_group(&ctx, &pass, 0, 0xB6, 0, 0), GPU_ERR_OTHER, closed,
+      "set_bind_group on it");
+    _md_refused(gpu_render_pass_draw_indexed(&ctx, &pass, 36, 1, 0, 0, 0), GPU_ERR_OTHER, closed,
+      "draw_indexed on it");
+    _md_refused(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_0, F64_1), GPU_ERR_OTHER,
+      closed, "set_viewport on it");
+    _md_refused(gpu_render_pass_set_scissor(&ctx, &pass, 0, 0, 4, 4), GPU_ERR_OTHER, closed, "set_scissor on it");
+    _md_refused(gpu_render_pass_set_blend_constant(&ctx, &pass, c), GPU_ERR_OTHER, closed,
+      "set_blend_constant on it");
+    assert_eq(_md_slot, 0, "none reached wgpu");
+    # An open pass, a released pipeline (its handle zeroed by the release).
+    store64(&pass + 8, 0xE2);
+    var pipe[24];
+    memset(&pipe, 0, 24);
+    _md_refused(gpu_render_pass_set_pipeline(&ctx, &pass, &pipe), GPU_ERR_PIPELINE,
+      "render pass set_pipeline: the pipeline was released", "a released pipeline");
+    # A launcher that predates 4.3.0 (67 slots): the calls past slot 66 call nothing.
+    var ffi = GPU_ERR_FFI_SYMBOL;
+    mabda_wgpu_launcher_slots(WGPU_FN_LEGACY_COUNT);
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 0, 0), ffi,
+      "set_vertex_buffer: the launcher predates 4.3.0 (no slot 67)", "set_vertex_buffer: no slot 67");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT16, 0, 0), ffi,
+      "set_index_buffer: the launcher predates 4.3.0 (no slot 68)", "set_index_buffer: no slot 68");
+    _md_refused(gpu_render_pass_draw_indexed(&ctx, &pass, 36, 1, 0, 0, 0), ffi,
+      "draw_indexed: the launcher predates 4.3.0 (no slot 69)", "draw_indexed: no slot 69");
+    _md_refused(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_0, F64_1), ffi,
+      "set_viewport: the launcher predates 4.3.0 (no slot 70)", "set_viewport: no slot 70");
+    _md_refused(gpu_render_pass_set_scissor(&ctx, &pass, 0, 0, 4, 4), ffi,
+      "set_scissor: the launcher predates 4.3.0 (no slot 71)", "set_scissor: no slot 71");
+    _md_refused(gpu_render_pass_set_blend_constant(&ctx, &pass, c), ffi,
+      "set_blend_constant: the launcher predates 4.3.0 (no slot 72)", "set_blend_constant: no slot 72");
+    assert_eq(_md_slot, 0, "none reached wgpu");
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0, 0), 0, "an open pass draws");
+    assert_eq(gpu_last_error(), 0, "  and records nothing");
+    _mr_uninstall();
+    # Native: a pass with no pipeline bound (or one that ended), on both backends.
+    var nopipe = "native render tier: no pipeline is bound (gpu_render_pass_set_pipeline), or the pass ended";
+    var npass[56];
+    memset(&npass, 0, NATIVE_PASS_STRUCT_SIZE);
+    _md_refused(_backend_native_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_PIPELINE, nopipe, "AMD: no pipeline bound");
+    _md_refused(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_PIPELINE, nopipe,
+      "NVIDIA: no pipeline bound");
+    var actx[216];
+    memset(&actx, 0, GPU_CONTEXT_SIZE);
+    store64(&actx + 32, backend_native_new());
+    _md_refused(gpu_render_pass_draw_vertices(&actx, &npass, 3, 1, 0, 0), GPU_ERR_PIPELINE, nopipe,
+      "AMD through gpu_render_pass_draw_vertices");
+    # The AMD legacy draw, through gpu_render_pass_draw: the counts, then the pass's state.
+    var apipe[32];
+    memset(&apipe, 0, 32);
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 0, 1), GPU_ERR_OTHER,
+      "native render tier: vertex_count must be at least 1", "AMD legacy draw: 0 vertices");
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the pass has no target", "AMD legacy draw: no target");
+    var art[64];
+    memset(&art, 0, NATIVE_RT_STRUCT_SIZE);   # what a release leaves: handle and VA 0
+    store64(&npass + NATIVE_PASS_FIELD_RT, &art);
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the target was released", "AMD legacy draw: a released target");
+    store64(&art + NATIVE_RT_FIELD_HANDLE, 6);
+    store64(&art + NATIVE_RT_FIELD_VA, _NATIVE_RT_VA_BASE);   # a target's VA (its rows padded, #290)
+    store64(&art + NATIVE_RT_FIELD_ADDR, 0x7000);   # live for the attachment check; never touched
+    store64(&art + NATIVE_RT_FIELD_SIZE, native_rt_size_2d_rgba8(16, 16));   # its span: 256-byte rows (#290)
+    store32(&art + NATIVE_RT_FIELD_WIDTH, 16);
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the target's size is out of range", "AMD legacy draw: a target 0 high");
+    store32(&art + NATIVE_RT_FIELD_HEIGHT, 16);
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the pipeline was released (it has no shaders)", "AMD legacy draw: a released pipeline");
+    store64(&apipe + NATIVE_PIPE_FIELD_VS_HANDLE, 7);
+    store64(&apipe + NATIVE_PIPE_FIELD_FS_HANDLE, 8);
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the context has no PM4 scratch (released, or not a native AMD context)",
+      "AMD legacy draw: a context with no PM4 scratch (stopped before the clear touches the target)");
+    # A compute queue as the current queue: refused before a slice is claimed or the
+    # clear applied (the target's mapping is never touched).
+    var scratch[64];
+    store64(&actx + 112, &scratch);
+    var qc = queue_new(QUEUE_KIND_COMPUTE);
+    queue_set_ring(qc, AMDGPU_HW_IP_COMPUTE);
+    queue_set_syncobj(qc, 10);
+    # 4.5.3 (audit #224): only a queue of the context's own table can be current.
+    assert_eq(gpu_ctx_set_queue_slot(&actx, QUEUE_KIND_COMPUTE, qc), 0, "the compute queue registered");
+    assert_eq(gpu_ctx_set_current_queue(&actx, qc), 0, "and made current");
+    _md_refused(gpu_render_pass_draw(&actx, &npass, &apipe, 3, 1), GPU_ERR_OTHER,
+      "native render pass: the current queue takes no draw (not a GFX queue, or released)",
+      "AMD legacy draw: a compute queue");
+    gpu_ctx_set_current_queue(&actx, 0);
+    return 0;
+}
+
+# 4.5.3 audit (finding 1006): wgpu's vertex and index buffer windows are bounded against the
+# buffer's size (slot 13, 256 bytes here) before slot 67 / 68. An index buffer bound at its
+# end was an empty binding wgpu handed Vulkan at an offset vkCmdBindIndexBuffer does not
+# allow; a window past either buffer's end reached wgpu, which dropped the frame at the end.
+fn test_draw_buffer_windows() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var pass[48];
+    _md_install(&table);
+    _mr_ctx(&ctx, &be);
+    memset(&pass, 0, 48);
+    store64(&pass + 8, 0xE2);
+    _mr_buf_size_ret = 256;
+    _md_slot = 0;
+    gpu_error_clear();
+    var at_end = "set_index_buffer: an offset at or past the buffer's end (nothing to index)";
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT16, 256, 0), GPU_ERR_BUFFER,
+      at_end, "index offset at the end (an empty binding)");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT32, 260, 0), GPU_ERR_BUFFER,
+      at_end, "index offset past the end");
+    _md_refused(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT32, 8, 252), GPU_ERR_BUFFER,
+      "set_index_buffer: a range past the buffer's end", "index range 8 + 252 past 256");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 260, 0), GPU_ERR_BUFFER,
+      "set_vertex_buffer: an offset past the buffer's end", "vertex offset past the end");
+    _md_refused(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 128, 132), GPU_ERR_BUFFER,
+      "set_vertex_buffer: a range past the buffer's end", "vertex range 128 + 132 past 256");
+    assert_eq(_md_slot, 0, "none reached wgpu (slots 67 / 68)");
+    # The windows that fit, to the last byte.
+    var n0 = _mr_buf_size_n;
+    assert_eq(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT32, 8, 248), 0,
+      "index 8 + 248: to the end");
+    assert_eq(_md_slot, 68, "  -> slot 68");
+    assert_eq(_md_a3, 8, "  the offset");
+    assert_eq(_md_a4, 248, "  the size");
+    assert_eq(gpu_render_pass_set_index_buffer(&ctx, &pass, 0xB1, GPU_INDEX_UINT16, 254, 0), 0, "the last u16 index");
+    assert_eq(_md_a4, WGPU_WHOLE_SIZE, "  size 0 -> WGPU_WHOLE_SIZE");
+    _md_slot = 0;
+    assert_eq(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 0, 0xB0, 256, 0), 0,
+      "vertex offset at the end: an empty binding (wgpu pads VERTEX buffers)");
+    assert_eq(_md_slot, 67, "  -> slot 67");
+    assert_eq(gpu_render_pass_set_vertex_buffer(&ctx, &pass, 1, 0xB0, 128, 128), 0, "vertex 128 + 128");
+    assert_eq(_md_a4, 128, "  the size");
+    assert_eq(_mr_buf_size_n, n0 + 4, "each asked the buffer's size (slot 13)");
+    assert_eq(gpu_last_error(), 0, "nothing recorded for a window that fits");
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# 4.5.3: a count or first past a u32 is refused. wgpu takes them as uint32_t and the
+# native draws store32 them, so 0x100000003 vertices drew 3 (and a multiple of 2^32,
+# none); set_scissor already refused past a u32.
+fn test_draw_u32_bounds() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var pass[48];
+    _md_install(&table);
+    _mr_ctx(&ctx, &be);
+    memset(&pass, 0, 48);
+    store64(&pass + 8, 0xE2);
+    _md_slot = 0;
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 0x100000003, 1, 0, 0), GPU_ERR_OTHER,
+      "vertex count past a u32");
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 0x100000000, 0, 0), GPU_ERR_OTHER,
+      "instance count past a u32");
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0x100000000, 0), GPU_ERR_OTHER,
+      "first vertex past a u32");
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 3, 1, 0, 0x100000000), GPU_ERR_OTHER,
+      "first instance past a u32");
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 0x100000000, 1, 0, 0, 0), GPU_ERR_OTHER,
+      "index count past a u32");
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 3, 0x100000000, 0, 0, 0), GPU_ERR_OTHER,
+      "indexed instance count past a u32");
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 3, 1, 0x100000000, 0, 0), GPU_ERR_OTHER,
+      "first index past a u32");
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 3, 1, 0, 0, 0x100000000), GPU_ERR_OTHER,
+      "indexed first instance past a u32");
+    assert_eq(gpu_render_pass_set_scissor(&ctx, &pass, 0x100000000, 0, 4, 4), GPU_ERR_OTHER, "scissor x past a u32");
+    assert_eq(gpu_render_pass_set_scissor(&ctx, &pass, 0, 0, 4, 0x100000000), GPU_ERR_OTHER,
+      "scissor height past a u32");
+    assert_eq(_md_slot, 0, "none reached wgpu");
+    assert_eq(gpu_render_pass_draw_vertices(&ctx, &pass, 0xFFFFFFFF, 1, 0xFFFFFFFF, 0xFFFFFFFF), 0,
+      "0xFFFFFFFF is a u32");
+    assert_eq(_md_slot, 61, "  -> slot 61");
+    assert_eq(_md_a1, 0xFFFFFFFF, "  the vertex count whole");
+    assert_eq(_md_a4, 0xFFFFFFFF, "  the first instance whole");
+    assert_eq(gpu_render_pass_draw_indexed(&ctx, &pass, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF), 0,
+      "indexed: 0xFFFFFFFF is a u32");
+    assert_eq(_md_slot, 69, "  -> slot 69");
+    assert_eq(_md_a3, 0xFFFFFFFF, "  the first index whole");
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# 4.5.3: a NaN viewport depth passed the [0, 1] checks (f64_lt / f64_gt are 0 on a
+# NaN) and wgpu dropped the frame at the pass end; a NaN x or y had no check and wgpu
+# handed it to the driver.
+fn test_viewport_nan_refused() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var pass[48];
+    _md_install(&table);
+    _mr_ctx(&ctx, &be);
+    memset(&pass, 0, 48);
+    store64(&pass + 8, 0xE2);
+    var nan = 0x7FF8000000000000;
+    var nan_neg = 0 - 0x8000000000000;   # 0xFFF8000000000000, a NaN with the sign bit
+    var neg_zero = 1 << 63;
+    _md_slot = 0;
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, nan, F64_1), GPU_ERR_OTHER,
+      "NaN min depth");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_0, nan), GPU_ERR_OTHER,
+      "NaN max depth");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, nan_neg, nan_neg), GPU_ERR_OTHER,
+      "NaN depths (sign bit set)");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, nan, F64_0, F64_1, F64_1, F64_0, F64_1), GPU_ERR_OTHER,
+      "NaN x");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, nan_neg, F64_1, F64_1, F64_0, F64_1), GPU_ERR_OTHER,
+      "NaN y");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, nan, F64_0, F64_1), GPU_ERR_OTHER,
+      "NaN height");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, f64_from(2), f64_from(2)),
+      GPU_ERR_OTHER, "depths above 1");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, f64_sub(F64_0, F64_1), F64_0),
+      GPU_ERR_OTHER, "min depth below 0");
+    assert_eq(_md_slot, 0, "no NaN reached wgpu");
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, F64_1, F64_1), 0,
+      "min depth = max depth = 1");
+    assert_eq(_md_slot, 70, "  -> slot 70");
+    _md_slot = 0;
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, F64_0, F64_0, F64_1, F64_1, neg_zero, F64_0), 0,
+      "-0.0 .. 0");
+    assert_eq(_md_slot, 70, "  -> slot 70");
+    _md_slot = 0;
+    assert_eq(gpu_render_pass_set_viewport(&ctx, &pass, f64_from(0 - 8), f64_from(0 - 4), F64_1, F64_1, F64_0, F64_1),
+      0, "a negative x and y are numbers");
+    assert_eq(_md_slot, 70, "  -> slot 70");
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
 # L17: gpu_render_pass_begin reuses one pass record per context; a second pass
 # begun while the first is open gets its own.
 var _mb_enc_n = 0;
@@ -775,7 +1388,7 @@ fn _mb_noop2(a, b): i64 { return 0; }
 
 fn test_pass_record_reused() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
-    var ctx[208];
+    var ctx[216];
     var be[1024];
     var rt[80];
     _mr_install(&table);
@@ -880,13 +1493,169 @@ fn test_native_rtier_subset_rules() {
       "NVIDIA: set_pipeline wired");
     assert_eq(backend_get_slot(vb, BACKEND_SLOT_PASS_SET_VIEWPORT), 0, "NVIDIA: viewport not wired");
     # The draw refuses offsets and a missing pipeline before touching hardware.
-    var pass[40];
-    memset(&pass, 0, 40);
+    var pass[56];
+    memset(&pass, 0, NATIVE_PASS_STRUCT_SIZE);
     gpu_error_clear();
     assert_eq(_backend_native_pass_draw(0, &pass, 3, 1, 1, 0), GPU_ERR_NOT_IMPLEMENTED, "first_vertex refused");  #skip-lint
     assert_eq(_backend_native_pass_draw(0, &pass, 3, 1, 0, 0), GPU_ERR_PIPELINE, "no pipeline bound");
     _backend_native_pass_set_pipeline(0, &pass, 0x99);
     assert_eq(load64(&pass + NATIVE_PASS_FIELD_PIPE), 0x99, "AMD pass: pipeline stored at +8");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #273) — the native tier's pipeline create hands the backend's own create
+# the descriptor's vertex module, then its fragment module, then RGBA8; a descriptor the
+# tier does not serve never reaches it. Only the subset rules were tested, so swapped
+# modules would have shown on hardware alone.
+var _ntp_calls = 0;
+var _ntp_ctx = 0;
+var _ntp_vs = 0;
+var _ntp_fs = 0;
+var _ntp_fmt = 0 - 1;
+fn _ntp_create(ctx, vs, fs, fmt): i64 {
+    _ntp_calls = _ntp_calls + 1;
+    _ntp_ctx = ctx;
+    _ntp_vs = vs;
+    _ntp_fs = fs;
+    _ntp_fmt = fmt;
+    return 0x7E;
+}
+
+fn test_native_rtier_pipeline_create_desc_args() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    store64(&ctx + 32, &be);
+    backend_set_slot(&be, BACKEND_SLOT_RENDER_PIPELINE_CREATE, &_ntp_create);
+    var d = _nt_subset_desc();
+    assert_eq(_backend_native_rtier_pipeline_create_desc(&ctx, d), 0x7E, "the backend create's result");
+    assert_eq(_ntp_calls, 1, "called once");
+    assert_eq(_ntp_ctx, &ctx, "with the context");
+    assert_eq(_ntp_vs, 0x10, "the vertex module first");
+    assert_eq(_ntp_fs, 0x20, "then the fragment module");
+    assert_eq(_ntp_fmt, MABDA_TEXFMT_RGBA8, "and RGBA8");
+    gpu_pipeline_desc_free(d);
+    d = _nt_subset_desc();
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_BACK, GPU_FRONT_CCW);
+    gpu_error_clear();
+    assert_eq(_backend_native_rtier_pipeline_create_desc(&ctx, d), 0, "culling: refused");
+    assert_eq(_ntp_calls, 1, "before the backend's create");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "with the reason");   #skip-lint
+    gpu_pipeline_desc_free(d);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit) — the draw counts, once a pipeline is bound: the same codes on both
+# native backends, each with its reason (NVIDIA returned GPU_ERR_OTHER for
+# instancing, and neither recorded why). ctx 0: refused before the backend's draw.
+fn test_native_rtier_draw_counts() {
+    var pass[56];
+    memset(&pass, 0, NATIVE_PASS_STRUCT_SIZE);
+    store64(&pass + NATIVE_PASS_FIELD_PIPE, 0x99);
+    var npass[32];
+    memset(&npass, 0, 32);
+    store64(&npass + NV_PASS_PIPE, 0x99);
+    gpu_error_clear();
+    assert_eq(_backend_native_pass_draw(0, &pass, 3, 2, 0, 0), GPU_ERR_NOT_IMPLEMENTED, "AMD: 2 instances");  #skip-lint
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "AMD: recorded");   #skip-lint
+    assert(load8(gpu_last_error_message()) != 0, "AMD: with the reason");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 2, 0, 0), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "NVIDIA: 2 instances, as on AMD (it was GPU_ERR_OTHER)");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "NVIDIA: recorded");   #skip-lint
+    assert(load8(gpu_last_error_message()) != 0, "NVIDIA: with the reason");
+    gpu_error_clear();
+    var zi = _backend_nvidia_pass_draw(0, &npass, 3, 0, 0, 0);
+    assert_eq(zi, GPU_ERR_NOT_IMPLEMENTED, "NVIDIA: 0 instances");  #skip-lint
+    gpu_error_clear();
+    assert_eq(_backend_native_pass_draw(0, &pass, 0, 1, 0, 0), GPU_ERR_OTHER, "AMD: 0 vertices");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "AMD: recorded");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 0, 1, 0, 0), GPU_ERR_OTHER, "NVIDIA: 0 vertices");
+    assert(load8(gpu_last_error_message()) != 0, "NVIDIA: with the reason");
+    # A missing pipeline is still reported first.
+    store64(&npass + NV_PASS_PIPE, 0);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 0, 2, 0, 0), GPU_ERR_PIPELINE, "no pipeline: GPU_ERR_PIPELINE");
+    # 4.5.3 (audit #429): the v2 gpu_render_pass_draw reaches each backend's draw slot
+    # without the tier, so the slots check the counts the same way, with the reason (AMD
+    # recorded none; NVIDIA's is pinned in nvidia.tcyr, test_nv_draw_counts_v2).
+    var actx[216];
+    memset(&actx, 0, GPU_CONTEXT_SIZE);
+    var apipe[8];
+    memset(&apipe, 0, 8);
+    gpu_error_clear();
+    assert_eq(_backend_native_render_pass_draw(&actx, &pass, &apipe, 6, 2), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "AMD's draw slot: 2 instances");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "AMD's draw slot: recorded");   #skip-lint
+    assert(load8(gpu_last_error_message()) != 0, "AMD's draw slot: with the reason (none before)");
+    gpu_error_clear();
+    assert_eq(_backend_native_render_pass_draw(&actx, &pass, &apipe, 0, 1), GPU_ERR_OTHER,
+      "AMD's draw slot: 0 vertices");
+    assert(load8(gpu_last_error_message()) != 0, "AMD's draw slot: with the reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit) — NVIDIA's draw stores rows 128-byte pitched, so an attachment must
+# hold pitch * height bytes: an RGBA8 texture (width * height * 4) whose width is
+# not a multiple of 32 took the draw past its BO, and the target read past its
+# mapping. Both now refuse it; a target-shaped record goes through. (Since 4.5.3 a
+# live attachment also has its CPU mapping, which the pass clear fills.)
+fn test_native_nv_attachment_fit() {
+    var npass[32];
+    memset(&npass, 0, 32);
+    store64(&npass + NV_PASS_PIPE, 0x99);
+    var pix[1024];
+    memset(&pix, 0x44, 1024);
+    var t[56];   # 4.5.3: NV_TEX_STRUCT_SIZE (the owner, +48, read by the target read)
+    memset(&t, 0, 56);
+    store64(&t + NV_TEX_HANDLE, 3);
+    store64(&t + NV_TEX_VA, 0x500000);
+    store64(&t + NV_TEX_ADDR, &pix);
+    store64(&t + NV_TEX_SIZE, 1000 * 1000 * 4);   # an RGBA8 texture's logical size
+    store32(&t + NV_TEX_WIDTH, 1000);
+    store32(&t + NV_TEX_HEIGHT, 1000);
+    store64(&npass + NV_PASS_RT, &t);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_TEXTURE,
+      "1000 x 1000: rows 4096 B apart need 4,096,000 B, it holds 4,000,000");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    store32(&t + NV_TEX_FMT, MABDA_TEXFMT_R8);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_NOT_IMPLEMENTED, "an R8 record");  #skip-lint
+    store32(&t + NV_TEX_FMT, MABDA_TEXFMT_RGBA8);
+    store64(&t + NV_TEX_HANDLE, 0);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_TEXTURE, "a released one");
+    store64(&t + NV_TEX_HANDLE, 3);
+    store64(&t + NV_TEX_ADDR, 0);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_TEXTURE,
+      "4.5.3: one with no CPU mapping (the pass clear fills it)");
+    store64(&t + NV_TEX_ADDR, &pix);
+    # Width 1024: the pitch is width * 4, so the texture is big enough; the draw slot
+    # is reached (and refuses ctx 0 itself).
+    store64(&t + NV_TEX_HANDLE, 3);
+    store32(&t + NV_TEX_WIDTH, 1024);
+    store32(&t + NV_TEX_HEIGHT, 4);
+    store64(&t + NV_TEX_SIZE, 1024 * 4 * 4);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 0), GPU_ERR_OTHER, "1024 x 4: on to the draw slot");
+    assert_eq(gpu_last_error(), 0, "no attachment reason recorded");
+    # The target read: 40 x 4 texels, rows 256 B apart, need 1024 B; a texture holds 640.
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, backend_nvidia_new());
+    store32(&t + NV_TEX_WIDTH, 40);
+    store32(&t + NV_TEX_HEIGHT, 4);
+    store64(&t + NV_TEX_SIZE, 40 * 4 * 4);
+    var out[640];
+    memset(&out, 0, 640);
+    assert_eq(_backend_nvidia_rtier_target_read(&ctx, &t, &out, 640), GPU_ERR_TEXTURE, "read: a short record refused");
+    assert_eq(load8(&out), 0, "nothing copied");
+    store64(&t + NV_RT_SIZE, native_nv_rt_pitch_bytes(40) * 4);   # a target's size
+    assert_eq(_backend_nvidia_rtier_target_read(&ctx, &t, &out, 640), 0, "read: a target-sized record");
+    assert_eq(load32(&out + 636), 0x44444444, "copied out tight");
     gpu_error_clear();
     return 0;
 }
@@ -917,13 +1686,16 @@ fn test_builders_freed() {
     var c = gpu_surface_caps_new();
     assert_eq(gpu_surface_caps_free(c), 0, "surface caps freed");
     assert_eq(gpu_surface_caps_free(c), GPU_ERR_OTHER, "freed twice: refused");
-    # A record no pool issued (a stack builder of the right size) is refused, not queued.
-    var fake[776];
-    memset(&fake, 0, 776);
+    # A record no pool issued (a stack record shaped like a layout builder) is refused, not
+    # queued. It is trailer-sized and zeroed (4.5.3): the pool reads its state word 8 bytes
+    # past the 776-byte payload, and a 776-byte array had none to read.
+    var fake[792];   # GPU_BGL_DESC_SIZE + 16
+    memset(&fake, 0, GPU_BGL_DESC_SIZE + 16);
     var q = _recpool_queued(_gpu_bgl_pool);
     assert_eq(gpu_bind_group_layout_free(&fake), GPU_ERR_OTHER, "a foreign record refused");
     assert_eq(_recpool_queued(_gpu_bgl_pool), q, "and not queued");
-    # A builder from another pool is refused too (its trailer is past this size).
+    assert_eq(load64(&fake + GPU_BGL_DESC_SIZE + 8), 0, "nor marked free");
+    # A builder of another pool is refused too (test_record_pool_foreign: either way round).
     var pd = gpu_pipeline_desc_new(0x51, "vs_main");
     assert_eq(gpu_bind_group_free(pd), GPU_ERR_OTHER, "a pipeline desc is not a group builder");
     assert_eq(gpu_pipeline_desc_free(pd), 0, "but frees as a pipeline desc");
@@ -944,6 +1716,37 @@ fn test_builders_freed() {
     return 0;
 }
 
+# 4.5.3 (audit #268) — the draw's offset refusals on both native backends: first_vertex
+# and first_instance are refused with the reason recorded (over an older one), before
+# the pipeline and count checks. Only first_vertex on AMD was tested; a draw with
+# first_instance 1 went on to the backend's draw with the check gone.
+fn test_native_rtier_draw_offsets() {
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    var fi_why = "native render tier: first_instance must be 0";
+    var pass[56];
+    memset(&pass, 0, NATIVE_PASS_STRUCT_SIZE);
+    store64(&pass + NATIVE_PASS_FIELD_PIPE, 0x99);
+    var npass[32];
+    memset(&npass, 0, 32);
+    store64(&npass + NV_PASS_PIPE, 0x99);
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_native_pass_draw(0, &pass, 3, 1, 0, 1), ni, "AMD: first_instance 1 refused");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    assert_streq(gpu_last_error_message(), fi_why, "  with its reason, not the older one");
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 0, 1), ni, "NVIDIA: first_instance 1 refused");
+    assert_eq(gpu_last_error(), ni, "  recorded");
+    assert_streq(gpu_last_error_message(), fi_why, "  with its reason");
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_pass_draw(0, &npass, 3, 1, 2, 0), ni, "NVIDIA: first_vertex 2 refused");
+    assert_streq(gpu_last_error_message(), "native render tier: first_vertex must be 0", "  with its reason");
+    # The offsets are refused first: with no pipeline bound the answer is the same.
+    store64(&pass + NATIVE_PASS_FIELD_PIPE, 0);
+    assert_eq(_backend_native_pass_draw(0, &pass, 3, 1, 0, 1), ni, "AMD: before the pipeline check");
+    gpu_error_clear();
+    return 0;
+}
+
 # The pool itself (src/resource.cyr).
 fn test_record_pool() {
     var p = _recpool_new(24);
@@ -954,7 +1757,7 @@ fn test_record_pool() {
     assert_eq(_recpool_give(p, 0), 0, "give null");
     var a = _recpool_take(p);
     store64(a + 16, 0x77);
-    assert_eq(load64(a + 24 + 8), _RECPOOL_LIVE, "LIVE trailer past the payload");
+    assert_eq(load64(a + 24 + 8), _RECPOOL_LIVE ^ p, "LIVE trailer, tagged with its pool, past the payload");
     assert_eq(_recpool_is_live(p, a), 1, "live");
     assert_eq(_recpool_give(p, a), 1, "given");
     assert_eq(load64(a + 16), 0, "zeroed on give");
@@ -998,6 +1801,346 @@ fn test_record_pool() {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# 4.5.3 repairs
+# ---------------------------------------------------------------------------
+
+# A gpu_sampler_create intent (a tagged integer) is not a sampler object: bound with
+# gpu_bg_sampler it reached wgpu as a WGPUSampler pointer (a fault inside wgpu-native),
+# and released as one it was dropped as one.
+fn test_bg_sampler_refuses_intent() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mr_install(&table);
+    _mr_ctx(&ctx, &be);
+    var intent = gpu_sampler_create(&ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_CLAMP);
+    assert_eq(intent, 0x5A4D0001, "a bilinear clamp intent");
+    var g = gpu_bind_group_new(0x99);
+    assert_eq(gpu_bg_sampler(g, 1, intent), GPU_ERR_PIPELINE, "gpu_bg_sampler: an intent refused");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "with the reason recorded");
+    assert_eq(gpu_bg_entry_count(g), 0, "and not added");
+    var wrap = gpu_sampler_create(&ctx, NATIVE_SAMP_FILTER_POINT, NATIVE_SAMP_ADDR_WRAP);
+    assert_eq(gpu_bg_sampler(g, 1, wrap), GPU_ERR_PIPELINE, "a point wrap intent refused too");
+    assert_eq(gpu_bg_sampler(g, 1, 0x7F0012345678), 0, "an object-like handle is taken");
+    assert_eq(gpu_bg_sampler(g, 2, 0x7F005A4D1234), 0,
+      "a pointer whose bits 16-31 read 0x5A4D is taken (every bit above 15 is compared)");
+    assert_eq(gpu_bg_entry_count(g), 2, "two entries");
+    # The wgpu create repeats the check for a builder written directly.
+    var g2 = gpu_bind_group_new(0x99);
+    assert_nonnull(_gpu_bg_add(g2, 0, GPU_BG_SAMPLER, intent), "an intent entry written past gpu_bg_sampler");
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_create(&ctx, g2), 0, "the bind group create refuses it");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "with the reason recorded");
+    assert_eq(_mr_create_calls, 0, "wgpu's create (slot 20) not called");
+    assert_eq(gpu_bind_group_create(&ctx, g), 0x4242, "a group of sampler objects is created");
+    assert_eq(_mr_create_calls, 1, "through slot 20");
+    # Released as a sampler object: refused, nothing released.
+    _mr_release_calls = 0;
+    assert_eq(gpu_sampler_object_release(&ctx, intent), GPU_ERR_OTHER, "an intent released as an object: refused");
+    assert_eq(_mr_release_calls, 0, "wgpuSamplerRelease (slot 51) not called");
+    assert_eq(gpu_sampler_object_release(&ctx, 0x4242), 0, "a sampler object is released");
+    assert_eq(_mr_release_calls, 1, "through slot 51");
+    gpu_bind_group_free(g);
+    gpu_bind_group_free(g2);
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# A descriptor's counts are bounded before anything is copied: a count the setters
+# cannot produce (the record written directly) overran the render state's scratch,
+# and a negative builder count went to wgpu as a ~2^64-entry slice.
+fn test_pipeline_desc_corrupt_counts() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mr_install(&table);
+    store64(&table + 19 * 8, &_mp_create_pl);
+    store64(&table + 25 * 8, &_mp_release_pl);
+    store64(&table + 52 * 8, &_mp_create_pipe);
+    store64(&table + 53 * 8, &_mr_release);
+    _mr_ctx(&ctx, &be);
+    var d = gpu_pipeline_desc_new(0x11, "vs_main");
+    gpu_pipeline_desc_fragment(d, 0x22, "fs_main");
+    gpu_pipeline_desc_vertex_preset(d, GPU_VERTEX_LAYOUT_3D);   # one buffer, 4 attributes
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "the descriptor validates");
+    _mp_pipe_desc = 0;
+    # Colour targets: 9 and 60 (the scratch holds 8), and -1.
+    store64(d + 72, 9);
+    gpu_error_clear();
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "9 colour targets refused");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt colour target count", "the reason");
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "and not created");
+    gpu_error_clear();
+    assert_eq(_backend_wgpu_render_pipeline_create_desc(&ctx, d), 0, "the wgpu create refuses it too (no validate)");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "recorded");
+    store64(d + 72, 60);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "60 colour targets refused");
+    store64(d + 72, 0 - 1);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "a negative colour target count refused");
+    assert_eq(_backend_wgpu_render_pipeline_create_desc(&ctx, d), 0, "by the wgpu create too");
+    store64(d + 72, 1);
+    # Attributes: 17 and 200 on the buffer (the scratch holds 16 a buffer), and -1.
+    var vb0 = d + GPU_PIPE_OFF_VB;
+    store64(vb0 + 16, 17);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "17 attributes refused");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt attribute count", "the reason");
+    assert_eq(_backend_wgpu_render_pipeline_create_desc(&ctx, d), 0, "by the wgpu create too");
+    store64(vb0 + 16, 200);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "200 attributes refused");
+    store64(vb0 + 16, 0 - 1);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "a negative attribute count refused");
+    store64(vb0 + 16, 4);
+    # Vertex buffers: 9 and -1.
+    store64(d + 64, 9);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "9 vertex buffers refused");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt vertex buffer count", "the reason");
+    store64(d + 64, 0 - 1);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "a negative vertex buffer count refused");
+    assert_eq(_backend_wgpu_render_pipeline_create_desc(&ctx, d), 0, "by the wgpu create too");
+    store64(d + 64, 1);
+    # Groups: 5 (the descriptor holds 4) and -1.
+    store64(d + 80, 5);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "5 groups refused");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt group count",
+      "the reason (not the word past the record read as a missing layout)");
+    store64(d + 80, 0 - 1);
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "a negative group count refused");
+    store64(d + 80, 0);
+    # At most 16 attributes in all.
+    gpu_pipeline_desc_vertex_buffer(d, 64, GPU_STEP_INSTANCE);
+    store64(d + GPU_PIPE_OFF_VB + GPU_PIPE_VB_SIZE + 16, 13);   # 4 + 13
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "17 attributes in all refused");
+    store64(d + GPU_PIPE_OFF_VB + GPU_PIPE_VB_SIZE + 16, 0);
+    store64(d + 64, 1);
+    assert_eq(_mp_pipe_desc, 0, "no refused descriptor reached wgpu (slot 52)");
+    assert_nonnull(gpu_render_pipeline_create_desc(&ctx, d), "the repaired descriptor is created");
+    assert_neq(_mp_pipe_desc, 0, "through slot 52");
+    # Bind group layout and group builders with a corrupt entry count.
+    _mr_create_calls = 0;
+    var l = gpu_bind_group_layout_new();
+    store64(l, 0 - 1);
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_layout_create(&ctx, l), 0, "a layout builder with a negative count refused");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "with the reason recorded");
+    store64(l, 17);
+    assert_eq(gpu_bind_group_layout_create(&ctx, l), 0, "17 entries refused");
+    var g = gpu_bind_group_new(0x99);
+    store64(g + 8, 0 - 1);
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_create(&ctx, g), 0, "a group builder with a negative count refused");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "with the reason recorded");
+    assert_eq(_mr_create_calls, 0, "neither reached wgpu (slots 18, 20)");
+    store64(l, 0);
+    store64(g + 8, 0);
+    gpu_bind_group_layout_free(l);
+    gpu_bind_group_free(g);
+    gpu_pipeline_desc_free(d);
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# The strip index format (+160) had no setter, so an indexed draw with a strip
+# pipeline could never pass wgpu's check (its format must equal the index buffer's).
+fn test_strip_index_format() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _mr_install(&table);
+    store64(&table + 52 * 8, &_mp_create_pipe);
+    store64(&table + 53 * 8, &_mr_release);
+    _mr_ctx(&ctx, &be);
+    gpu_error_clear();
+    assert_eq(gpu_pipeline_desc_strip_index_format(0, GPU_INDEX_UINT16), GPU_ERR_PIPELINE, "a null descriptor");
+    var d = gpu_pipeline_desc_new(0x11, "vs_main");
+    gpu_pipeline_desc_fragment(d, 0x22, "fs_main");
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    assert_eq(load64(d + 160), 0, "none by default");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, GPU_INDEX_UINT32), 0, "a triangle strip: UINT32");
+    _mp_pipe_desc = 0;
+    assert_nonnull(gpu_render_pipeline_create_desc(&ctx, d), "created");
+    assert_eq(load32(_mp_pipe_desc + 96 + 8), 5, "topology TriangleStrip");
+    assert_eq(load32(_mp_pipe_desc + 96 + 12), 2, "stripIndexFormat @+12 = Uint32");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_LINE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, GPU_INDEX_UINT16), 0, "a line strip: UINT16");
+    assert_nonnull(gpu_render_pipeline_create_desc(&ctx, d), "created");
+    assert_eq(load32(_mp_pipe_desc + 96 + 12), 1, "stripIndexFormat = Uint16");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 3), GPU_ERR_PIPELINE, "3 refused");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 0 - 1), GPU_ERR_PIPELINE, "-1 refused");
+    assert_eq(load64(d + 160), GPU_INDEX_UINT16, "a refused format leaves the field");
+    # A list topology takes none (wgpu refuses one at the create).
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "a strip index format with a list topology refused");
+    _mp_pipe_desc = 0;
+    assert_eq(gpu_render_pipeline_create_desc(&ctx, d), 0, "and not created");
+    assert_eq(_mp_pipe_desc, 0, "wgpu never saw it");
+    assert_eq(gpu_pipeline_desc_strip_index_format(d, 0), 0, "cleared");
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "the list validates again");
+    assert_nonnull(gpu_render_pipeline_create_desc(&ctx, d), "and is created");
+    assert_eq(load32(_mp_pipe_desc + 96 + 12), 0, "stripIndexFormat = Undefined");
+    # The record is raw memory: a value that is neither format is refused at validate.
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    store64(d + 160, 7);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "a corrupt strip index format refused");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt strip index format", "as corrupt");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW);
+    assert_eq(gpu_pipeline_desc_validate(d), GPU_ERR_PIPELINE, "with a list topology too");
+    assert_streq(gpu_last_error_message(), "pipeline desc: corrupt strip index format", "checked before the topology");
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+    store64(d + 160, 0);
+    assert_eq(gpu_pipeline_desc_validate(d), 0, "a strip with none validates (a non-indexed strip)");
+    gpu_pipeline_desc_free(d);
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# The textured-draw sampler cache fills its descriptor through sampler.cyr's mapping
+# (_wgpu_sampler_desc_from_intent): its own copy of it was the one no test reached.
+fn test_cached_sampler_descriptor() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var want[64];
+    _mr_install(&table);
+    _mr_ctx(&ctx, &be);
+    var n = 0;
+    for (var a = 0; a < 2; a = a + 1) {
+        for (var f = 0; f < 2; f = f + 1) {
+            var intent = gpu_sampler_create(&ctx, f, a);
+            _mr_create_ret = 0x5100 + n;
+            assert_eq(_wgpu_cached_sampler(&ctx, intent), 0x5100 + n, "a sampler per intent");
+            n = n + 1;
+            assert_eq(_mr_create_calls, n, "created on first use");
+            var d = _mr_create_desc;
+            var am = if (a == NATIVE_SAMP_ADDR_WRAP) { 2 } else { 1 };
+            var fm = if (f == NATIVE_SAMP_FILTER_BILINEAR) { 2 } else { 1 };
+            assert_eq(load32(d + 24), am, "addressModeU: ClampToEdge (1) or Repeat (2)");
+            assert_eq(load32(d + 28), am, "addressModeV");
+            assert_eq(load32(d + 32), am, "addressModeW");
+            assert_eq(load32(d + 36), fm, "magFilter: Nearest (1) or Linear (2)");
+            assert_eq(load32(d + 40), fm, "minFilter");
+            assert_eq(load32(d + 44), 1, "mipmapFilter Nearest");
+            assert_eq(load32(d + 48), 0, "lodMinClamp 0.0f");
+            assert_eq(load32(d + 52), 0x42000000, "lodMaxClamp 32.0f");
+            assert_eq(load32(d + 56), 0, "compare Undefined");
+            assert_eq(load16(d + 60), 1, "maxAnisotropy 1");
+            _wgpu_sampler_desc_from_intent(&want, f, a);
+            assert_eq(memeq(d, &want, 64), 1, "the bytes of sampler.cyr's mapping");
+        }
+    }
+    var bw = gpu_sampler_create(&ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_WRAP);
+    assert_eq(_wgpu_cached_sampler(&ctx, bw), 0x5103, "a repeat: the cached sampler");
+    # The mip blit's intent, and the bare filter constant it passed before 4.5.3: one entry.
+    var bc = gpu_sampler_create(&ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_CLAMP);
+    assert_eq(_wgpu_cached_sampler(&ctx, bc), 0x5101, "bilinear clamp");
+    assert_eq(_wgpu_cached_sampler(&ctx, NATIVE_SAMP_FILTER_BILINEAR), 0x5101, "the bare constant: the same");
+    assert_eq(_mr_create_calls, 4, "four samplers in all");
+    _mr_release_calls = 0;
+    _wgpu_render_state_release(&ctx);
+    assert_eq(_mr_release_calls, 4, "the context's release releases the four");
+    assert_eq(_mr_wrong, 0, "no wrong slot");
+    _mr_uninstall();
+    return 0;
+}
+
+# 4.5.3: a record of another pool is refused whatever the two sizes. Before, every pool's
+# trailer held one tag: a pool handed a shorter record read past it, took a live
+# neighbour's trailer there for the record's own, zeroed that neighbour and queued over it.
+fn test_record_pool_foreign() {
+    var pa = _recpool_new(16);
+    var pb = _recpool_new(16);
+    var pc = _recpool_new(48);
+    var a = _recpool_take(pa);
+    var b = _recpool_take(pb);
+    store64(b, 0x5A5A);
+    assert_eq(b, a + 32, "adjacent records (a 16-byte payload and its trailer)");
+    assert_eq(_recpool_give(pc, a), 0, "a 48-byte pool refuses a 16-byte record (its read lands on b's trailer)");
+    assert_eq(_recpool_queued(pc), 0, "and queues nothing");
+    assert_eq(_recpool_is_live(pb, b), 1, "the neighbour stays live");
+    assert_eq(load64(b), 0x5A5A, "and untouched");
+    assert_eq(_recpool_is_live(pc, a), 0, "a is not live in the 48-byte pool");
+    assert_eq(_recpool_give(pb, a), 0, "a pool of the same size refuses another pool's record");
+    assert_eq(_recpool_is_live(pb, a), 0, "and does not call it live");
+    assert_eq(_recpool_give(pa, a), 1, "its own pool takes it back");
+    assert_eq(_recpool_give(pb, b), 1, "and b goes back to its own");
+    # The public builders: a pass descriptor (576 + 16) and then a compute descriptor; a
+    # group builder's (656) trailer read from the pass descriptor lands on the compute
+    # descriptor's. Both pools exist first, so nothing is allocated between the two.
+    gpu_pass_desc_free(gpu_pass_desc_new());
+    gpu_compute_desc_free(gpu_compute_desc_new(0x61, "cs_main"));
+    gpu_bind_group_free(gpu_bind_group_new(0x91));
+    var pd = gpu_pass_desc_new();
+    var cd = gpu_compute_desc_new(0x62, "cs_main");
+    assert_eq(cd, pd + GPU_PASS_DESC_SIZE + 16, "a compute descriptor right after a pass descriptor");
+    gpu_error_clear();
+    assert_eq(gpu_bind_group_free(pd), GPU_ERR_OTHER, "a pass descriptor is not a group builder");
+    assert_eq(load64(cd), 0x62, "the compute descriptor after it is untouched");
+    assert_eq(gpu_compute_desc_free(cd), 0, "and frees as a compute descriptor");
+    assert_eq(gpu_pass_desc_free(pd), 0, "the pass descriptor frees as one");
+    gpu_error_clear();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# FrameResources (src/resource.cyr)
+# ---------------------------------------------------------------------------
+var _mfr_tex_n = 0;
+var _mfr_tex_last = 0;
+fn _mfr_tex_release(ctx, tex): i64 {
+    _mfr_tex_n = _mfr_tex_n + 1;
+    _mfr_tex_last = tex;
+    return 0;
+}
+
+# 4.5.3: the tracker's textures are released through the backend's texture_release slot
+# (frame_resources_release_textures; before, they could only be popped unreleased), and a
+# null tracker is tolerated.
+fn test_frame_resources_release_textures() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_slot(&be, BACKEND_SLOT_TEXTURE_RELEASE, &_mfr_tex_release);
+    store64(&ctx + 32, &be);
+    var fr = frame_resources_new_for(&ctx);
+    frame_resources_track_texture(fr, 0xA1);
+    frame_resources_track_texture(fr, 0xA2);
+    frame_resources_track_buffer(fr, 0xB1);
+    _mfr_tex_n = 0;
+    assert_eq(frame_resources_release_textures(fr), 2, "two textures released");
+    assert_eq(_mfr_tex_n, 2, "through the backend's texture_release slot");
+    assert_eq(_mfr_tex_last, 0xA1, "every tracked handle reached it");
+    assert_eq(frame_resources_texture_count(fr), 0, "none left tracked");
+    assert_eq(frame_resources_buffer_count(fr), 1, "the buffer stays tracked");
+    assert_eq(frame_resources_release_textures(fr), 0, "nothing left to release");
+    var legacy = frame_resources_new();
+    frame_resources_track_texture(legacy, 0xA3);
+    assert_eq(frame_resources_release_textures(legacy), 0, "a tracker without a ctx: a no-op");
+    assert_eq(frame_resources_texture_count(legacy), 1, "its texture stays tracked");
+    assert_eq(_mfr_tex_n, 2, "and nothing was dispatched");
+    frame_resources_track_buffer(legacy, 0xB2);
+    assert_eq(frame_resources_clear(legacy), 0, "clear");
+    assert_eq(frame_resources_texture_count(legacy) + frame_resources_buffer_count(legacy), 0, "empties both");
+    # A null tracker: the counts and releases are 0, and a track is refused.
+    gpu_error_clear();
+    assert_eq(frame_resources_release_textures(0), 0, "null tracker: release_textures 0");
+    assert_eq(frame_resources_release_buffers(0), 0, "null tracker: release_buffers 0");
+    assert_eq(frame_resources_texture_count(0), 0, "null tracker: texture_count 0");
+    assert_eq(frame_resources_buffer_count(0), 0, "null tracker: buffer_count 0");
+    assert_eq(frame_resources_ctx(0), 0, "null tracker: ctx 0");
+    assert_eq(frame_resources_clear(0), 0, "null tracker: clear 0");
+    assert_eq(frame_resources_track_texture(0, 0xA4), GPU_ERR_OTHER, "null tracker: track_texture refused");
+    assert_eq(frame_resources_track_buffer(0, 0xB3), GPU_ERR_OTHER, "null tracker: track_buffer refused");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "with the reason recorded");
+    gpu_error_clear();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_public_constants_pinned();
@@ -1010,16 +2153,36 @@ fn main() {
     test_wgpu_sampler_object_bytes();
     test_render_state_reused();
     test_rtier_missing_slot();
+    test_rtier_releases_reach_their_slots();
     test_legacy_bglb_v29();
     test_pipeline_desc_defaults_and_presets();
     test_pipeline_desc_rejects();
     test_pipeline_desc_attribute_cap();
+    test_builder_index_guards();
+    test_pipeline_desc_attribute_bounds();
+    test_pipeline_desc_preset_all_or_nothing();
+    test_pipeline_desc_strip_index_format();
     test_wgpu_pipeline_desc_bytes();
     test_draw_calls_reach_their_slots();
     test_draw_calls_reject();
+    test_draw_refusals_record();
+    test_backend_draw_refusals_record();
+    test_draw_buffer_windows();
+    test_draw_u32_bounds();
+    test_viewport_nan_refused();
     test_pass_record_reused();
     test_native_rtier_subset_rules();
+    test_native_rtier_pipeline_create_desc_args();
+    test_native_rtier_draw_counts();
+    test_native_nv_attachment_fit();
     test_builders_freed();
+    test_native_rtier_draw_offsets();
     test_record_pool();
+    test_bg_sampler_refuses_intent();
+    test_pipeline_desc_corrupt_counts();
+    test_strip_index_format();
+    test_cached_sampler_descriptor();
+    test_record_pool_foreign();
+    test_frame_resources_release_textures();
     return assert_summary();
 }

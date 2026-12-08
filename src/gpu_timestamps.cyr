@@ -3,17 +3,22 @@
 # Ported from mabda/src/profiler.rs :: GpuTimestamps
 #
 # Wraps wgpu's QuerySet + resolve buffer + read buffer triple to provide
-# per-pass GPU timing. The adapter must support `TIMESTAMP_QUERY` (feature
-# code 0x9 in WGPUFeatureName).
+# per-pass GPU timing. The device must have `TIMESTAMP_QUERY` (feature
+# code 0x9 in WGPUFeatureName): mabda's launcher requests it since 4.5.3
+# whenever the adapter has it (gpu_timestamps_supported).
 #
 # GpuTimestamps struct layout (56 bytes):
 #   +0:  query_set        (WGPUQuerySet handle, 8)
 #   +8:  resolve_buffer   (WGPUBuffer handle, 8)
 #   +16: read_buffer      (WGPUBuffer handle, 8)
-#   +24: max_queries      (i64, query pair count × 2)
-#   +32: timestamp_period_bits (i64, f32 bit-pattern — 1.0f by default)
-#   +40: _pad             (8)
-#   +48: _pad             (8)
+#   +24: max_queries      (i64, query pair count × 2; 2 .. 4096 from gpu_timestamps_new)
+#   +32: timestamp_period_bits (i64, f32 bit-pattern: the queue's ns per tick, from
+#        wgpuQueueGetTimestampPeriod through launcher slot 43; raw ticks x period = ns.
+#        gpu_timestamps_new stores only a positive finite f32: since 4.5.3 it refuses a
+#        null queue (the launcher answers 0 for one) and a period that is not one.
+#        Before 4.5.3 the launcher answered 1.0f for any queue)
+#   +40: mapped           (i64: 1 while a gpu_timestamps_map mapping is live, else 0; 4.5.3)
+#   +48: device           (WGPUDevice the record was made on, 8; 4.5.3; 0 = unknown)
 
 # WGPUQueryType constants (webgpu.h)
 enum WGPUQueryType {
@@ -23,6 +28,10 @@ enum WGPUQueryType {
 
 # WGPUFeatureName::TimestampQuery from webgpu.h
 const WGPU_FEATURE_TIMESTAMP_QUERY = 9;
+
+# 4.5.3 (audit #227, #406): the largest max_passes gpu_timestamps_new accepts. A query set
+# holds at most 4096 queries (WebGPU; wgpu-types QUERY_SET_MAX_QUERIES), two per pass.
+const GPU_TIMESTAMPS_MAX_PASSES = 2048;
 
 # WGPUBufferUsage::QueryResolve (0x200) — must combine with COPY_SRC. Declared once, in
 # wgpu_types.cyr's WGPUBufferUsage enum (4.5.0: this file declared a second, same-value var).
@@ -34,9 +43,13 @@ const WGPU_FEATURE_TIMESTAMP_QUERY = 9;
 # Returns 1 if the DEVICE has timestamp queries enabled, 0 otherwise.
 # Note: wgpu requires TIMESTAMP_QUERY to be explicitly requested when
 # creating the device — an adapter supporting the feature is not enough.
-# Check the device, not the adapter.
+# Check the device, not the adapter. `device` must be a WGPUDevice: gpu_ctx_device of a
+# wgpu context (a native context's +16 holds something else). 4.5.3 audit (finding 228): 0
+# when no launcher table is installed, as in every native program, where slot 44 was read
+# off a null table (address 352) and the call faulted; gpu_timestamps_new asks here first.
 fn gpu_timestamps_supported(device): i64 {
     if (device == 0) { return 0; }
+    if (_wgpu_has_slot(44) == 0) { return 0; }
     return wgpu_device_has_feature(device, WGPU_FEATURE_TIMESTAMP_QUERY);
 }
 
@@ -46,32 +59,58 @@ fn gpu_timestamps_supported(device): i64 {
 
 # Create GPU timestamp queries. Returns a GpuResult:
 #   Ok(ts_ptr)   — on success
-#   Err(...)     — if the device doesn't support TIMESTAMP_QUERY
+#   Err(...)     — if the device doesn't support TIMESTAMP_QUERY, an argument or the
+#                  queue's period is refused (below), a create returned null, or
+#                  (GPU_ERR_OUT_OF_MEMORY, 4.5.3) the record could not be allocated
 #
-# max_passes is the number of query PAIRS (begin + end per pass).
-# The query set is sized at max_passes * 2.
+# max_passes is the number of query PAIRS (begin + end per pass), 1 ..
+# GPU_TIMESTAMPS_MAX_PASSES. The query set is sized at max_passes * 2.
+# 4.5.3 (audit #227, #406; R1-13): a null queue and a max_passes outside 1 .. 2048 are
+# refused before any wgpu call. A count of 0 or over 4096 queries, or a negative one (cut
+# to a u32, with the buffer sizes wrapped to huge u64s), made a query set wgpu refuses,
+# and a refused create still hands back a handle: the caller got Ok holding an invalid
+# query set, and every encoder that wrote or resolved it was dropped at finish.
 fn gpu_timestamps_new(device, queue, max_passes): i64 {
+    if (queue == 0) {
+        return gpu_err_result_msg(GPU_ERR_OTHER, "gpu_timestamps_new: null queue");
+    }
+    if (max_passes < 1 || max_passes > GPU_TIMESTAMPS_MAX_PASSES) {
+        return gpu_err_result_msg(GPU_ERR_OTHER,
+          "gpu_timestamps_new: max_passes must be 1 .. 2048 (a query set holds at most 4096 queries)");
+    }
     if (gpu_timestamps_supported(device) == 0) {
         return gpu_err_result_msg(GPU_ERR_OTHER, "device lacks TIMESTAMP_QUERY feature");
     }
 
+    # 1. The hardware timestamp period, ns per tick (launcher slot 43). 4.5.3: read before
+    #    anything is created, and refused unless it is a positive finite f32 (bits 1 ..
+    #    0x7F7FFFFF): 0 (the answer for no queue), the sign bit, infinity and NaN cannot
+    #    convert ticks to ns.
+    var period_bits = wgpu_queue_get_timestamp_period_bits(queue);
+    if (period_bits <= 0 || period_bits >= 0x7F800000) {
+        return gpu_err_result_msg(GPU_ERR_OTHER,
+          "gpu_timestamps_new: the queue's timestamp period is not a positive finite f32");
+    }
+
     var max_queries = max_passes * 2;
 
-    # 1. Create the query set
-    var qs_desc = wgpu_query_set_descriptor("gpu_timestamps",
-      WGPU_QUERY_TYPE_TIMESTAMP,
-      max_queries);
-    var qs = wgpu_device_create_query_set(device, qs_desc);
+    # 2. Create the query set. 4.5.3 (audit #231): the three descriptors are on this
+    #    stack (wgpu reads a descriptor only during its create), so the record (step 5)
+    #    is the call's one heap allocation. Until 4.5.3 each was alloc'd unchecked: an
+    #    exhausted heap faulted at the first, and every call leaked their 128 bytes.
+    var qs_desc[32];
+    _wgpu_query_set_descriptor_fill(&qs_desc, "gpu_timestamps", WGPU_QUERY_TYPE_TIMESTAMP, max_queries);
+    var qs = wgpu_device_create_query_set(device, &qs_desc);
     if (qs == 0) {
         return gpu_err_result_msg(GPU_ERR_OTHER, "wgpuDeviceCreateQuerySet returned null");
     }
 
-    # 2. Resolve buffer: QUERY_RESOLVE | COPY_SRC, 8 bytes per query
+    # 3. Resolve buffer: QUERY_RESOLVE | COPY_SRC, 8 bytes per query (at most 32 KiB)
     var buffer_size = max_queries * 8;
     var resolve_usage = WGPU_BUFFER_USAGE_QUERY_RESOLVE | WGPU_BUFFER_USAGE_COPY_SRC;
-    var resolve_desc = wgpu_buffer_descriptor("timestamp_resolve",
-      resolve_usage, buffer_size, 0);
-    var resolve_buffer = wgpu_device_create_buffer(device, resolve_desc);
+    var resolve_desc[48];
+    wgpu_buffer_descriptor_fill(&resolve_desc, "timestamp_resolve", resolve_usage, buffer_size, 0);
+    var resolve_buffer = wgpu_device_create_buffer(device, &resolve_desc);
     # Audit 2026-06-14 [MED-5]: a null buffer handle stored into the
     # wrapper would later be deref'd inside wgpu-native by resolve/map.
     # Fail loudly, releasing the resources already acquired.
@@ -80,29 +119,34 @@ fn gpu_timestamps_new(device, queue, max_passes): i64 {
         return gpu_err_result_msg(GPU_ERR_OTHER, "wgpuDeviceCreateBuffer (timestamp_resolve) returned null");
     }
 
-    # 3. Read buffer: COPY_DST | MAP_READ
+    # 4. Read buffer: COPY_DST | MAP_READ
     var read_usage = WGPU_BUFFER_USAGE_COPY_DST | WGPU_BUFFER_USAGE_MAP_READ;
-    var read_desc = wgpu_buffer_descriptor("timestamp_read",
-      read_usage, buffer_size, 0);
-    var read_buffer = wgpu_device_create_buffer(device, read_desc);
+    var read_desc[48];
+    wgpu_buffer_descriptor_fill(&read_desc, "timestamp_read", read_usage, buffer_size, 0);
+    var read_buffer = wgpu_device_create_buffer(device, &read_desc);
     if (read_buffer == 0) {
         wgpu_buffer_release(resolve_buffer);
         wgpu_query_set_release(qs);
         return gpu_err_result_msg(GPU_ERR_OTHER, "wgpuDeviceCreateBuffer (timestamp_read) returned null");
     }
 
-    # 4. Record the hardware timestamp period
-    var period_bits = wgpu_queue_get_timestamp_period_bits(queue);
-
-    # 5. Build the wrapper struct
+    # 5. Build the wrapper struct, the call's one allocation. 4.5.3 (audit #231): when
+    #    alloc fails (the heap is exhausted) the three objects are released and the Err is
+    #    GPU_ERR_OUT_OF_MEMORY; the stores went through address 0.
     var ts = alloc(56);
+    if (ts == 0) {
+        wgpu_buffer_release(read_buffer);
+        wgpu_buffer_release(resolve_buffer);
+        wgpu_query_set_release(qs);
+        return gpu_err_result_msg(GPU_ERR_OUT_OF_MEMORY, "gpu_timestamps_new: no host memory for the record");
+    }
     store64(ts + 0,  qs);
     store64(ts + 8,  resolve_buffer);
     store64(ts + 16, read_buffer);
     store64(ts + 24, max_queries);
     store64(ts + 32, period_bits);
     store64(ts + 40, 0);
-    store64(ts + 48, 0);
+    store64(ts + 48, device);   # 4.5.3 (audit #1012): the map polls this device
     return gpu_ok(ts);
 }
 
@@ -110,12 +154,19 @@ fn gpu_timestamps_new(device, queue, max_passes): i64 {
 # Accessors
 # ================================================================
 
-fn gpu_timestamps_query_set(ts): i64 { return load64(ts + 0); }
-fn gpu_timestamps_resolve_buffer(ts): i64 { return load64(ts + 8); }
-fn gpu_timestamps_read_buffer(ts): i64 { return load64(ts + 16); }
-fn gpu_timestamps_max_queries(ts): i64 { return load64(ts + 24); }
-fn gpu_timestamps_max_passes(ts): i64 { return load64(ts + 24) / 2; }
-fn gpu_timestamps_period_bits(ts): i64 { return load64(ts + 32); }
+# The record's field at `off`. 4.5.3 audit (finding 228): 0 for a null ts, which every
+# accessor below loaded through.
+fn _gpu_timestamps_field(ts, off): i64 {
+    if (ts == 0) { return 0; }
+    return load64(ts + off);
+}
+
+fn gpu_timestamps_query_set(ts): i64 { return _gpu_timestamps_field(ts, 0); }
+fn gpu_timestamps_resolve_buffer(ts): i64 { return _gpu_timestamps_field(ts, 8); }
+fn gpu_timestamps_read_buffer(ts): i64 { return _gpu_timestamps_field(ts, 16); }
+fn gpu_timestamps_max_queries(ts): i64 { return _gpu_timestamps_field(ts, 24); }
+fn gpu_timestamps_max_passes(ts): i64 { return _gpu_timestamps_field(ts, 24) / 2; }
+fn gpu_timestamps_period_bits(ts): i64 { return _gpu_timestamps_field(ts, 32); }
 
 # ================================================================
 # Resolve + readback
@@ -125,7 +176,28 @@ fn gpu_timestamps_period_bits(ts): i64 { return load64(ts + 32); }
 # Call after all passes with timestamp writes are submitted.
 #
 # query_count is the number of individual query slots to resolve (not pairs).
+# Returns 0, or GPU_ERR_BUFFER (reason recorded, nothing encoded) while the read buffer is
+# still mapped (4.5.3, audit #1009): the copy below writes it, and wgpu-native v29 makes
+# a submit that uses a mapped buffer a fatal error (the process aborts). Call
+# gpu_timestamps_unmap first.
+# 4.5.3 audit (finding 228): also refused, with the reason recorded and nothing encoded: a
+# null ts or encoder (GPU_ERR_OTHER), and released timestamps (GPU_ERR_BUFFER). A null ts
+# faulted, and the release's zeroed handles went to slots 42 and 28, where wgpu-native v29
+# panics on a null query set or buffer: a process abort.
 fn gpu_timestamps_resolve(ts, encoder, query_count): i64 {
+    if (ts == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_resolve: no timestamps", 1);
+        return GPU_ERR_OTHER;
+    }
+    if (encoder == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_resolve: no command encoder", 1);
+        return GPU_ERR_OTHER;
+    }
+    if (load64(ts + 40) != 0) {
+        _gpu_err_record(GPU_ERR_BUFFER,
+          "gpu_timestamps_resolve: the read buffer is still mapped; call gpu_timestamps_unmap first", 1);
+        return GPU_ERR_BUFFER;
+    }
     var max = load64(ts + 24);
     var count = if (query_count > max) { max } else { query_count };
     # Audit [LOW-6]: a negative count would feed count*8 as a huge u64
@@ -134,31 +206,124 @@ fn gpu_timestamps_resolve(ts, encoder, query_count): i64 {
     var qs      = load64(ts + 0);
     var resolve = load64(ts + 8);
     var read    = load64(ts + 16);
+    if (qs == 0 || resolve == 0 || read == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_timestamps_resolve: the timestamps were released", 1);
+        return GPU_ERR_BUFFER;
+    }
     wgpu_encoder_resolve_query_set(encoder, qs, 0, count, resolve, 0);
     wgpu_command_encoder_copy_buffer_to_buffer(encoder, resolve, 0, read, 0, count * 8);
     return 0;
 }
 
-# Map the read buffer synchronously and return a pointer to the raw u64
-# timestamp array. Caller must call gpu_timestamps_unmap when done.
+# Map the read buffer and return wgpu's pointer to the raw u64 timestamps (ticks; x the
+# period = ns), or 0 on failure. Prefer gpu_timestamps_read, which copies them out and
+# unmaps. Call AFTER queue_submit and device_poll so the GPU has finished writing them.
 #
-# Returns 0 on failure. Call AFTER queue_submit and device_poll so the GPU
-# has finished writing the timestamps.
+# 4.5.3 (audit #1009): the pointer is wgpu's own mapping. It is valid until
+# gpu_timestamps_unmap, and only while no other mabda or wgpu call runs: copy what you
+# need first. wgpu-native v29 aborts the process on a submit that uses a mapped buffer,
+# so while it is mapped a second map and gpu_timestamps_resolve are refused, and an
+# encoder that ran gpu_timestamps_resolve earlier must not be submitted until the unmap.
+# A device poll after an error that lost the device frees the mapping under the
+# pointer (wgpu-core 29, gfx-rs/wgpu#10593, fixed in v30 only). gpu_timestamps_read
+# leaves nothing mapped between calls, so neither can happen through it.
+# 4.5.3 (audit #1012): the map polls the device the timestamps were created on (+48);
+# `device` may be 0, and another device is refused: its poll never completes this
+# buffer's map. Every refusal records its reason; a null ts (GPU_ERR_OTHER) is one since
+# 4.5.3 (audit finding 228: it faulted).
 fn gpu_timestamps_map(ts, device, query_count): i64 {
+    var p[8];
+    if (_gpu_timestamps_map_rc(ts, device, query_count, &p) != 0) { return 0; }
+    return load64(&p);
+}
+
+# The map behind gpu_timestamps_map and gpu_timestamps_read: 0 with wgpu's mapping of the
+# first `query_count` (clamped) timestamps at `out`, or the GPU_ERR_* with the reason
+# recorded, 0 at `out` and nothing left mapped.
+fn _gpu_timestamps_map_rc(ts, device, query_count, out): i64 {
+    store64(out, 0);
+    if (ts == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_map: no timestamps", 1);
+        return GPU_ERR_OTHER;
+    }
+    var read = load64(ts + 16);
+    if (read == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_timestamps_map: the timestamps were released", 1);
+        return GPU_ERR_BUFFER;
+    }
+    if (load64(ts + 40) != 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_timestamps_map: already mapped; call gpu_timestamps_unmap first", 1);
+        return GPU_ERR_BUFFER;
+    }
+    var dev = load64(ts + 48);
+    if (dev == 0) { dev = device; }   # a record that names no device (built by hand)
+    if (device != 0) {
+        if (device != dev) {
+            _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_map: not the device the timestamps were created on", 1);
+            return GPU_ERR_OTHER;
+        }
+    }
+    if (dev == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_map: no device to poll", 1);
+        return GPU_ERR_OTHER;
+    }
     var max = load64(ts + 24);
     var count = query_count;
     if (count > max) { count = max; }
     if (count < 0)   { count = 0; }   # Audit [LOW-6]: see gpu_timestamps_resolve
-    var read = load64(ts + 16);
-    var status = wgpu_buffer_map_sync(device, read, WGPU_MAP_MODE_READ, 0, count * 8);
+    var status = wgpu_buffer_map_sync(dev, read, WGPU_MAP_MODE_READ, 0, count * 8);
     if (status != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) {
-        return 0;
+        _gpu_err_record(GPU_ERR_READBACK_MAP, "gpu_timestamps_map: the read buffer did not map", 1);
+        return GPU_ERR_READBACK_MAP;
     }
-    return wgpu_buffer_get_const_mapped_range(read, 0, count * 8);
+    var p = wgpu_buffer_get_const_mapped_range(read, 0, count * 8);
+    if (p == 0) {
+        wgpu_buffer_unmap(read);   # mapped, but no range: nothing is left mapped
+        _gpu_err_record(GPU_ERR_READBACK_MAP, "gpu_timestamps_map: wgpu gave no mapped range", 1);
+        return GPU_ERR_READBACK_MAP;
+    }
+    store64(ts + 40, 1);   # a flag, not a size: a 0-query map is a live mapping too
+    store64(out, p);
+    return 0;
 }
 
+# Unmap what gpu_timestamps_map mapped. 4.5.3 (audit #1009): a no-op when nothing is
+# mapped (it used to unmap an idle buffer, a wgpu validation error) and for a null ts.
 fn gpu_timestamps_unmap(ts): i64 {
+    if (ts == 0) { return 0; }
+    if (load64(ts + 40) == 0) { return 0; }
+    store64(ts + 40, 0);
     wgpu_buffer_unmap(load64(ts + 16));
+    return 0;
+}
+
+# 4.5.3 (audit #1009) — the safe readback: map, copy `query_count` resolved timestamps
+# (u64 ticks, clamped to max_queries) into `dst`, which must hold count x 8 bytes
+# (`dst_len`), and unmap before returning, so no pointer into wgpu's mapping escapes.
+# Polls the device the timestamps were created on. Returns 0 (a count <= 0 copies
+# nothing), or GPU_ERR_* with the reason recorded and `dst` untouched.
+fn gpu_timestamps_read(ts, query_count, dst, dst_len): i64 {
+    if (ts == 0) {
+        _gpu_err_record(GPU_ERR_OTHER, "gpu_timestamps_read: no timestamps", 1);
+        return GPU_ERR_OTHER;
+    }
+    var max = load64(ts + 24);
+    var count = query_count;
+    if (count > max) { count = max; }
+    if (count <= 0) { return 0; }
+    if (dst == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_timestamps_read: no destination", 1);
+        return GPU_ERR_BUFFER;
+    }
+    if (dst_len < count * 8) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_timestamps_read: dst_len is less than query_count x 8 bytes", 1);
+        return GPU_ERR_BUFFER;
+    }
+    var p[8];
+    var rc = _gpu_timestamps_map_rc(ts, 0, count, &p);
+    if (rc != 0) { return rc; }
+    gpu_copy_bytes(dst, load64(&p), count * 8);
+    gpu_timestamps_unmap(ts);
     return 0;
 }
 
@@ -166,7 +331,10 @@ fn gpu_timestamps_unmap(ts): i64 {
 # Release
 # ================================================================
 
+# A null `ts` returns 0. 4.5.3 (R1-21): it loaded through 0, unlike every v3 release.
 fn gpu_timestamps_release(ts): i64 {
+    if (ts == 0) { return 0; }
+    gpu_timestamps_unmap(ts);   # 4.5.3 (audit #1009): a live mapping is unmapped first
     var qs      = load64(ts + 0);
     var resolve = load64(ts + 8);
     var read    = load64(ts + 16);
@@ -176,5 +344,6 @@ fn gpu_timestamps_release(ts): i64 {
     store64(ts + 0, 0);
     store64(ts + 8, 0);
     store64(ts + 16, 0);
+    store64(ts + 48, 0);
     return 0;
 }

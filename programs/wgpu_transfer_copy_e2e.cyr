@@ -14,6 +14,11 @@
 #   gpu_buffer_copy(src -> dst) -> gpu_buffer_read(dst) -> byte-exact verify;
 #   then assert a 67-byte copy is rejected (alignment guard).
 #
+# 4.5.3 (audit #3 / #95): 10,000 more copies leave mabda's heap and the process's RSS
+# flat (each copy leaked its WGPUCommandEncoder before), a buffer created with MAP_READ
+# is a copy source (the MAP bits are dropped), and a buffer copied onto itself returns 0
+# without reaching wgpu (which refuses a same-buffer copy). The RSS growth is printed.
+#
 # Linked with deps/wgpu_main.c via the Makefile target. Skips cleanly if no
 # GPU is available.
 
@@ -43,6 +48,83 @@ fn _e2e_line(fd, tag, msg): i64 {
 }
 fn _pass(msg): i64 { _e2e_line(1, "PASS: ", msg); _e2e_passes = _e2e_passes + 1; return 0; }
 fn _fail(msg): i64 { _e2e_line(2, "FAIL: ", msg); return 1; }
+fn _info(msg): i64 { _e2e_line(1, "    ", msg); return 0; }
+
+# The process's resident set in pages: /proc/self/statm's second field, or -1.
+fn _rss_pages(): i64 {
+    var buf[128];
+    memset(&buf, 0, 128);
+    var fd = sys_open("/proc/self/statm", O_RDONLY, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = sys_read(fd, &buf, 127);
+    sys_close(fd);
+    if (n <= 0) { return 0 - 1; }
+    var i = 0;
+    while (i < n) {
+        if (load8(&buf + i) == 32) { break; }
+        i = i + 1;
+    }
+    i = i + 1;
+    var v = 0;
+    var digits = 0;
+    while (i < n) {
+        var c = load8(&buf + i);
+        if (c < 48) { break; }
+        if (c > 57) { break; }
+        v = v * 10 + (c - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0) { return 0 - 1; }
+    return v;
+}
+
+# 4.5.3 audit #3: each copy now releases its command encoder (the submit shim releases
+# only the command buffer, so every copy leaked one WGPUCommandEncoder). After a warm-up
+# of wgpu's own pools, 10,000 copies must allocate nothing of mabda's and leave the RSS
+# within 4 MiB (1024 pages). #95: a buffer made with MAP_READ is a copy source. And a
+# same-buffer copy is 0 without reaching wgpu (which refuses one), as on native.
+fn _check_copy_hardening(n, src, dst): i64 {
+    for (var w = 0; w < 1000; w = w + 1) {
+        if (gpu_buffer_copy(_gpu_ctx, src, dst, n) != 0) { return _fail("a warm-up copy was refused"); }
+    }
+    var rss0 = _rss_pages();
+    var used0 = alloc_used();
+    for (var i = 0; i < 10000; i = i + 1) {
+        if (gpu_buffer_copy(_gpu_ctx, src, dst, n) != 0) { return _fail("a copy of the 10,000 was refused"); }
+    }
+    var used = alloc_used() - used0;
+    var rss1 = _rss_pages();
+    if (used != 0) { return _fail("10,000 copies grew mabda's heap"); }
+    _pass("10,000 gpu_buffer_copy calls: 0 bytes of mabda heap");
+    if (rss0 < 0) { return _fail("/proc/self/statm unreadable"); }
+    if (rss1 < 0) { return _fail("/proc/self/statm unreadable"); }
+    var nb[32];
+    memset(&nb, 0, 32);
+    fmt_int_buf(rss1 - rss0, &nb);
+    _e2e_line(1, "    RSS growth over 10,000 copies, in pages: ", &nb);
+    if (rss1 - rss0 > 1024) { return _fail("10,000 copies grew the RSS past 4 MiB (an encoder leaked a copy?)"); }
+    _pass("10,000 gpu_buffer_copy calls: RSS flat (within 4 MiB)");
+    var mr = gpu_buffer_create(_gpu_ctx, n, GPU_BUFFER_USAGE_MAP_READ);
+    if (mr == 0) { return _fail("a MAP_READ buffer"); }
+    var pat = alloc(n);
+    for (var k = 0; k < n / 4; k = k + 1) { store32(pat + k * 4, 0x5A5A0000 + k); }
+    if (gpu_buffer_write(_gpu_ctx, mr, 0, pat, n) != 0) { return _fail("a write into the MAP_READ buffer"); }
+    if (gpu_buffer_copy(_gpu_ctx, mr, dst, n) != 0) { return _fail("a copy out of the MAP_READ buffer"); }
+    var out = alloc(n);
+    memset(out, 0, n);
+    if (gpu_buffer_read(_gpu_ctx, dst, 0, out, n) != 0) { return _fail("dst read after the MAP_READ copy"); }
+    for (var j = 0; j < n / 4; j = j + 1) {
+        if (load32(out + j * 4) != 0x5A5A0000 + j) { return _fail("the MAP_READ buffer's copy did not round-trip"); }
+    }
+    _pass("a buffer created with MAP_READ is a copy source (the MAP bits are dropped)");
+    gpu_error_take(_gpu_ctx);
+    if (gpu_buffer_copy(_gpu_ctx, src, src, n) != 0) { return _fail("a same-buffer copy was refused"); }
+    if (gpu_error_take(_gpu_ctx) != 0) { return _fail("a same-buffer copy reached wgpu's validation"); }
+    _pass("a buffer copied onto itself -> 0, not asked of wgpu (as on native)");
+    gpu_buffer_release(_gpu_ctx, mr);
+    return 0;
+}
 
 # "\n<N> passed, 0 failed\n" with N = the PASS lines printed above.
 fn _e2e_summary(): i64 {
@@ -104,6 +186,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     if (gpu_buffer_copy(_gpu_ctx, src, dst, 67) == 0) {
         return _fail("67-byte copy was NOT rejected"); }
     _pass("67-byte copy rejected (alignment guard)");
+
+    if (_check_copy_hardening(N, src, dst) != 0) { return 1; }
 
     gpu_buffer_release(_gpu_ctx, src);
     gpu_buffer_release(_gpu_ctx, dst);

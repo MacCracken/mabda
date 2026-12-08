@@ -2,17 +2,27 @@
 # debug.cyr — GPU debug labels and marker groups
 # Ported from mabda/src/debug.rs
 #
-# Explicit push/pop instead of RAII DebugScope. Each call takes a raw wgpu
-# encoder handle (WGPUCommandEncoder / WGPURenderPassEncoder /
-# WGPUComputePassEncoder) and a NUL-terminated label, and routes through launcher
-# slot 80 (wgpu_shim_debug_op, v4.3.0). Before 4.3.0 they were no-op stubs: the
-# wgpu*DebugGroup entry points take the label as a WGPUStringView BY VALUE, which
-# needs a shim, and adding one waited on a coordinated launcher revision.
+# Explicit push/pop instead of RAII DebugScope. Two families:
 #
-# Returns 0; GPU_ERR_FFI_SYMBOL with a pre-4.3.0 launcher (nothing is called,
-# so a consumer that has not rebuilt its launcher keeps running); GPU_ERR_OTHER
-# for a null encoder. render_graph.cyr's rg_execute wraps every node in one of
-# these groups, so GPU profilers (RenderDoc / RGP / PIX) show the graph's nodes.
+# - debug_* take a RAW wgpu encoder handle (WGPUCommandEncoder /
+#   WGPURenderPassEncoder / WGPUComputePassEncoder) and a NUL-terminated label, and
+#   route through launcher slot 80 (wgpu_shim_debug_op, v4.3.0). Raw handles come
+#   from the v2 builders: rpb_pass_begin returns a WGPURenderPassEncoder, and
+#   render_graph.cyr's rg_execute wraps every node of its command encoder in one of
+#   these groups, so GPU profilers (RenderDoc / RGP / PIX) show the graph's nodes. A
+#   pass the render or compute tier returns (gpu_render_pass_begin / _begin_desc,
+#   gpu_compute_pass_begin) is a mabda record, NOT an encoder: give it to the
+#   gpu_*_pass_debug_* calls below, never to debug_render_* / debug_compute_*.
+# - gpu_render_pass_debug_* / gpu_compute_pass_debug_* (4.5.3) take the context and
+#   such a pass.
+#
+# Before 4.3.0 the debug_* calls were no-op stubs: the wgpu*DebugGroup entry points
+# take the label as a WGPUStringView BY VALUE, which needs a shim, and adding one
+# waited on a coordinated launcher revision.
+#
+# debug_* return 0; GPU_ERR_FFI_SYMBOL with a pre-4.3.0 launcher (nothing is
+# called, so a consumer that has not rebuilt its launcher keeps running);
+# GPU_ERR_OTHER for a null encoder.
 
 # Command encoder
 fn debug_push(encoder, label): i64 {
@@ -27,7 +37,8 @@ fn debug_marker(encoder, label): i64 {
     return wgpu_debug_op(WGPU_DEBUG_TARGET_ENCODER, encoder, WGPU_DEBUG_OP_MARKER, label);
 }
 
-# Render pass
+# Render pass: `pass` is a raw WGPURenderPassEncoder (rpb_pass_begin's), not a
+# gpu_render_pass_begin / _begin_desc pass (gpu_render_pass_debug_* below).
 fn debug_render_push(pass, label): i64 {
     return wgpu_debug_op(WGPU_DEBUG_TARGET_RENDER, pass, WGPU_DEBUG_OP_PUSH, label);
 }
@@ -40,7 +51,8 @@ fn debug_render_marker(pass, label): i64 {
     return wgpu_debug_op(WGPU_DEBUG_TARGET_RENDER, pass, WGPU_DEBUG_OP_MARKER, label);
 }
 
-# Compute pass
+# Compute pass: `pass` is a raw WGPUComputePassEncoder, not a gpu_compute_pass_begin
+# pass (gpu_compute_pass_debug_* below).
 fn debug_compute_push(pass, label): i64 {
     return wgpu_debug_op(WGPU_DEBUG_TARGET_COMPUTE, pass, WGPU_DEBUG_OP_PUSH, label);
 }
@@ -51,4 +63,63 @@ fn debug_compute_pop(pass): i64 {
 
 fn debug_compute_marker(pass, label): i64 {
     return wgpu_debug_op(WGPU_DEBUG_TARGET_COMPUTE, pass, WGPU_DEBUG_OP_MARKER, label);
+}
+
+# ================================================================
+# 4.5.3 (audit) — debug groups on a render or compute tier pass
+# ================================================================
+# The tiers return a pass record and never the encoder in it, so debug groups could
+# not be used on their passes: a tier pass given to debug_render_push (as its `pass`
+# parameter invites) reached wgpu-native as a WGPURenderPassEncoder, a Cyrius record
+# read as one of wgpu's own. These take the context and the pass gpu_render_pass_begin
+# / gpu_render_pass_begin_desc or gpu_compute_pass_begin returned.
+#
+# On wgpu they reach launcher slot 80 with the pass's encoder (the render pass record
+# and the compute pass record both hold it at +8: src/backend_wgpu_target.cyr,
+# src/backend_wgpu_ctier.cyr). On native AMD and NVIDIA they do nothing and return 0:
+# those backends have no debug groups, and a debug call changes nothing a pass draws,
+# so the no-op records no error either (one per push or pop would overwrite the reason
+# of a real failure). Returns 0; GPU_ERR_OTHER for a null context or pass, a context
+# with no backend, or a pass that has ended (its encoder is gone); GPU_ERR_FFI_SYMBOL
+# with a pre-4.3.0 launcher (nothing called). A group pushed in a pass is popped in
+# the same pass: wgpu refuses an unbalanced pass when it ends (GPU_ERR_VALIDATION from
+# gpu_render_pass_end / gpu_compute_pass_end, the reason recorded). A render pass given
+# to a compute call (or the reverse) is still the wrong encoder, as for every tier call.
+fn gpu_render_pass_debug_push(ctx, pass, label): i64 {
+    return _gpu_pass_debug_op(ctx, pass, WGPU_DEBUG_TARGET_RENDER, WGPU_DEBUG_OP_PUSH, label);
+}
+
+fn gpu_render_pass_debug_pop(ctx, pass): i64 {
+    return _gpu_pass_debug_op(ctx, pass, WGPU_DEBUG_TARGET_RENDER, WGPU_DEBUG_OP_POP, 0);
+}
+
+fn gpu_render_pass_debug_marker(ctx, pass, label): i64 {
+    return _gpu_pass_debug_op(ctx, pass, WGPU_DEBUG_TARGET_RENDER, WGPU_DEBUG_OP_MARKER, label);
+}
+
+fn gpu_compute_pass_debug_push(ctx, cpass, label): i64 {
+    return _gpu_pass_debug_op(ctx, cpass, WGPU_DEBUG_TARGET_COMPUTE, WGPU_DEBUG_OP_PUSH, label);
+}
+
+fn gpu_compute_pass_debug_pop(ctx, cpass): i64 {
+    return _gpu_pass_debug_op(ctx, cpass, WGPU_DEBUG_TARGET_COMPUTE, WGPU_DEBUG_OP_POP, 0);
+}
+
+fn gpu_compute_pass_debug_marker(ctx, cpass, label): i64 {
+    return _gpu_pass_debug_op(ctx, cpass, WGPU_DEBUG_TARGET_COMPUTE, WGPU_DEBUG_OP_MARKER, label);
+}
+
+fn _gpu_pass_debug_op(ctx, pass, target, op, label): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (pass == 0) { return GPU_ERR_OTHER; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return GPU_ERR_OTHER; }
+    if (backend_kind(b) != BACKEND_KIND_WGPU) { return 0; }
+    var encoder = 0;
+    if (target == WGPU_DEBUG_TARGET_RENDER) {
+        encoder = _wgpu_pass_encoder(pass);   # the render pass record's WGPURenderPassEncoder
+    } else {
+        encoder = load64(pass + 8);           # the compute pass record's WGPUComputePassEncoder
+    }
+    return wgpu_debug_op(target, encoder, op, label);
 }

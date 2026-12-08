@@ -1,4 +1,5 @@
-# tests/tcyr/core.tcyr — error, color, capabilities, profiler, resource, debug, observability
+# tests/tcyr/core.tcyr — error, color, capabilities, profiler, resource, debug, observability,
+# context lifecycle (4.5.3)
 # Functionality-grouped CPU suite (v3.1 test reorg 2026-06-15).
 # Self-contained: the helpers/mocks each domain's tests need are inlined
 # (a few small helpers are shared across domains by design).
@@ -63,6 +64,33 @@ fn test_gpu_err_no_detail() {
     var e = gpu_err(GPU_ERR_ADAPTER_NOT_FOUND);
     assert_eq(gpu_err_code(e), GPU_ERR_ADAPTER_NOT_FOUND, "code stored");
     assert_eq(gpu_err_detail(e), 0, "detail is null");
+    return 0;
+}
+
+# 4.5.3 (audit #231): gpu_err_new stored through the 0 a failed alloc returns, so every Err
+# made with the heap exhausted faulted, the out-of-memory paths' own among them. It falls
+# back to one static record carrying the caller's code and detail. ALLOC_MAX 8 makes the
+# 16-byte alloc return 0, as an exhausted heap does.
+fn test_gpu_err_new_survives_alloc_failure() {
+    var msg = "no heap";
+    var msg2 = "still no heap";
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 8;
+    var e = gpu_err_new(GPU_ERR_BUFFER, msg);
+    ALLOC_MAX = saved;
+    assert_neq(e, 0, "gpu_err_new: a record, not 0");
+    assert_eq(gpu_err_code(e), GPU_ERR_BUFFER, "the caller's code");
+    assert_eq(gpu_err_detail(e), msg, "the caller's detail");
+    ALLOC_MAX = 8;
+    var t, r = gpu_err_result_msg(GPU_ERR_PIPELINE, msg2);
+    ALLOC_MAX = saved;
+    assert_eq(is_err_result(t), 1, "gpu_err_result_msg: still an Err");
+    assert_eq(gpu_err_code(r), GPU_ERR_PIPELINE, "with its code");
+    assert_eq(gpu_err_detail(r), msg2, "and its detail");
+    assert_eq(r, e, "the one shared fallback record");
+    var e2 = gpu_err_new(GPU_ERR_SHADER, 0);
+    assert_neq(e2, e, "with memory back, a record of its own");
+    assert_eq(gpu_err_code(e2), GPU_ERR_SHADER, "holding its code");
     return 0;
 }
 
@@ -251,6 +279,63 @@ fn test_color_lerp_clamp() {
     return 0;
 }
 
+# 4.5.3 (audit finding 222): color_lerp bump-allocates a 32-byte Color per call that is never
+# freed, so a clear colour faded every frame grew the heap 32 bytes a frame, and there was no
+# form that writes into the caller's Color. color_lerp_write is that form: it allocates
+# nothing, clamps t as color_lerp does, and its dst may be either input.
+fn test_color_lerp_write() {
+    var black = COLOR_BLACK();   # the presets allocate on first use: warm them first
+    var white = COLOR_WHITE();
+    var c[32];
+    memset(&c, 0, 32);
+    var before = alloc_used();
+    assert_eq(color_lerp_write(black, white, MABDA_F64_HALF, &c), 0, "lerp_write returns 0");
+    assert_eq(alloc_used() - before, 0, "lerp_write allocates nothing");
+    assert_eq(color_r(&c), MABDA_F64_HALF, "mid r");
+    assert_eq(color_g(&c), MABDA_F64_HALF, "mid g (+8)");
+    assert_eq(color_b(&c), MABDA_F64_HALF, "mid b (+16)");
+    assert_eq(color_a(&c), F64_1, "mid a (+24): both opaque");
+    for (var i = 0; i < 100; i = i + 1) {   # a 100-frame fade
+        color_lerp_write(black, white, MABDA_F64_HALF, &c);
+    }
+    assert_eq(alloc_used() - before, 0, "100 frames allocate nothing");
+    color_lerp_write(black, white, MABDA_F64_TWO, &c);
+    assert_eq(color_eq(&c, white), 1, "t > 1 clamps to b");
+    color_lerp_write(black, white, f64_neg(F64_1), &c);
+    assert_eq(color_eq(&c, black), 1, "t < 0 clamps to a");
+    # dst may be a or b.
+    color_write_f64(black, &c);
+    color_lerp_write(&c, white, F64_1, &c);
+    assert_eq(color_eq(&c, white), 1, "dst aliasing a");
+    color_write_f64(white, &c);
+    color_lerp_write(black, &c, F64_0, &c);
+    assert_eq(color_eq(&c, black), 1, "dst aliasing b");
+    # color_lerp: the same lerp, in one new 32-byte Color.
+    var used = alloc_used();
+    var m = color_lerp(black, white, MABDA_F64_HALF);
+    assert_eq(alloc_used() - used, 32, "color_lerp: one 32-byte Color");
+    assert_eq(color_r(m), MABDA_F64_HALF, "color_lerp: mid r");
+    assert_eq(color_a(m), F64_1, "color_lerp: mid a");
+    return 0;
+}
+
+# 4.5.3 (audit finding 222): color_lerp checks its alloc. With the heap exhausted it
+# reached color_new's store64(c, r) with c = 0, a store through address 0. ALLOC_MAX 8
+# refuses every allocation, as an exhausted heap does; the presets are warmed first.
+fn test_color_lerp_no_heap() {
+    var black = COLOR_BLACK();
+    var white = COLOR_WHITE();
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 8;
+    var m0 = color_lerp(black, white, MABDA_F64_HALF);
+    ALLOC_MAX = saved;
+    assert_eq(m0, 0, "color_lerp: no heap -> 0, no store through 0");
+    var m1 = color_lerp(black, white, MABDA_F64_HALF);
+    assert_neq(m1, 0, "  heap back: color_lerp builds");
+    assert_eq(color_r(m1), MABDA_F64_HALF, "  mid r");
+    return 0;
+}
+
 fn test_color_luminance() {
     # White luminance ~ 1.0
     var wl = color_luminance(COLOR_WHITE());
@@ -318,6 +403,23 @@ fn test_color_rgb() {
     var c = color_rgb(MABDA_F64_HALF, MABDA_F64_HALF, MABDA_F64_HALF);
     assert(f64_eq(color_a(c), F64_1), "rgb alpha = 1.0");
     assert(f64_eq(color_r(c), MABDA_F64_HALF), "rgb r = 0.5");
+    return 0;
+}
+
+# 4.5.3 (audit finding 220): the four channel setters had no assertion. A distinct value per
+# channel, so a setter writing another channel's slot shows.
+fn test_color_setters() {
+    var c = color_new(F64_0, F64_0, F64_0, F64_0);
+    assert_eq(color_set_r(c, F64_1), 0, "color_set_r returns 0");
+    assert_eq(color_set_g(c, MABDA_F64_HALF), 0, "color_set_g returns 0");
+    assert_eq(color_set_b(c, MABDA_F64_TWO), 0, "color_set_b returns 0");
+    assert_eq(color_set_a(c, F64_255), 0, "color_set_a returns 0");
+    assert_eq(color_r(c), F64_1, "r set (+0)");
+    assert_eq(color_g(c), MABDA_F64_HALF, "g set (+8)");
+    assert_eq(color_b(c), MABDA_F64_TWO, "b set (+16)");
+    assert_eq(color_a(c), F64_255, "a set (+24)");
+    assert_eq(load64(c + 8), MABDA_F64_HALF, "g lives at +8");
+    assert_eq(load64(c + 24), F64_255, "a lives at +24");
     return 0;
 }
 
@@ -541,10 +643,74 @@ fn test_profiler_l24_export_worst_case_fits() {
     return 0;
 }
 
+# 4.5.3 (audit): profiler_record_pass stored any label_len, and export_json reserves
+# 96 + 2 * label_len per pass, so a negative length shrank its buffer below the bytes it
+# writes and 2^62 wrapped the sum. A length outside 0..1 MiB, or a null label with a
+# length, is refused: GPU_ERR_OTHER, recorded, and no pass stored.
+fn test_profiler_record_pass_label_len_checked() {
+    var p = profiler_with_alpha_and_history(F64_1, 4);
+    gpu_error_clear();
+    assert_eq(profiler_record_pass(p, "a", 0 - 1000, F64_1), GPU_ERR_OTHER, "label_len -1000 refused");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the refusal is recorded");
+    assert(strlen(gpu_last_error_message()) > 0, "with a reason");
+    assert_eq(profiler_record_pass(p, "a", 0x4000000000000000, F64_1), GPU_ERR_OTHER, "label_len 2^62 refused");
+    assert_eq(profiler_record_pass(p, "a", 1048577, F64_1), GPU_ERR_OTHER, "label_len 1 MiB + 1 refused");
+    assert_eq(profiler_record_pass(p, 0, 4, F64_1), GPU_ERR_OTHER, "a null label with a length refused");
+    assert_eq(profiler_pass_count(p), 0, "a refused pass is not stored");
+    gpu_error_clear();
+    assert_eq(profiler_record_pass(p, 0, 0, F64_1), 0, "a null label of length 0 is an empty label");
+    assert_eq(profiler_record_pass(p, "ab", 2, F64_1), 0, "a valid pass is stored");
+    assert_eq(profiler_pass_count(p), 2, "both stored");
+    assert_eq(gpu_last_error(), 0, "and no error recorded for them");
+    assert_eq(profiler_record_pass(0, "a", 0 - 1, F64_1), 0, "a null profiler is still a no-op");
+    return 0;
+}
+
+# export_json sizes its buffer from the same clamped length it writes, even for a record
+# changed after it was stored (profiler_pass returns a writable record). A negative
+# length shrank the reservation by 2 * |len| while every pass's fixed text was written.
+fn test_profiler_export_json_clamps_label_len() {
+    var p = profiler_with_alpha_and_history(F64_1, 4);
+    profiler_record_pass(p, "a", 1, F64_1);
+    var lab = alloc(304);
+    memset(lab, 34, 300);                          # 300 '"' bytes: each escapes to 2
+    store8(lab + 300, 0);
+    profiler_record_pass(p, lab, 300, F64_1);
+    store64(profiler_pass(p, 0) + 8, 0 - 200);     # pass 0's length overwritten: -200
+    var before = alloc_used();
+    var j = profiler_export_json(p);
+    var used = alloc_used() - before;
+    assert_neq(j, 0, "a negative stored length still exports");
+    assert(strlen(j) + 1 <= used, "a negative stored length: the string and its NUL fit the allocation");
+    assert(strstr(j, "[{\"label\":\"\",\"duration_ms\":1.000},") >= 0, "and is written as an empty label");
+    store64(profiler_pass(p, 0), 0);               # pass 0: a null label, length 4
+    store64(profiler_pass(p, 0) + 8, 4);
+    var j2 = profiler_export_json(p);
+    assert(strstr(j2, "[{\"label\":\"\",\"duration_ms\":1.000},") >= 0, "a null label exports as empty, unread");
+    return 0;
+}
+
 fn test_profiler_new() {
     var p = profiler_new();
     assert(p != 0, "profiler allocated");
     assert_eq(profiler_frame_count(p), 0, "initial frame_count=0");
+    return 0;
+}
+
+# 4.5.3 (audit finding 220): profiler_with_alpha had no assertion. It is
+# profiler_with_alpha_and_history(alpha, 300): the alpha (+48) clamped to [0.001, 1.0],
+# the history cap (+64) 300.
+fn test_profiler_with_alpha() {
+    var p = profiler_with_alpha(f64_from(5));
+    assert(p != 0, "profiler_with_alpha allocates");
+    assert_eq(load64(p + 48), F64_1, "an alpha of 5.0 clamps to 1.0");
+    assert_eq(load64(p + 64), 300, "the history cap is 300");
+    assert_eq(profiler_frame_count(p), 0, "no frames yet");
+    var q = profiler_with_alpha(F64_0);
+    assert_eq(load64(q + 48), f64_div(f64_from(1), f64_from(1000)), "an alpha of 0.0 clamps to 0.001");
+    assert_eq(load64(q + 64), 300, "  cap 300");
+    var r = profiler_with_alpha(MABDA_F64_HALF);
+    assert_eq(load64(r + 48), MABDA_F64_HALF, "an alpha of 0.5 is kept");
     return 0;
 }
 
@@ -596,6 +762,47 @@ fn test_profiler_history() {
     return 0;
 }
 
+# 4.5.3 (audit finding 212): a full history drops its oldest frame with the stdlib's
+# vec_remove (a private _vec_shift_left made two bounds-checked calls an entry, every frame),
+# and reset clears it with vec_truncate. test_profiler_history pins only the length; this
+# pins the order profiler_frame_history hands out, oldest first. Deterministic: the frames
+# are pushed by hand, and an end_frame with no begin_frame records exactly 0.0.
+fn test_profiler_history_drops_oldest() {
+    var p = profiler_with_alpha_and_history(F64_1, 5);
+    var h = profiler_frame_history(p);
+    for (var i = 1; i < 6; i = i + 1) { vec_push(h, f64_from(i)); }
+    assert_eq(profiler_end_frame(p), F64_0, "a frame with no begin_frame: 0.0");
+    assert_eq(vec_len(h), 5, "a full history stays at its cap");
+    assert_eq(vec_get(h, 0), f64_from(2), "the oldest (1.0) dropped: 2.0 is first");
+    assert_eq(vec_get(h, 1), f64_from(3), "  then 3.0");
+    assert_eq(vec_get(h, 2), f64_from(4), "  4.0");
+    assert_eq(vec_get(h, 3), f64_from(5), "  5.0");
+    assert_eq(vec_get(h, 4), F64_0, "  and the new frame last");
+    profiler_end_frame(p);
+    assert_eq(vec_get(h, 0), f64_from(3), "the next frame drops 2.0");
+    assert_eq(vec_get(h, 3), F64_0, "  the earlier new frame moves up");
+    assert_eq(vec_len(h), 5, "  still 5");
+    # A history filled past its cap (by hand) drops one frame per end_frame, as before.
+    vec_push(h, f64_from(7));
+    vec_push(h, f64_from(8));
+    profiler_end_frame(p);
+    assert_eq(vec_len(h), 7, "7 past the cap: one dropped, one added");
+    assert_eq(vec_get(h, 0), f64_from(4), "  the oldest dropped");
+    assert_eq(vec_get(h, 5), f64_from(8), "  the hand-pushed frames kept in order");
+    # A cap of 0 keeps only the newest frame.
+    var z = profiler_with_alpha_and_history(F64_1, 0);
+    profiler_end_frame(z);
+    profiler_end_frame(z);
+    assert_eq(vec_len(profiler_frame_history(z)), 1, "cap 0: one frame, the newest");
+    # reset empties the history.
+    profiler_reset(p);
+    assert_eq(vec_len(h), 0, "reset empties the history");
+    profiler_end_frame(p);
+    assert_eq(vec_len(h), 1, "  which fills again from empty");
+    assert_eq(vec_get(h, 0), F64_0, "  with the new frame");
+    return 0;
+}
+
 fn test_profiler_worst_best() {
     var p = profiler_new();
     # Run some frames
@@ -624,6 +831,7 @@ fn test_profiler_reset() {
     assert_eq(profiler_frame_count(p), 1, "count=1 before reset");
     profiler_reset(p);
     assert_eq(profiler_frame_count(p), 0, "count=0 after reset");
+    assert_eq(vec_len(profiler_frame_history(p)), 0, "the history is empty after reset");
     return 0;
 }
 
@@ -648,6 +856,32 @@ fn test_profile_scope() {
     for (var i = 0; i < 10000; i = i + 1) { sum = sum + i; }
     var dur = profile_end(start);
     assert(f64_gt(dur, F64_0) == 1, "profile scope duration > 0");
+    return 0;
+}
+
+# 4.5.3 (audit finding 482): profile_end_record (4.3.0, 1.0's ProfileScope recording on
+# drop) had no caller in tests/ or programs/. It times the pass from start_ns and records
+# it on `p` under its label (the caller's pointer); a label profiler_record_pass refuses is
+# not recorded, the reason in gpu_last_error_message().
+fn test_profile_end_record() {
+    var p = profiler_with_alpha_and_history(F64_1, 4);
+    var lab = "shadow";
+    var start = profile_begin();
+    var sum = 0;
+    for (var i = 0; i < 10000; i = i + 1) { sum = sum + i; }
+    var ms = profile_end_record(p, start, lab, 6);
+    assert(f64_gt(ms, F64_0) == 1, "profile_end_record: a duration > 0");
+    assert_eq(profiler_pass_count(p), 1, "  the pass recorded");
+    var t = profiler_pass(p, 0);
+    assert_eq(pass_timing_label(t), lab, "  under its label");
+    assert_eq(pass_timing_label_len(t), 6, "  of its length");
+    assert_eq(pass_timing_duration_ms(t), ms, "  with the duration it returned");
+    gpu_error_clear();
+    var ms2 = profile_end_record(p, profile_begin(), lab, 0 - 1);
+    assert(f64_lt(ms2, F64_0) == 0, "a refused label: the duration is still returned");
+    assert_eq(profiler_pass_count(p), 1, "  but nothing is recorded");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "  and the refusal is recorded");
+    gpu_error_clear();
     return 0;
 }
 
@@ -770,6 +1004,57 @@ fn test_obs_frame_span_balanced() {
     return 0;
 }
 
+# 4.5.3 (audit): sakshi's span stack is the process's, and end_frame exited a span
+# whenever observability was on. An end_frame with no begin_frame popped the consumer's
+# span, a frame begun twice left one entry behind, and toggling observability mid-frame
+# did either. The profiler now exits only the span it entered.
+fn _obs_span_depth_to(d): i64 {
+    while (sakshi_span_depth() > d) { sakshi_span_exit(); }
+    while (sakshi_span_depth() < d) { sakshi_span_enter("outer", 5); }
+    return 0;
+}
+
+fn test_obs_frame_span_unbalanced_calls() {
+    sakshi_output_buffer();
+    sakshi_set_level(SK_TRACE);
+    mabda_observability_enable();
+    var base = sakshi_span_depth();
+    sakshi_span_enter("outer", 5);                 # the consumer's own span
+    var d = sakshi_span_depth();
+    # Each case starts at depth d with observability on, on a fresh profiler.
+    var p = profiler_new();
+    profiler_end_frame(p);
+    assert_eq(sakshi_span_depth(), d, "end_frame with no begin_frame pops nothing (the consumer's span stays)");
+    _obs_span_depth_to(d);
+    p = profiler_new();
+    profiler_begin_frame(p);
+    profiler_begin_frame(p);
+    profiler_end_frame(p);
+    assert_eq(sakshi_span_depth(), d, "begin, begin, end: one span entered and exited");
+    _obs_span_depth_to(d);
+    p = profiler_new();
+    profiler_begin_frame(p);
+    mabda_observability_disable();
+    profiler_end_frame(p);
+    assert_eq(sakshi_span_depth(), d, "observability off mid-frame: the frame's span is still exited");
+    _obs_span_depth_to(d);
+    p = profiler_new();
+    profiler_begin_frame(p);
+    mabda_observability_enable();
+    profiler_end_frame(p);
+    assert_eq(sakshi_span_depth(), d, "observability on mid-frame: no span exited that was never entered");
+    _obs_span_depth_to(d);
+    # A full stack (16): sakshi refuses the frame's span, so end_frame must not pop.
+    p = profiler_new();
+    _obs_span_depth_to(16);
+    profiler_begin_frame(p);
+    profiler_end_frame(p);
+    assert_eq(sakshi_span_depth(), 16, "a full span stack: begin/end_frame neither push nor pop");
+    _obs_span_depth_to(base);
+    mabda_observability_disable();
+    return 0;
+}
+
 fn test_frame_resources_new_legacy_no_ctx() {
     var fr = frame_resources_new();
     assert(fr != 0, "fr non-null");
@@ -809,12 +1094,349 @@ fn test_gpu_err_not_implemented_constant_and_name() {
     return 0;
 }
 
+# ================================================================
+# gpu_result_unwrap ends the PROCESS (4.5.3 audit)
+# ================================================================
+# It ended an Err with a raw exit(2), which ends only the calling thread: a process with a
+# second thread (every wgpu host) lost its main thread and hung. A forked child makes a
+# thread that blocks for good on a pipe, then unwraps an Err; the parent waits up to 10 s
+# for it to exit with status 1. The child asserts nothing and never returns.
+fn _unwrap_blocker(fd): i64 {
+    var b[8];
+    sys_read(fd, &b, 1);   # the write end stays open: blocks until the process ends
+    return 0;
+}
+
+fn test_gpu_result_unwrap_ends_the_process() {
+    var fds[8];
+    memset(&fds, 0, 8);
+    assert_eq(sys_pipe(&fds), 0, "unwrap: pipe");
+    var rfd = load32(&fds);
+    var wfd = load32(&fds + 4);
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_close(2);   # the child's "gpu error: ..." line stays out of the test log
+        if (thread_create(&_unwrap_blocker, rfd) == 0) { sys_exit_group(98); }   # no thread: no test
+        var t, v = gpu_err_result(GPU_ERR_OTHER);
+        gpu_result_unwrap(t, v);
+        sys_exit_group(99);   # unwrap returned: not reached on Err
+    }
+    assert(pid > 0, "unwrap: fork");
+    if (pid <= 0) {   # no child: a negative pid would name a process GROUP to wait4 / kill
+        sys_close(rfd);
+        sys_close(wfd);
+        return 0;
+    }
+    var status[8];
+    memset(&status, 0, 8);
+    var ts[16];
+    store64(&ts, 0);
+    store64(&ts + 8, 10000000);   # 10 ms
+    var done = 0;
+    var tries = 0;
+    while (done == 0) {
+        if (tries >= 1000) { break; }
+        if (sys_waitpid(pid, &status, 1) == pid) {   # WNOHANG
+            done = 1;
+        } else {
+            sys_nanosleep(&ts, 0);
+            tries = tries + 1;
+        }
+    }
+    if (done == 0) {
+        sys_kill(pid, 9);
+        sys_waitpid(pid, &status, 0);
+    }
+    sys_close(rfd);
+    sys_close(wfd);
+    var st = load32(&status);
+    assert_eq(done, 1, "unwrap of an Err ends a process that has a second thread");
+    assert_eq(st & 0x7F, 0, "... by exiting, not by a signal");
+    assert_eq((st >> 8) & 0xFF, 1, "... with status 1");
+    return 0;
+}
+
+# ================================================================
+# context lifecycle (4.5.3 audit)
+# ================================================================
+# A mock launcher table: slots 5 / 6 / 7 (instance / adapter / device release) count, and
+# slot 36 (wgpuAdapterGetInfo, the AMD vendor guard's) answers NVIDIA and counts. Slots 8
+# (create buffer), 39 (device poll) and 73 / 74 (error scope push / pop) count the calls a
+# context's device reaches.
+var _cl_inst_rel = 0;
+var _cl_adap_rel = 0;
+var _cl_dev_rel = 0;
+var _cl_info_calls = 0;
+var _cl_poll_calls = 0;
+var _cl_scope_calls = 0;
+var _cl_buf_creates = 0;
+fn _cl_release_instance(h): i64 { _cl_inst_rel = _cl_inst_rel + 1; return 0; }
+fn _cl_release_adapter(h): i64 { _cl_adap_rel = _cl_adap_rel + 1; return 0; }
+fn _cl_release_device(h): i64 { _cl_dev_rel = _cl_dev_rel + 1; return 0; }
+fn _cl_get_info_nvidia(adapter, info): i64 {
+    _cl_info_calls = _cl_info_calls + 1;
+    store32(info + WGPU_ADAPTER_INFO_VENDOR_ID_OFFSET, 0x10DE);
+    return 0;
+}
+fn _cl_poll(device, wait): i64 { _cl_poll_calls = _cl_poll_calls + 1; return 0; }
+fn _cl_push(device, filter): i64 { _cl_scope_calls = _cl_scope_calls + 1; return 0; }
+fn _cl_pop(device, buf, cap): i64 {
+    _cl_scope_calls = _cl_scope_calls + 1;
+    if (buf != 0) { store8(buf, 0); }
+    return WGPU_ERROR_TYPE_NO_ERROR;
+}
+fn _cl_create_buffer(device, desc): i64 { _cl_buf_creates = _cl_buf_creates + 1; return 0xB0F; }
+fn _cl_install(table): i64 {
+    memset(table, 0, WGPU_FN_COUNT * 8);
+    store64(table + 5 * 8, &_cl_release_instance);
+    store64(table + 6 * 8, &_cl_release_adapter);
+    store64(table + 7 * 8, &_cl_release_device);
+    store64(table + 8 * 8, &_cl_create_buffer);
+    store64(table + 36 * 8, &_cl_get_info_nvidia);
+    store64(table + 39 * 8, &_cl_poll);
+    store64(table + 73 * 8, &_cl_push);
+    store64(table + 74 * 8, &_cl_pop);
+    wgpu_ffi_init_table(table);
+    _cl_inst_rel = 0;
+    _cl_adap_rel = 0;
+    _cl_dev_rel = 0;
+    _cl_info_calls = 0;
+    _cl_poll_calls = 0;
+    _cl_scope_calls = 0;
+    _cl_buf_creates = 0;
+    return 0;
+}
+fn _cl_preinit(p, base, queue): i64 {
+    store64(p, base);
+    store64(p + 8, base + 1);
+    store64(p + 16, base + 2);
+    store64(p + 24, queue);
+    return 0;
+}
+
+# Every context over one preinit shares the launcher's instance, adapter and device (no
+# AddRef exists). Releasing a context released all three, so a sibling, or the next
+# create on the preinit, used freed handles. The spent handles are refused through any
+# preinit naming them, and mabda never writes to a preinit (a hand-built one may be gone
+# by the time the last context is released).
+fn test_wgpu_preinit_handles_are_shared() {
+    var table[680];
+    _cl_install(&table);
+    var preinit[32];
+    _cl_preinit(&preinit, 0x5A0, 0x5A3);
+    var t1, c1 = gpu_context_from_preinit(&preinit);
+    var t2, c2 = gpu_context_from_preinit(&preinit);
+    assert_eq(is_ok(t1), 1, "preinit: a context");
+    assert_eq(is_ok(t2), 1, "preinit: a sibling over the same handles");
+    assert_eq(_cl_info_calls, 2, "preinit: each create asks the adapter once (vendor guard)");
+    gpu_context_release(c1);
+    assert_eq(_cl_dev_rel + _cl_adap_rel + _cl_inst_rel, 0,
+      "preinit: a release with a live sibling releases no launcher handle");
+    assert_eq(gpu_ctx_device(c1), 0, "preinit: the released context names no device");
+    assert_eq(gpu_ctx_device(c2), 0x5A2, "preinit: the sibling keeps its device");
+    assert_eq(load64(&preinit + 16), 0x5A2, "preinit: still filled while a context lives");
+    gpu_context_release(c2);
+    assert_eq(_cl_dev_rel, 1, "preinit: the last release releases the device once");
+    assert_eq(_cl_adap_rel, 1, "preinit: ... the adapter once");
+    assert_eq(_cl_inst_rel, 1, "preinit: ... the instance once");
+    assert_eq(load64(&preinit), 0x5A0, "preinit: never written, its instance word kept");
+    assert_eq(load64(&preinit + 16), 0x5A2, "preinit: ... and its device word");
+    gpu_context_release(c2);
+    gpu_context_release(c1);
+    assert_eq(_cl_dev_rel + _cl_adap_rel + _cl_inst_rel, 3,
+      "preinit: a second release of either context releases nothing");
+    var t3, v3 = gpu_context_from_preinit(&preinit);
+    assert_eq(is_ok(t3), 0, "preinit: a create on the spent preinit fails");
+    assert_eq(gpu_err_code(v3), GPU_ERR_ADAPTER_NOT_FOUND, "preinit: ... GPU_ERR_ADAPTER_NOT_FOUND");
+    assert_eq(_cl_info_calls, 2, "preinit: ... before asking the released adapter anything");
+    # Another preinit naming the released handles (a copy the consumer kept) is refused too.
+    var copy[32];
+    _cl_preinit(&copy, 0x5A0, 0x5A3);
+    var t5, v5 = gpu_context_from_preinit(&copy);
+    assert_eq(is_ok(t5), 0, "preinit: a copy of the spent handles fails too");
+    assert_eq(gpu_err_code(v5), GPU_ERR_ADAPTER_NOT_FOUND, "preinit: ... GPU_ERR_ADAPTER_NOT_FOUND");
+    assert_eq(_cl_info_calls, 2, "preinit: ... without asking the released adapter");
+    # A launcher that fills the preinit again (a new device) starts a new lifetime.
+    _cl_preinit(&preinit, 0x5B0, 0x5B3);
+    var t4, c4 = gpu_context_from_preinit(&preinit);
+    assert_eq(is_ok(t4), 1, "preinit: a refilled preinit makes a context");
+    gpu_context_release(c4);
+    assert_eq(_cl_dev_rel, 2, "preinit: whose release releases its own device");
+    # So does a new device made at the released one's address, under a new instance and
+    # adapter: only the released set is refused.
+    store64(&copy, 0x5D0);
+    store64(&copy + 8, 0x5D1);
+    store64(&copy + 16, 0x5A2);
+    store64(&copy + 24, 0x5D3);
+    var t6, c6 = gpu_context_from_preinit(&copy);
+    assert_eq(is_ok(t6), 1, "preinit: a new device at the old address makes a context");
+    gpu_context_release(c6);
+    assert_eq(_cl_dev_rel, 3, "preinit: ... whose release releases it");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# A released wgpu context kept its backend with its handles zeroed, so a later call reached
+# a wgpu slot that handed wgpu-native a NULL device, which aborts the process: the poll of
+# gpu_device_wait_idle, the error scope and create of gpu_buffer_create. Released, it has no
+# backend, and each dispatcher refuses it before any wgpu call (4.5.3).
+fn test_wgpu_released_context_refuses() {
+    var table[680];
+    _cl_install(&table);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    var preinit[32];
+    _cl_preinit(&preinit, 0x7A0, 0x7A3);
+    var t, c = gpu_context_from_preinit(&preinit);
+    assert_eq(is_ok(t), 1, "released: a context");
+    assert_eq(gpu_device_wait_idle(c), 0, "released: a live context waits");
+    assert_eq(_cl_poll_calls, 1, "released: ... through the device poll");
+    gpu_context_release(c);
+    assert_eq(_cl_dev_rel, 1, "released: its device is released once");
+    assert_eq(gpu_ctx_backend(c), 0, "released: the context has no backend");
+    assert_eq(gpu_ctx_device(c), 0, "released: ... and no device");
+    assert_eq(gpu_device_wait_idle(c), 0, "released: a wait has nothing to wait for");
+    assert_eq(_cl_poll_calls, 1, "released: ... and polls no device");
+    assert_eq(gpu_buffer_create(c, 256, GPU_BUFFER_USAGE_STORAGE), 0, "released: a buffer create -> 0");
+    assert_eq(_cl_scope_calls + _cl_buf_creates, 0, "released: ... before any wgpu call");
+    gpu_context_release(c);
+    assert_eq(_cl_dev_rel + _cl_adap_rel + _cl_inst_rel, 3, "released: a second release releases nothing");
+    mabda_wgpu_launcher_slots(0);
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# A preinit with every handle but the queue made a context, and the first submit handed
+# wgpu-native a NULL WGPUQueue (a process abort).
+fn test_wgpu_preinit_queue_required() {
+    var table[680];
+    _cl_install(&table);
+    var preinit[32];
+    _cl_preinit(&preinit, 0x6A0, 0);
+    var t, v = gpu_context_from_preinit(&preinit);
+    assert_eq(is_ok(t), 0, "preinit: no queue, no context");
+    assert_eq(gpu_err_code(v), GPU_ERR_DEVICE_REQUEST, "preinit: no queue -> GPU_ERR_DEVICE_REQUEST");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# The native contexts check the render node's driver before any driver ioctl. /dev/null
+# opens but is no DRM file; before 4.5.3 the first amdgpu / nouveau ioctl failed on it
+# (GPU_ERR_OTHER), and on another vendor's node it reached that driver.
+fn test_native_context_checks_the_node_driver() {
+    var saved = DRM_RENDER_NODE_PATH;
+    DRM_RENDER_NODE_PATH = "/dev/null";
+    var ta, va = gpu_context_new_native();
+    assert_eq(is_ok(ta), 0, "driver: AMD context on a node not amdgpu's -> Err");
+    assert_eq(gpu_err_code(va), GPU_ERR_ADAPTER_NOT_FOUND, "driver: AMD -> GPU_ERR_ADAPTER_NOT_FOUND");
+    var tn, vn = gpu_context_new_native_nvidia();
+    assert_eq(is_ok(tn), 0, "driver: NVIDIA context on a node not nouveau's -> Err");
+    assert_eq(gpu_err_code(vn), GPU_ERR_ADAPTER_NOT_FOUND, "driver: NVIDIA -> GPU_ERR_ADAPTER_NOT_FOUND");
+    DRM_RENDER_NODE_PATH = saved;
+    var ver[64];
+    memset(&ver, 0, 64);
+    store64(&ver + 16, 6);
+    store64(&ver + 24, "amdgpu");
+    assert_eq(_native_version_is_driver(&ver, "amdgpu"), 1, "driver: amdgpu names amdgpu");
+    assert_eq(_native_version_is_driver(&ver, "nouveau"), 0, "driver: amdgpu is not nouveau");
+    store64(&ver + 16, 5);
+    assert_eq(_native_version_is_driver(&ver, "amdgpu"), 0, "driver: a length that differs is another name");
+    store64(&ver + 24, 0);
+    assert_eq(_native_version_is_driver(&ver, "amdgpu"), 0, "driver: no name -> false");
+    assert_eq(_native_fd_is_driver(0 - 1, "amdgpu"), 0, "driver: a bad fd is no driver's");
+    return 0;
+}
+
+# ================================================================
+# debug groups on a render / compute tier pass (4.5.3 audit)
+# ================================================================
+# The tiers' passes are records with the encoder at +8; debug_render_push(pass, ...) sent
+# the record itself to wgpu-native as an encoder. Slot 80 is a recorder here.
+var _dbg_calls = 0;
+var _dbg_target = 0;
+var _dbg_encoder = 0;
+var _dbg_op = 0;
+var _dbg_label = 0;
+fn _dbg_slot80(target, encoder, op, label): i64 {
+    _dbg_calls = _dbg_calls + 1;
+    _dbg_target = target;
+    _dbg_encoder = encoder;
+    _dbg_op = op;
+    _dbg_label = label;
+    return 0;
+}
+
+fn test_pass_debug_groups() {
+    var table[680];
+    memset(&table, 0, WGPU_FN_COUNT * 8);
+    store64(&table + 80 * 8, &_dbg_slot80);
+    wgpu_ffi_init_table(&table);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    _dbg_calls = 0;
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, backend_wgpu_new());
+    var pass[48];
+    memset(&pass, 0, 48);
+    store64(&pass, 0x1200);       # the command encoder
+    store64(&pass + 8, 0x1234);   # the render pass encoder
+    assert_eq(gpu_render_pass_debug_push(&ctx, &pass, "shadow"), 0, "debug: render push -> 0");
+    assert_eq(_dbg_target, WGPU_DEBUG_TARGET_RENDER, "debug: a render-pass op");
+    assert_eq(_dbg_encoder, 0x1234, "debug: on the pass's encoder, not the record");
+    assert_eq(_dbg_op, WGPU_DEBUG_OP_PUSH, "debug: push");
+    assert_streq(_dbg_label, "shadow", "debug: the label");
+    assert_eq(gpu_render_pass_debug_marker(&ctx, &pass, "mk"), 0, "debug: render marker -> 0");
+    assert_eq(_dbg_op, WGPU_DEBUG_OP_MARKER, "debug: marker");
+    assert_eq(_dbg_encoder, 0x1234, "debug: marker on the pass's encoder");
+    assert_eq(gpu_render_pass_debug_pop(&ctx, &pass), 0, "debug: render pop -> 0");
+    assert_eq(_dbg_op, WGPU_DEBUG_OP_POP, "debug: pop");
+    assert_eq(_dbg_label, 0, "debug: a pop has no label");
+    var cpass[32];
+    memset(&cpass, 0, 32);
+    store64(&cpass, 0x2200);
+    store64(&cpass + 8, 0x2345);   # the compute pass encoder
+    assert_eq(gpu_compute_pass_debug_push(&ctx, &cpass, "reduce"), 0, "debug: compute push -> 0");
+    assert_eq(_dbg_target, WGPU_DEBUG_TARGET_COMPUTE, "debug: a compute-pass op");
+    assert_eq(_dbg_encoder, 0x2345, "debug: on the compute pass's encoder");
+    assert_eq(gpu_compute_pass_debug_marker(&ctx, &cpass, "m"), 0, "debug: compute marker -> 0");
+    assert_eq(_dbg_op, WGPU_DEBUG_OP_MARKER, "debug: compute marker");
+    assert_eq(gpu_compute_pass_debug_pop(&ctx, &cpass), 0, "debug: compute pop -> 0");
+    assert_eq(_dbg_op, WGPU_DEBUG_OP_POP, "debug: compute pop");
+    assert_eq(_dbg_calls, 6, "debug: six ops, six launcher calls");
+    # Refusals reach nothing.
+    store64(&pass + 8, 0);   # an ended pass
+    assert_eq(gpu_render_pass_debug_push(&ctx, &pass, "x"), GPU_ERR_OTHER, "debug: ended pass -> OTHER");
+    assert_eq(gpu_render_pass_debug_push(&ctx, 0, "x"), GPU_ERR_OTHER, "debug: null pass -> OTHER");
+    assert_eq(gpu_compute_pass_debug_pop(0, &cpass), GPU_ERR_OTHER, "debug: null ctx -> OTHER");
+    var bare[216];
+    memset(&bare, 0, GPU_CONTEXT_SIZE);
+    assert_eq(gpu_compute_pass_debug_push(&bare, &cpass, "x"), GPU_ERR_OTHER, "debug: no backend -> OTHER");
+    assert_eq(_dbg_calls, 6, "debug: no refusal reached the launcher");
+    # Native AMD and NVIDIA: a no-op, 0, nothing called and no error recorded.
+    store64(&pass + 8, 0x1234);
+    var nctx[216];
+    memset(&nctx, 0, GPU_CONTEXT_SIZE);
+    store64(&nctx + 32, backend_native_new());
+    gpu_error_clear();
+    assert_eq(gpu_render_pass_debug_push(&nctx, &pass, "x"), 0, "debug: native AMD -> 0");
+    store64(&nctx + 32, backend_nvidia_new());
+    assert_eq(gpu_compute_pass_debug_pop(&nctx, &cpass), 0, "debug: NVIDIA -> 0");
+    assert_eq(_dbg_calls, 6, "debug: native passes never reach the launcher");
+    assert_eq(gpu_last_error(), 0, "debug: ... and record no error");
+    # A pre-4.3.0 launcher (67 slots, no slot 80): GPU_ERR_FFI_SYMBOL, nothing called.
+    mabda_wgpu_launcher_slots(0);
+    assert_eq(gpu_render_pass_debug_push(&ctx, &pass, "x"), GPU_ERR_FFI_SYMBOL, "debug: old launcher -> FFI_SYMBOL");
+    assert_eq(_dbg_calls, 6, "debug: ... nothing called");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
     test_error_codes_unique();
     test_gpu_err_new();
     test_gpu_err_no_detail();
+    test_gpu_err_new_survives_alloc_failure();
     test_not_recoverable_adapter();
     test_not_recoverable_shader();
     test_name_adapter_not_found();
@@ -830,16 +1452,20 @@ fn main() {
     test_color_from_hex();
     test_color_lerp();
     test_color_lerp_clamp();
+    test_color_lerp_write();
+    test_color_lerp_no_heap();
     test_color_luminance();
     test_color_f64_to_f32();
     test_int_ratio_to_f32();
     test_color_write_f32();
     test_color_rgb();
+    test_color_setters();
     test_webgpu_constants();
     test_caps_accessors();
     test_caps_defaults();
     test_caps_f64_detection();
     test_profiler_new();
+    test_profiler_with_alpha();
     test_profiler_frame();
     test_profiler_ema();
     test_profiler_l24_end_without_begin();
@@ -850,11 +1476,15 @@ fn main() {
     test_profiler_l24_pass_buffer_reused();
     test_profiler_l24_exports();
     test_profiler_l24_export_worst_case_fits();
+    test_profiler_record_pass_label_len_checked();
+    test_profiler_export_json_clamps_label_len();
     test_profiler_history();
+    test_profiler_history_drops_oldest();
     test_profiler_worst_best();
     test_profiler_reset();
     test_profiler_clock_is_stdlib_monotonic();
     test_profile_scope();
+    test_profile_end_record();
     test_audit_gpu_caps_last_field_at_112();
     test_audit_clamp_unit_in_range();
     test_audit_clamp_unit_above_one();
@@ -866,9 +1496,16 @@ fn main() {
     test_obs_disabled_no_sakshi_emission();
     test_obs_enabled_emits_on_err_result();
     test_obs_frame_span_balanced();
+    test_obs_frame_span_unbalanced_calls();
     test_frame_resources_new_legacy_no_ctx();
     test_frame_resources_new_for_stores_ctx();
     test_frame_resources_clear_pops_all();
     test_gpu_err_not_implemented_constant_and_name();
+    test_gpu_result_unwrap_ends_the_process();
+    test_wgpu_preinit_handles_are_shared();
+    test_wgpu_released_context_refuses();
+    test_wgpu_preinit_queue_required();
+    test_native_context_checks_the_node_driver();
+    test_pass_debug_groups();
     return assert_summary();
 }

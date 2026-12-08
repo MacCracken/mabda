@@ -15,6 +15,7 @@
 #
 #   var r = wlc_connect();                          # 1; 0 = nothing to run against; -1 = failure
 #   var win = wlc_window_new("title", 640, 480);    # a configured xdg_toplevel, or 0
+#   if (win == 0) { ... wlc_reason() ... }          # (the accessors take 0 too: no surface, closed)
 #   var s = gpu_surface_wayland_new(ctx, wlc_display(), wlc_window_surface(win));
 #   per frame: render, gpu_surface_present, wlc_pump(); stop once wlc_window_closed(win)
 #   wlc_window_destroy(win);  wlc_disconnect();
@@ -22,7 +23,17 @@
 # wlc_connect returns 0 when there is nothing to run against: libwayland-client isn't installed, or
 # no compositor answers (WAYLAND_DISPLAY unset or unreachable). A test prints SKIP then. -1 is a
 # failure: no libc loaded, a libwayland older than 1.20, a compositor without wl_compositor or
-# xdg_wm_base. wlc_reason() says why the last call returned 0 or -1.
+# xdg_wm_base, a connection that fails its first roundtrip. wlc_reason() says why the last call
+# returned 0 or -1.
+#
+# 4.5.3: wlc_pump reads what the compositor sent without blocking. It only dispatched what the
+# Vulkan WSI had read inside an acquire or a present, so a loop that pumped without presenting
+# never saw close or ping. Once the connection fails (the compositor gone, a protocol error)
+# wlc_pump returns -1 and wlc_window_closed reads 1 for every window, so the loop above ends;
+# wlc_disconnect, and wlc_connect again for a new connection. A title longer than
+# WLC_TITLE_MAX (4083 bytes, what one Wayland message carries) is refused. libc is found by
+# streaming all of /proc/self/maps (the first 256 KiB were all that was read), and a libc
+# replaced on disk while it is loaded (" (deleted)") still counts.
 #
 # Window record (WLC_WINDOW_SIZE = 72 bytes): +0 wl_surface*, +8 xdg_surface*, +16 xdg_toplevel*,
 # +24 configured (1 once the first xdg_surface.configure was acked), +32 width and +40 height of
@@ -67,60 +78,114 @@ fn _wlc_hexval(c): i64 {
     return 0 - 1;
 }
 
+const _WLC_O_CLOEXEC = 0x80000;   # Linux open(2), private as the native backend's (4.5.3)
+# The /proc/self/maps read buffer: past the longest line the kernel writes (about 4179 bytes:
+# the header padded to column 73, a 4095-byte path, " (deleted)", the newline).
+const _WLC_MAPS_BUF = 8192;
+
+# 1 when the n bytes at p end in the sl bytes at s, with at least one byte before them.
+fn _wlc_ends_in(p, n, s, sl): i64 {
+    if (n <= sl) { return 0; }
+    return memeq(p + n - sl, s, sl);
+}
+
+# One /proc/self/maps line, `len` bytes at `line` without its newline (start-end perms offset
+# dev inode path): the mapping's start when it maps a file whose path ends in `suffix` at file
+# offset 0, else 0. A path ending in `suffix` " (deleted)" counts: a library replaced on disk
+# (a glibc upgrade under a running process) is still the one loaded. Nothing at or past `len`
+# is read, and a line missing a field is 0. 4.5.3 (the audit's 1023): the scan stepped past a
+# missing separator unconditionally, so a line cut short read past it.
+fn _wlc_maps_line(line, len, suffix): i64 {
+    var start = 0;
+    var i = 0;
+    while (i < len) {
+        var hv = _wlc_hexval(load8(line + i));
+        if (hv < 0) { break; }
+        start = start * 16 + hv;
+        i = i + 1;
+    }
+    if (i == 0) { return 0; }
+    # past "-end" and the perms, each ended by a space
+    for (var f = 0; f < 2; f = f + 1) {
+        while (i < len) {
+            if (load8(line + i) == 32) { break; }
+            i = i + 1;
+        }
+        if (i >= len) { return 0; }
+        i = i + 1;
+    }
+    var digits = 0;
+    var nonzero = 0;
+    while (i < len) {
+        var ov = _wlc_hexval(load8(line + i));
+        if (ov < 0) { break; }
+        if (ov != 0) { nonzero = 1; }
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0) { return 0; }
+    if (nonzero == 1) { return 0; }
+    var sl = strlen(suffix);
+    if (_wlc_ends_in(line + i, len - i, suffix, sl) == 1) { return start; }
+    if (len - i > 10) {
+        if (memeq(line + len - 10, " (deleted)", 10) == 1) {
+            if (_wlc_ends_in(line + i, len - i - 10, suffix, sl) == 1) { return start; }
+        }
+    }
+    return 0;
+}
+
+# The start _wlc_maps_line gives for the first line of the maps text read from `fd` (to its
+# end) that it accepts, or 0. The text streams through one _WLC_MAPS_BUF-byte stack buffer,
+# whole lines at a time, the unfinished one carried to the next read; a line too long for the
+# buffer (the kernel writes none) is skipped whole. 4.5.3 (the audit's 1023): the file was
+# read into 256 KiB and the rest ignored, so in a process with a few thousand mappings made
+# after libc (they sort before it) libc read as not loaded.
+fn _wlc_maps_scan(fd, suffix): i64 {
+    var buf[8192];   # _WLC_MAPS_BUF
+    var have = 0;    # bytes held at &buf
+    var skip = 0;    # 1 while the rest of an over-long line is dropped
+    while (1 == 1) {
+        var r = syscall(0, fd, &buf + have, _WLC_MAPS_BUF - have);
+        if (r <= 0) { break; }
+        have = have + r;
+        var ls = 0;
+        for (var i = 0; i < have; i = i + 1) {
+            if (load8(&buf + i) == 10) {
+                if (skip == 0) {
+                    var s = _wlc_maps_line(&buf + ls, i - ls, suffix);
+                    if (s != 0) { return s; }
+                }
+                skip = 0;
+                ls = i + 1;
+            }
+        }
+        if (ls == 0) {
+            if (have == _WLC_MAPS_BUF) {   # a full buffer and no newline: drop the line
+                skip = 1;
+                have = 0;
+            }
+        } else {
+            # the unfinished line to the front (it sits above, so a forward copy)
+            var keep = have - ls;
+            for (var k = 0; k < keep; k = k + 1) { store8(&buf + k, load8(&buf + ls + k)); }
+            have = keep;
+        }
+    }
+    if (skip == 0) {
+        if (have > 0) { return _wlc_maps_line(&buf, have, suffix); }   # a last line with no newline
+    }
+    return 0;
+}
+
 # The load base of the mapping whose path ends in `suffix` at file offset 0, from
 # /proc/self/maps, or 0. "[vdso]" names the vDSO.
 fn _wlc_lib_base(suffix): i64 {
-    var cap = 262144;
-    var buf = alloc(cap);
-    if (buf == 0) { return 0; }
-    var fd = syscall(2, "/proc/self/maps", 0, 0);
+    var fd = syscall(2, "/proc/self/maps", _WLC_O_CLOEXEC, 0);   # O_RDONLY | O_CLOEXEC
     if (fd < 0) { return 0; }
-    var n = 0;
-    while (n < cap - 1) {
-        var r = syscall(0, fd, buf + n, cap - 1 - n);
-        if (r <= 0) { break; }
-        n = n + r;
-    }
+    var base = _wlc_maps_scan(fd, suffix);
     syscall(3, fd);
-    store8(buf + n, 0);
-    var sl = strlen(suffix);
-    var ls = 0;
-    while (ls < n) {
-        var le = ls;
-        while (le < n) {
-            if (load8(buf + le) == 10) { break; }
-            le = le + 1;
-        }
-        # start-end perms offset dev inode path
-        var start = 0;
-        var i = ls;
-        while (_wlc_hexval(load8(buf + i)) >= 0) {
-            start = start * 16 + _wlc_hexval(load8(buf + i));
-            i = i + 1;
-        }
-        while (i < le) {
-            if (load8(buf + i) == 32) { break; }
-            i = i + 1;
-        }
-        i = i + 1;
-        while (i < le) {
-            if (load8(buf + i) == 32) { break; }
-            i = i + 1;
-        }
-        i = i + 1;
-        var off = 0;
-        while (_wlc_hexval(load8(buf + i)) >= 0) {
-            off = off * 16 + _wlc_hexval(load8(buf + i));
-            i = i + 1;
-        }
-        if (off == 0) {
-            if (le - ls > sl) {
-                if (memeq(buf + le - sl, suffix, sl) == 1) { return start; }
-            }
-        }
-        ls = le + 1;
-    }
-    return 0;
+    return base;
 }
 
 # The address of the exported symbol `name` in the ELF image loaded at `base` (a DT_GNU_HASH
@@ -195,6 +260,10 @@ var _wlc_proxy_marshal_array_flags = 0;
 var _wlc_proxy_add_listener = 0;
 var _wlc_proxy_get_version = 0;
 var _wlc_proxy_destroy = 0;
+var _wlc_display_prepare_read = 0;   # 4.5.3: wlc_pump's read (0 when not found: it only dispatches)
+var _wlc_display_get_fd = 0;
+var _wlc_display_read_events = 0;
+var _wlc_display_cancel_read = 0;
 var _wlc_registry_interface = 0;
 var _wlc_compositor_interface = 0;
 var _wlc_surface_interface = 0;
@@ -215,8 +284,25 @@ var _wlc_comp_name = 0;
 var _wlc_comp_ver = 0;
 var _wlc_wm_name = 0;
 var _wlc_cv = 0;
+var _wlc_dead = 0;   # 4.5.3: 1 once the connection failed (_wlc_lost); wlc_disconnect clears it
 
 fn _wlc_sym(name): i64 { return fncall2(_wlc_dlsym, _wlc_lib, name); }
+
+# A C int a libwayland call returned, sign-extended from its low 32 bits: the register's upper
+# half is not the callee's to set, so its -1 can arrive as 0xFFFFFFFF (4.5.3).
+fn _wlc_int(v): i64 {
+    var x = v & 0xFFFFFFFF;
+    if (x >= 0x80000000) { return x - 0x100000000; }
+    return x;
+}
+
+# The connection failed: the compositor is gone, or a protocol error (libwayland keeps the error
+# and refuses every call after it). From now on wlc_pump returns -1 and every window reads
+# closed (4.5.3). -1, with the reason.
+fn _wlc_lost(): i64 {
+    _wlc_dead = 1;
+    return _wlc_fail("wlclient: the connection to the compositor failed (it is gone, or a protocol error)", 0 - 1);
+}
 
 # wl_message (24 B): name, signature, types. wl_interface (40 B): name, version (i32),
 # method_count (i32), methods, event_count (i32), events.
@@ -381,6 +467,10 @@ fn wlc_connect(): i64 {
     _wlc_proxy_add_listener = _wlc_sym("wl_proxy_add_listener");
     _wlc_proxy_get_version = _wlc_sym("wl_proxy_get_version");
     _wlc_proxy_destroy = _wlc_sym("wl_proxy_destroy");
+    _wlc_display_prepare_read = _wlc_sym("wl_display_prepare_read");   # 4.5.3: wlc_pump reads
+    _wlc_display_get_fd = _wlc_sym("wl_display_get_fd");
+    _wlc_display_read_events = _wlc_sym("wl_display_read_events");
+    _wlc_display_cancel_read = _wlc_sym("wl_display_cancel_read");
     _wlc_registry_interface = _wlc_sym("wl_registry_interface");
     _wlc_compositor_interface = _wlc_sym("wl_compositor_interface");
     _wlc_surface_interface = _wlc_sym("wl_surface_interface");
@@ -391,6 +481,16 @@ fn wlc_connect(): i64 {
     if (_wlc_display == 0) {
         return _wlc_fail("wlclient: no Wayland compositor (WAYLAND_DISPLAY unset or unreachable)", 0);
     }
+    return _wlc_bind_globals();
+}
+
+# wlc_connect's second half, on the connected display: the registry, a roundtrip for the
+# globals, then wl_compositor and xdg_wm_base bound. 1, or -1 disconnected (the reason recorded).
+# 4.5.3 (the audit's 72): every proxy is checked before a listener or a request goes to it
+# (libwayland returns NULL when it runs out of memory, and dereferences a NULL proxy it is
+# handed), and a failed roundtrip is named as the connection's failure (it read as "no
+# wl_compositor global").
+fn _wlc_bind_globals(): i64 {
     _wlc_build_xdg();
     var a[64];
     memset(&a, 0, 64);
@@ -398,16 +498,13 @@ fn wlc_connect(): i64 {
     _wlc_wm_name = 0;
     _wlc_registry = _wlc_marshal(_wlc_display, 1, _wlc_registry_interface,
       fncall1(_wlc_proxy_get_version, _wlc_display), 0, &a);   # wl_display.get_registry
+    if (_wlc_registry == 0) { return _wlc_unbind("wlclient: wl_display.get_registry failed"); }
     fncall3(_wlc_proxy_add_listener, _wlc_registry, _wlc_reg_listener, 0);
-    fncall1(_wlc_display_roundtrip, _wlc_display);
-    if (_wlc_comp_name == 0) {
-        wlc_disconnect();
-        return _wlc_fail("wlclient: the compositor has no wl_compositor global", 0 - 1);
+    if (_wlc_int(fncall1(_wlc_display_roundtrip, _wlc_display)) < 0) {
+        return _wlc_unbind("wlclient: the connection to the compositor failed in its first roundtrip");
     }
-    if (_wlc_wm_name == 0) {
-        wlc_disconnect();
-        return _wlc_fail("wlclient: the compositor has no xdg_wm_base global", 0 - 1);
-    }
+    if (_wlc_comp_name == 0) { return _wlc_unbind("wlclient: the compositor has no wl_compositor global"); }
+    if (_wlc_wm_name == 0) { return _wlc_unbind("wlclient: the compositor has no xdg_wm_base global"); }
     _wlc_cv = _wlc_comp_ver;
     if (_wlc_cv > 4) { _wlc_cv = 4; }
     store64(&a, _wlc_comp_name);
@@ -415,25 +512,57 @@ fn wlc_connect(): i64 {
     store64(&a + 16, _wlc_cv);
     store64(&a + 24, 0);
     _wlc_compositor = _wlc_marshal(_wlc_registry, 0, _wlc_compositor_interface, _wlc_cv, 0, &a);   # bind
+    if (_wlc_compositor == 0) { return _wlc_unbind("wlclient: binding wl_compositor failed"); }
     store64(&a, _wlc_wm_name);
     store64(&a + 8, "xdg_wm_base");
     store64(&a + 16, 1);
     store64(&a + 24, 0);
     _wlc_wm = _wlc_marshal(_wlc_registry, 0, _wlc_wm_base_iface, 1, 0, &a);   # bind
+    if (_wlc_wm == 0) { return _wlc_unbind("wlclient: binding xdg_wm_base failed"); }
     fncall3(_wlc_proxy_add_listener, _wlc_wm, _wlc_wm_listener, 0);
     return 1;
+}
+
+# Disconnects what _wlc_bind_globals made (wlc_disconnect skips what is 0); -1 with `why`.
+fn _wlc_unbind(why): i64 {
+    wlc_disconnect();
+    return _wlc_fail(why, 0 - 1);
 }
 
 # The wl_display* (for gpu_surface_wayland_new / gpu_surface_create_wayland), or 0 when not
 # connected.
 fn wlc_display(): i64 { return _wlc_display; }
 
-# A window: a wl_surface with an xdg_toplevel titled `title` (a C string), configured by the
-# compositor before it returns. `width` x `height` is the size the caller means to render at,
-# reported by wlc_window_size until the compositor gives one. The window record, or 0 (the
-# reason is wlc_reason()).
+# The longest window title wlc_window_new sends (4.5.3): one Wayland message is at most 4096
+# bytes on every libwayland (its connection buffer before 1.23), and xdg_toplevel.set_title
+# takes 8 of them for the header, 4 for the string's length and 1 for its NUL.
+const WLC_TITLE_MAX = 4083;
+
+# The length of the C string s when it is at most `cap` bytes, else cap + 1. Reads at most
+# cap + 1 bytes, so a string with no NUL near cannot walk off memory.
+fn _wlc_strnlen(s, cap): i64 {
+    var n = 0;
+    while (n <= cap) {
+        if (load8(s + n) == 0) { return n; }
+        n = n + 1;
+    }
+    return n;
+}
+
+# A window: a wl_surface with an xdg_toplevel titled `title` (a C string of at most
+# WLC_TITLE_MAX bytes; 0 is sent as "", 4.5.3), configured by the compositor before it
+# returns. `width` x `height` is the size the caller means to render at, reported by
+# wlc_window_size until the compositor gives one. The window record, or 0 (the reason is
+# wlc_reason()). 4.5.3 (the audit's 1024): a longer title is refused before anything is sent.
+# It went out whole, and libwayland refuses a request larger than its buffer with a fatal
+# error on the connection, which every window and every mabda surface on it shares.
 fn wlc_window_new(title, width, height): i64 {
     if (_wlc_display == 0) { return _wlc_fail("wlclient: not connected (wlc_connect first)", 0); }
+    var t = title;
+    if (t == 0) { t = ""; }
+    if (_wlc_strnlen(t, WLC_TITLE_MAX) > WLC_TITLE_MAX) {
+        return _wlc_fail("wlclient: the window title is longer than WLC_TITLE_MAX (4083 bytes)", 0);
+    }
     var win = alloc(WLC_WINDOW_SIZE);
     if (win == 0) { return _wlc_fail("wlclient: no memory for the window record", 0); }
     memset(win, 0, WLC_WINDOW_SIZE);
@@ -446,20 +575,33 @@ fn wlc_window_new(title, width, height): i64 {
     store64(win, surface);
     store64(&a, 0);
     store64(&a + 8, surface);
+    # 4.5.3 (the audit's 58 / 72): the next two constructors are checked as create_surface is. A
+    # NULL proxy (libwayland out of memory) went on to wl_proxy_add_listener and to the next
+    # request, which dereference it. What was made is destroyed.
     var xs = _wlc_marshal(_wlc_wm, 2, _wlc_xdg_surface_iface, 1, 0, &a);   # get_xdg_surface
+    if (xs == 0) { return _wlc_window_fail(win, "wlclient: xdg_wm_base.get_xdg_surface failed"); }
     store64(win + 8, xs);
     fncall3(_wlc_proxy_add_listener, xs, _wlc_xs_listener, win);
     memset(&a, 0, 64);
     var top = _wlc_marshal(xs, 1, _wlc_toplevel_iface, 1, 0, &a);   # get_toplevel
+    if (top == 0) { return _wlc_window_fail(win, "wlclient: xdg_surface.get_toplevel failed"); }
     store64(win + 16, top);
     fncall3(_wlc_proxy_add_listener, top, _wlc_top_listener, win);
-    store64(&a, title);
+    # set_title's string is not nullable: libwayland refuses a NULL one with a fatal error on the
+    # connection, which every surface on it shares (4.5.3, the audit's 58). 0 is sent as "" (t,
+    # above).
+    store64(&a, t);
     _wlc_marshal(top, 2, 0, 1, 0, &a);   # set_title
     memset(&a, 0, 64);
     _wlc_marshal(surface, 6, 0, _wlc_cv, 0, &a);   # wl_surface.commit
     for (var r = 0; r < 10; r = r + 1) {
         if (load64(win + 24) == 1) { break; }
-        fncall1(_wlc_display_roundtrip, _wlc_display);
+        # 4.5.3: a failed roundtrip is the connection failing (it read as "never configured")
+        if (_wlc_int(fncall1(_wlc_display_roundtrip, _wlc_display)) < 0) {
+            wlc_window_destroy(win);
+            _wlc_lost();
+            return 0;
+        }
     }
     if (load64(win + 24) == 0) {
         wlc_window_destroy(win);
@@ -468,29 +610,86 @@ fn wlc_window_new(title, width, height): i64 {
     return win;
 }
 
-# The window's wl_surface* (for gpu_surface_wayland_new / gpu_surface_create_wayland).
-fn wlc_window_surface(win): i64 { return load64(win); }
+# wlc_window_new's refusal once its wl_surface exists: destroys what was made, 0 with `why`.
+fn _wlc_window_fail(win, why): i64 {
+    wlc_window_destroy(win);
+    return _wlc_fail(why, 0);
+}
+
+# The window's wl_surface* (for gpu_surface_wayland_new / gpu_surface_create_wayland). 0 for 0
+# (no window: those calls refuse it, with a reason; 4.5.3, it read address 0).
+fn wlc_window_surface(win): i64 {
+    if (win == 0) { return 0; }
+    return load64(win);
+}
 
 # The size to render `win` at into *out_w and *out_h: the compositor's last configure size, or
-# the size wlc_window_new was given when the compositor leaves it to the client.
+# the size wlc_window_new was given when the compositor leaves it to the client. 0 x 0 for 0
+# (no window; 4.5.3). A null out pointer is skipped.
 fn wlc_window_size(win, out_w, out_h): i64 {
-    var w = load64(win + 32);
-    var h = load64(win + 40);
-    if (w == 0) { w = load64(win + 56); }
-    if (h == 0) { h = load64(win + 64); }
-    store64(out_w, w);
-    store64(out_h, h);
+    var w = 0;
+    var h = 0;
+    if (win != 0) {
+        w = load64(win + 32);
+        h = load64(win + 40);
+        if (w == 0) { w = load64(win + 56); }
+        if (h == 0) { h = load64(win + 64); }
+    }
+    if (out_w != 0) { store64(out_w, w); }
+    if (out_h != 0) { store64(out_h, h); }
     return 0;
 }
 
-# 1 once the compositor asked to close `win` (xdg_toplevel.close), else 0.
-fn wlc_window_closed(win): i64 { return load64(win + 48); }
+# 1 once the compositor asked to close `win` (xdg_toplevel.close), or once the connection
+# failed (wlc_pump returned -1), else 0. 1 for 0 (no window), so a loop over a window that
+# never opened ends (4.5.3: it read address 48).
+fn wlc_window_closed(win): i64 {
+    if (win == 0) { return 1; }
+    if (_wlc_dead == 1) { return 1; }
+    return load64(win + 48);
+}
 
-# Dispatches the events already read and flushes the requests: once a frame. 0.
+# 1 when wlc_connect found the four calls wlc_pump reads with (any libwayland-client has them).
+fn _wlc_can_read(): i64 {
+    if (_wlc_display_prepare_read == 0) { return 0; }
+    if (_wlc_display_get_fd == 0) { return 0; }
+    if (_wlc_display_read_events == 0) { return 0; }
+    if (_wlc_display_cancel_read == 0) { return 0; }
+    return 1;
+}
+
+# Reads what the compositor sent without blocking, dispatches the events and flushes the
+# requests: once a frame. 0, or -1 once the connection failed (wlc_reason() says so, and
+# wlc_window_closed reads 1 for every window from then on). 4.5.3 (the audit's 66): it only
+# dispatched what the Vulkan WSI had read; nothing else read the socket after wlc_window_new,
+# so a loop pumping without presenting never saw close or ping, and a failed dispatch was
+# dropped. libwayland's prepare_read / poll / read_events-or-cancel_read: events read for
+# another queue (the WSI's) stay on it.
 fn wlc_pump(): i64 {
-    if (_wlc_display == 0) { return 0; }
-    fncall1(_wlc_display_dispatch_pending, _wlc_display);
-    fncall1(_wlc_display_flush, _wlc_display);
+    var d = _wlc_display;
+    if (d == 0) { return 0; }
+    if (_wlc_dead == 1) { return 0 - 1; }
+    if (_wlc_can_read() == 1) {
+        # prepare_read refuses while events are queued: dispatch them first. A failed dispatch
+        # ends the loop (with an error kept, the queue never empties).
+        while (_wlc_int(fncall1(_wlc_display_prepare_read, d)) != 0) {
+            if (_wlc_int(fncall1(_wlc_display_dispatch_pending, d)) < 0) { return _wlc_lost(); }
+        }
+        fncall1(_wlc_display_flush, d);
+        var pfd[8];
+        memset(&pfd, 0, 8);
+        store32(&pfd, fncall1(_wlc_display_get_fd, d));
+        store16(&pfd + 4, 1);                  # events = POLLIN
+        var n = syscall(7, &pfd, 1, 0);        # poll(2), no wait
+        var rev = load16(&pfd + 6);
+        if (n > 0 && (rev & 0x19) != 0) {      # POLLIN, POLLERR or POLLHUP: read_events tells which
+            if (_wlc_int(fncall1(_wlc_display_read_events, d)) < 0) { return _wlc_lost(); }
+        } else {
+            fncall1(_wlc_display_cancel_read, d);
+        }
+    }
+    if (_wlc_int(fncall1(_wlc_display_dispatch_pending, d)) < 0) { return _wlc_lost(); }
+    fncall1(_wlc_display_flush, d);
     return 0;
 }
 
@@ -523,5 +722,6 @@ fn wlc_disconnect(): i64 {
     _wlc_registry = 0;
     _wlc_compositor = 0;
     _wlc_wm = 0;
+    _wlc_dead = 0;
     return 0;
 }

@@ -98,15 +98,15 @@ file, not a symlink). The consumer then includes it with
 
 ### Optional feature opt-ins
 
-This minimal example uses neither. `cyrius deps` already pulls chitra
-and samvada in transitively through mabda's own `cyrius.cyml`. chitra's
-`thread` + `sankoch` stdlib leaves do not come with them: since 4.1.7
-`dist/mabda.deps` lists only the leaves the default (flag-off) bundle
-needs, so a PNG/JPEG build declares them in `[deps].stdlib`. Declaring
-the matching dep yourself (both commented out in `cyrius.cyml`) pins
-its version explicitly:
+This minimal example uses neither. mabda's own `cyrius.cyml` marks
+chitra and samvada `optional = true`, and cyrius reads `[features]` from
+the root manifest only, so a consumer resolves them only by declaring
+the matching block below (both commented out in `cyrius.cyml`). chitra's
+`thread` + `sankoch` stdlib leaves do not come with it either: since
+4.1.7 `dist/mabda.deps` lists only the leaves the default (flag-off)
+bundle needs, so a PNG/JPEG build declares them in `[deps].stdlib`:
 
-- **`-D MABDA_PNG`** / **`-D MABDA_JPEG`** (PNG / baseline-JPEG decode) →
+- **`-D MABDA_PNG`** / **`-D MABDA_JPEG`** (PNG / JPEG decode, baseline and progressive) →
   `[deps.chitra]` (tag `1.4.1`), plus `thread` + `sankoch` in `[deps].stdlib`
   (one chitra dep serves both formats).
 - **KTX2 Zstandard / ZLIB supercompression** (4.5.0, no flag) → `sankoch` in `[deps].stdlib`
@@ -159,7 +159,7 @@ broken.
 ## What the launcher does
 
 The C launcher in `deps/wgpu_main.c` (copied from mabda's reference)
-is ~460 lines and does exactly five things:
+does exactly five things:
 
 1. Call `_cyrius_init()` then `alloc_init()` to bring up Cyrius
    globals
@@ -167,8 +167,10 @@ is ~460 lines and does exactly five things:
    not clobber glibc's `%fs` (cyrius 6.3.26). It is defined in
    `lib/thread_local.cyr`, which is why `src/main.cyr` includes it
 3. Pre-initialize the GPU (`instance → adapter → device → queue`)
-4. Build the 81-slot function-pointer table with wgpu-native exports
-   and mabda's struct-packing shims
+4. Build the function-pointer table (`FN_COUNT` slots, 84 since 4.5.2)
+   with wgpu-native exports and mabda's shims, and report its size
+   through `mabda_wgpu_launcher_slots`, so mabda refuses a slot an
+   older copy of the launcher lacks
 5. Call `mabda_main(fn_table_ptr, preinit_ptr)`
 
 None of this leaks into consumer code — it exists only on the wgpu

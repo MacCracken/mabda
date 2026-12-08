@@ -11,17 +11,49 @@
 # ComputePipeline creation
 # ================================================================
 
+# WebGPU's default maxStorageBuffersPerShaderStage. The launcher requests no
+# requiredLimits, so the device has the default; compute_pipeline_new's layout puts
+# every binding in the compute stage.
+const WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE = 8;
+
 # Create a compute pipeline with default storage buffer bindings.
 # buffer 0 = read-write storage, buffers 1..n = read-only storage.
+# storage_count is 1..WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE; past 8 it returns 0 with
+# the reason recorded (4.5.3; the count also sizes a per-call allocation, so the cap is
+# checked before it: storage_count * 120 wrapped, 2^61 + 1 to 120, and the entry loop
+# zeroed the heap past that). With no memory for the entries it returns 0 as well,
+# GPU_ERR_OUT_OF_MEMORY recorded (4.5.3: the loop wrote from address 0).
 #
 # Failure-path cleanup (audit LOW-5): every wgpu handle allocated
 # before a failure is released before the function returns 0, so
 # repeated failed creation attempts cannot leak GPU memory.
+#
+# 4.5.3: each create is error-scoped, as render_pipeline_create_simple's is. wgpu hands
+# back a handle even for a create it refuses, so a WGSL error, a missing entry point or
+# a binding the fixed layout contradicts used to come back as a pipeline that did
+# nothing on every dispatch. Such a refusal now returns 0, wgpu's reason in
+# gpu_last_error() / gpu_last_error_message(); a refused shader module also sets
+# gpu_last_shader_error() to -SHMOD_ERR_VALIDATION. The scope is mabda's own, so a
+# consumer's gpu_error_scope_push / pop around this call does not see the refusal.
+# 4.5.3 audit (findings 1001 / 1002): the WGSL is screened before any create, as
+# gpu_shader_module_create's is (src/wgpu_descriptors.cyr); a refusal is 0 with the
+# reason recorded and -SHMOD_ERR_VALIDATION, nothing created.
 fn compute_pipeline_new(device, wgsl_source, entry_point, storage_count): i64 {
     if (storage_count <= 0) { return 0; }
+    if (storage_count > WEBGPU_MAX_STORAGE_BUFFERS_PER_STAGE) {
+        _gpu_err_record(GPU_ERR_PIPELINE,
+          "compute_pipeline_new: storage_count past WebGPU's maxStorageBuffersPerShaderStage (8)", 1);
+        return 0;
+    }
+    var screened = _wgsl_screen(wgsl_source, _wgpu_strnlen(wgsl_source, WGPU_SHADER_SOURCE_MAX_BYTES));
+    if (screened != 0) { return _shader_screen_refuse(screened); }
 
-    # Build bind group layout entries
+    # Build bind group layout entries (at most 8 x 120 bytes)
     var entries = alloc(storage_count * 120);
+    if (entries == 0) {
+        _gpu_err_record(GPU_ERR_OUT_OF_MEMORY, "compute_pipeline_new: no memory for the layout entries", 1);
+        return 0;
+    }
     var stage = WGPU_SHADER_STAGE_COMPUTE;
     var rw = WGPU_BUFFER_BINDING_TYPE_STORAGE;
     var ro = WGPU_BUFFER_BINDING_TYPE_READ_ONLY_STORAGE;
@@ -37,41 +69,45 @@ fn compute_pipeline_new(device, wgsl_source, entry_point, storage_count): i64 {
         }
     }
 
-    # Create bind group layout
+    # Create bind group layout. Each create below closes its own scope before any
+    # return, so no exit leaves a scope pushed on the device.
     var bgl_desc = wgpu_bind_group_layout_descriptor("compute_bgl", entries, storage_count);
+    var scoped = _wgpu_scope_open(device);
     var bgl = wgpu_device_create_bind_group_layout(device, bgl_desc);
+    if (_wgpu_scope_end(0, scoped, device) != 0) { return _compute_pipeline_drop(0, bgl, 0); }
     if (bgl == 0) { return 0; }
 
     # Create pipeline layout
     var layouts[8];
     store64(&layouts, bgl);
     var pl_desc = wgpu_pipeline_layout_descriptor("compute_pl", &layouts, 1);
+    scoped = _wgpu_scope_open(device);
     var pl = wgpu_device_create_pipeline_layout(device, pl_desc);
-    if (pl == 0) {
-        wgpu_bind_group_layout_release(bgl);
-        return 0;
-    }
+    if (_wgpu_scope_end(0, scoped, device) != 0) { return _compute_pipeline_drop(0, bgl, pl); }
+    if (pl == 0) { return _compute_pipeline_drop(0, bgl, 0); }
 
     # Create shader module
     var src = wgpu_shader_source_wgsl(wgsl_source);
     var sm_desc = wgpu_shader_module_descriptor("compute_shader", src);
+    scoped = _wgpu_scope_open(device);
     var shader = wgpu_device_create_shader_module(device, sm_desc);
-    if (shader == 0) {
-        wgpu_pipeline_layout_release(pl);
-        wgpu_bind_group_layout_release(bgl);
-        return 0;
+    if (_wgpu_scope_end(0, scoped, device) != 0) {
+        if (shader != 0) { wgpu_shader_module_release(shader); }
+        _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+        return _compute_pipeline_drop(0, bgl, pl);
     }
+    if (shader == 0) { return _compute_pipeline_drop(0, bgl, pl); }
+    _gpu_set_last_shader_err(0);
 
-    # Create compute pipeline
+    # Create compute pipeline. The shader module is released either way (the
+    # pipeline holds its own reference); the failure path does not release it again.
     var cp_desc = wgpu_compute_pipeline_descriptor("compute_pipeline", pl, shader, entry_point);
+    scoped = _wgpu_scope_open(device);
     var pipeline = wgpu_device_create_compute_pipeline(device, cp_desc);
-
+    var refused = _wgpu_scope_end(0, scoped, device);
     wgpu_shader_module_release(shader);
-    if (pipeline == 0) {
-        wgpu_pipeline_layout_release(pl);
-        wgpu_bind_group_layout_release(bgl);
-        return 0;
-    }
+    if (refused != 0) { return _compute_pipeline_drop(pipeline, bgl, pl); }
+    if (pipeline == 0) { return _compute_pipeline_drop(0, bgl, pl); }
 
     # Build ComputePipeline struct
     var cp = alloc(24);
@@ -102,7 +138,12 @@ const MABDA_MAX_DISPATCH_DIM = 65535;
 # segfaults, was the %fs/TLS misdiagnosis cyrius 6.3.26 resolved; there is no
 # parameter ceiling (docs/development/2026-04-30-toolchain-issues.md, B2).
 # Returns 0 on submit; returns 0 silently (no submit) if any dimension
-# is <= 0 or exceeds MABDA_MAX_DISPATCH_DIM. See audit LOW-3.
+# is <= 0 or exceeds MABDA_MAX_DISPATCH_DIM. See audit LOW-3. Also with no
+# pipeline (4.5.3): compute_pipeline_new returns 0 for a pipeline wgpu refuses, and
+# compute_pipeline_release zeroes the handle it releases. And when wgpu begins no
+# compute pass (4.5.3, as the render graph's _rg_encode_compute refuses it): nothing is
+# set on, ended or released through the NULL, which wgpu-native would abort on, and the
+# command encoder is released unfinished.
 fn compute_dispatch(device, queue, cp, bind_group, dims_xyz): i64 {
     var x = load32(dims_xyz);
     var y = load32(dims_xyz + 4);
@@ -111,6 +152,8 @@ fn compute_dispatch(device, queue, cp, bind_group, dims_xyz): i64 {
     if (y <= 0) { return 0; }
     if (z <= 0) { return 0; }
     if (validate_dispatch(x, y, z, MABDA_MAX_DISPATCH_DIM) != 0) { return 0; }
+    if (cp == 0) { return 0; }
+    if (compute_pipeline_handle(cp) == 0) { return 0; }
 
     var encoder = wgpu_device_create_command_encoder(device, "compute_enc");
     if (encoder == 0) { return 0; }
@@ -122,6 +165,10 @@ fn compute_dispatch(device, queue, cp, bind_group, dims_xyz): i64 {
     memset(&pass_desc, 0, 32);
     wgpu_string_view(&pass_desc + 8, "compute_pass");
     var pass = wgpu_command_encoder_begin_compute_pass(encoder, &pass_desc);
+    if (pass == 0) {
+        wgpu_command_encoder_release(encoder);
+        return 0;
+    }
 
     wgpu_compute_pass_set_pipeline(pass, compute_pipeline_handle(cp));
     wgpu_compute_pass_set_bind_group(pass, 0, bind_group, 0, 0);
@@ -176,18 +223,36 @@ fn ping_pong_swap(pp): i64 {
     return 0;
 }
 
+# Release both buffers and zero them (4.5.3, like every other v2 release: wgpu-native's release
+# entry points reject a NULL handle, and a second call used to drop references wgpu no longer
+# held). A repeat call releases nothing. Null-safe. Returns 0.
 fn ping_pong_release(pp): i64 {
-    wgpu_buffer_release(load64(pp));
-    wgpu_buffer_release(load64(pp + 8));
+    if (pp == 0) { return 0; }
+    var a = load64(pp);
+    var b = load64(pp + 8);
+    if (a != 0) { wgpu_buffer_release(a); }
+    if (b != 0) { wgpu_buffer_release(b); }
+    store64(pp, 0);
+    store64(pp + 8, 0);
     return 0;
 }
 
-# Release a compute pipeline
+# Release the non-zero handles of a built or half-built compute pipeline. Returns 0.
+fn _compute_pipeline_drop(pipeline, bgl, pl): i64 {
+    if (pipeline != 0) { wgpu_compute_pipeline_release(pipeline); }
+    if (bgl != 0) { wgpu_bind_group_layout_release(bgl); }
+    if (pl != 0) { wgpu_pipeline_layout_release(pl); }
+    return 0;
+}
+
+# Release a compute pipeline's three handles, then zero them (4.5.3: a second call used to
+# hand them to wgpu-native again). A repeat call releases nothing. Null-safe. Returns 0.
 fn compute_pipeline_release(cp): i64 {
     if (cp == 0) { return 0; }
-    wgpu_compute_pipeline_release(compute_pipeline_handle(cp));
-    wgpu_bind_group_layout_release(compute_pipeline_bgl(cp));
-    wgpu_pipeline_layout_release(compute_pipeline_layout(cp));
+    _compute_pipeline_drop(compute_pipeline_handle(cp), compute_pipeline_bgl(cp), compute_pipeline_layout(cp));
+    store64(cp, 0);
+    store64(cp + 8, 0);
+    store64(cp + 16, 0);
     return 0;
 }
 
@@ -199,35 +264,81 @@ fn compute_pipeline_release(cp): i64 {
 # Coexists with the legacy compute_pipeline_new above (which takes
 # WGSL source + builds a full pipeline + bind group layout in one
 # step). The dispatchers here expose the lower-level shader-module
-# primitive so consumers can stage shader bytes once and reuse them
-# across pipelines once Step 3g lands gpu_compute_dispatch.
+# primitive: stage a shader once, then reuse it across pipelines and
+# gpu_compute_dispatch calls.
 #
-# bytes_ptr semantics are backend-specific:
-#   wgpu  — UTF-8 WGSL source, possibly null-terminated
-#   AMD   — pre-compiled GFX9 ISA bytes (Step 3g consumer)
+# What each backend accepts. 4.5.3: this said native AMD takes pre-compiled GFX9 ISA
+# through gpu_shader_module_create; its slot has refused that since 3.2.7 (N.6r).
+#   wgpu          gpu_shader_module_create: WGSL UTF-8 source (SHADER_SRC_WGSL).
+#                 gpu_shader_module_create_spirv: SPIR-V. A module wgpu reports
+#                 invalid is 0 with naga's reason (gpu_last_error_message, 4.3.0). A
+#                 panic inside naga, at either create or at the pipeline create that
+#                 translates the module, still aborts the process: wgpu-native cannot
+#                 unwind it (4.5.3 audit, finding 1005: this read as if no module could
+#                 abort). mabda refuses what it can screen (src/wgpu_descriptors.cyr);
+#                 validate shader source from outside out of process first.
+#   native AMD    gpu_shader_module_create_spirv only: a compute (GLCompute) SPIR-V
+#                 module, compiled in-tree to GFX9. gpu_shader_module_create tags the
+#                 bytes SHADER_SRC_GFX9, and the slot refuses them: 0, with
+#                 gpu_last_shader_error() == -SHMOD_ERR_SRC_KIND. Raw GFX9 ISA carries
+#                 no register or binding metadata, so no public call takes it; the
+#                 in-tree render shaders reach gpu_render_pipeline_create(_desc) as
+#                 caller-built (BO handle, VA) pairs (programs/native_render_tier_e2e.cyr).
+#   native NVIDIA gpu_shader_module_create: pre-compiled SM75 SASS (SHADER_SRC_SASS).
+#                 gpu_shader_module_create_spirv: a compute SPIR-V module, compiled
+#                 in-tree to SASS (4.4.0).
+#                 A SASS module's register count, bindings and block:
+#                 gpu_shader_module_set_sass_info (4.5.3).
+#
+# 4.5.3 (4.3.1 LOW-1 completed): a context with no backend, or a backend without the
+# slot, gets 0 (GPU_ERR_OTHER from gpu_compute_dispatch) instead of a call to address 0.
+# The two creates then set gpu_last_shader_error() to -SHMOD_ERR_NULL_CTX, as they do for
+# a null ctx and as every backend slot does for one: these refusals left it as it was,
+# the previous call's code (0, "no error", after a create that worked).
 
-# Forwards the bound backend's default source kind: WGSL on wgpu, GFX9 ISA on
-# native — byte-for-byte the v3.0 meaning, no call-site churn. SPIR-V uses the
-# sibling gpu_shader_module_create_spirv. The slot carries `kind` (v3.2 Phase S).
+# The two public creates' refusal before any backend slot: 0, the reason in the slot.
+fn _gpu_shmod_no_ctx(): i64 {
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_NULL_CTX);
+    return 0;
+}
+
+# Forwards the bound backend's default source kind: WGSL on wgpu, SASS on NVIDIA, GFX9
+# on native AMD (refused there, see above). The slot carries `kind` (v3.2 Phase S).
 fn gpu_shader_module_create(ctx, bytes_ptr, n): i64 {
-    if (ctx == 0) { return 0; }
+    if (ctx == 0) { return _gpu_shmod_no_ctx(); }
     var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return _gpu_shmod_no_ctx(); }   # backend_kind reads the backend
+    var slot = backend_get_slot(b, BACKEND_SLOT_SHADER_MODULE_CREATE);
+    if (slot == 0) { return _gpu_shmod_no_ctx(); }
     var kind = SHADER_SRC_GFX9;
     if (backend_kind(b) == BACKEND_KIND_WGPU) { kind = SHADER_SRC_WGSL; }
     if (backend_kind(b) == BACKEND_KIND_NVIDIA) { kind = SHADER_SRC_SASS; }
-    return fncall4(backend_get_slot(b, BACKEND_SLOT_SHADER_MODULE_CREATE),
-      ctx, bytes_ptr, n, kind);
+    return fncall4(slot, ctx, bytes_ptr, n, kind);
 }
 
-# @public — create a shader module from a SPIR-V binary (wgpu path). `words_ptr`
-# = u32 word stream (magic 0x07230203); `byte_len` = word_count * 4. The wgpu
-# instance MUST be built with the ShaderSourceSPIRV feature (deps/wgpu_main.c) —
-# otherwise create returns 0 (the fail-loud null; mabda can't detect the missing
-# feature before the call). Native returns 0 (SPIR-V→GFX9 lowering is Phase N).
+# @public — create a shader module from a SPIR-V binary: `words_ptr` = u32 word stream
+# (magic 0x07230203), `byte_len` = word_count * 4. Every backend takes it. wgpu hands it
+# to naga: the instance MUST be built with the ShaderSourceSPIRV feature
+# (deps/wgpu_main.c), or create returns 0, and mabda can't detect the missing feature
+# before the call. Native AMD compiles a compute module to GFX9 (3.2.7), NVIDIA to SM75
+# SASS (4.4.0). A failed create returns 0; gpu_shader_error_name(gpu_last_shader_error())
+# says why. One kernel per module: gpu_compute_dispatch names no entry point, so a module
+# with more than one GLCompute OpEntryPoint is refused, natively at this create
+# (LOWER_ERR_ENTRY_AMBIGUOUS, 4.5.3; native compiled the first one before) and on wgpu when
+# the dispatch pipeline is built (GPU_ERR_PIPELINE).
+# Native kernels get no robust buffer access (4.5.3, audit #1008). The in-tree compilers
+# emit plain global loads and stores (GFX9 FLAT, SM75 LDG / STG) with the index
+# unchecked, and a binding passes only its address, not its size: a kernel that indexes
+# past a buffer (a grid larger than the data, or a bad index) reads and writes whatever
+# the context has mapped there, up to 4 GiB past the binding's start (other buffers,
+# textures, targets, other modules' programs). wgpu compiles the same SPIR-V with bounds
+# checks (naga), so it stays in the bound range. Natively, size the grid to the data, or
+# bound the index in the kernel.
 fn gpu_shader_module_create_spirv(ctx, words_ptr, byte_len): i64 {
-    if (ctx == 0) { return 0; }
-    return fncall4(backend_get_slot(gpu_ctx_backend(ctx),
-        BACKEND_SLOT_SHADER_MODULE_CREATE), ctx, words_ptr, byte_len, SHADER_SRC_SPIRV);
+    if (ctx == 0) { return _gpu_shmod_no_ctx(); }
+    var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_SHADER_MODULE_CREATE);
+    if (slot == 0) { return _gpu_shmod_no_ctx(); }   # no backend, or no slot
+    return fncall4(slot, ctx, words_ptr, byte_len, SHADER_SRC_SPIRV);
 }
 
 # @public — render `gpu_last_shader_error()` as a human-readable reason.
@@ -239,14 +350,16 @@ fn gpu_shader_module_create_spirv(ctx, words_ptr, byte_len): i64 {
 #
 # The codes are the compiler's own, stored NEGATED. The band tells you the stage,
 # which is usually enough to know where to look:
-#   20-32   MIR construction / the scratch-buffer contract   (src/mir.cyr)
-#   26-29, 33-35  SPIR-V -> MIR lowering                     (src/spirv_lower.cyr)
+#   20-25, 30-32  MIR construction / the scratch-buffer contract (src/mir.cyr)
+#   26-29, 33-40  SPIR-V -> MIR lowering                     (src/spirv_lower.cyr)
 #   50-53   register allocation                              (src/gfx9_regalloc.cyr)
 #   60-61   waitcnt insertion                                (src/gfx9_waitcnt.cyr)
-#   70-88   encoding / validation / table build              (src/gfx9_compile.cyr)
+#   70-79, 83-91  encoding / validation / table build        (src/gfx9_compile.cyr)
+#   80-82   ABI: RSRC1 register fields, USER_DATA bindings   (src/gfx9_abi.cyr)
 #   100-106 instruction selection                            (src/gfx9_isel.cyr)
-#   130-139 SM75 (NVIDIA) selection / regalloc / schedule / emit (src/sm75_*.cyr)
-#   110-120 module staging (BO / VA / gates)                 (src/error.cyr)
+#   130-140 SM75 (NVIDIA) selection / regalloc / schedule / emit (src/sm75_*.cyr)
+#   110-122 module staging (BO / VA / gates)                 (src/error.cyr)
+#   123     module staging: NVIDIA's register budget (4.5.3) (src/error.cyr)
 fn gpu_shader_error_name(code): i64 {
     if (code == 0) { return "no error"; }
     var c = 0 - code;
@@ -256,8 +369,10 @@ fn gpu_shader_error_name(code): i64 {
     if (c == MIR_ERR_UNSUPPORTED_TYPE) { return "MIR: unsupported type"; }
     if (c == MIR_ERR_CAP_EXCEEDED)     { return "MIR: instruction capacity exceeded"; }
     if (c == MIR_ERR_BAD_ACCESS_CHAIN) { return "MIR: malformed access chain"; }
-    if (c == MIR_ERR_OVERFLOW)         { return "MIR: integer overflow in index math"; }
-    if (c == MIR_ERR_ID_OOR)           { return "MIR: value id outside cap_ids"; }
+    if (c == MIR_ERR_OVERFLOW)         { return "MIR: integer overflow (index math, or an MIR field past 32 bits)"; }
+    if (c == MIR_ERR_ID_OOR) {
+        return "MIR: an id out of range - a value past cap_ids, a label / result <id> of 0, or any <id> past id_bound";
+    }
     if (c == MIR_ERR_MOD_UNINIT) {
         return "MIR: module header uninitialized or overwritten - was mir_mod_init's result checked?";
     }
@@ -279,6 +394,21 @@ fn gpu_shader_error_name(code): i64 {
         return "lower: (not returned since 4.4.0) OpSelect's integer compare was uniform";
     }
     if (c == LOWER_ERR_OUTBI_SHORT)    { return "lower: builtin table out_bi[] shorter than id_bound records"; }
+    if (c == LOWER_ERR_DESCRIPTOR_SET) {
+        return "lower: a buffer in DescriptorSet 1 or above - native binds one flat set, @group(0)";
+    }
+    if (c == LOWER_ERR_LOCAL_SIZE) {
+        return "lower: workgroup size set by LocalSizeId or a WorkgroupSize object other than LocalSize";
+    }
+    if (c == LOWER_ERR_FLOAT_CONTROLS) {
+        return "lower: a float-controls execution mode this target cannot honour (denormals, RTZ)";
+    }
+    if (c == LOWER_ERR_ENTRY_AMBIGUOUS) {
+        return "lower: more than one GLCompute OpEntryPoint - native compiles one kernel per module";
+    }
+    if (c == LOWER_ERR_MEMBER_OFFSET) {
+        return "lower: a struct member 0 with a non-zero Offset - native assumes std430, the array at byte 0";
+    }
     # --- register allocation ---
     if (c == RA_ERR_SGPR_OVERFLOW)     { return "regalloc: out of SGPRs (too many live scalar values)"; }
     if (c == RA_ERR_VGPR_OVERFLOW)     { return "regalloc: out of VGPRs (too many live vector values)"; }
@@ -304,6 +434,19 @@ fn gpu_shader_error_name(code): i64 {
     if (c == CMP_ERR_UNRESOLVED_LABEL)     { return "encode: branch to a label not in the program"; }
     if (c == CMP_ERR_TOO_MANY_BRANCHES)    { return "encode: branch count exceeds the patch list"; }
     if (c == CMP_ERR_ISA_OVERFLOW)         { return "encode: ISA would not fit the output buffer"; }
+    if (c == CMP_ERR_UNALLOCATED_OPERAND) {
+        return "encode: an operand with no register - a bool OpPhi / copy of an integer compare";
+    }
+    if (c == CMP_ERR_CONSTANT_BUS)         { return "encode: a VALU op reads two different SGPRs (constant bus)"; }
+    if (c == CMP_ERR_UNALLOCATED_DST) {
+        return "encode: an instruction's result has no register (result id 0, or an id redefined)";
+    }
+    # --- ABI (4.5.3: gfx9_compile returns these unchanged; they rendered as unrecognized) ---
+    if (c == ABI_ERR_VGPR_OVERFLOW) { return "abi: VGPR grant past the RSRC1 VGPRS field (more than 256 VGPRs)"; }
+    if (c == ABI_ERR_SGPR_OVERFLOW) {
+        return "abi: SGPR grant past the RSRC1 SGPRS field (more than 128 SGPRs with the reservation)";
+    }
+    if (c == ABI_ERR_TOO_MANY_BINDINGS) { return "abi: a binding index past 7 - USER_DATA holds 8 buffer addresses"; }
     # --- instruction selection ---
     if (c == GISEL_ERR_UNSUPPORTED_OP)     { return "isel: MIR op not selectable on GFX9"; }
     if (c == GISEL_ERR_CAP_EXCEEDED)       { return "isel: selected-instruction capacity exceeded"; }
@@ -320,19 +463,24 @@ fn gpu_shader_error_name(code): i64 {
     if (c == SM75_ERR_UNSUPPORTED_OP) { return "sm75 isel: MIR op or type not selectable for NVIDIA yet"; }
     if (c == SM75_ERR_CAP_EXCEEDED) { return "sm75 isel: selected-instruction capacity exceeded"; }
     if (c == SM75_ERR_CONTROL_FLOW) { return "sm75 isel: a branch with back-edge phi copies on both of its edges"; }
-    if (c == SM75_ERR_BAD_OPERAND) { return "sm75 isel: an operand of a kind the instruction cannot take"; }
+    if (c == SM75_ERR_BAD_OPERAND) {
+        return "sm75 isel / regalloc / encode: an operand the instruction cannot take, or with no register";
+    }
     if (c == SM75_ERR_TOO_MANY_BINDINGS) { return "sm75 isel: binding index at or past 16"; }
-    if (c == SM75_ERR_REG_OVERFLOW) { return "sm75 regalloc: more live values than R0..R254"; }
+    if (c == SM75_ERR_REG_OVERFLOW) { return "sm75 regalloc: more live values than R0..R252 hold"; }
     if (c == SM75_ERR_ALLOC_SHORT) { return "sm75 regalloc: alloc[] shorter than cap_ids records"; }
     if (c == SM75_ERR_SASS_OVERFLOW) { return "sm75 emit: SASS would not fit the output buffer"; }
     if (c == SM75_ERR_UNRESOLVED_LABEL) { return "sm75 emit: a branch to a label not in the program"; }
     if (c == SM75_ERR_SCHEDULE) { return "sm75 schedule: a hazard needs more than 15 stall cycles, or ctl[] is short"; }
+    if (c == SM75_ERR_NO_EXIT) {
+        return "sm75 emit: the program does not end in EXIT or a branch (a block with no terminator)";
+    }
     if (c == GISEL_ERR_COND_NOT_COMPARE) {
         return "isel: branch / select condition is not an integer or OpFOrd compare result";
     }
     if (c == GISEL_ERR_UNCLOSED_SELECTION) { return "isel: divergent if never reached its merge label"; }
     # --- module staging ---
-    if (c == SHMOD_ERR_NULL_CTX)     { return "staging: null context"; }
+    if (c == SHMOD_ERR_NULL_CTX)     { return "staging: null context (or one with no backend / shader-module slot)"; }
     if (c == SHMOD_ERR_NULL_WORDS)   { return "staging: null SPIR-V pointer"; }
     if (c == SHMOD_ERR_TOO_SHORT)    { return "staging: buffer shorter than a SPIR-V header (20 bytes)"; }
     if (c == SHMOD_ERR_ISA_EMPTY)    { return "staging: compile produced no ISA"; }
@@ -343,8 +491,11 @@ fn gpu_shader_error_name(code): i64 {
     if (c == SHMOD_ERR_OOM)          { return "staging: shmod allocation failed"; }
     if (c == SHMOD_ERR_F64_GATE)     { return "staging: module uses f64 and MABDA_NATIVE_F64 is off"; }
     if (c == SHMOD_ERR_SRC_KIND)     { return "staging: source kind not accepted by the native backend"; }
-    if (c == SHMOD_ERR_LOCAL_SIZE)   { return "staging: LocalSize past the NVIDIA block limits (1024 threads)"; }
+    if (c == SHMOD_ERR_LOCAL_SIZE)   { return "staging: LocalSize 0, or a workgroup the device cannot launch"; }
     if (c == SHMOD_ERR_VALIDATION)   { return "wgpu rejected the module (gpu_last_error_message() has the reason)"; }
+    if (c == SHMOD_ERR_REG_BUDGET) {
+        return "staging: the kernel needs more registers than its LocalSize leaves a thread (NVIDIA: 64K a block)";
+    }
     return "unrecognized shader compile error";
 }
 
@@ -359,20 +510,52 @@ fn gpu_shader_error_print(): i64 {
     return 0;
 }
 
+# Release a shader module. Returns 0. A 0 module is a no-op on every backend (4.5.3: a
+# failed create returns 0, and on wgpu releasing that reached wgpuShaderModuleRelease(NULL),
+# which panics, a process abort, where native returned 0).
 fn gpu_shader_module_release(ctx, shmod): i64 {
     if (ctx == 0) { return 0; }
+    if (shmod == 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_SHADER_MODULE_RELEASE);
+    if (slot == 0) { return 0; }
     return fncall2(slot, ctx, shmod);
+}
+
+# @public — 4.5.3 (audit #380): the launch metadata of a native NVIDIA SASS module, which
+# SASS bytes do not carry. gpu_shader_module_create makes the module with the proof-of-life
+# kernel's (REGISTER_COUNT 4, nbind 0, a 1 x 1 x 1 block), and no public call could change
+# them: the render tier's own VS / FS need 24 registers, and every NVIDIA gate wrote the
+# module record's field by hand. `regcount` is the registers the program uses plus the 2
+# Volta+ reserves (4..255: the QMD's REGISTER_COUNT, the draw's SET_PIPELINE_REGISTER_COUNT);
+# `nbind` how many buffer pointers the kernel takes from c[0x0][0x160] (0: gpu_compute_dispatch's
+# `bp` is one (handle, va) pair; 1..16: the count-prefixed binding array); x, y, z the block
+# a dispatch launches (x, y 1..1024, z 1..64, at most 1024 threads, which must all be able to
+# hold `regcount` registers: 64 at 1024 threads). Call it before making a render pipeline
+# from the module (the pipeline takes the count at create). Returns 0, or GPU_ERR_* with
+# the reason recorded and nothing changed: GPU_ERR_SHADER for no module, a value out of
+# range, a released module, a SPIR-V module (its compile set its own) or one a render
+# pipeline already uses; GPU_ERR_OTHER for no context or another context's module;
+# GPU_ERR_NOT_IMPLEMENTED on wgpu and native AMD, whose modules are not SASS.  #skip-lint
+fn gpu_shader_module_set_sass_info(ctx, shmod, regcount, nbind, x, y, z): i64 {
+    if (ctx == 0) { return GPU_ERR_OTHER; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return GPU_ERR_OTHER; }
+    if (backend_kind(b) != BACKEND_KIND_NVIDIA) {
+        _gpu_err_record(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "gpu_shader_module_set_sass_info: only native NVIDIA takes SASS modules", 1);
+        return GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    }
+    return native_nv_shmod_set_sass_info(ctx, shmod, regcount, nbind, x, y, z);
 }
 
 # ================================================================
 # v3 Step 3g — ctx-aware compute dispatch (fncall6)
 # ================================================================
 # Slot signature: (ctx, shmod, x, y, z, bindings_ptr) → 0|err.
-# This is the highest-arity slot in the Backend interface and the
-# first time mabda exercises Cyrius-to-Cyrius fncall6 through a
-# struct slot. (Historical note: extern-C fncall6 into wgpu was long
+# This was the first time mabda exercised Cyrius-to-Cyrius fncall6
+# through a struct slot (PASS_DRAW_INDEXED and SURFACE_CONFIGURE_OF have
+# since taken seven arguments). (Historical note: extern-C fncall6 into wgpu was long
 # believed unreliable and worked around with struct-packing C shims;
 # cyrius 6.3.26 proved that a %fs/TLS init problem, not an ABI bug —
 # the wgpu path now calls fncall6 directly and this Cyrius-to-Cyrius
@@ -387,6 +570,23 @@ fn gpu_shader_module_release(ctx, shmod): i64 {
 # word is the buffer bound at @group(0) @binding(k), in the layout wgpu derives from the
 # module's one compute entry point (storage and uniform mixed); the pipeline is cached
 # per module (src/backend_wgpu_ctier.cyr). It needs the 4.3.1 launcher (83 slots).
+# A compiled kernel with no bindings takes bp = 0 (binds nothing) or a count-0 array
+# (bp+0 = 0) on every backend (4.5.3, audit #476: native AMD and NVIDIA refused bp = 0,
+# and NVIDIA read a count-0 array as its single pair, 8 bytes past it). Natively bp = 0
+# is refused (GPU_ERR_OTHER, the reason recorded) for a kernel that takes bindings and
+# for the pre-compiled ones that read a (handle, va) pair (AMD's v3.0 shader, NVIDIA
+# SASS that declares no binding array); on NVIDIA a compiled module takes the array at
+# every count, so the single pair is refused for it as a count mismatch.
+# Only DescriptorSet 0 exists here: the native compilers refuse a buffer in set 1 or above
+# at module create (LOWER_ERR_DESCRIPTOR_SET, 4.5.3; it aliased set 0's binding of the same
+# number before). No entry point is named: the module's one GLCompute entry point runs, and
+# a module with two is refused (gpu_shader_module_create_spirv).
+# Natively nothing bounds the kernel's accesses (4.5.3, audit #1008; see
+# gpu_shader_module_create_spirv): a grid larger than its buffers lets the kernel read
+# and write past them, into the context's other objects. Size the grid to the data.
+# A texture's bytes bound here keep its native layout (4.5.3, audit #290): on native AMD
+# a render target, a sampleable texture and a render-graph view have rows padded to 256
+# bytes (native_tex_row_pitch), a storage texture or a mip chain tight rows.
 
 fn gpu_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
@@ -401,5 +601,6 @@ fn gpu_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_COMPUTE_DISPATCH);
+    if (slot == 0) { return GPU_ERR_OTHER; }   # 4.5.3: no backend / no slot
     return fncall6(slot, ctx, shmod, x, y, z, bp);
 }

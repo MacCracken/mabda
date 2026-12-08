@@ -3,7 +3,10 @@
 # Ported from mabda/src/buffer.rs
 #
 # Buffer creation helpers, readback, and GrowableBuffer.
-# All functions use wgpu FFI function table.
+# The v2 helpers (create_*_buffer, read_buffer*, growable_buffer_*) call the wgpu FFI
+# function table directly; the gpu_buffer_* functions dispatch through the context's
+# backend slots (wgpu, native AMD, NVIDIA); gpu_copy_bytes and the workgroup helpers are
+# pure CPU.
 
 # ================================================================
 # Buffer creation helpers
@@ -98,32 +101,63 @@ fn read_buffer(device, queue, buffer, size): i64 {
 # Bounds:
 #   size > 0
 #   size <= max_bytes
+#   buffer != 0 (4.5.3: a null buffer reached wgpuBufferGetSize, which panics: an abort)
 #   size <= wgpu_buffer_get_size(buffer)
-# Any failure returns 0 without allocating staging or host memory.
+#   size rounded up to a multiple of 4 <= wgpu_buffer_get_size(buffer)
+# A bound failure returns 0 before any staging buffer or host memory is allocated; the
+# host block is allocated only after a successful map.
+#
+# 4.5.3 (audit): the defects 4.3.1 (MED-1, LOW-2) fixed in the v3 read,
+# _backend_wgpu_buffer_read, which this v2 copy of it had kept:
+#   - A buffer-to-buffer copy and a map move whole 4-byte words, so the copy, the staging
+#     buffer and the map cover `size` rounded up to a word, and `size` bytes are returned.
+#     An unaligned size used to fail (wgpu refused the copy and the map). A buffer whose
+#     size is not a word multiple cannot be read to its end (the last bound above).
+#   - The command encoder is released: one leaked per read.
+#   - A copy wgpu refuses at finish (a source without COPY_SRC, such as a buffer from
+#     create_uniform_buffer / _vertex_ / _index_ / _dispatch_indirect_buffer, or a
+#     destroyed one) returns 0, with wgpu's reason in gpu_last_error_message(). The map of
+#     the staging buffer nothing was copied into still succeeded, and its zeros came back
+#     as the data.
+#   - The result is copied with gpu_copy_bytes (it was the stdlib byte-loop memcpy).
 fn read_buffer_capped(device, queue, buffer, size, max_bytes): i64 {
     if (size <= 0)         { return 0; }
     if (size > max_bytes)  { return 0; }
+    if (buffer == 0)       { return 0; }
     var src_size = wgpu_buffer_get_size(buffer);
     if (size > src_size)   { return 0; }
+    var span = (size + 3) & (0 - 4);   # whole words
+    if (span < size)       { return 0; }   # size + 3 overflowed
+    if (span > src_size)   { return 0; }
 
     # Create staging buffer
-    var staging = create_staging_buffer(device, size, "readback_staging");
+    var staging = create_staging_buffer(device, span, "readback_staging");
     if (staging == 0) { return 0; }
 
     # Copy buffer → staging
     var encoder = wgpu_device_create_command_encoder(device, "readback_enc");
-    wgpu_command_encoder_copy_buffer_to_buffer(encoder, buffer, 0, staging, 0, size);
+    if (encoder == 0) {
+        wgpu_buffer_release(staging);
+        return 0;
+    }
+    wgpu_command_encoder_copy_buffer_to_buffer(encoder, buffer, 0, staging, 0, span);
     var cmd_buf = wgpu_command_encoder_finish(encoder, "readback_cmd");
+    wgpu_command_encoder_release(encoder);
+    if (cmd_buf == 0) {
+        wgpu_buffer_release(staging);
+        _read_buffer_refused();
+        return 0;
+    }
     wgpu_queue_submit_one(queue, cmd_buf);
 
     # Map and copy
-    var status = wgpu_buffer_map_sync(device, staging, WGPU_MAP_MODE_READ, 0, size);
+    var status = wgpu_buffer_map_sync(device, staging, WGPU_MAP_MODE_READ, 0, span);
     if (status != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) {
         wgpu_buffer_release(staging);
         return 0;
     }
 
-    var mapped = wgpu_buffer_get_const_mapped_range(staging, 0, size);
+    var mapped = wgpu_buffer_get_const_mapped_range(staging, 0, span);
     if (mapped == 0) {
         wgpu_buffer_unmap(staging);
         wgpu_buffer_release(staging);
@@ -132,11 +166,32 @@ fn read_buffer_capped(device, queue, buffer, size, max_bytes): i64 {
 
     # Copy to heap
     var result = alloc(size);
-    memcpy(result, mapped, size);
+    gpu_copy_bytes(result, mapped, size);
 
     wgpu_buffer_unmap(staging);
     wgpu_buffer_release(staging);
     return result;
+}
+
+# read_buffer_capped's copy was refused: the launcher's finish shim ran it under a
+# Validation scope, returned NULL, and recorded why (deps/wgpu_main.c, slot 75 reads it).
+# Move that into the GPU error record, as the v3 read does through _backend_wgpu_error_take,
+# so the reason reaches gpu_last_error_message() and a later gpu_error_take does not report
+# it again. Returns the GPU_ERR_* recorded (GPU_ERR_VALIDATION when the launcher had none;
+# 4.5.3: GPU_ERR_DEVICE_LOST / _OUT_OF_MEMORY for wgpu's lost-device / out-of-memory text,
+# as _backend_wgpu_error_take: _gpu_err_from_wgpu, src/error.cyr).
+fn _read_buffer_refused(): i64 {
+    var scratch = _gpu_err_scratch_buf();
+    var cnt[8];
+    store64(&cnt, 0);
+    var t = wgpu_take_uncaptured_error(scratch, GPU_ERROR_MESSAGE_CAP, &cnt);
+    var code = _gpu_err_from_wgpu(t, scratch);
+    if (code == 0) {
+        _gpu_err_record(GPU_ERR_VALIDATION, "read_buffer: wgpu refused the copy into the staging buffer", 1);
+        return GPU_ERR_VALIDATION;
+    }
+    _gpu_err_record(code, scratch, load64(&cnt));
+    return code;
 }
 
 # ================================================================
@@ -153,46 +208,98 @@ fn read_buffer_capped(device, queue, buffer, size, max_bytes): i64 {
 # which take (device, queue, buffer, size) and return an alloc-and-
 # fill heap pointer. Those stay for v2.x consumer compatibility and
 # retire alongside the v3.x→v5.1 buffer-name shim retirement.
+#
+# 4.5.3 (4.3.1 LOW-1 completed): backend_get_slot returns 0 for a context that was never
+# wired with a backend, and every dispatcher below refuses a 0 slot (until 4.5.3 these
+# fncalled it: a jump to address 0) the way the texture and render dispatchers do.
+#
+# 4.5.3 (audit finding 472): a null buffer is GPU_ERR_BUFFER (recorded) on every backend, in
+# gpu_buffer_read and gpu_buffer_write. The native AMD / NVIDIA slots answer GPU_ERR_OTHER
+# for one and wgpu's GPU_ERR_BUFFER, so a caller branching on the code saw two values for
+# one mistake. On wgpu a read is at most 256 MiB (_BACKEND_WGPU_READ_CAP); native AMD /
+# NVIDIA have no cap.
 
 fn gpu_buffer_read(ctx, buf, off, ptr, n): i64 {
     if (ctx == 0) { return GPU_ERR_BUFFER; }
+    if (buf == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_buffer_read: null buffer", 1);
+        return GPU_ERR_BUFFER;
+    }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_BUFFER_READ);
+    if (slot == 0) { return GPU_ERR_BUFFER; }
     return fncall5(slot, ctx, buf, off, ptr, n);
 }
 
-# Allocate a GPU buffer of `size` bytes with the given usage flags.
-# Returns the backend handle (an opaque u64); 0 on failure.
+# Allocate a GPU buffer of `size` bytes with the given GPU_BUFFER_USAGE_* flags.
+# Returns the backend handle (an opaque u64); 0 on failure. 4.5.3: refused on every
+# backend, with the reason recorded (gpu_last_error / gpu_last_error_message): a size
+# <= 0 (a zero-length buffer, which WebGPU allows, now returns 0 on wgpu as it always
+# did on native), and a usage with any bit past the ten WebGPU buffer usages (MAP_READ
+# 0x1 .. QUERY_RESOLVE 0x200): wgpu-native's create panics on an unknown bit, a process
+# abort. On wgpu a buffer its validation refuses (past maxBufferSize) returns 0 with
+# wgpu's reason; it was an invalid handle. MAP_READ / MAP_WRITE are accepted and have no
+# effect on wgpu, as on native (see _backend_wgpu_buffer_create).
 fn gpu_buffer_create(ctx, size, usage): i64 {
     if (ctx == 0) { return 0; }
+    if (size <= 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_buffer_create: size must be > 0", 1);
+        return 0;
+    }
+    if ((usage & (0 - 0x400)) != 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_buffer_create: usage has bits outside GPU_BUFFER_USAGE_*", 1);
+        return 0;
+    }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_BUFFER_CREATE);
+    if (slot == 0) { return 0; }
     return fncall3(slot, ctx, size, usage);
 }
 
-# Write n bytes from ptr into buf at off. Returns 0 on success.
+# Write n bytes from ptr into buf at off. Returns 0 on success, or a GPU_ERR_* code:
+# GPU_ERR_BUFFER (recorded) for a null buffer on every backend (4.5.3, audit finding 472;
+# see above). On wgpu, off and n must be multiples of 4 (WebGPU's queue write; otherwise
+# GPU_ERR_BUFFER, recorded), where native AMD / NVIDIA take any byte size: keep a write
+# that must run on both backends 4-byte aligned.
 fn gpu_buffer_write(ctx, buf, off, ptr, n): i64 {
     if (ctx == 0) { return GPU_ERR_BUFFER; }
+    if (buf == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "gpu_buffer_write: null buffer", 1);
+        return GPU_ERR_BUFFER;
+    }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_BUFFER_WRITE);
+    if (slot == 0) { return GPU_ERR_BUFFER; }
     return fncall5(slot, ctx, buf, off, ptr, n);
 }
 
-# Release a GPU buffer obtained from gpu_buffer_create. Returns 0.
+# Release a GPU buffer obtained from gpu_buffer_create. Returns 0, or a GPU_ERR_* on
+# native AMD: GPU_ERR_OTHER for a render-graph transient view (release the graph), or
+# the wait error when the context's queued work, which may still use the buffer, could
+# not be waited out (the buffer is then kept). A 0 buffer is a no-op on every backend
+# (4.5.3: on wgpu it reached wgpuBufferRelease(NULL), which panics: a process abort,
+# where native returned 0).
 fn gpu_buffer_release(ctx, buf): i64 {
     if (ctx == 0) { return 0; }
+    if (buf == 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_BUFFER_RELEASE);
+    if (slot == 0) { return 0; }
     return fncall2(slot, ctx, buf);
 }
 
 # v3.2 X.5 — copy `bytes` from src_buf to dst_buf on an implicit
 # TRANSFER queue (native: the SDMA ring; wgpu: the single device
 # queue). Synchronous: blocks until the copy retires, so dst is
-# readable on return. Resolves the transfer queue, then routes through
-# the buffer_copy backend slot. Returns 0 on success or a GPU_ERR_*
-# code (GPU_ERR_NOT_IMPLEMENTED if the active backend has no filler  #skip-lint
-# wired yet). See also gpu_queue_transfer_copy for an explicit queue.
+# readable on return. Checks the backend's buffer_copy slot, then
+# resolves the transfer queue and routes through that slot. Returns 0 on
+# success or a GPU_ERR_* code: GPU_ERR_OTHER for a context without a backend,
+# GPU_ERR_NOT_IMPLEMENTED when the backend has no copy filler (NVIDIA),  #skip-lint
+# GPU_ERR_OTHER when it has one but no transfer queue resolves. 4.5.3 (audit):
+# the queue was resolved first, so a backend with neither slot (NVIDIA) got
+# GPU_ERR_OTHER, never the documented code; checking the slot first also
+# creates no queue for a copy that cannot run. See also gpu_queue_transfer_copy
+# for an explicit queue.
 fn gpu_buffer_copy(ctx, src_buf, dst_buf, bytes): i64 {
     if (ctx == 0) { return GPU_ERR_BUFFER; }
     # WebGPU's copy_buffer_to_buffer requires a 4-byte-multiple size; the
@@ -200,11 +307,12 @@ fn gpu_buffer_copy(ctx, src_buf, dst_buf, bytes): i64 {
     # so a portable copy behaves identically on both backends (audit
     # 2026-06-15 HIGH-1) rather than succeeding on native + faulting on wgpu.
     if ((bytes & 3) != 0) { return GPU_ERR_BUFFER; }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return GPU_ERR_OTHER; }
+    var slot = backend_get_slot(b, BACKEND_SLOT_BUFFER_COPY);
+    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }  #skip-lint
     var q = gpu_queue_get(ctx, QUEUE_KIND_TRANSFER);
     if (q == 0) { return GPU_ERR_OTHER; }
-    var slot = backend_get_slot(gpu_ctx_backend(ctx),
-      BACKEND_SLOT_BUFFER_COPY);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }  #skip-lint
     return fncall5(slot, ctx, q, src_buf, dst_buf, bytes);
 }
 
@@ -216,7 +324,9 @@ fn gpu_buffer_copy(ctx, src_buf, dst_buf, bytes): i64 {
 # removed for aarch64), ~530 MB/s on the Cezanne: a 1080p frame's upload +
 # readback cost ~30 ms on the native backends, ten times the kernel. Every mabda
 # bulk copy (native AMD / NVIDIA buffer write + read, wgpu buffer and texture
-# readback) now goes through gpu_copy_bytes. The stdlib fix is upstream
+# readback; since 4.5.3 also native AMD / NVIDIA texture write + read, which 4.3.0
+# missed, and the native draw's pipeline-block splice) goes through gpu_copy_bytes.
+# The stdlib fix is upstream
 # (cyrius/docs/development/issues/2026-11-02-memcpy-memset-byte-loops-dominate-
 # frame-copies.md); this helper stops mabda waiting on it.
 
@@ -292,10 +402,35 @@ fn gpu_buffer_map(ctx, buf): i64 {
 #   +16: generation (i64, incremented on growth — invalidates bind groups)
 #   +24: usage      (i64, WGPUBufferUsage flags)
 
+# A GrowableBuffer of `initial_capacity` bytes with `usage` (WGPU_BUFFER_USAGE_* flags), or
+# 0 with the reason recorded (gpu_last_error / gpu_last_error_message). 4.5.3 (audit):
+# refused before any wgpu call, as gpu_buffer_create refuses them, a capacity <= 0 and a
+# usage with a bit past the ten WebGPU buffer usages (wgpu-native's create panics on an
+# unknown bit: a process abort). The create is error-scoped: a buffer wgpu refuses (past
+# maxBufferSize) is released and 0 returned. Until 4.5.3 the record came back whatever
+# happened, holding the refused (invalid) handle or 0. A 0 passed on is safe: the
+# accessors answer 0 and growable_buffer_update refuses it (-1).
 fn growable_buffer_new(device, initial_capacity, usage): i64 {
-    var gb = alloc(32);
+    if (initial_capacity <= 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_new: the capacity must be > 0", 1);
+        return 0;
+    }
+    if ((usage & (0 - 0x400)) != 0) {   # past QUERY_RESOLVE (0x200); a negative usage too
+        _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_new: usage has bits outside WGPU_BUFFER_USAGE_*", 1);
+        return 0;
+    }
     var desc = wgpu_buffer_descriptor("growable", usage, initial_capacity, 0);
+    var scoped = _wgpu_scope_open(device);
     var buf = wgpu_device_create_buffer(device, desc);
+    if (_wgpu_scope_end(0, scoped, device) != 0) {   # wgpu's reason recorded
+        if (buf != 0) { wgpu_buffer_release(buf); }
+        return 0;
+    }
+    if (buf == 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_new: wgpuDeviceCreateBuffer returned null", 1);
+        return 0;
+    }
+    var gb = alloc(32);
     store64(gb, buf);
     store64(gb + 8, initial_capacity);
     store64(gb + 16, 0);
@@ -303,12 +438,49 @@ fn growable_buffer_new(device, initial_capacity, usage): i64 {
     return gb;
 }
 
-fn growable_buffer_handle(gb): i64 { return load64(gb); }
-fn growable_buffer_capacity(gb): i64 { return load64(gb + 8); }
-fn growable_buffer_generation(gb): i64 { return load64(gb + 16); }
+fn growable_buffer_handle(gb): i64 {
+    if (gb == 0) { return 0; }
+    return load64(gb);
+}
+fn growable_buffer_capacity(gb): i64 {
+    if (gb == 0) { return 0; }
+    return load64(gb + 8);
+}
+fn growable_buffer_generation(gb): i64 {
+    if (gb == 0) { return 0; }
+    return load64(gb + 16);
+}
 
-# Update buffer contents — grows if needed, returns 1 if grown (bind group invalidated)
+# Where growable_buffer_update stops doubling: WebGPU's default maxBufferSize (256 MiB),
+# the limit the launcher's device has (it requests no requiredLimits). A larger `size`
+# is still asked for as is.
+const _GROWABLE_BUFFER_GROWTH_CAP = 268435456;
+
+# Update buffer contents — grows if needed, returns 1 if grown (bind group invalidated),
+# 0 if it fit. 4.5.3: the doubling stops at _GROWABLE_BUFFER_GROWTH_CAP, and the new
+# buffer is created, error-scoped, BEFORE the old one is released. When wgpu refuses it
+# (or the create returns 0), the old buffer, capacity and generation are kept, nothing is
+# written, and the call returns -1 with the reason in gpu_last_error_message(): wgpu's,
+# or GPU_ERR_BUFFER and mabda's for a create that returned 0 with no error. Until 4.5.3 a
+# doubling past maxBufferSize (a 160 MiB buffer asked for 170 MiB) swapped a valid
+# buffer for an invalid 320 MiB one that every later write went to. A 0 `gb` (a refused
+# growable_buffer_new, 4.5.3) returns -1 and writes nothing; the channel keeps new's reason.
+# 4.5.3 (review, the storage_buffer_write class): a negative size, and a null `data` with
+# a size, return -1 with GPU_ERR_BUFFER recorded before anything is created or written. A
+# negative size skipped the grow and reached wgpuQueueWriteBuffer as a huge u64; null data
+# handed wgpu-native a slice at address 0, which its copy reads (a crash, past any scope).
 fn growable_buffer_update(gb, device, queue, data, size): i64 {
+    if (gb == 0) { return 0 - 1; }
+    if (size < 0) {
+        _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_update: negative size", 1);
+        return 0 - 1;
+    }
+    if (size > 0) {
+        if (data == 0) {
+            _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_update: null data with a size", 1);
+            return 0 - 1;
+        }
+    }
     var cap = load64(gb + 8);
     var grew = 0;
     if (size > cap) {
@@ -318,14 +490,24 @@ fn growable_buffer_update(gb, device, queue, data, size): i64 {
         # number and `size > new_cap` takes the wrong branch (audit MED-2).
         var new_cap = cap * 2;
         if (new_cap < cap) { new_cap = size; }
+        if (new_cap > _GROWABLE_BUFFER_GROWTH_CAP) { new_cap = _GROWABLE_BUFFER_GROWTH_CAP; }
         if (size > new_cap) { new_cap = size; }
-        # Release old buffer
-        var old = load64(gb);
-        if (old != 0) { wgpu_buffer_release(old); }
-        # Create new
+        # Create the new buffer first, so a refusal leaves the old one in place.
         var usage = load64(gb + 24);
         var desc = wgpu_buffer_descriptor("growable", usage, new_cap, 0);
+        var scoped = _wgpu_scope_open(device);
         var new_buf = wgpu_device_create_buffer(device, desc);
+        if (_wgpu_scope_end(0, scoped, device) != 0) {
+            if (new_buf != 0) { wgpu_buffer_release(new_buf); }
+            return 0 - 1;
+        }
+        if (new_buf == 0) {
+            _gpu_err_record(GPU_ERR_BUFFER, "growable_buffer_update: wgpuDeviceCreateBuffer returned null", 1);
+            return 0 - 1;
+        }
+        # Then release the old one.
+        var old = load64(gb);
+        if (old != 0) { wgpu_buffer_release(old); }
         store64(gb, new_buf);
         store64(gb + 8, new_cap);
         store64(gb + 16, load64(gb + 16) + 1);  # increment generation

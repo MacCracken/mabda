@@ -82,13 +82,25 @@ fn instance_data_attributes(): i64 {
 # ================================================================
 #
 # InstanceBuffer struct layout (24 bytes):
-#   +0: buffer   (WGPUBuffer handle, 8)
-#   +8: count    (i64, current instance count)
-#   +16: capacity (i64, allocated capacity in instances)
+#   +0: buffer   (a gpu_buffer_create handle, VERTEX | COPY_DST; 0 until the first
+#                 instance_buffer_update, and after instance_buffer_release)
+#   +8: count    (i64, the instances the last update wrote)
+#   +16: capacity (i64, in instances: what instance_buffer_new was given, then the size of
+#                 the buffer the last growing update created)
+#
+# 4.5.3 (audit finding 211): the record was all there was. Its header promised a GPU
+# buffer "set on first update", but no update or release existed (Rust 1.0's
+# InstanceBuffer had both), so the handle and count stayed 0 whatever a consumer did.
+# instance_buffer_update and instance_buffer_release (new in 4.5.3) finish it on the v3
+# buffer API, so they work on every backend. Drawing from it is wgpu-only: bind the handle
+# (the WGPUBuffer itself) as an instance-step vertex buffer with
+# gpu_render_pass_set_vertex_buffer, stride INSTANCE_DATA_SIZE and the attributes above,
+# then draw with an instance_count past 1. The native render tiers (AMD, NVIDIA) fill no
+# set_vertex_buffer slot and refuse an instance_count other than 1.
 
 fn instance_buffer_new(capacity): i64 {
     var ib = alloc(24);
-    store64(ib, 0);           # buffer handle (set on first update)
+    store64(ib, 0);           # buffer handle (created by the first update)
     store64(ib + 8, 0);       # count
     store64(ib + 16, capacity);
     return ib;
@@ -97,3 +109,115 @@ fn instance_buffer_new(capacity): i64 {
 fn instance_buffer_handle(ib): i64 { return load64(ib); }
 fn instance_buffer_count(ib): i64 { return load64(ib + 8); }
 fn instance_buffer_capacity(ib): i64 { return load64(ib + 16); }
+
+# The smallest buffer an update creates, in instances (1.0's with_capacity floor).
+const _INSTANCE_BUFFER_MIN = 16;
+# The largest count, and buffer capacity, an update takes: (2^63 - 1) / 120, so count * 3
+# and every byte size below (at most a capacity, or count * 3 / 2, times 80) stay inside
+# an i64. Every backend refuses a buffer that large long before.
+const _INSTANCE_BUFFER_MAX = 76861433640456465;
+
+fn _instance_buffer_fail(code, msg): i64 {
+    _gpu_err_record(code, msg, 1);
+    return code;
+}
+
+# Write `count` InstanceData records (INSTANCE_DATA_SIZE bytes each, packed) from `data`
+# to the instance buffer's GPU buffer at offset 0, and set its count. The first update
+# creates the buffer, at the capacity (at least 16 instances). A count past the capacity
+# grows it, as Rust 1.0's InstanceBuffer::update did: a new buffer of count * 3 / 2
+# instances (at least 16), whose write replaces the old buffer, which is then released.
+# A count of 0 sets the count to 0 and writes nothing.
+#
+# Returns 0, or a GPU_ERR_* with the record unchanged (handle, count and capacity) and a
+# buffer the call created released again. Its own refusals are recorded (gpu_last_error /
+# gpu_last_error_message): a null ctx or record, a negative count, data 0 with a count, or
+# a count or capacity past _INSTANCE_BUFFER_MAX. A refused create returns GPU_ERR_BUFFER
+# with a reason recorded: the one gpu_buffer_create or the backend records, else this
+# call's (a context without a backend or a buffer create slot, or a backend that gives no
+# reason). A failed write returns the write's code. A failed release of the old buffer,
+# after a growing write, returns the release's: native AMD keeps a buffer whose queued
+# work could not be waited out, and so does the record, so a later growing update or
+# instance_buffer_release can free it. A created buffer whose own release then fails
+# stays with the backend, outside the record (which holds one handle).
+fn instance_buffer_update(ctx, ib, data, count): i64 {
+    if (ctx == 0) { return _instance_buffer_fail(GPU_ERR_OTHER, "instance_buffer_update: null ctx"); }
+    if (ib == 0) { return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: null instance buffer"); }
+    if (count < 0) { return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: negative count"); }
+    if (count > _INSTANCE_BUFFER_MAX) {
+        return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: count past what a buffer can hold");
+    }
+    if (count == 0) {
+        store64(ib + 8, 0);
+        return 0;
+    }
+    if (data == 0) { return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: null data"); }
+    var buf = load64(ib);
+    var cap = load64(ib + 16);
+    var ncap = cap;
+    var grow = 0;
+    if (buf == 0) { grow = 1; }
+    if (count > cap) {
+        grow = 1;
+        ncap = count * 3 / 2;
+    }
+    var nb = 0;
+    if (grow == 1) {
+        if (ncap < _INSTANCE_BUFFER_MIN) { ncap = _INSTANCE_BUFFER_MIN; }
+        if (ncap > _INSTANCE_BUFFER_MAX) {
+            return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: capacity past what a buffer holds");
+        }
+        var usage = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST;
+        var recs = _gpu_err_seq;
+        nb = gpu_buffer_create(ctx, ncap * INSTANCE_DATA_SIZE, usage);
+        if (nb == 0) {
+            # gpu_buffer_create records nothing for a context without a backend or a buffer
+            # create slot, and a backend may refuse without a reason: leave this call's then.
+            if (_gpu_err_seq == recs) {
+                return _instance_buffer_fail(GPU_ERR_BUFFER, "instance_buffer_update: the buffer create was refused");
+            }
+            return GPU_ERR_BUFFER;
+        }
+    }
+    var target = buf;
+    if (nb != 0) { target = nb; }
+    var rc = gpu_buffer_write(ctx, target, 0, data, count * INSTANCE_DATA_SIZE);
+    if (rc != 0) {
+        if (nb != 0) { gpu_buffer_release(ctx, nb); }
+        return rc;
+    }
+    if (nb != 0) {
+        if (buf != 0) {
+            # A release that fails (native AMD: a wait that failed) keeps the old buffer, so
+            # the record keeps it and the new one goes back. Moving to the new handle anyway
+            # (as this did) lost the kept buffer for good.
+            var orc = gpu_buffer_release(ctx, buf);
+            if (orc != 0) {
+                gpu_buffer_release(ctx, nb);
+                return orc;
+            }
+        }
+        store64(ib, nb);
+        store64(ib + 16, ncap);
+    }
+    store64(ib + 8, count);
+    return 0;
+}
+
+# Release the instance buffer's GPU buffer and zero its handle and count; the capacity
+# stays (the next update creates a buffer that size). Null-safe (a null ctx or record is
+# a no-op), and a second call releases nothing. Returns 0, or gpu_buffer_release's
+# GPU_ERR_*: native AMD keeps a buffer whose queued work could not be waited out, and so
+# does the record, so a later call can release it.
+fn instance_buffer_release(ctx, ib): i64 {
+    if (ctx == 0) { return 0; }
+    if (ib == 0) { return 0; }
+    var buf = load64(ib);
+    if (buf != 0) {
+        var rc = gpu_buffer_release(ctx, buf);
+        if (rc != 0) { return rc; }
+    }
+    store64(ib, 0);
+    store64(ib + 8, 0);
+    return 0;
+}

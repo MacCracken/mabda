@@ -7,14 +7,15 @@
 # 32-bit literal dword, or (N.5b) an ABI register; each op dispatches to the
 # right encoder + format.
 #
-# N.5a SCOPE: the single-dword ALU/control formats the current isel already
-# produces over SSA-or-constant operands — SOP2, VOP1 (CVT), VOP2 (incl. the
-# rev-operand shifts), SOPP (s_waitcnt / s_endpgm) — plus the literal-dword path.
-# FLAT load/store, VOP3 (v_mul_lo_u32 / add3 / bfe / or3), GISEL_EXTRACT, and
-# builtin/buffer operands fail loud (CMP_ERR_*) — they land with the ABI module
-# in N.5b+. The driver returns the end byte position so the caller appends
-# gfx9_emit_prefetch_pad. Pure byte math; no syscalls. Included after
-# gfx9_waitcnt.cyr (drives gfx9_isel + gfx9_regalloc + gfx9_encode accessors).
+# SCOPE: every record gfx9_isel and gfx9_waitcnt produce — the scalar formats (SOP1, SOP2,
+# SOPC, SOPK s_setreg, SOPP s_waitcnt / s_endpgm / branches), the vector ones (VOP1, VOP2 with
+# the rev-operand shifts, VOPC, VOP3a, VOP3b v_div_scale), FLAT global load / store through a
+# binding's USER_DATA pair (gfx9_abi.cyr), GISEL_EXTRACT of the ABI builtins, the literal-dword
+# path and the materialization scratch (CMP_SCRATCH_*). A record or operand no encoder takes
+# fails loud (CMP_ERR_*) rather than encode something else. (N.5a encoded only SOP2 / VOP1 /
+# VOP2 / SOPP; FLAT, VOP3 and EXTRACT came with the ABI module, N.5b-N.5c.) The driver returns
+# the end byte position so the caller appends gfx9_emit_prefetch_pad. Pure byte math; no
+# syscalls. Included after gfx9_abi.cyr (drives gfx9_isel + gfx9_regalloc + gfx9_encode accessors).
 #
 # The OPERAND FILE (VGPR vs SGPR) of an SSA value is the destination class of the
 # instruction that DEFINES it (gisel_writes_vgpr) — NOT its uniformity (the N.4a
@@ -23,10 +24,11 @@
 # against it. Every SSA operand of a straight-line program is defined earlier in
 # the same list, so the map covers them all.
 
-# Error codes (disjoint from mir 20-25, lower 26-27, regalloc 50-52, waitcnt 60-61,
-# gisel 100-101).
-const CMP_ERR_UNSUPPORTED_OP    = 70;   # a GISEL op N.5a does not encode yet
-const CMP_ERR_UNSUPPORTED_OPERAND = 71;   # a builtin/buffer/ptr operand (N.5b)
+# Error codes 70-79 and 83-91 (80-82 are gfx9_abi.cyr's ABI_ERR_*, which gfx9_compile returns
+# unchanged). Every stage's band, in one table: gpu_shader_error_name (src/compute.cyr).
+const CMP_ERR_UNSUPPORTED_OP    = 70;   # a GISEL op no encoder takes (_cmp_emit_one's fall-through)
+const CMP_ERR_UNSUPPORTED_OPERAND = 71;   # an operand of a kind its slot cannot take (a builtin /
+# buffer / ptr id or id 0 where a value belongs; an EXTRACT of something other than a builtin)
 const CMP_ERR_NO_VGPR_OPERAND   = 72;   # a VALU op with no VGPR operand for vsrc1
 const CMP_ERR_BAD_SALU_OPERAND  = 73;   # a SALU op handed a VGPR operand
 const CMP_ERR_TWO_LITERALS      = 74;   # >1 literal in one instruction (illegal)
@@ -35,13 +37,30 @@ const CMP_ERR_VOP3_LITERAL      = 76;   # a 32-bit literal operand in a VOP3 (no
 const CMP_ERR_FLAT_CONST_OFFSET = 77;   # const-offset access chain (off_id 0); backstop, see _cmp_vgpr_operand
 const CMP_ERR_FLAT_NONVGPR      = 78;   # a FLAT offset/data operand not in a VGPR (uniform → needs materialization)
 const CMP_ERR_BINDING_RANGE     = 79;   # a binding outside the loaded USER_DATA region
-const CMP_ERR_UNSUPPORTED_BUILTIN = 83;   # an EXTRACT of a builtin N.5c does not resolve yet (WGID/GID)
+const CMP_ERR_UNSUPPORTED_BUILTIN = 83;   # an EXTRACT of a builtin with no ABI register (only
+# LocalInvocationId and WorkgroupId have one; lowering expands GlobalInvocationId first)
 const CMP_ERR_VALIDATE          = 84;   # spirv_validate_stream rejected the input
 const CMP_ERR_TABLE             = 85;   # a type/const/deco table builder rejected the
 # input (malformed, or id_bound past a table's length) (N-HARDEN.1)
 const CMP_ERR_UNRESOLVED_LABEL  = 86;   # a branch targets a label not in the program (N.7)
 const CMP_ERR_TOO_MANY_BRANCHES = 87;   # branch count exceeds the patch-list scratch (N.7)
 const CMP_ERR_ISA_OVERFLOW      = 88;   # the ISA would not fit the caller's isa_len (4.4.0)
+# 4.5.3 (audit) — an SSA operand no selected record defines, so regalloc gave it no register (its
+# reg is regalloc's -1). An integer compare's result lives in SCC / VCC, never a register, so a copy
+# of one (a bool OpPhi, a bool-vector component, a uniform ISELECT's value copy) lands here. Before
+# 4.5.3 the -1 resolved through gfx9_sgpr to 255 = GFX9_SRC_LITERAL and the copy encoded as
+# `v_mov_b32 vN, 0`: the condition was constant false, with no error.
+const CMP_ERR_UNALLOCATED_OPERAND = 89;
+# 4.5.3 (audit) — a VALU instruction reading two different SGPRs: GFX9 has ONE constant-bus slot
+# per VALU op (inline constants are free; llvm-mc: "violates constant bus restrictions"). gfx9_isel
+# copies the extra operand into a VGPR; this is the encoder's backstop (_emit_select).
+const CMP_ERR_CONSTANT_BUS      = 90;
+# 4.5.3 (audit #1035) — a record that writes a register has no register to write: its dst is id 0
+# (a SPIR-V result <id> of 0, which lowering now refuses) or a value regalloc never allocated (an
+# id a later instruction redefined as a constant). Every emitter read gfx9_reg(alloc, dst) raw, so
+# regalloc's -1 encoded as v255 (or s127), and the f64-pair forms also wrote dst + 1 = v0 — the
+# preloaded LocalInvocationId.x when the kernel reads it. _cmp_dst_reg is the one place they ask.
+const CMP_ERR_UNALLOCATED_DST   = 91;
 
 # Top-level compile context (caller buffer, CC_SIZE = 136 B): the stage scratch.
 # THE SCRATCH-BUFFER CONTRACT (4.4.0): every capacity-scaled buffer sits beside its
@@ -98,6 +117,20 @@ fn gfx9_cc_buf(cc, slot, buf, len): i64 {
 const CMP_RECORD_MAX_BYTES = 32;
 const CMP_PREFETCH_PAD_BYTES = 64;   # gfx9_emit_prefetch_pad: 16 x s_nop
 
+# The materialization scratch (a stack record gfx9_emit_program_ex hands the emitters that use
+# it, 16 B). VOP3 has no literal form, FLAT store data must be a VGPR, and so must a VOP2's
+# vsrc1, so _emit_vop3_2src (a literal operand), _emit_flat_store (a constant value), and since
+# 4.5.3 _emit_vop2 / _emit_fabs (a vsrc1 operand not in a VGPR: a reversed shift's constant or
+# SGPR value, a two-constant FMin, FAbs of a constant; audit #353 / #1019) first `v_mov_b32`
+# that operand into one spare VGPR (_cmp_mov_to_scratch):
+#   +0  CMP_SCRATCH_VGPR  that VGPR: one past every allocated VGPR, pair-wide (gfx9_hw_vgpr(hw))
+#   +8  CMP_SCRATCH_USED  the VGPR an emitter wrote into, or -1 — gfx9_compile's RSRC1 grant
+#                         covers it. 4.5.3 (audit): the grant was re-derived by a separate
+#                         predicate that knew v_mul_lo_u32 and the 32-bit store only.
+const CMP_SCRATCH_VGPR = 0;
+const CMP_SCRATCH_USED = 8;
+const CMP_SCRATCH_SIZE = 16;
+
 # Compile output descriptor (caller buffer, 40 B).
 const DESC_ISA_LEN    = 0;    # ISA byte length (incl. the prefetch pad)
 const DESC_RSRC1      = 8;
@@ -108,9 +141,10 @@ const DESC_NUM_BINDINGS = 32;
 const CMP_ISEL_CAP  = 1024;  # max selected instrs (the cap derived from CC_ISEL_LEN is clamped to it) —
 # matched to the MIR_MAX_CAP_IDS = 1024 id ceiling so a kernel at the cap can still select an
 # instr per value (256 before 4.4.0, with the id ceiling).
-# ⛔ WAS 104, WHICH CONTRADICTED THE TWO COMMENTS DIRECTLY BELOW AND THE ONE AT :89.
-# This cap is EXCLUSIVE — `gfx9_regalloc.cyr:59` loops `while (r < cap)` — so 104 permitted the
-# allocator to hand out s102 and s103. Those are FLAT_SCRATCH_LO/HI on GFX9, and `gfx9_sgpr(n)` is
+
+# ⛔ GFX9_SGPR_CAP WAS 104, WHICH CONTRADICTED ITS OWN "s0..s101" COMMENT AND THE EXEC-SAVE NOTE.
+# This cap is EXCLUSIVE — _ra_claim (gfx9_regalloc.cyr) loops `while (r < cap)` — so 104 let the
+# allocator hand out s102 and s103. Those are FLAT_SCRATCH_LO/HI on GFX9, and `gfx9_sgpr(n)` is
 # `return n & 0xFF` with NO range check, so they would encode as operand codes 102/103 and silently
 # alias the reserved pair. No diagnostic, no fault — wrong ISA that assembles cleanly.
 # ⭐ Confirmed against the reference assembler: llvm-mc 22.1.8 ACCEPTS `.amdhsa_next_free_sgpr 102`
@@ -119,10 +153,15 @@ const CMP_ISEL_CAP  = 1024;  # max selected instrs (the cap derived from CC_ISEL
 # aliased registers. That is a wrong-and-silent -> fail-loud change, not an API change.
 const GFX9_SGPR_CAP = 102;   # GFX9 addressable general SGPRs (s0..s101) — EXCLUSIVE ceiling
 const GFX9_VGPR_CAP = 256;   # GFX9 VGPR file
-# Divergent control flow saves the old EXEC mask into a fixed 64-bit SGPR pair at the
-# top of the usable general-SGPR range (s[100:101] — s102+ are reserved for FLAT_SCRATCH
-# / XNACK / VCC on GFX9). When a kernel has divergent CF, the regalloc cap drops to this
-# so the pair is never allocated, and the rsrc1 SGPR count is bumped to cover s101.
+# Divergent control flow (an if, an if / else, a loop with a divergent exit) saves EXEC in a
+# STACK of 64-bit SGPR pairs at the top of the general-SGPR range (s102+ are FLAT_SCRATCH /
+# XNACK / VCC on GFX9): gfx9_isel gives nesting depth d the pair s[100-2d:101-2d]
+# (GISEL_CF_TOP_PAIR, down to s[86:87] at GISEL_CF_MAX_DEPTH 8). gfx9_compile caps the regalloc
+# at the deepest pair the kernel uses (_cmp_exec_save_base), so 2 SGPRs go per nesting level, and
+# makes the rsrc1 SGPR count cover s101 (GFX9_EXEC_SAVE_COUNT). (4.3.1 and before: one pair.)
+# GFX9_EXEC_SAVE_SGPR is that single pair's base, the depth-0 pair now (= GISEL_CF_TOP_PAIR).
+# Deprecated (4.5.3, audit #362): no code reads it since 4.4.0; kept because the dist bundle
+# exports it and a patch release does not shrink that surface.
 const GFX9_EXEC_SAVE_SGPR  = 100;
 const GFX9_EXEC_SAVE_COUNT = 102;   # general-SGPR count that covers s[100:101]
 
@@ -133,13 +172,15 @@ const GFX9_EXEC_SAVE_COUNT = 102;   # general-SGPR count that covers s[100:101]
 # VGPR 256+n / GFX9_SRC_LITERAL 255 = a literal dword follows). `is_imm` non-zero
 # means the field IS an inline immediate value; otherwise the field is a MIR <id>
 # (CONST -> its bits; SSA -> its physical register + file). Returns a negative
-# error for a builtin/buffer/ptr operand (N.5b) or the id-0 sentinel.
+# error for a builtin/buffer/ptr operand (those reach their ABI register through
+# _emit_extract / _cmp_flat_saddr, never as an operand), the id-0 sentinel, or a
+# value with no register (CMP_ERR_UNALLOCATED_OPERAND).
 fn _cmp_resolve(m, alloc, isvgpr, field, is_imm): i64 {
     if (is_imm != 0) { return gfx9_inline_int(field); }
     if (field == 0) { return 0 - CMP_ERR_UNSUPPORTED_OPERAND; }
     var k = mir_val_kind(m, field);
     if (k == MIR_VK_CONST) {
-        # An f32 constant uses the float inline-operand codes (±0.5/1/2/4); integers use
+        # An f32 constant uses the float inline-operand codes (+0.0, ±0.5/1/2/4); integers use
         # the integer inline range. Anything else resolves to a literal.
         if (mir_val_type(m, field) == MIR_T_F32) { return gfx9_inline_float(mir_val_payload(m, field)); }
         # An f64 constant is a 64-bit value VOP3 cannot encode as a literal — it MUST be
@@ -151,6 +192,10 @@ fn _cmp_resolve(m, alloc, isvgpr, field, is_imm): i64 {
     }
     if (k == MIR_VK_SSA) {
         var r = gfx9_reg(alloc, field);
+        # 4.5.3 (audit): a value with no register (no record defines it: an integer compare's
+        # result, which lives in SCC / VCC) fails loud. gfx9_sgpr(-1) is 255, the LITERAL code,
+        # so the copy used to encode as a literal of the value's payload: 0.
+        if (r < 0) { return 0 - CMP_ERR_UNALLOCATED_OPERAND; }
         if (load64(isvgpr + field * 8) != 0) { return gfx9_vgpr(r); }
         return gfx9_sgpr(r);
     }
@@ -176,9 +221,33 @@ fn _cmp_is_vgpr(m, isvgpr, field, is_imm): bool {
 # ================================================================
 # Per-format emitters — each returns the new byte position or a negative error.
 # ================================================================
+# 1 if the record's result is filed in the VGPR file (the encode file-map). A SALU op's must not
+# be: its SOP2 writes s[reg], so a VGPR-filed result would land in an unrelated SGPR (with
+# USER_DATA below it, possibly a binding's address) while every reader looked in v[reg].
+fn _cmp_dst_is_vgpr(isvgpr, isel, i): bool {
+    var d = gisel_dst(isel, i);
+    if (d <= 0) { return false; }
+    if (load64(isvgpr + d * 8) != 0) { return true; }
+    return false;
+}
+
+# The register record i writes (its dst's regalloc register), or -CMP_ERR_UNALLOCATED_DST when it
+# has none: dst id 0, an id outside the MIR, or a value regalloc never allocated (4.5.3, #1035).
+# Every emitter that encodes a destination takes it from here, never from gfx9_reg raw.
+fn _cmp_dst_reg(m, alloc, isel, i): i64 {
+    var d = gisel_dst(isel, i);
+    if (d <= 0) { return 0 - CMP_ERR_UNALLOCATED_DST; }
+    if (d >= load64(m + 64)) { return 0 - CMP_ERR_UNALLOCATED_DST; }
+    var r = gfx9_reg(alloc, d);
+    if (r < 0) { return 0 - CMP_ERR_UNALLOCATED_DST; }
+    return r;
+}
+
 # SOP2: scalar ALU, sdst = a OP b. ssrc0/ssrc1 are 8-bit (SGPR / inline /
-# literal); a VGPR operand is illegal. At most one literal.
+# literal); a VGPR operand is illegal. At most one literal. 4.5.3 (audit): a destination the
+# file-map put in a VGPR fails loud (gisel_writes_vgpr had left S_ASHR_I32 out).
 fn _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
+    if (_cmp_dst_is_vgpr(isvgpr, isel, i) == true) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
     var fl = gisel_flags(isel, i);
     var a = gisel_a(isel, i);
     var b = gisel_b(isel, i);
@@ -189,7 +258,9 @@ fn _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
     if (ssrc0 >= 256) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
     if (ssrc1 >= 256) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
     if (ssrc0 == GFX9_SRC_LITERAL) { if (ssrc1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_TWO_LITERALS; } }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_sop2(opc, gfx9_reg(alloc, gisel_dst(isel, i)), ssrc0, ssrc1));
+    var sdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (sdst < 0) { return sdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_sop2(opc, sdst, ssrc0, ssrc1));
     if (ssrc0 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, a, fl & MIR_FLAG_A_IMM)); }
     if (ssrc1 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, b, fl & MIR_FLAG_B_IMM)); }
     return p;
@@ -201,19 +272,50 @@ fn _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
     var a = gisel_a(isel, i);
     var src0 = _cmp_resolve(m, alloc, isvgpr, a, fl & MIR_FLAG_A_IMM);
     if (src0 < 0) { return src0; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(opc, gfx9_reg(alloc, gisel_dst(isel, i)), src0));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(opc, vdst, src0));
     if (src0 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, a, fl & MIR_FLAG_A_IMM)); }
+    return p;
+}
+
+# Copy operand `field` (an inline constant, a literal or an SGPR value) into the
+# materialization scratch VGPR with v_mov_b32 (+ its literal dword) at `pos`, and mark the
+# scratch used so the RSRC1 grant covers it. Returns the new position or a negative error; the
+# VGPR is load64(scr + CMP_SCRATCH_VGPR). For a VGPR-only operand slot whose operand is not in a
+# VGPR (4.5.3, audit #353 / #1019).
+fn _cmp_mov_to_scratch(m, alloc, isvgpr, buf, pos, scr, field, is_imm): i64 {
+    var sv = load64(scr + CMP_SCRATCH_VGPR);
+    if (sv >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+    var ms = _cmp_resolve(m, alloc, isvgpr, field, is_imm);
+    if (ms < 0) { return ms; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, sv, ms));
+    if (ms == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, field, is_imm)); }
+    store64(scr + CMP_SCRATCH_USED, sv);
     return p;
 }
 
 # GLSL FAbs(x) = clear the f32 sign bit: v_and_b32 dst, 0x7FFFFFFF, x (the mask rides
 # src0 as a trailing literal; x is vsrc1, so x must be a VGPR). Correct for finite/inf
-# (sign cleared) and nan (stays nan). One operand — no commutative-swap needed.
-fn _emit_fabs(m, isel, i, alloc, isvgpr, buf, pos): i64 {
-    var x = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
-    if (x < 0) { return x; }
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop2(GFX9_VOP2_V_AND_B32, dst, GFX9_SRC_LITERAL, x));
+# (sign cleared) and nan (stays nan). One operand — no commutative-swap needed. 4.5.3 (audit
+# #1019): an x not in a VGPR (FAbs of a constant) goes through the scratch; it was refused
+# (CMP_ERR_FLAT_NONVGPR) where SM75 compiled it.
+fn _emit_fabs(m, isel, i, alloc, isvgpr, buf, pos, scr): i64 {
+    var a = gisel_a(isel, i);
+    var aimm = gisel_flags(isel, i) & MIR_FLAG_A_IMM;
+    var p = pos;
+    var x = 0;
+    if (_cmp_is_vgpr(m, isvgpr, a, aimm) == true) {
+        x = _cmp_vgpr_operand(m, alloc, isvgpr, a);
+        if (x < 0) { return x; }
+    } else {
+        p = _cmp_mov_to_scratch(m, alloc, isvgpr, buf, p, scr, a, aimm);
+        if (p < 0) { return p; }
+        x = load64(scr + CMP_SCRATCH_VGPR);
+    }
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
+    p = gfx9_emit32(buf, p, gfx9_enc_vop2(GFX9_VOP2_V_AND_B32, dst, GFX9_SRC_LITERAL, x));
     return gfx9_emit32(buf, p, 0x7FFFFFFF);
 }
 
@@ -230,7 +332,8 @@ fn _emit_cndmask(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (src0 < 128) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }   # an SGPR (or VCC/EXEC) source
     var tb = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_b(isel, i));
     if (tb < 0) { return tb; }
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
     return gfx9_emit32(buf, pos, gfx9_enc_vop2(GFX9_VOP2_V_CNDMASK_B32, dst, src0, tb));
 }
 
@@ -239,6 +342,7 @@ fn _emit_cndmask(m, isel, i, alloc, isvgpr, buf, pos): i64 {
 # one literal dword, so two DIFFERENT literals load the false one first:
 #   s_mov_b32 dst, <false>; s_cselect_b32 dst, <true>, dst      (s_mov leaves SCC alone)
 fn _emit_scselect(m, isel, i, alloc, isvgpr, buf, pos): i64 {
+    if (_cmp_dst_is_vgpr(isvgpr, isel, i) == true) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }   # 4.5.3
     var fl = gisel_flags(isel, i);
     var a = gisel_a(isel, i);
     var b = gisel_b(isel, i);
@@ -248,7 +352,8 @@ fn _emit_scselect(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (s1 < 0) { return s1; }
     if (s0 >= 256) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
     if (s1 >= 256) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
     var p = pos;
     if (s0 == GFX9_SRC_LITERAL) {
         if (s1 == GFX9_SRC_LITERAL) {
@@ -267,38 +372,39 @@ fn _emit_scselect(m, isel, i, alloc, isvgpr, buf, pos): i64 {
 # (an 8-bit VGPR index). `is_rev` ops (v_lshlrev/lshrrev) are vdst = vsrc1 OP
 # src0 with src0 = the shift amount, so the value operand (a) MUST be the VGPR
 # vsrc1. Commutative ops place the VGPR operand in vsrc1 and the other in src0.
-fn _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, opc, is_rev): i64 {
+# ⛔ 4.5.3 (audit #353 / #1019): when the vsrc1 operand is not in a VGPR — the value of
+# `1u << (lid & 31u)` or `0x80000000u >> lane` (a constant), of `wid << lane` (an SGPR), or both
+# operands of FMin(c1, c2) — it is copied into the materialization scratch first (`scr`,
+# _cmp_mov_to_scratch: v_mov_b32 takes an inline, a literal or an SGPR). These failed with
+# CMP_ERR_NO_VGPR_OPERAND, while SM75 compiled them. At most 16 bytes: v_mov + literal, the
+# VOP2 + literal.
+fn _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, opc, is_rev, scr): i64 {
     var fl = gisel_flags(isel, i);
     var a = gisel_a(isel, i);
     var b = gisel_b(isel, i);
     var aimm = fl & MIR_FLAG_A_IMM;
     var bimm = fl & MIR_FLAG_B_IMM;
-    var src0 = 0;
+    # vsrc1 takes a for a reversed shift; for a commutative op, b if it is in a VGPR, else a.
+    var v_is_a = 1;
+    if (is_rev == 0) { if (_cmp_is_vgpr(m, isvgpr, b, bimm) == true) { v_is_a = 0; } }
+    var vf = if (v_is_a == 1) { a } else { b };
+    var vimm = if (v_is_a == 1) { aimm } else { bimm };
+    var lit_field = if (v_is_a == 1) { b } else { a };
+    var lit_imm = if (v_is_a == 1) { bimm } else { aimm };
+    var p = pos;
     var vsrc1 = 0;
-    var lit_field = 0;
-    var lit_imm = 0;
-    if (is_rev != 0) {
-        if (_cmp_is_vgpr(m, isvgpr, a, aimm) == 0) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
-        vsrc1 = gfx9_reg(alloc, a);
-        src0 = _cmp_resolve(m, alloc, isvgpr, b, bimm);
-        lit_field = b;
-        lit_imm = bimm;
+    if (_cmp_is_vgpr(m, isvgpr, vf, vimm) == true) {
+        vsrc1 = gfx9_reg(alloc, vf);
     } else {
-        if (_cmp_is_vgpr(m, isvgpr, b, bimm) != 0) {
-            vsrc1 = gfx9_reg(alloc, b);
-            src0 = _cmp_resolve(m, alloc, isvgpr, a, aimm);
-            lit_field = a;
-            lit_imm = aimm;
-        } else {
-            if (_cmp_is_vgpr(m, isvgpr, a, aimm) == 0) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
-            vsrc1 = gfx9_reg(alloc, a);
-            src0 = _cmp_resolve(m, alloc, isvgpr, b, bimm);
-            lit_field = b;
-            lit_imm = bimm;
-        }
+        p = _cmp_mov_to_scratch(m, alloc, isvgpr, buf, p, scr, vf, vimm);
+        if (p < 0) { return p; }
+        vsrc1 = load64(scr + CMP_SCRATCH_VGPR);
     }
+    var src0 = _cmp_resolve(m, alloc, isvgpr, lit_field, lit_imm);
     if (src0 < 0) { return src0; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop2(opc, gfx9_reg(alloc, gisel_dst(isel, i)), src0, vsrc1));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    p = gfx9_emit32(buf, p, gfx9_enc_vop2(opc, vdst, src0, vsrc1));
     if (src0 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, lit_field, lit_imm)); }
     return p;
 }
@@ -335,46 +441,56 @@ fn _emit_vop2_sub(m, isel, i, alloc, isvgpr, buf, pos, sub_opc, subrev_opc): i64
         lit_imm = bimm;
     }
     if (src0 < 0) { return src0; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop2(opc, gfx9_reg(alloc, gisel_dst(isel, i)), src0, vsrc1));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop2(opc, vdst, src0, vsrc1));
     if (src0 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, lit_field, lit_imm)); }
     return p;
 }
 
-# VOP3 two-source (v_mul_lo_u32: VOP3-only on GFX9). vdst = a OP b. VOP3 has no
-# 32-bit-literal form, so a literal operand fails loud (an out-of-inline-range
-# constant must be materialized into a register — not needed for the MVP strides).
-fn _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, opc, scratch_vgpr): i64 {
+# VOP3 two-source (v_mul_lo_u32 / v_mul_hi_u32 / the f64 ALU / v_ldexp_f64: VOP3-only on
+# GFX9). vdst = a OP b. `scr` is the materialization-scratch record (CMP_SCRATCH_*).
+fn _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, opc, scr): i64 {
     var fl = gisel_flags(isel, i);
     var src0 = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);
     if (src0 < 0) { return src0; }
     var src1 = _cmp_resolve(m, alloc, isvgpr, gisel_b(isel, i), fl & MIR_FLAG_B_IMM);
     if (src1 < 0) { return src1; }
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var scratch_vgpr = load64(scr + CMP_SCRATCH_VGPR);
     var p = pos;
     # VOP3a has no literal form, so a non-inline constant operand is first materialized
-    # into the scratch VGPR (the first free VGPR) via v_mov_b32. At most one operand is a
-    # literal (the other is a VGPR/inline); two literals are const-foldable (N.8+).
+    # into the scratch VGPR (the first free VGPR) via v_mov_b32. There is one scratch, so at
+    # most one operand may be a literal: lowering never hands this two (an integer op over two
+    # constants is const-folded, an f64 constant is put in a pair first), so two fail loud as
+    # a backstop. The scratch is recorded as used, so the RSRC1 grant covers it.
     if (src0 == GFX9_SRC_LITERAL) {
         if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
         if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_VOP3_LITERAL; }
         p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
         p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_a(isel, i), fl & MIR_FLAG_A_IMM));
         src0 = gfx9_vgpr(scratch_vgpr);
+        store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
     } else {
         if (src1 == GFX9_SRC_LITERAL) {
             if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_VOP3_LITERAL; }
             p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
             p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_b(isel, i), fl & MIR_FLAG_B_IMM));
             src1 = gfx9_vgpr(scratch_vgpr);
+            store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
         }
     }
-    p = gfx9_emit32(buf, p, gfx9_enc_vop3a_lo(opc, gfx9_reg(alloc, gisel_dst(isel, i))));
+    p = gfx9_emit32(buf, p, gfx9_enc_vop3a_lo(opc, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, 0));
 }
 
 # VOP3a 3-source (e.g. v_fma_f32). All three operands resolve to VGPR/SGPR/inline; VOP3
 # has no literal form, so a non-inline constant operand fails loud: unlike the 2-source
-# path there is no scratch-VGPR materialization here (CMP_ERR_VOP3_LITERAL; roadmap.md named
-# limits). Most FMA operands are computed VGPRs, so this is rarely hit.
+# path there is no scratch-VGPR materialization here (CMP_ERR_VOP3_LITERAL). The lowering
+# puts every such constant in a VGPR first: an f64 operand (_spirv_f64_arg) and, since 4.5.3,
+# an f32 one of the division macro, GLSL Fma and FClamp (_spirv_f32_arg), so a literal here
+# is hand-built MIR or a lowering bug. (+0.0 and +-0.5 / 1 / 2 / 4 are inline: no copy.)
 fn _emit_vop3_3src(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
     var fl = gisel_flags(isel, i);
     var src0 = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);
@@ -386,7 +502,9 @@ fn _emit_vop3_3src(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src2 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(opc, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(opc, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, src2));
 }
 
@@ -402,7 +520,9 @@ fn _emit_fsub_f64(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (src1 < 0) { return src1; }
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_ADD_F64, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_ADD_F64, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, 0) | 0x40000000);
 }
 
@@ -413,7 +533,9 @@ fn _emit_fabs_f64(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var x = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);
     if (x < 0) { return x; }
     if (x == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_MAX_F64, gfx9_reg(alloc, gisel_dst(isel, i))) | 0x300);
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_MAX_F64, vdst) | 0x300);
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(x, x, 0));
 }
 
@@ -435,7 +557,8 @@ fn _emit_div_scale(m, isel, i, alloc, isvgpr, buf, pos, vop3op): i64 {
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src2 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var vdst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop3b_lo(vop3op, GFX9_REG_VCC_LO, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, src2));
 }
@@ -453,7 +576,9 @@ fn _emit_fma_n0(m, isel, i, alloc, isvgpr, buf, pos, vop3op): i64 {
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src2 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(vop3op, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(vop3op, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, src2) | 0x20000000);
 }
 
@@ -467,7 +592,9 @@ fn _emit_fma_n0_one(m, isel, i, alloc, isvgpr, buf, pos, vop3op): i64 {
     if (src1 < 0) { return src1; }
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(vop3op, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(vop3op, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, GFX9_INLINE_F32_1_0) | 0x20000000);
 }
 
@@ -481,7 +608,9 @@ fn _emit_fma_n0_half_f64(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (src1 < 0) { return src1; }
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_FMA_F64, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_FMA_F64, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, GFX9_INLINE_F32_0_5) | 0x20000000);
 }
 
@@ -491,17 +620,25 @@ fn _emit_mul_half_f64(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var src0 = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);
     if (src0 < 0) { return src0; }
     if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_MUL_F64, gfx9_reg(alloc, gisel_dst(isel, i))));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_MUL_F64, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, GFX9_INLINE_F32_0_5, 0));
 }
 
 # v3.2 F.7f.7b/7c — f64 VOPC compare → the implicit VCC (no register dst). src0 is the f64 pair
 # (resolved 9-bit operand), vsrc1 a VGPR (the f64 pair's low reg for CMP_GT, or the i32 class mask
 # for CMP_CLASS). The FSqrt subnormal gate (CMP_GT) + special-case gate (CMP_CLASS) share this.
+# ⛔ 4.5.3 (audit #359): a src0 that resolves to a LITERAL (a 32-bit constant: hand-built MIR, or
+# a crafted module that redefined the sqrt macro's threshold id) is refused. This encoder neither
+# appended the literal dword nor refused it, so the NEXT instruction's first dword was read as the
+# literal and the stream desynced; and appending it would be wrong too, because an f64 VOPC reads
+# a 32-bit literal as the HIGH half of the double (llvm-mc: `v_cmp_gt_f64 vcc, 0x64, v[2:3]`).
 fn _emit_vopc_f64(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
     var fl = gisel_flags(isel, i);
     var src0 = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);
     if (src0 < 0) { return src0; }
+    if (src0 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     var vsrc1 = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_b(isel, i));
     if (vsrc1 < 0) { return vsrc1; }
     return gfx9_emit32(buf, pos, gfx9_enc_vopc(opc, src0, vsrc1));
@@ -515,7 +652,8 @@ fn _emit_vopc_f64(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
 fn _emit_f64_const(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var lo = gisel_a(isel, i);
     var hi = gisel_b(isel, i);
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, dst, GFX9_SRC_LITERAL));
     p = gfx9_emit32(buf, p, lo & 0xFFFFFFFF);
     p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, dst + 1, GFX9_SRC_LITERAL));
@@ -529,14 +667,29 @@ fn _emit_cndmask_f64(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (fa < 0) { return fa; }
     var tb = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_b(isel, i));
     if (tb < 0) { return tb; }
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var dst = _cmp_dst_reg(m, alloc, isel, i);   # 4.5.3: a dst of -1 made the high half's dst + 1 = v0
+    if (dst < 0) { return dst; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop2(GFX9_VOP2_V_CNDMASK_B32, dst, gfx9_vgpr(fa), tb));
     return gfx9_emit32(buf, p, gfx9_enc_vop2(GFX9_VOP2_V_CNDMASK_B32, dst + 1, gfx9_vgpr(fa + 1), tb + 1));
+}
+
+# How many DIFFERENT constant-bus operands three VOP3 source codes read: SGPRs and the special
+# scalar registers (VCC, M0, EXEC: every code below 128). The same SGPR twice is one read.
+fn _cmp_bus_reads(a, b, c): i64 {
+    var n = 0;
+    if (a < 128) { n = n + 1; }
+    if (b < 128) { if (b != a) { n = n + 1; } }
+    if (c < 128) { if (c != a) { if (c != b) { n = n + 1; } } }
+    return n;
 }
 
 # v3.2 F.7f.8 — OpSelect blend via v_bfi_b32 (d = (mask & x) | (~mask & y) = mask ? x : y). The cond
 # MASK (0/-1) is src0, the true/false values src1/src2. One bfi for i32/f32; two (lo+hi, same mask)
 # for an f64 pair. No VCC — order-independent (the mask is a normal VGPR value).
+# 4.5.3 (audit): GFX9 lets a VALU op read ONE SGPR. gfx9_isel (_gisel_select) copies any other
+# into a VGPR, and this refuses what slips past (CMP_ERR_CONSTANT_BUS): `v_bfi_b32 v0, v1, s2, s3`
+# encodes, but the hardware result is undefined. An f64 pair's values must be VGPR pairs (the
+# high half is the code + 1, which only names the right register for a VGPR).
 fn _emit_select(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var fl = gisel_flags(isel, i);
     var mask = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), fl & MIR_FLAG_A_IMM);  if (mask < 0) { return mask; }
@@ -545,17 +698,31 @@ fn _emit_select(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     if (mask == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (x == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
     if (y == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    if (_cmp_bus_reads(mask, x, y) > 1) { return 0 - CMP_ERR_CONSTANT_BUS; }
+    var f64 = mir_type_base(mir_val_type(m, gisel_dst(isel, i))) == MIR_T_F64;
+    if (f64 == 1) {
+        if (x < 256) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+        if (y < 256) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+    }
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop3a_lo(GFX9_VOP3_V_BFI_B32, dst));
     p = gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(mask, x, y));
-    if (mir_type_base(mir_val_type(m, gisel_dst(isel, i))) == MIR_T_F64) {
+    if (f64 == 1) {
         p = gfx9_emit32(buf, p, gfx9_enc_vop3a_lo(GFX9_VOP3_V_BFI_B32, dst + 1));
         return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(mask, x + 1, y + 1));
     }
     return p;
 }
 
-# 1 if an operand resolves to a non-inline 32-bit literal (the VOP3-materialization case).
+# 1 if an immediate or constant operand encodes as a trailing 32-bit literal rather than an
+# inline constant: _cmp_resolve's own rule (an f32 constant by the float inline set, any
+# other 32-bit one by the integer range; an f64 constant is never one, it must be in a pair).
+# 4.5.3 (audit): an f32 constant was tested against the INTEGER range here, and the RSRC1
+# grant no longer uses this at all — gfx9_compile covers the scratch the emitters wrote
+# (CMP_SCRATCH_USED) instead of _cmp_needs_scratch's re-derivation, which knew v_mul_lo_u32
+# and the 32-bit store but not v_ldexp_f64 / v_mul_hi_u32 / the f64 ALU (a literal ldexp
+# exponent wrote past the grant).
 fn _cmp_operand_is_literal(m, field, is_imm): bool {
     if (is_imm != 0) {
         if (gfx9_inline_int(field) == GFX9_SRC_LITERAL) { return true; }
@@ -563,7 +730,8 @@ fn _cmp_operand_is_literal(m, field, is_imm): bool {
     }
     if (field == 0) { return false; }
     if (mir_val_kind(m, field) != MIR_VK_CONST) { return false; }
-    if (gfx9_inline_int(mir_val_payload(m, field)) == GFX9_SRC_LITERAL) { return true; }
+    if (mir_type_base(mir_val_type(m, field)) == MIR_T_F64) { return false; }
+    if (_cmp_resolve(m, 0, 0, field, 0) == GFX9_SRC_LITERAL) { return true; }
     return false;
 }
 
@@ -576,46 +744,34 @@ fn _cmp_store_value_is_const(m, field, fl): bool {
     return false;
 }
 
-# 1 if the program needs the materialization scratch VGPR: a VOP3a op with a literal
-# operand, OR a global store of a constant value. The driver then bumps the rsrc1 VGPR
-# count to cover the scratch.
-fn _cmp_needs_scratch(m, isel, ni): i64 {
-    var i = 0;
-    while (i < ni) {
-        var op = gisel_op(isel, i);
-        if (op == GISEL_V_MUL_LO_U32) {
-            var fl = gisel_flags(isel, i);
-            if (_cmp_operand_is_literal(m, gisel_a(isel, i), fl & MIR_FLAG_A_IMM) == 1) { return 1; }
-            if (_cmp_operand_is_literal(m, gisel_b(isel, i), fl & MIR_FLAG_B_IMM) == 1) { return 1; }
-        }
-        if (op == GISEL_GLOBAL_STORE) {
-            if (_cmp_store_value_is_const(m, gisel_c(isel, i), gisel_flags(isel, i)) == 1) { return 1; }
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
 # A FLAT address/data operand must be an SSA value living in a VGPR (a per-lane
 # offset or store value). Returns the raw VGPR index, or fails loud, never emitting a
 # non-VGPR value as a VGPR index:
 #   - id 0 is a const-offset access chain (off_id 0). Lowering VMOV-materializes a constant
 #     OpAccessChain index into a VGPR (N.10b, CHANGELOG [3.2.10]), so this is a backstop.
-#     The FLAT immediate-offset encoding would drop that VMOV (optimization; roadmap.md).
+#     (The FLAT immediate-offset form could carry the constant instead of that VMOV.)
 #   - a non-SSA / SGPR-file value is a uniform operand. There is no SGPR→VGPR move
-#     before FLAT access, so it is rejected (CMP_ERR_FLAT_NONVGPR; roadmap.md named limits).
+#     before FLAT access, so it is rejected (CMP_ERR_FLAT_NONVGPR): o[WorkgroupId.x] = v is
+#     refused. Both this and the immediate offset are open, listed in docs/development/issues/
+#     2026-12-07-native-gfx9-compiler-open-limits.md.
+#   - 4.5.3: a VGPR-file value with no register (regalloc's -1) is CMP_ERR_UNALLOCATED_OPERAND.
 # (N.5b-2 review: the FLAT emitters used to read gfx9_reg(alloc, field) raw, so an
 # id-0 const offset became v255 and a uniform offset read an unrelated VGPR.)
 fn _cmp_vgpr_operand(m, alloc, isvgpr, field): i64 {
     if (field == 0) { return 0 - CMP_ERR_FLAT_CONST_OFFSET; }
     if (mir_val_kind(m, field) != MIR_VK_SSA) { return 0 - CMP_ERR_FLAT_NONVGPR; }
     if (load64(isvgpr + field * 8) == 0) { return 0 - CMP_ERR_FLAT_NONVGPR; }
-    return gfx9_reg(alloc, field);
+    var r = gfx9_reg(alloc, field);
+    if (r < 0) { return 0 - CMP_ERR_UNALLOCATED_OPERAND; }   # 4.5.3: as in _cmp_resolve
+    return r;
 }
 
-# The binding (flags bits 8+) must index a buffer actually loaded into USER_DATA.
+# The binding (flags bits 8+) must index a buffer actually loaded into USER_DATA. All of bits 8+
+# (the MIR flags of a load / store use bits 1..3 only): ⛔ 4.5.3 (audit #315) it was masked to 8
+# bits, so a binding of 256 passed as binding 0 and the access read and wrote the kernel's first
+# buffer (lowering now refuses a base that is not a bound buffer; this is the encoder's backstop).
 fn _cmp_flat_saddr(abi, isel, i): i64 {
-    var binding = (gisel_flags(isel, i) >> 8) & 0xFF;
+    var binding = gisel_flags(isel, i) >> 8;
     if (binding >= gfx9_abi_num_bindings(abi)) { return 0 - CMP_ERR_BINDING_RANGE; }
     return gfx9_abi_binding_sgpr(abi, binding);
 }
@@ -629,14 +785,16 @@ fn _emit_flat_load(m, isel, i, alloc, abi, isvgpr, buf, pos, load_opc): i64 {
     if (saddr < 0) { return saddr; }
     var vaddr = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
     if (vaddr < 0) { return vaddr; }
-    var vdst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var vdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (vdst < 0) { return vdst; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_flat_lo(load_opc, GFX9_FLAT_SEG_GLOBAL, 0, 0, 0));
     return gfx9_emit32(buf, p, gfx9_enc_flat_hi(vdst, saddr, 0, vaddr));
 }
 
 # FLAT global store (SADDR form): a = offset vreg, c = value vreg, binding in
-# flags bits 8+. saddr = binding base pair, data = value VGPR, vaddr = offset.
-fn _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr, store_opc): i64 {
+# flags bits 8+. saddr = binding base pair, data = value VGPR, vaddr = offset. `scr` is the
+# materialization-scratch record (CMP_SCRATCH_*).
+fn _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scr, store_opc): i64 {
     var saddr = _cmp_flat_saddr(abi, isel, i);
     if (saddr < 0) { return saddr; }
     var vaddr = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
@@ -646,14 +804,19 @@ fn _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr, stor
     var p = pos;
     var data = 0;
     # FLAT store data must be a VGPR; a constant value is first materialized into the
-    # scratch VGPR with v_mov_b32 (inline or trailing-literal source).
+    # scratch VGPR with v_mov_b32 (inline or trailing-literal source). One dword: a DWORDX2
+    # store of a constant would read the scratch's neighbour as its high half, so it fails
+    # loud (lowering materializes an f64 constant into a pair first, _spirv_f64_arg).
     if (_cmp_store_value_is_const(m, cfield, fl) == 1) {
+        var scratch_vgpr = load64(scr + CMP_SCRATCH_VGPR);
         if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_FLAT_NONVGPR; }
         var v = _cmp_resolve(m, alloc, isvgpr, cfield, fl & MIR_FLAG_C_IMM);
         if (v < 0) { return v; }
+        if (store_opc != GFX9_FLAT_GLOBAL_STORE_DWORD) { return 0 - CMP_ERR_FLAT_NONVGPR; }
         p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, v));
         if (v == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, cfield, fl & MIR_FLAG_C_IMM)); }
         data = scratch_vgpr;
+        store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
     } else {
         data = _cmp_vgpr_operand(m, alloc, isvgpr, cfield);
         if (data < 0) { return data; }
@@ -663,16 +826,17 @@ fn _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr, stor
 }
 
 # GISEL_EXTRACT of a builtin component → the builtin's ABI register, moved into the
-# allocated result register. a = the builtin value, c = the component index. MVP:
-# LocalInvocationId.comp lives in v[comp] → v_mov into the result VGPR. WorkgroupId
-# / GlobalInvocationId need the uniform-SGPR / wgid*size+lid expansion (N.5c-2) and
-# fail loud here.
+# allocated result register. a = the builtin value, c = the component index.
+# LocalInvocationId.comp lives in v[comp] (v_mov into the result VGPR) and WorkgroupId.comp
+# in its TGID SGPR (s_mov into the result SGPR). GlobalInvocationId never gets here: lowering
+# expands it to wgid * size + lid (N.5c-2). Any other builtin is CMP_ERR_UNSUPPORTED_BUILTIN.
 fn _emit_extract(m, isel, i, alloc, abi, buf, pos): i64 {
     var bid = gisel_a(isel, i);
     if (mir_val_kind(m, bid) != MIR_VK_BUILTIN) { return 0 - CMP_ERR_UNSUPPORTED_OPERAND; }
     var bi = mir_val_payload(m, bid);
     var comp = gisel_c(isel, i);
-    var dst = gfx9_reg(alloc, gisel_dst(isel, i));
+    var dst = _cmp_dst_reg(m, alloc, isel, i);
+    if (dst < 0) { return dst; }
     # LocalInvocationId.comp = v[comp] (divergent → the result is a VGPR): v_mov.
     if (bi == MIR_BI_LOCAL_INVOC_ID) {
         var lsrc = gfx9_vgpr(gfx9_abi_builtin_reg(abi, MIR_BI_LOCAL_INVOC_ID, comp));
@@ -690,7 +854,8 @@ fn _emit_extract(m, isel, i, alloc, abi, buf, pos): i64 {
 
 # GISEL_S_CMP → SOPC scalar compare (sets SCC for the following s_cbranch). The SOPC
 # opcode rides in flags bits 8+. Operands resolve like SOP2: SGPR / inline / literal;
-# a VGPR operand is illegal (a divergent compare was rejected in isel → N.7c).
+# a VGPR operand is illegal (isel selects a divergent compare as v_cmp, N.7c, and copies a
+# uniform value held in a VGPR into an SGPR first, v_readfirstlane_b32, #1018).
 fn _emit_sopc(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var fl = gisel_flags(isel, i);
     var sopc_op = fl >> 8;
@@ -711,7 +876,10 @@ fn _emit_sopc(m, isel, i, alloc, isvgpr, buf, pos): i64 {
 
 # GISEL_V_CMP → VOPC vector compare (sets VCC for the EXEC-mask sequence). The VOPC
 # opcode rides in flags bits 8+. a = src0 (the full 9-bit operand: VGPR / inline /
-# literal), b = vsrc1 (a VGPR — isel guaranteed it by flipping a constant to src0).
+# literal), b = vsrc1 (a VGPR — isel guarantees it by moving any second operand not in a
+# VGPR to src0 and flipping the predicate; 4.5.3, #353: only a constant one was moved). An
+# operand that still is not a VGPR is CMP_ERR_NO_VGPR_OPERAND, not the FLAT code
+# _cmp_vgpr_operand answers ("FLAT offset/data operand", the wrong subsystem).
 fn _emit_vopc(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var fl = gisel_flags(isel, i);
     var vop = fl >> 8;
@@ -719,17 +887,52 @@ fn _emit_vopc(m, isel, i, alloc, isvgpr, buf, pos): i64 {
     var b = gisel_b(isel, i);
     var src0 = _cmp_resolve(m, alloc, isvgpr, a, fl & MIR_FLAG_A_IMM);
     if (src0 < 0) { return src0; }
+    if ((fl & MIR_FLAG_B_IMM) != 0) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
     var vsrc1 = _cmp_vgpr_operand(m, alloc, isvgpr, b);
+    if (vsrc1 == 0 - CMP_ERR_FLAT_NONVGPR) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+    if (vsrc1 == 0 - CMP_ERR_FLAT_CONST_OFFSET) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
     if (vsrc1 < 0) { return vsrc1; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vopc(vop, src0, vsrc1));
     if (src0 == GFX9_SRC_LITERAL) { return gfx9_emit32(buf, p, _cmp_lit(m, a, fl & MIR_FLAG_A_IMM)); }
     return p;
 }
 
+# 4.5.3 (audit #1018) — GISEL_V_READFIRSTLANE: v_readfirstlane_b32 sdst, vsrc (VOP1; its VDST field
+# names the SGPR), the copy gfx9_isel puts between a wave-uniform value held in a VGPR and the
+# SALU op or s_cmp that reads it. The source must be a VGPR (a lane is what it reads) and the
+# destination is filed as an SGPR (gisel_writes_vgpr), so either check failing is a selection bug.
+# GFX9 needs no wait states between it and a SALU reader (the manually-inserted-NOPs table names
+# a VMEM reader of a VALU-written SGPR, and the readlane lane-select; neither applies here).
+fn _emit_readfirstlane(m, isel, i, alloc, isvgpr, buf, pos): i64 {
+    var src = _cmp_resolve(m, alloc, isvgpr, gisel_a(isel, i), gisel_flags(isel, i) & MIR_FLAG_A_IMM);
+    if (src < 0) { return src; }
+    if (src < 256) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+    if (_cmp_dst_is_vgpr(isvgpr, isel, i) == true) { return 0 - CMP_ERR_BAD_SALU_OPERAND; }
+    var sdst = _cmp_dst_reg(m, alloc, isel, i);
+    if (sdst < 0) { return sdst; }
+    return gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_READFIRSTLANE_B32, sdst, src));
+}
+
+# 4.5.3 (audit #336) — GISEL_S_SETREG_FP32_DENORM: `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), v`
+# (SOPK + the literal v), the wave's f32 denormal mode. a = 1 keeps f32 denormals (v = 3), a = 0
+# restores the kernels' flush mode (v = 0, FLOAT_MODE 0xC0); anything else is refused. Only the
+# f32 division macro selects it, around its residual step (_spirv_lower_fdiv_f32). It writes no
+# register, SCC or VCC. 8 bytes.
+fn _emit_setreg_fp32_denorm(isel, i, buf, pos): i64 {
+    if ((gisel_flags(isel, i) & MIR_FLAG_A_IMM) == 0) { return 0 - CMP_ERR_UNSUPPORTED_OPERAND; }
+    var a = gisel_a(isel, i);
+    var v = 0 - 1;
+    if (a == 1) { v = GFX9_FP32_DENORM_KEEP; }
+    if (a == 0) { v = GFX9_FP32_DENORM_FLUSH; }
+    if (v < 0) { return 0 - CMP_ERR_UNSUPPORTED_OPERAND; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_sopk(GFX9_SOPK_S_SETREG_IMM32_B32, 0, GFX9_HWREG_MODE_FP32_DENORM));
+    return gfx9_emit32(buf, p, v);
+}
+
 # ================================================================
 # Op dispatch — one GISEL record -> its encoder(s).
 # ================================================================
-fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
+fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scr): i64 {
     var op = gisel_op(isel, i);
     if (op == GISEL_S_ADD_I32) { return _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_SOP2_S_ADD_I32); }
     if (op == GISEL_S_SUB_I32) { return _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_SOP2_S_SUB_I32); }
@@ -740,38 +943,40 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
     if (op == GISEL_S_AND_B32) { return _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_SOP2_S_AND_B32); }
     if (op == GISEL_S_OR_B32) { return _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_SOP2_S_OR_B32); }
     if (op == GISEL_S_XOR_B32) { return _emit_sop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_SOP2_S_XOR_B32); }
-    if (op == GISEL_V_ADD_U32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ADD_U32, 0); }
+    if (op == GISEL_V_ADD_U32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ADD_U32, 0, scr); }
     if (op == GISEL_V_SUB_U32) {
         return _emit_vop2_sub(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_SUB_U32, GFX9_VOP2_V_SUBREV_U32);
     }
-    if (op == GISEL_V_AND_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_AND_B32, 0); }
-    if (op == GISEL_V_OR_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_OR_B32, 0); }
-    if (op == GISEL_V_XOR_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_XOR_B32, 0); }
-    if (op == GISEL_V_ADD_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ADD_F32, 0); }
+    if (op == GISEL_V_AND_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_AND_B32, 0, scr); }
+    if (op == GISEL_V_OR_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_OR_B32, 0, scr); }
+    if (op == GISEL_V_XOR_B32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_XOR_B32, 0, scr); }
+    if (op == GISEL_V_ADD_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ADD_F32, 0, scr); }
     if (op == GISEL_V_SUB_F32) {
         return _emit_vop2_sub(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_SUB_F32, GFX9_VOP2_V_SUBREV_F32);
     }
-    if (op == GISEL_V_MUL_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MUL_F32, 0); }
-    if (op == GISEL_V_MIN_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MIN_F32, 0); }
-    if (op == GISEL_V_MAX_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MAX_F32, 0); }
+    if (op == GISEL_V_MUL_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MUL_F32, 0, scr); }
+    if (op == GISEL_V_MIN_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MIN_F32, 0, scr); }
+    if (op == GISEL_V_MAX_F32) { return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_MAX_F32, 0, scr); }
     if (op == GISEL_V_SQRT_F32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_SQRT_F32); }
     if (op == GISEL_V_FLOOR_F32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_FLOOR_F32); }
+    # 4.5.3 (audit #1019): f64 Floor, v_floor_f64 (an f64 constant operand is a pair: _spirv_f64_arg).
+    if (op == GISEL_V_FLOOR_F64) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_FLOOR_F64); }
     if (op == GISEL_V_FMA_F32) { return _emit_vop3_3src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_FMA_F32); }
     if (op == GISEL_V_MED3_F32) { return _emit_vop3_3src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MED3_F32); }
-    if (op == GISEL_V_ABS_F32) { return _emit_fabs(m, isel, i, alloc, isvgpr, buf, pos); }
+    if (op == GISEL_V_ABS_F32) { return _emit_fabs(m, isel, i, alloc, isvgpr, buf, pos, scr); }
     if (op == GISEL_V_LSHLREV_B32) {
-        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_LSHLREV_B32, 1);
+        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_LSHLREV_B32, 1, scr);
     }
     if (op == GISEL_V_LSHRREV_B32) {
-        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_LSHRREV_B32, 1);
+        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_LSHRREV_B32, 1, scr);
     }
     if (op == GISEL_V_ASHRREV_I32) {
-        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ASHRREV_I32, 1);
+        return _emit_vop2(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP2_V_ASHRREV_I32, 1, scr);
     }
     if (op == GISEL_V_CVT_F32_I32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_CVT_F32_I32); }
     if (op == GISEL_V_CVT_I32_F32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_CVT_I32_F32); }
     if (op == GISEL_V_MUL_LO_U32) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_LO_U32, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_LO_U32, scr);
     }
     # N.9 integer-division primitives. The unary forms reuse _emit_vop1; MUL_HI reuses the
     # VOP3 2-src emit (operands are always VGPRs in the macro); CNDMASK is dedicated.
@@ -782,7 +987,8 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
         if (mir_type_base(mir_val_type(m, gisel_dst(isel, i))) == MIR_T_F64) {
             var fs = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
             if (fs < 0) { return fs; }
-            var fd = gfx9_reg(alloc, gisel_dst(isel, i));
+            var fd = _cmp_dst_reg(m, alloc, isel, i);
+            if (fd < 0) { return fd; }
             var pm0 = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, fd, gfx9_vgpr(fs)));
             return gfx9_emit32(buf, pm0, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, fd + 1, gfx9_vgpr(fs + 1)));
         }
@@ -794,7 +1000,7 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
         return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_RCP_IFLAG_F32);
     }
     if (op == GISEL_V_MUL_HI_U32) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_HI_U32, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_HI_U32, scr);
     }
     if (op == GISEL_V_CNDMASK) { return _emit_cndmask(m, isel, i, alloc, isvgpr, buf, pos); }
     if (op == GISEL_EXTRACT) { return _emit_extract(m, isel, i, alloc, abi, buf, pos); }
@@ -802,7 +1008,7 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
         return _emit_flat_load(m, isel, i, alloc, abi, isvgpr, buf, pos, GFX9_FLAT_GLOBAL_LOAD_DWORD);
     }
     if (op == GISEL_GLOBAL_STORE) {
-        return _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr, GFX9_FLAT_GLOBAL_STORE_DWORD);
+        return _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scr, GFX9_FLAT_GLOBAL_STORE_DWORD);
     }
     # v3.2 F.7d — f64: DWORDX2 global load/store + the V_*_F64 ALU (VOP3, reusing the scalar
     # emitters — regalloc gave the EVEN low reg of each pair, which the encoders name directly).
@@ -810,19 +1016,19 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
         return _emit_flat_load(m, isel, i, alloc, abi, isvgpr, buf, pos, GFX9_FLAT_GLOBAL_LOAD_DWORDX2);
     }
     if (op == GISEL_GLOBAL_STORE_DWORDX2) {
-        return _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr, GFX9_FLAT_GLOBAL_STORE_DWORDX2);
+        return _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scr, GFX9_FLAT_GLOBAL_STORE_DWORDX2);
     }
     if (op == GISEL_V_ADD_F64) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_ADD_F64, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_ADD_F64, scr);
     }
     if (op == GISEL_V_MUL_F64) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_F64, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MUL_F64, scr);
     }
     if (op == GISEL_V_MIN_F64) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MIN_F64, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MIN_F64, scr);
     }
     if (op == GISEL_V_MAX_F64) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MAX_F64, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_MAX_F64, scr);
     }
     if (op == GISEL_V_FMA_F64) {
         return _emit_vop3_3src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_FMA_F64);
@@ -882,7 +1088,7 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
     # F.7f.7c sqrt subnormal wrapper: f64-const materialize, ldexp scale (VOP3 2-src), the GT gate.
     if (op == GISEL_V_CONST_F64) { return _emit_f64_const(m, isel, i, alloc, isvgpr, buf, pos); }
     if (op == GISEL_V_LDEXP_F64) {
-        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_LDEXP_F64, scratch_vgpr);
+        return _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP3_V_LDEXP_F64, scr);
     }
     if (op == GISEL_V_CMP_GT_F64) {
         return _emit_vopc_f64(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOPC_V_CMP_GT_F64);
@@ -890,10 +1096,14 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
     # F.7f.10 i32<->f64 cvt (exp reduction): VOP1, reuse _emit_vop1 with the existing encoders.
     if (op == GISEL_V_CVT_I32_F64) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_CVT_I32_F64); }
     if (op == GISEL_V_CVT_F64_I32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_CVT_F64_I32); }
+    # 4.5.3 (audit): (f64)u32 for OpConvertUToF to f64 (was the signed f32 convert, half-written).
+    if (op == GISEL_V_CVT_F64_U32) { return _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, GFX9_VOP1_V_CVT_F64_U32); }
     if (op == GISEL_S_WAITCNT) { return gfx9_emit32(buf, pos, gfx9_enc_sopp(GFX9_SOPP_S_WAITCNT, gisel_a(isel, i))); }
     if (op == GISEL_S_ENDPGM) { return gfx9_emit32(buf, pos, gfx9_enc_sopp(GFX9_SOPP_S_ENDPGM, 0)); }
     if (op == GISEL_S_CMP) { return _emit_sopc(m, isel, i, alloc, isvgpr, buf, pos); }
     if (op == GISEL_V_CMP) { return _emit_vopc(m, isel, i, alloc, isvgpr, buf, pos); }
+    if (op == GISEL_V_READFIRSTLANE) { return _emit_readfirstlane(m, isel, i, alloc, isvgpr, buf, pos); }
+    if (op == GISEL_S_SETREG_FP32_DENORM) { return _emit_setreg_fp32_denorm(isel, i, buf, pos); }   # #336
     if (op == GISEL_V_SELECT) { return _emit_select(m, isel, i, alloc, isvgpr, buf, pos); }
     if (op == GISEL_S_CSELECT) { return _emit_scselect(m, isel, i, alloc, isvgpr, buf, pos); }
     if (op == GISEL_S_CSELECT_VCC) {
@@ -948,6 +1158,14 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scratch_vgpr): i64 {
 # fails with -CMP_ERR_ISA_OVERFLOW instead of writing past `buf` (4.4.0; the
 # caller's buffer size was invisible here before).
 fn gfx9_emit_program(m, isel, n_isel, alloc, abi, buf, pos, buf_len): i64 {
+    return gfx9_emit_program_ex(m, isel, n_isel, alloc, abi, buf, pos, buf_len, 0);
+}
+
+# gfx9_emit_program, also reporting the materialization scratch (4.5.3): when `scratch_out` is
+# non-zero it receives the VGPR an emitter wrote a constant into, or -1 if none did. That
+# register sits one past every allocated VGPR, so the RSRC1 grant must cover it (gfx9_compile).
+fn gfx9_emit_program_ex(m, isel, n_isel, alloc, abi, buf, pos, buf_len, scratch_out): i64 {
+    if (scratch_out != 0) { store64(scratch_out, 0 - 1); }
     if (pos < 0) { return 0 - CMP_ERR_ISA_OVERFLOW; }
     var cap_ids = load64(m + 64);
     if (cap_ids > MIR_MAX_CAP_IDS) { return 0 - CMP_ERR_TOO_MANY_IDS; }
@@ -963,18 +1181,27 @@ fn gfx9_emit_program(m, isel, n_isel, alloc, abi, buf, pos, buf_len): i64 {
         }
         i = i + 1;
     }
-    # The scratch VGPR for VOP3-literal materialization is the first free one: the VGPR
-    # high-water (ABI region + every allocated VGPR result). Matches gfx9_hw_vgpr(hw), so
-    # the driver's rsrc1 VGPR bump and this stay in lock-step.
+    # The scratch VGPR for VOP3-literal / store-constant / VOP2-vsrc1 materialization is the first
+    # free one: the VGPR high-water (ABI region + every allocated VGPR result), which is
+    # gfx9_hw_vgpr(hw). regalloc's high-water is pair-wide (rv + w: an f64 value holds the
+    # even register it is named by AND the next), so this scan is too.
+    # ⛔ 4.5.3 (audit): it took reg + 1 for every value, so when the topmost allocation was an
+    # f64 pair v[r:r+1] the scratch landed on r + 1 — the pair's own high half. A literal
+    # exponent (ldexp(a, -1)) or a constant store while that pair was live overwrote it:
+    # `v_mov_b32 v5, -1; v_ldexp_f64 v[2:3], v[4:5], v5` turned every lane's a into NaN.
     var scratch_vgpr = gfx9_abi_vgpr_base(abi);
     i = 0;
     while (i < cap_ids) {
         if (load64(&isvgpr + i * 8) != 0) {
             var r = gfx9_reg(alloc, i);
-            if (r + 1 > scratch_vgpr) { scratch_vgpr = r + 1; }
+            var w = if (mir_type_base(mir_val_type(m, i)) == MIR_T_F64) { 2 } else { 1 };
+            if (r + w > scratch_vgpr) { scratch_vgpr = r + w; }
         }
         i = i + 1;
     }
+    var scr[16];        # CMP_SCRATCH_SIZE: [scratch VGPR, the one an emitter wrote or -1]
+    store64(&scr + CMP_SCRATCH_VGPR, scratch_vgpr);
+    store64(&scr + CMP_SCRATCH_USED, 0 - 1);
     # N.7 control flow: a LABEL emits 0 bytes but records its byte offset; a branch
     # emits a placeholder simm16 and is patched after all labels are known (forward
     # branches resolve here). laboff is id-indexed (-1 = unseen); the patch list pairs
@@ -1022,7 +1249,7 @@ fn gfx9_emit_program(m, isel, n_isel, alloc, abi, buf, pos, buf_len): i64 {
                         npatch = npatch + 1;
                         p = gfx9_emit32(buf, p, gfx9_enc_sopp(GFX9_SOPP_S_CBRANCH_EXECZ, 0));
                     } else {
-                        var rc = _cmp_emit_one(m, isel, i, alloc, abi, &isvgpr, buf, p, scratch_vgpr);
+                        var rc = _cmp_emit_one(m, isel, i, alloc, abi, &isvgpr, buf, p, &scr);
                         if (rc < 0) { return rc; }
                         # The room check above reserved CMP_RECORD_MAX_BYTES. An encoder
                         # that emitted more broke that reserve; say so rather than go on.
@@ -1049,6 +1276,7 @@ fn gfx9_emit_program(m, isel, n_isel, alloc, abi, buf, pos, buf_len): i64 {
         store32(buf + boff, (dw & 0xFFFF0000) | (simm & 0xFFFF));
         j = j + 1;
     }
+    if (scratch_out != 0) { store64(scratch_out, load64(&scr + CMP_SCRATCH_USED)); }
     return p;
 }
 
@@ -1138,18 +1366,23 @@ fn gfx9_compile(ctx, spirv, n, isa, isa_len, desc): i64 {
     var isel2 = load64(ctx + CC_ISEL2);
     var ni2 = gfx9_waitcnt(m, isel, ni, isel2, _cmp_isel_len(load64(ctx + CC_ISEL2_LEN)));
     if (ni2 < 0) { return ni2; }
-    var ep = gfx9_emit_program(m, isel2, ni2, alloc, abi, isa, 0, isa_len);
+    var scr_used[8];
+    var ep = gfx9_emit_program_ex(m, isel2, ni2, alloc, abi, isa, 0, isa_len, &scr_used);
     if (ep < 0) { return ep; }
     if (ep + CMP_PREFETCH_PAD_BYTES > isa_len) { return 0 - CMP_ERR_ISA_OVERFLOW; }
     ep = gfx9_emit_prefetch_pad(isa, ep);
-    # The saved-EXEC pair lives at s[100:101], so the grant must cover s101 even though
+    # The saved-EXEC pairs run down from s[100:101], so the grant must cover s101 even though
     # the regalloc high-water (allocated GPRs only) is lower.
     var sgpr_count = gfx9_hw_sgpr(hw);
     if (div_cf == 1) { if (sgpr_count < GFX9_EXEC_SAVE_COUNT) { sgpr_count = GFX9_EXEC_SAVE_COUNT; } }
-    # VOP3-literal materialization parks its constant in the first free VGPR
-    # (gfx9_hw_vgpr(hw)), so the grant must cover that one extra register.
+    # Constant materialization parks its value in the first free VGPR (gfx9_hw_vgpr(hw)),
+    # so the grant must cover the register the emitters actually wrote. ⛔ 4.5.3 (audit):
+    # the bump was re-derived by _cmp_needs_scratch, which knew v_mul_lo_u32 and the 32-bit
+    # store but not v_ldexp_f64 / v_mul_hi_u32 / the f64 ALU, so ldexp(x, -1) with the
+    # high-water a multiple of 4 wrote one VGPR past the wave's grant.
     var vgpr_count = gfx9_hw_vgpr(hw);
-    if (_cmp_needs_scratch(m, isel2, ni2) == 1) { vgpr_count = vgpr_count + 1; }
+    var scr_top = load64(&scr_used);
+    if (scr_top >= vgpr_count) { vgpr_count = scr_top + 1; }
     var r1 = gfx9_rsrc1(vgpr_count, sgpr_count);
     if (r1 < 0) { return r1; }
     var lidc = gfx9_abi_lid_count(abi);

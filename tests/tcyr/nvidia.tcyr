@@ -374,12 +374,17 @@ fn test_nv_backend_v0_slots() {
     assert_eq(NV_CTX_BACKEND, 32, "nvidia ctx backend at +32 (canonical)");
     assert_eq(NV_CTX_FD, 0, "nvidia ctx fd at +0");
     assert_eq(NV_CTX_CHID, 8, "nvidia ctx chid at +8");
-    # The whole NVIDIA ctx field map fits the 176-byte GpuContext blob.
+    # The whole NVIDIA ctx field map fits the GpuContext blob (216 bytes since 4.5.3).
     assert_eq(NV_CTX_PARAM_ADDR < GPU_CONTEXT_SIZE, 1, "nvidia ctx fields fit GpuContext");
+    # 4.5.3: the pending job's syncobj at +160 (AMD's IB slice cursor, unused on
+    # NVIDIA), clear of the queue table (+128..+152) and the VA free list (+176).
+    assert_eq(NV_CTX_PENDING_SYNC, 160, "nvidia ctx pending syncobj at +160");
+    assert(NV_CTX_PENDING_SYNC + 8 <= GPU_CONTEXT_SIZE, "and it fits");
 
     # Buffer / shmod struct shapes — bp's VA is read at +8 by the dispatch.
     assert_eq(NV_BUF_VA, 8, "nvidia buf VA at +8 (bp output ptr)");
-    assert_eq(NV_BUF_STRUCT_SIZE, 32, "nvidia buf struct = 32 bytes");
+    assert_eq(NV_BUF_STRUCT_SIZE, 40, "nvidia buf struct = 40 bytes (4.5.3: + owner)");
+    assert_eq(NV_BUF_OWNER, 32, "nvidia buf owner at +32 (4.5.3)");
     assert_eq(NV_SHMOD_VA, 8, "nvidia shmod program VA at +8");
     assert_eq(NV_SHMOD_REGCOUNT, 24, "nvidia shmod regcount at +24");
     return 0;
@@ -409,7 +414,8 @@ fn test_nv_backend_v1_texture_slots() {
     assert_eq(NV_TEX_SIZE, 24, "nvidia tex logical size at +24");
     assert_eq(NV_TEX_WIDTH, 32, "nvidia tex width at +32");
     assert_eq(NV_TEX_HEIGHT, 36, "nvidia tex height at +36");
-    assert_eq(NV_TEX_STRUCT_SIZE, 48, "nvidia tex struct = 48 bytes");
+    assert_eq(NV_TEX_STRUCT_SIZE, 56, "nvidia tex struct = 56 bytes (4.5.3: + owner)");
+    assert_eq(NV_TEX_OWNER, 48, "nvidia tex owner at +48 (4.5.3)");
     assert_eq(MABDA_TEXFMT_RGBA8, 0, "RGBA8 fmt tag == 0");
     return 0;
 }
@@ -439,19 +445,41 @@ fn test_nv_backend_v2_render_slots() {
     # NV_RT field map (the AMD NATIVE_RT shape — handle/va/addr/size/w/h, and since 4.5.2 fmt).
     assert_eq(NV_RT_VA, 8, "nvidia RT VA at +8");
     assert_eq(NV_RT_FMT, 40, "nvidia RT fmt at +40 (4.5.2, NV_TEX_FMT)");
-    assert_eq(NV_RT_STRUCT_SIZE, 48, "nvidia RT struct = 48 bytes (4.5.2: 40 -> 48)");
-    # NV_PIPE field map: VS/FS program VAs + regcounts.
+    assert_eq(NV_RT_STRUCT_SIZE, 56, "nvidia RT struct = 56 bytes (4.5.2: 40 -> 48; 4.5.3: + owner)");
+    assert_eq(NV_RT_OWNER, NV_TEX_OWNER, "an RT's owner where a texture's is (an attachment is either)");
+    # NV_PIPE field map: VS/FS program VAs + regcounts, and (4.5.3) the two modules
+    # the pipeline holds a reference on.
     assert_eq(NV_PIPE_VS_VA, 0, "nvidia pipe VS VA at +0");
     assert_eq(NV_PIPE_FS_VA, 8, "nvidia pipe FS VA at +8");
     assert_eq(NV_PIPE_VS_REGCOUNT, 16, "nvidia pipe VS regcount at +16");
     assert_eq(NV_PIPE_FS_REGCOUNT, 24, "nvidia pipe FS regcount at +24");
-    assert_eq(NV_PIPE_STRUCT_SIZE, 32, "nvidia pipe struct = 32 bytes");
+    assert_eq(NV_PIPE_VS_MOD, 32, "nvidia pipe VS module at +32 (4.5.3)");
+    assert_eq(NV_PIPE_FS_MOD, 40, "nvidia pipe FS module at +40 (4.5.3)");
+    assert_eq(NV_PIPE_OWNER, 48, "nvidia pipe owner at +48 (4.5.3)");
+    assert_eq(NV_PIPE_STRUCT_SIZE, 56, "nvidia pipe struct = 56 bytes (4.5.3: 32 -> 56)");
     # NV_PASS field map: ctx + RT + clear color.
     assert_eq(NV_PASS_CTX, 0, "nvidia pass ctx at +0");
     assert_eq(NV_PASS_RT, 8, "nvidia pass RT at +8");
     assert_eq(NV_PASS_CLEAR_COLOR, 16, "nvidia pass clear color at +16");
     assert_eq(NV_PASS_STRUCT_SIZE, 32, "nvidia pass struct = 32 bytes (4.3.0: +24 bound pipeline)");
     assert_eq(NV_PASS_PIPE, 24, "nvidia pass: bound pipeline at +24");
+    return 0;
+}
+
+# 4.5.3 (audit finding 477): NVIDIA fills neither the transfer-queue slot nor the buffer-copy
+# slot, so gpu_buffer_copy answers the documented not-implemented code. The transfer queue was
+# resolved first, so NVIDIA got GPU_ERR_OTHER (99), with no reason. CPU-safe: the call returns
+# before any ioctl (the fd is -1 regardless).
+fn test_nv_buffer_copy_not_implemented() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + NV_CTX_FD, 0 - 1);
+    var b = backend_nvidia_new();
+    store64(&ctx + NV_CTX_BACKEND, b);
+    assert_eq(backend_get_slot(b, BACKEND_SLOT_BUFFER_COPY), 0, "nvidia fills no buffer_copy slot");
+    assert_eq(backend_get_slot(b, BACKEND_SLOT_QUEUE_GET), 0, "  nor a queue_get slot");
+    assert_eq(gpu_buffer_copy(&ctx, 0xBB, 0xCC, 16), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "gpu_buffer_copy on NVIDIA: the not-implemented code, not GPU_ERR_OTHER");
     return 0;
 }
 
@@ -651,6 +679,35 @@ fn test_nv_push_draw() {
     return 0;
 }
 
+# 4.5.3 (audit) — the draw's viewport is exact for an odd target: 255 gives SCALE = OFFSET =
+# 127.5 (0x42FF0000). The integer `width / 2` gave 127.0, so the fullscreen triangle's far corner
+# pixels were never written (the draw does no clear). Even sides are bit-identical (64 above).
+fn test_nv_push_draw_odd_viewport() {
+    var dp[56];
+    memset(&dp, 0, 56);
+    store64(&dp + NV_DRAW_RT_VA,       0x130000);
+    store64(&dp + NV_DRAW_RT_WIDTH,    255);
+    store64(&dp + NV_DRAW_RT_HEIGHT,   255);
+    store64(&dp + NV_DRAW_VS_VA,       0x140000);
+    store64(&dp + NV_DRAW_FS_VA,       0x150000);
+    store64(&dp + NV_DRAW_VS_REGCOUNT, 24);
+    store64(&dp + NV_DRAW_FS_REGCOUNT, 24);
+    var buf[512];
+    memset(&buf, 0, 512);
+    assert_eq(native_nv_push_draw(&buf, &dp, 3), 288, "draw push = 288 bytes");
+    assert_eq(load32(&buf + 80) & 0xFFFFFFFF, 0x42FF0000, "255: VIEWPORT_SCALE_X = 127.5");
+    assert_eq(load32(&buf + 84) & 0xFFFFFFFF, 0x42FF0000, "255: VIEWPORT_SCALE_Y = 127.5");
+    assert_eq(load32(&buf + 92) & 0xFFFFFFFF, 0x42FF0000, "255: VIEWPORT_OFFSET_X = 127.5");
+    assert_eq(load32(&buf + 96) & 0xFFFFFFFF, 0x42FF0000, "255: VIEWPORT_OFFSET_Y = 127.5");
+    store64(&dp + NV_DRAW_RT_WIDTH,  51);
+    store64(&dp + NV_DRAW_RT_HEIGHT, 41);
+    memset(&buf, 0, 512);
+    native_nv_push_draw(&buf, &dp, 3);
+    assert_eq(load32(&buf + 80) & 0xFFFFFFFF, 0x41CC0000, "51 wide: VIEWPORT_SCALE_X = 25.5");
+    assert_eq(load32(&buf + 96) & 0xFFFFFFFF, 0x41A40000, "41 high: VIEWPORT_OFFSET_Y = 20.5");
+    return 0;
+}
+
 # N7.3 — the graphics VS/FS programs (128-byte SPH + SM75 SASS), captured from
 # NVK compiling probe_render.{vert,frag}. Pins the byte counts, the SPH headers
 # (SphType/ShaderType + the FS omap_targets / VS imap), and the load-bearing
@@ -734,6 +791,8 @@ fn test_nv_backend_v3_surface_slots() {
     assert_eq(NV_SURFACE_FB1, 88, "NvSurface fb1 at +88 (fb0 + 40)");
     assert_eq(NV_SURFACE_SAVED, 128, "NvSurface saved CRTC at +128 (fb1 + 40)");
     assert_eq(NV_SURFACE_LAYOUT, 232, "NvSurface layout at +232 (saved + 104)");
+    assert_eq(NV_SURFACE_FLIP_SEQ, 44, "NvSurface flip_seq at +44 (4.5.3, the pad after pitch)");
+    assert_eq(NV_SURFACE_FLIP_PENDING, 244, "NvSurface flip_pending at +244 (4.5.3, the pad after bl_pitch)");
     assert_eq(NV_SURFACE_STRUCT_SIZE, 296, "NvSurface = 296 bytes (master_owned / minor after the stage)");
     # FB sub-struct (40 bytes): mapped addr is the consumer's CPU write target.
     assert_eq(NV_SFB_FB_ID, 16, "NV_SFB fb_id at +16");
@@ -757,8 +816,8 @@ fn test_nv_backend_v3_surface_slots() {
 fn test_nv_surface_logind_ownership() {
     assert_eq(NV_SURFACE_MASTER_OWNED, 288, "master_owned after the stage");
     assert_eq(NV_SURFACE_MASTER_MINOR, 292, "master_minor");
-    var s[296];
-    memset(&s, 0, 296);
+    var s[312];   # 4.5.3: the 296-byte record and the pool trailer a release reads (R1-2)
+    memset(&s, 0, 312);
     assert_eq(native_nv_surface_mark_master_owned(0, 0), 0 - 1, "null surface");
     assert_eq(native_nv_surface_mark_master_owned(&s, 1), 0, "marked");
     assert_eq(load32(&s + NV_SURFACE_MASTER_OWNED), 1, "owned");
@@ -805,7 +864,7 @@ fn test_nv_bigbo_allocator() {
     # VA bump allocator on a stack ctx blob: distinct 64 KiB-aligned VAs,
     # cursor advances by the aligned span, exhaustion returns 0 and does
     # NOT advance the cursor.
-    var ctx[208];
+    var ctx[216];
     memset(&ctx, 0, GPU_CONTEXT_SIZE);
     store64(&ctx + NV_CTX_VA_CURSOR, NV_VA_BASE);
     assert_eq(_nv_ctx_alloc_va(&ctx, 1), NV_VA_BASE, "first VA = base");
@@ -839,14 +898,28 @@ fn test_nv_bigbo_allocator() {
     assert_eq(_backend_nvidia_buffer_create(&ctx, NV_BO_MAX_SIZE + 1, 0), 0,
       "buffer_create(cap+1) = 0");
     var byte = 0;
+    # 4.5.3 (audit #1049): the BO helper's own cap refuses 2 GiB + 1 too (and since 4.5.3 the
+    # SASS path records SHMOD_ERR_BO_CREATE for it), so the create's cap is pinned by its reason.
+    _gpu_set_last_shader_err(0);
     assert_eq(_backend_nvidia_shader_module_create(&ctx, &byte,
         NV_BO_MAX_SIZE + 1, SHADER_SRC_SASS), 0, "shmod_create(cap+1) = 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_ISA_TOO_BIG, "refused by the cap, with its reason");
+    _gpu_set_last_shader_err(0);
     # Texture/RT sizing is bounded by the dimension gate (<=8192 per axis,
     # so logical <= 256 MiB < cap) — the former 64 KiB single-BO rejection
     # class (e.g. 256x256) is create-side legal now; those sizes are proven
     # end-to-end on HW by programs/nvidia_bigbo_e2e.cyr.
+    # 4.5.3 (audit #1028): the gate's own code, recorded. A 0 alone did not show it:
+    # past the gate the create reaches GEM_NEW on this ctx's fd 0, which fails and
+    # returns the same 0.
+    gpu_error_clear();
     assert_eq(_backend_nvidia_texture_create_2d_rgba8(&ctx, 8193, 16), 0,
       "texture dim gate still rejects >8192");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE_DIMENSION, "  the dim gate refused it (recorded)");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_texture_create_2d_rgba8(&ctx, 0, 16), 0, "texture width 0 refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE_DIMENSION, "  recorded");
+    gpu_error_clear();
     assert_eq(_backend_nvidia_render_target_create_2d_rgba8(&ctx, 16, 8193), 0,
       "RT dim gate still rejects >8192");
 
@@ -893,8 +966,8 @@ fn test_nv_fence_status_check() {
 # the first dispatch). SPIR-V is compiled since 4.4.0 (N9.4), so these junk words — a magic
 # and nothing else — fail the compiler's validation instead, still before any BO.
 fn test_nv_shader_module_create_refuses_non_sass() {
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     var words[32];
     memset(&words, 0, 32);
     store32(&words, 0x07230203);   # a SPIR-V magic
@@ -919,12 +992,16 @@ fn test_nv_shader_module_create_refuses_non_sass() {
 # 4.3.0 (issue 2026-11-02): the binding array, AMD's compiled-kernel shape.
 fn test_nv_binding_array_params() {
     assert_eq(NV_SHMOD_NBIND, 40, "shmod nbind at +40");
-    assert_eq(NV_SHMOD_STRUCT_SIZE, 72, "shmod struct = 72 bytes (4.4.0: + LocalSize x / y / z)");
+    assert_eq(NV_SHMOD_STRUCT_SIZE, 104, "shmod struct = 104 bytes (4.4.0: + LocalSize; 4.5.3: + refs ... src)");
     assert_eq(NV_SHMOD_LOCALX, 48, "LocalSize x at +48");
     assert_eq(NV_SHMOD_LOCALZ, 64, "LocalSize z at +64");
+    assert_eq(NV_SHMOD_REFS, 72, "refs at +72 (4.5.3)");
+    assert_eq(NV_SHMOD_RELEASED, 80, "released at +80 (4.5.3)");
+    assert_eq(NV_SHMOD_OWNER, 88, "owner at +88 (4.5.3)");
+    assert_eq(NV_SHMOD_SRC, 96, "src at +96 (4.5.3)");
     assert(NV_PARAM_BASE + NV_MAX_BINDINGS * 8 <= NV_PARAM_BANK, "16 pointers fit the 0x200 param bank");
-    var shmod[72];
-    memset(&shmod, 0, 72);
+    var shmod[120];
+    memset(&shmod, 0, 120);
     assert_eq(native_nv_shmod_set_bindings(&shmod, 3), 0, "declare 3 bindings");
     assert_eq(load64(&shmod + NV_SHMOD_NBIND), 3, "nbind stored");
     assert_eq(native_nv_shmod_set_bindings(&shmod, 17), GPU_ERR_OTHER, "17 refused");
@@ -955,14 +1032,1716 @@ fn test_nv_binding_array_params() {
     assert_eq(load64(&param + 0x168), 0, "single pair writes one pointer");
     # A count that is not the module's is refused before any ioctl (the stack ctx
     # has no fd: reaching an ioctl would fail differently).
-    var ctx[208];
-    memset(&ctx, 0, 208);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
     gpu_error_clear();
     store64(&bp, 2);
     assert_eq(_backend_nvidia_compute_dispatch(&ctx, &shmod, 1, 1, 1, &bp), GPU_ERR_OTHER,
       "array count 2 for a 3-binding module refused");
     assert_neq(strlen(gpu_last_error_message()), 0, "the refusal says why");
     gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit): the context release left the QMD, pushbuffer and param BOs bound and
+# mapped (a live mapping keeps the DRM file open after close(fd)), and zeroed nothing, so a
+# second release closed the fd NUMBER again. A pipe stands in for the render node (its
+# ioctls fail with ENOTTY, its close is visible) and anonymous maps for the BO mappings.
+fn _nv_test_ctx(ctx, fd, qmd, push, param): i64 {
+    memset(ctx, 0, GPU_CONTEXT_SIZE);
+    store64(ctx + NV_CTX_FD, fd);
+    store64(ctx + NV_CTX_CHID, 3);
+    store64(ctx + NV_CTX_NVIF_HANDLE, 0x77);
+    store64(ctx + NV_CTX_VA_CURSOR, NV_VA_BASE + 0x30000);
+    if (qmd != 0) {
+        store64(ctx + NV_CTX_QMD_HANDLE, 1);
+        store64(ctx + NV_CTX_QMD_VA, NV_VA_BASE);
+        store64(ctx + NV_CTX_QMD_ADDR, qmd);
+    }
+    if (push != 0) {
+        store64(ctx + NV_CTX_PUSH_HANDLE, 2);
+        store64(ctx + NV_CTX_PUSH_VA, NV_VA_BASE + 0x10000);
+        store64(ctx + NV_CTX_PUSH_ADDR, push);
+    }
+    if (param != 0) {
+        store64(ctx + NV_CTX_PARAM_HANDLE, 3);
+        store64(ctx + NV_CTX_PARAM_VA, NV_VA_BASE + 0x20000);
+        store64(ctx + NV_CTX_PARAM_ADDR, param);
+    }
+    return 0;
+}
+
+fn test_nv_ctx_release_tears_down() {
+    var fds[8];
+    memset(&fds, 0, 8);
+    assert_eq(sys_pipe(&fds), 0, "teardown: pipe");
+    var rfd = load32(&fds);
+    var wfd = load32(&fds + 4);
+    var qmd = mmap_anon(NV_BO_SIZE);
+    var push = mmap_anon(NV_BO_SIZE);
+    var param = mmap_anon(NV_BO_SIZE);
+    var ctx[216];
+    _nv_test_ctx(&ctx, rfd, qmd, push, param);
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    store64(&ctx + 104, 9);   # the consumer's card fd (surface stash): not the context's
+    gpu_context_release(&ctx);
+    assert_eq(cyr_mprotect(qmd, 4096, PROT_READ), 0 - 12, "teardown: the QMD mapping is gone");
+    assert_eq(cyr_mprotect(push, 4096, PROT_READ), 0 - 12, "teardown: the pushbuffer mapping is gone");
+    assert_eq(cyr_mprotect(param, 4096, PROT_READ), 0 - 12, "teardown: the param bank mapping is gone");
+    assert(sys_fcntl(rfd, F_GETFD, 0) < 0, "teardown: the render fd is closed");
+    assert_eq(load64(&ctx + NV_CTX_FD), 0, "teardown: fd zeroed");
+    assert_eq(load64(&ctx + NV_CTX_CHID), 0, "teardown: chid zeroed");
+    assert_eq(load64(&ctx + NV_CTX_QMD_ADDR) + load64(&ctx + NV_CTX_PUSH_HANDLE), 0,
+      "teardown: the BO fields zeroed");
+    assert_eq(load64(&ctx + NV_CTX_PARAM_VA) + load64(&ctx + NV_CTX_PARAM_ADDR), 0,
+      "teardown: the param bank's too");
+    assert_neq(load64(&ctx + NV_CTX_BACKEND), 0, "teardown: the backend stays");
+    assert_eq(load64(&ctx + 104), 9, "teardown: the surface stash stays");
+    # The next pipe takes the freed fd number: a second release must leave it open.
+    var fds2[8];
+    memset(&fds2, 0, 8);
+    assert_eq(sys_pipe(&fds2), 0, "teardown: second pipe");
+    var rfd2 = load32(&fds2);
+    gpu_context_release(&ctx);
+    assert(sys_fcntl(rfd2, F_GETFD, 0) >= 0, "teardown: a second release closes nothing");
+    sys_close(rfd2);
+    sys_close(load32(&fds2 + 4));
+    sys_close(wfd);
+    # The create's failure path after the first BO: only that BO is made, and it goes.
+    var fds3[8];
+    memset(&fds3, 0, 8);
+    assert_eq(sys_pipe(&fds3), 0, "teardown: third pipe");
+    var qmd3 = mmap_anon(NV_BO_SIZE);
+    _nv_test_ctx(&ctx, load32(&fds3), qmd3, 0, 0);
+    assert_eq(_nv_ctx_teardown(&ctx), 0, "teardown: a partial context -> 0");
+    assert_eq(cyr_mprotect(qmd3, 4096, PROT_READ), 0 - 12, "teardown: its one BO's mapping is gone");
+    assert(sys_fcntl(load32(&fds3), F_GETFD, 0) < 0, "teardown: and its fd closed");
+    sys_close(load32(&fds3 + 4));
+    return 0;
+}
+
+# ---- 4.5.3 (audit round 2) helpers: fake records for the NVIDIA slots ----
+# A live shader-module record at `m` (120 bytes: the 104-byte record and the pool
+# trailer a release reads): program BO `handle` bound at `va`, no CPU mapping (so a
+# release unmaps nothing), the render SASS regcount.
+fn _nv_t_mod(m, handle, va): i64 {
+    memset(m, 0, NV_SHMOD_STRUCT_SIZE + 16);
+    store64(m + NV_SHMOD_HANDLE, handle);
+    store64(m + NV_SHMOD_VA, va);
+    store64(m + NV_SHMOD_REGCOUNT, 24);
+    store64(m + NV_SHMOD_SIZE, 0x100);
+    store64(m + NV_SHMOD_LOCALX, 1);
+    store64(m + NV_SHMOD_LOCALY, 1);
+    store64(m + NV_SHMOD_LOCALZ, 1);
+    return 0;
+}
+
+# A w x h RGBA8 render-target record at `rt` (72 bytes: the record and the pool trailer)
+# over the host buffer `px`: its rows 128-byte pitched, its size pitch * h.
+fn _nv_t_rt(rt, px, w, h): i64 {
+    memset(rt, 0, NV_RT_STRUCT_SIZE + 16);
+    store64(rt + NV_RT_HANDLE, 6);
+    store64(rt + NV_RT_VA, 0x300000);
+    store64(rt + NV_RT_ADDR, px);
+    store64(rt + NV_RT_SIZE, native_nv_rt_pitch_bytes(w) * h);
+    store32(rt + NV_RT_WIDTH, w);
+    store32(rt + NV_RT_HEIGHT, h);
+    return 0;
+}
+
+# Texels of the w x h pitched target at `px` that are not `texel`.
+fn _nv_t_bad(px, w, h, texel): i64 {
+    var bad = 0;
+    var pitch = native_nv_rt_pitch_bytes(w);
+    for (var y = 0; y < h; y = y + 1) {
+        for (var x = 0; x < w; x = x + 1) {
+            if (load32(px + y * pitch + x * 4) != texel) { bad = bad + 1; }
+        }
+    }
+    return bad;
+}
+
+fn _nv_t_color(col, r, g, b, a): i64 {
+    store64(col + 0, r);
+    store64(col + 8, g);
+    store64(col + 16, b);
+    store64(col + 24, a);
+    return 0;
+}
+
+# 4.5.3 (audit #373 / #424) — the NVIDIA submit's wait. It waited 1 s (AMD 15 s;
+# nouveau's own job timeout is 10 s), and a job whose wait failed was forgotten while
+# it ran on: the next dispatch or draw rewrote the QMD, param bank and pushbuffer it
+# was still reading, and device_wait_idle returned 0. A failed wait now leaves the job
+# pending (its syncobj kept), and every submit, wait, CPU access and release waits it
+# out first, refusing while it cannot. With fd -1 the pending wait fails (EBADF).
+fn test_nv_submit_wait_pending() {
+    var now = _native_mono_ns();
+    var d = _nv_submit_deadline();
+    assert(d - now >= 14000000000, "the submit waits at least 14 s (it was 1 s)");
+    assert(d - now <= 16000000000, "about 15 s: AMD's budget, past nouveau's 10 s job timeout");
+    assert_eq(_nv_wait_is_interrupted(0 - 4), true, "-EINTR: the wait is retried");
+    assert_eq(_nv_wait_is_interrupted(0 - 62), false, "-ETIME is not");
+    assert_eq(_nv_wait_is_interrupted(0), false, "nor 0");
+    assert_eq(_nv_exec_rc_to_gpu_err(0 - 19), GPU_ERR_DEVICE_LOST, "EXEC -ENODEV (a killed channel): DEVICE_LOST");
+    assert_eq(_nv_exec_rc_to_gpu_err(0 - 9), GPU_ERR_OTHER, "another EXEC failure: OTHER");
+    assert_eq(_nv_exec_rc_to_gpu_err(0), 0, "EXEC 0: 0");
+    var qmd[256];
+    var push[512];
+    var param[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, &qmd, &push, &param);
+    # Settling a wait: a failed one keeps the job pending; a finished or failed job does not.
+    gpu_error_clear();
+    assert_eq(_nv_job_settle(&ctx, 7, 0 - 62), GPU_ERR_OTHER, "a timed-out wait: GPU_ERR_OTHER");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 7, "and its job stays pending");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    var ctx2[216];
+    _nv_test_ctx(&ctx2, 0 - 1, 0, 0, 0);
+    assert_eq(_nv_job_settle(&ctx2, 8, 0), 0, "a finished job: 0");
+    assert_eq(_nv_job_settle(&ctx2, 9, 0 - 125), GPU_ERR_DEVICE_LOST, "a job that ended with an error: DEVICE_LOST");
+    assert_eq(load64(&ctx2 + NV_CTX_PENDING_SYNC), 0, "neither is left pending");
+    # With a job pending, a dispatch writes nothing.
+    memset(&qmd, 0xA5, 256);
+    memset(&push, 0xA5, 512);
+    memset(&param, 0xA5, 512);
+    var m[120];
+    _nv_t_mod(&m, 3, 0x200000);
+    var mem[64];
+    memset(&mem, 0x33, 64);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_HANDLE, 5);
+    store64(&b + NV_BUF_VA, 0x400000);
+    store64(&b + NV_BUF_ADDR, &mem);
+    store64(&b + NV_BUF_SIZE, 64);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &b), GPU_ERR_OTHER,
+      "a dispatch is refused while a job is pending");
+    assert_eq(load32(&qmd), 0xA5A5A5A5, "the QMD untouched");
+    assert_eq(load32(&param + 0x160), 0xA5A5A5A5, "the param bank untouched");
+    assert_eq(load32(&push), 0xA5A5A5A5, "the pushbuffer untouched");
+    assert(load8(gpu_last_error_message()) != 0, "the refusal says why");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 7, "the job is still pending");
+    assert(_backend_nvidia_device_wait_idle(&ctx) != 0, "device_wait_idle does not report idle");
+    # A draw too; a pass's clear waits (the job may draw into the target).
+    var px[512];
+    memset(&px, 0x55, 512);
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    assert(pipe != 0, "a pipeline");
+    var col[32];
+    _nv_t_color(&col, F64_1, F64_0, F64_0, F64_1);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    assert(p != 0, "a pass (its begin writes nothing, so it waits for nothing)");
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 3, 1), GPU_ERR_OTHER, "a draw is refused");
+    assert_eq(load32(&push), 0xA5A5A5A5, "the pushbuffer untouched by it");
+    assert_eq(load32(&px), 0x55555555, "the target not cleared under the job");
+    assert_eq(_backend_nvidia_render_pass_end(&ctx, p), GPU_ERR_OTHER, "the end's clear refused too");
+    assert_eq(load32(&px), 0x55555555, "the target still untouched");
+    # CPU access and releases wait too: refused, nothing changed.
+    var out[16];
+    memset(&out, 0, 16);
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0, &out, 8), GPU_ERR_OTHER, "a buffer read refused");
+    assert_eq(load32(&out), 0, "nothing copied");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0, &out, 8), GPU_ERR_OTHER, "a buffer write refused");
+    assert_eq(load32(&mem), 0x33333333, "nothing written");
+    assert_eq(_backend_nvidia_buffer_release(&ctx, &b), GPU_ERR_OTHER, "a buffer release refused");
+    assert_eq(load64(&b + NV_BUF_HANDLE), 5, "the buffer kept");
+    # A pipeline release that frees a module (one released while the pipeline lived) is
+    # refused; one that frees none goes on (test_nv_pipeline_release_pending).
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &vs), 0, "the vertex module released (marked)");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, pipe), GPU_ERR_OTHER,
+      "a pipeline release that would free it refused");
+    assert_eq(load64(&vs + NV_SHMOD_REFS), 1, "its module references kept");
+    assert_eq(load64(&vs + NV_SHMOD_HANDLE), 3, "the module not freed");
+    # Once nothing is pending, all goes on.
+    store64(&ctx + NV_CTX_PENDING_SYNC, 0);
+    assert_eq(_backend_nvidia_device_wait_idle(&ctx), 0, "nothing pending: idle");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, pipe), 0, "the pipeline released");
+    assert_eq(load64(&vs + NV_SHMOD_REFS), 0, "its references dropped");
+    assert_eq(load64(&vs + NV_SHMOD_HANDLE), 0, "and the released module freed with it");
+    # The context's teardown drops a pending job (the channel and the fd take it).
+    store64(&ctx2 + NV_CTX_PENDING_SYNC, 9);
+    native_ctx_set_va_free(&ctx2, &mem);
+    _nv_ctx_teardown(&ctx2);
+    assert_eq(load64(&ctx2 + NV_CTX_PENDING_SYNC), 0, "teardown: the pending job dropped");
+    assert_eq(native_ctx_va_free(&ctx2), 0, "teardown: the VA free list dropped with the VM");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #373 review) — the wait's retry and a pending job's settling, driven
+# through _nv_job_wait_fn by a stand-in that returns, in turn, what a GPU's wait would.
+# Every other wait here runs on fd -1 (-EBADF), so no wait was ever interrupted and no
+# pending job's wait ever succeeded: deleting the retry, or leaving the job pending
+# after its wait succeeded (every later call on the context refused), still passed.
+var _nv_t_wait_seq   = 0;   # the stand-in's results, an i64 each
+var _nv_t_wait_len   = 0;   # how many
+var _nv_t_wait_calls = 0;   # the waits made since the script was set
+var _nv_t_wait_sh    = 0;   # the syncobj the last wait was for
+
+# The stand-in: the script's next result; -ETIME once it is spent.
+fn _nv_t_waiter(fd, sh, deadline): i64 {
+    var i = _nv_t_wait_calls;
+    _nv_t_wait_calls = i + 1;
+    _nv_t_wait_sh = sh;
+    if (i >= _nv_t_wait_len) { return 0 - 62; }
+    return load64(_nv_t_wait_seq + i * 8);
+}
+
+# Install the stand-in with the results a, b, c (the first n of them) in `seq` (24 bytes).
+fn _nv_t_wait_script(seq, a, b, c, n): i64 {
+    store64(seq, a);
+    store64(seq + 8, b);
+    store64(seq + 16, c);
+    _nv_t_wait_seq = seq;
+    _nv_t_wait_len = n;
+    _nv_t_wait_calls = 0;
+    _nv_t_wait_sh = 0;
+    _nv_job_wait_fn = &_nv_t_waiter;
+    return 0;
+}
+
+fn test_nv_job_wait_seam() {
+    var seq[24];
+    # An interrupted wait is made again, until it returns something else.
+    _nv_t_wait_script(&seq, 0 - 4, 0 - 4, 0, 3);
+    assert_eq(_nv_job_wait(0 - 1, 7, 1), 0, "wait: interrupted twice, then the job finished -> 0");
+    assert_eq(_nv_t_wait_calls, 3, "wait: made again after each -EINTR");
+    _nv_t_wait_script(&seq, 0 - 4, 0 - 125, 0, 2);
+    assert_eq(_nv_job_wait(0 - 1, 7, 1), 0 - 125, "wait: interrupted, then the job's error -> -ECANCELED");
+    assert_eq(_nv_t_wait_calls, 2, "wait: two waits");
+    _nv_t_wait_script(&seq, 0 - 62, 0, 0, 2);
+    assert_eq(_nv_job_wait(0 - 1, 7, 1), 0 - 62, "wait: a timeout is not waited again");
+    assert_eq(_nv_t_wait_calls, 1, "wait: one wait");
+    # A pending job whose wait succeeds (after an interrupted one) is no longer pending.
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    store64(&ctx + NV_CTX_PENDING_SYNC, 7);
+    _nv_t_wait_script(&seq, 0 - 4, 0, 0, 2);
+    assert_eq(_nv_pending_wait(&ctx), 0, "pending: the job finished -> 0");
+    assert_eq(_nv_t_wait_sh, 7, "pending: its syncobj was the one waited for");
+    assert_eq(_nv_t_wait_calls, 2, "pending: the interrupted wait made again");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 0, "pending: no longer pending");
+    _nv_t_wait_script(&seq, 0, 0, 0, 0);
+    assert_eq(_nv_pending_wait(&ctx), 0, "pending: none left, so no wait -> 0");
+    assert_eq(_nv_t_wait_calls, 0, "pending: no wait made");
+    # So the next call goes on: a read waits the job out and copies.
+    var mem[16];
+    memset(&mem, 0x5A, 16);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_HANDLE, 5);
+    store64(&b + NV_BUF_VA, 0x400000);
+    store64(&b + NV_BUF_ADDR, &mem);
+    store64(&b + NV_BUF_SIZE, 16);
+    var out[16];
+    memset(&out, 0, 16);
+    store64(&ctx + NV_CTX_PENDING_SYNC, 8);
+    _nv_t_wait_script(&seq, 0, 0, 0, 1);
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0, &out, 8), 0, "read: goes on once the job finished");
+    assert_eq(load32(&out), 0x5A5A5A5A, "read: and copies");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 0, "read: the job no longer pending");
+    # A pending job that ended with an error (a killed channel) is not pending either:
+    # the wait reports it (DEVICE_LOST, with the reason) ...
+    store64(&ctx + NV_CTX_PENDING_SYNC, 9);
+    _nv_t_wait_script(&seq, 0 - 125, 0, 0, 1);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_device_wait_idle(&ctx), GPU_ERR_DEVICE_LOST, "idle: the job ended with an error");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 0, "idle: no longer pending");
+    assert(load8(gpu_last_error_message()) != 0, "idle: with the reason");
+    # ... and a release takes the memory as free: 0, and the buffer goes.
+    store64(&ctx + NV_CTX_PENDING_SYNC, 9);
+    _nv_t_wait_script(&seq, 0 - 125, 0, 0, 1);
+    assert_eq(_nv_quiesce_release(&ctx), 0, "release: the job's error does not refuse it");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 0, "release: no longer pending");
+    store64(&ctx + NV_CTX_PENDING_SYNC, 9);
+    _nv_t_wait_script(&seq, 0 - 125, 0, 0, 1);
+    store64(&b + NV_BUF_ADDR, 0);   # no CPU mapping for the release to unmap
+    assert_eq(_backend_nvidia_buffer_release(&ctx, &b), 0, "release: a buffer goes");
+    assert_eq(load64(&b + NV_BUF_HANDLE), 0, "release: its record zeroed");
+    # A wait that still fails leaves the job pending.
+    store64(&ctx + NV_CTX_PENDING_SYNC, 9);
+    _nv_t_wait_script(&seq, 0 - 4, 0 - 62, 0, 2);
+    assert_eq(_nv_quiesce_release(&ctx), GPU_ERR_OTHER, "timeout: refused");
+    assert_eq(load64(&ctx + NV_CTX_PENDING_SYNC), 9, "timeout: still pending");
+    _nv_job_wait_fn = 0;
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #375 review) — a pipeline release waits out a pending job only when it
+# frees a module. It waited on every release of a pipeline with modules, so while a
+# job was pending (fd -1: its wait fails) a release that frees nothing the GPU reads
+# was refused, and a caller that ignored the return kept the pipeline's module
+# references: a released module two pipelines shared was never freed.
+fn test_nv_pipeline_release_pending() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    var a[120];
+    var f[120];
+    var m[120];
+    _nv_t_mod(&a, 3, 0x200000);
+    _nv_t_mod(&f, 4, 0x210000);
+    _nv_t_mod(&m, 5, 0x220000);
+    var p1 = _backend_nvidia_render_pipeline_create(&ctx, &a, &f, 0);
+    var p2 = _backend_nvidia_render_pipeline_create(&ctx, &m, &f, 0);
+    var p3 = _backend_nvidia_render_pipeline_create(&ctx, &m, &f, 0);
+    var p4 = _backend_nvidia_render_pipeline_create(&ctx, &a, &a, 0);   # one module, both stages
+    assert(p1 != 0, "pipe release: p1 over a and f");
+    assert(p2 != 0, "pipe release: p2 over m and f");
+    assert(p3 != 0, "pipe release: p3 over m and f");
+    assert(p4 != 0, "pipe release: p4 over a alone");
+    assert_eq(load64(&a + NV_SHMOD_REFS), 3, "pipe release: a held once by p1, twice by p4");
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &m), 0, "pipe release: m released (marked)");
+    store64(&ctx + NV_CTX_PENDING_SYNC, 7);
+    # Live modules: the release frees nothing the GPU reads, and goes on.
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p1), 0, "pipe release: live modules -> released");
+    assert_eq(load64(&a + NV_SHMOD_REFS) + load64(&f + NV_SHMOD_REFS), 4, "pipe release: p1's references dropped");
+    # A released module another pipeline still holds: this release does not free it.
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p2), 0, "pipe release: m still p3's -> released");
+    assert_eq(load64(&m + NV_SHMOD_REFS), 1, "pipe release: m keeps p3's reference");
+    assert_eq(load64(&m + NV_SHMOD_HANDLE), 5, "pipe release: m not freed");
+    # The release that would free m is refused, and nothing changes.
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p3), GPU_ERR_OTHER, "pipe release: freeing m refused");
+    assert_eq(load64(p3 + NV_PIPE_VS_MOD), &m, "pipe release: p3 kept");
+    assert_eq(load64(&m + NV_SHMOD_REFS) + load64(&f + NV_SHMOD_REFS), 2, "pipe release: p3's references kept");
+    assert_eq(load64(&m + NV_SHMOD_HANDLE), 5, "pipe release: m kept");
+    # A module both stages use is held twice: the release that drops both frees it.
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &a), 0, "pipe release: a released (marked)");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p4), GPU_ERR_OTHER, "pipe release: freeing a refused");
+    assert_eq(load64(&a + NV_SHMOD_REFS), 2, "pipe release: p4's two references kept");
+    assert_eq(load64(&a + NV_SHMOD_HANDLE), 3, "pipe release: a kept");
+    # With nothing pending, the refused releases go on and free them.
+    store64(&ctx + NV_CTX_PENDING_SYNC, 0);
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p3), 0, "pipe release: p3 released");
+    assert_eq(load64(&m + NV_SHMOD_HANDLE), 0, "pipe release: m freed with it");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, p4), 0, "pipe release: p4 released");
+    assert_eq(load64(&a + NV_SHMOD_HANDLE), 0, "pipe release: a freed with it");
+    assert_eq(load64(&f + NV_SHMOD_REFS), 0, "pipe release: f has no reference left");
+    assert_eq(load64(&f + NV_SHMOD_HANDLE), 4, "pipe release: f, never released, kept");
+    # The predicate: a released module whose count is 1..held.
+    _nv_t_mod(&m, 5, 0x220000);
+    assert_eq(_nv_shmod_unref_frees(&m, 1), false, "frees: a live module, no");
+    store64(&m + NV_SHMOD_RELEASED, 1);
+    assert_eq(_nv_shmod_unref_frees(&m, 1), false, "frees: no reference to drop, no");
+    store64(&m + NV_SHMOD_REFS, 2);
+    assert_eq(_nv_shmod_unref_frees(&m, 1), false, "frees: one of two references, no");
+    assert_eq(_nv_shmod_unref_frees(&m, 2), true, "frees: both of two, yes");
+    assert_eq(_nv_shmod_unref_frees(0, 2), false, "frees: no module, no");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #424 review) — a submit's failures record why. EXEC's and the syncobj
+# create's returned the bare code, so after a dispatch or draw failed there,
+# gpu_last_error still showed an older, unrelated error.
+fn test_nv_submit_reasons() {
+    var qmd[256];
+    var push[512];
+    var param[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, &qmd, &push, &param);
+    var m[120];
+    _nv_t_mod(&m, 3, 0x200000);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_VA, 0x400000);
+    var old = "an older, unrelated error";
+    _native_fail_with(GPU_ERR_TEXTURE, old);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &b), GPU_ERR_OTHER,
+      "reasons: fd -1, no syncobj, so the dispatch is not submitted");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "reasons: the dispatch's failure is recorded");
+    assert(load8(gpu_last_error_message()) != 0, "reasons: with its reason");
+    assert(memeq(gpu_last_error_message(), old, 8) == 0, "reasons: not the older one");
+    # A draw: the same submit.
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 5, 0x230000);
+    _nv_t_mod(&fs, 6, 0x240000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    var col[32];
+    memset(&col, 0, 32);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    _native_fail_with(GPU_ERR_TEXTURE, old);
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 3, 1), GPU_ERR_OTHER,
+      "reasons: fd -1, so the draw is not submitted");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "reasons: the draw's failure is recorded");
+    assert(memeq(gpu_last_error_message(), old, 8) == 0, "reasons: with its own reason");
+    _backend_nvidia_render_pass_end(&ctx, p);
+    _backend_nvidia_render_pipeline_release(&ctx, pipe);
+    # EXEC's refusal: -ENODEV (a killed channel) is DEVICE_LOST, any other OTHER.
+    _native_fail_with(GPU_ERR_TEXTURE, old);
+    assert_eq(_nv_exec_refused(0 - 1, 7, 0 - 19), GPU_ERR_DEVICE_LOST, "reasons: EXEC -ENODEV -> DEVICE_LOST");
+    assert_eq(gpu_last_error(), GPU_ERR_DEVICE_LOST, "reasons: recorded");
+    assert(memeq(gpu_last_error_message(), old, 8) == 0, "reasons: with EXEC's reason");
+    _native_fail_with(GPU_ERR_TEXTURE, old);
+    assert_eq(_nv_exec_refused(0 - 1, 7, 0 - 22), GPU_ERR_OTHER, "reasons: another EXEC failure -> OTHER");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "reasons: recorded too");
+    assert(load8(gpu_last_error_message()) != 0, "reasons: with a reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #375) — a render pipeline holds its modules: it drew their program
+# BOs by VA, and a module released right after the pipeline was made (the WebGPU
+# idiom) was unbound at once, so the next draw faulted the GPU and nouveau killed the
+# channel. A released module that pipelines use is now only marked (a dispatch
+# refuses it) and freed by the last pipeline's release. A zeroed module and a binding
+# with no VA are refused before the QMD or param bank is written.
+fn test_nv_module_refs() {
+    var qmd[256];
+    var push[512];
+    var param[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, &qmd, &push, &param);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    assert(pipe != 0, "a pipeline from two live modules");
+    assert_eq(load64(pipe + NV_PIPE_VS_MOD), &vs, "it names its vertex module");
+    assert_eq(load64(&vs + NV_SHMOD_REFS) + load64(&fs + NV_SHMOD_REFS), 2, "and holds a reference on each");
+    # The WebGPU idiom: the modules released right after the pipeline is made.
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &vs), 0, "the vertex module released");
+    assert_eq(load64(&vs + NV_SHMOD_HANDLE), 3, "its program stays bound while the pipeline lives");
+    assert_eq(load64(&vs + NV_SHMOD_RELEASED), 1, "it is marked released");
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &vs), 0, "a second release: a no-op");
+    # The pipeline still draws it: the draw builds its stream with that program (fd -1:
+    # the submit fails after).
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var col[32];
+    memset(&col, 0, 32);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    memset(&push, 0, 512);
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 3, 1), GPU_ERR_OTHER, "fd -1: the submit fails");
+    assert_eq(load32(&push + 196), 0x200000, "after the stream named the released module's program");
+    _backend_nvidia_render_pass_end(&ctx, p);
+    # A released module is not dispatched, nor taken by a new pipeline.
+    memset(&qmd, 0xA5, 256);
+    memset(&param, 0xA5, 512);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_VA, 0x400000);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &vs, 1, 1, 1, &b), GPU_ERR_PIPELINE,
+      "a released module is not dispatched");
+    assert_eq(load32(&qmd), 0xA5A5A5A5, "nothing written");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    assert_eq(_backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0), 0, "a new pipeline refuses it");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "GPU_ERR_PIPELINE");
+    # The pipeline's release frees it (its last reference); the program VA is retired.
+    var vaf = native_ctx_va_free_count(&ctx);
+    var cur = load64(&ctx + NV_CTX_VA_CURSOR);
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, pipe), 0, "the pipeline released");
+    assert_eq(load64(&vs + NV_SHMOD_HANDLE), 0, "the released module freed with it");
+    assert_eq(load64(&vs + NV_SHMOD_RELEASED), 0, "its record zeroed");
+    assert_eq(load64(&fs + NV_SHMOD_HANDLE), 4, "the other module kept");
+    assert_eq(load64(&fs + NV_SHMOD_REFS), 0, "its reference dropped");
+    assert_eq(_backend_nvidia_shader_module_release(&ctx, &fs), 0, "released with no pipeline left");
+    assert_eq(load64(&fs + NV_SHMOD_HANDLE), 0, "freed at once");
+    assert_eq(native_ctx_va_free_count(&ctx), vaf, "no program VA went on the free list");
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), cur, "nor moved the cursor back");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx, pipe), 0, "a second pipeline release does nothing");
+    # A zeroed module record, and a binding with no VA, refused before any write.
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &vs, 1, 1, 1, &b), GPU_ERR_PIPELINE,
+      "a zeroed module (PROGRAM_ADDRESS 0) refused");
+    var m[120];
+    _nv_t_mod(&m, 5, 0x220000);
+    store64(&b + NV_BUF_VA, 0);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &b), GPU_ERR_BUFFER,
+      "a binding with VA 0 (a released buffer) refused");
+    assert_eq(load32(&param + 0x160), 0xA5A5A5A5, "c[0x0]+0x160 not written");
+    assert_eq(load32(&qmd), 0xA5A5A5A5, "nor the QMD");
+    assert_eq(native_nv_shmod_set_bindings(&m, 2), 0, "a 2-binding module");
+    var arr[40];
+    store64(&arr, 2);
+    store64(&arr + 8, 1);
+    store64(&arr + 16, 0x400000);
+    store64(&arr + 24, 2);
+    store64(&arr + 32, 0);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &arr), GPU_ERR_BUFFER,
+      "an array binding with VA 0 refused");
+    assert_eq(load32(&param + 0x160), 0xA5A5A5A5, "nothing written");
+    # A pipeline whose module record was zeroed behind it is refused at the draw.
+    var vs2[120];
+    var fs2[120];
+    _nv_t_mod(&vs2, 7, 0x230000);
+    _nv_t_mod(&fs2, 8, 0x240000);
+    var pipe2 = _backend_nvidia_render_pipeline_create(&ctx, &vs2, &fs2, 0);
+    memset(&vs2, 0, 120);
+    var p2 = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    memset(&push, 0xA5, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p2, pipe2, 3, 1), GPU_ERR_PIPELINE,
+      "a pipeline whose program is gone is refused");
+    assert_eq(load32(&push), 0xA5A5A5A5, "before the stream is built");
+    _backend_nvidia_render_pass_end(&ctx, p2);
+    _backend_nvidia_render_pipeline_release(&ctx, pipe2);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit R1-1, #41 / #376 / #423, #199, #42 / #185) — the NVIDIA pass record
+# comes from a pool (every begin allocated 32 bytes nothing gave back), the begin and
+# the legacy draw slot check the attachment, and the clear is applied: it was stored
+# as the caller's pointer and never read, so a pass that drew nothing kept the
+# target's old bytes. A 20-texel-wide target: rows 128 bytes apart, 48 padding bytes.
+fn test_nv_pass_clear() {
+    var push[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, &push, 0);
+    var px[512];
+    memset(&px, 0x55, 512);
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var col[32];
+    _nv_t_color(&col, f64_div(F64_1, f64_from(4)), MABDA_F64_HALF, f64_div(f64_from(3), f64_from(4)), F64_1);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    assert(p != 0, "begin");
+    assert_eq(load32(&px), 0x55555555, "the begin writes nothing (the clear is pending)");
+    memset(&col, 0, 32);
+    assert_eq(load64(p + NV_PASS_CLEAR_COLOR), 0xFFBF8040 | _NATIVE_PASS_CLEAR_PENDING,
+      "the colour kept by value, pending");
+    assert_eq(_backend_nvidia_render_pass_end(&ctx, p), 0, "a pass that drew nothing ends");
+    assert_eq(_nv_t_bad(&px, 20, 4, 0xFFBF8040), 0, "its end cleared every texel, 128-byte pitched");
+    assert_eq(load32(&px + 80), 0x55555555, "the row padding kept");
+    assert_eq(load32(&px + 3 * 128 + 124), 0x55555555, "to the last row's");
+    # The descriptor pass: the colour is held by value, so freeing the descriptor after
+    # the begin changes nothing.
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    memset(&px, 0, 512);
+    var pd = gpu_pass_desc_new();
+    var c = color_new(F64_0, MABDA_F64_HALF, F64_1, F64_1);
+    gpu_pass_desc_color(pd, &rt, GPU_LOAD_CLEAR, c);
+    var p2 = gpu_render_pass_begin_desc(&ctx, pd);
+    assert(p2 != 0, "a descriptor pass");
+    gpu_pass_desc_free(pd);
+    assert_eq(gpu_render_pass_end(&ctx, p2), 0, "ended through the public call");
+    assert_eq(_nv_t_bad(&px, 20, 4, 0xFFFF8000), 0, "cleared to (0, 128, 255, 255), the descriptor freed");
+    # The first draw applies it, after its refusals; a later draw and the end do not.
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    memset(&px, 0x55, 512);
+    var p3 = _backend_nvidia_render_pass_begin(&ctx, &rt, c);
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p3, pipe, 3, 2), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "a refused draw (2 instances; audit #429: the not-implemented code, it was GPU_ERR_OTHER)");
+    assert_eq(load32(&px), 0x55555555, "leaves the clear pending");
+    assert(_backend_nvidia_render_pass_draw(&ctx, p3, pipe, 3, 1) != 0, "fd -1: the draw fails at its submit");
+    assert_eq(_nv_t_bad(&px, 20, 4, 0xFFFF8000), 0, "after the clear landed");
+    assert_eq(load64(p3 + NV_PASS_CLEAR_COLOR), 0xFFFF8000, "the clear is applied");
+    store32(&px, 0x12345678);
+    _backend_nvidia_render_pass_draw(&ctx, p3, pipe, 3, 1);
+    assert_eq(load32(&px), 0x12345678, "a second draw keeps what the first drew");
+    _backend_nvidia_render_pass_end(&ctx, p3);
+    assert_eq(load32(&px), 0x12345678, "nor does the end of a pass that drew");
+    # The attachment: checked at begin, by the legacy draw slot and at the end.
+    gpu_error_clear();
+    store32(&rt + NV_RT_FMT, MABDA_TEXFMT_R8);
+    assert_eq(_backend_nvidia_render_pass_begin(&ctx, &rt, c), 0, "an R8 attachment refused at begin");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "the native tier serves RGBA8");   #skip-lint
+    store32(&rt + NV_RT_FMT, MABDA_TEXFMT_RGBA8);
+    store64(&rt + NV_RT_SIZE, 20 * 4 * 4);
+    assert_eq(_backend_nvidia_render_pass_begin(&ctx, &rt, c), 0, "an RGBA8 texture short of the pitched rows refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE, "GPU_ERR_TEXTURE");
+    store64(&rt + NV_RT_SIZE, 128 * 4);
+    var p4 = _backend_nvidia_render_pass_begin(&ctx, &rt, c);
+    assert(p4 != 0, "a target-sized record begins");
+    store64(&rt + NV_RT_SIZE, 20 * 4 * 4);
+    memset(&push, 0xA5, 512);
+    memset(&px, 0x55, 512);
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p4, pipe, 3, 1), GPU_ERR_TEXTURE,
+      "the legacy draw slot refuses a record that shrank");
+    assert_eq(load32(&push), 0xA5A5A5A5, "before any stream is built");
+    assert_eq(load32(&px), 0x55555555, "or the target cleared");
+    assert_eq(_backend_nvidia_render_pass_end(&ctx, p4), GPU_ERR_TEXTURE, "the end does not clear it either");
+    assert_eq(load32(&px), 0x55555555, "the target untouched");
+    store64(&rt + NV_RT_SIZE, 128 * 4);
+    # A target released before the end has nothing left to clear.
+    var p5 = _backend_nvidia_render_pass_begin(&ctx, &rt, c);
+    store64(&rt + NV_RT_HANDLE, 0);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_end(&ctx, p5), 0, "a released target: the end returns 0");
+    assert_eq(load32(&px), 0x55555555, "and writes nothing");
+    assert_eq(gpu_last_error(), 0, "nothing recorded");
+    store64(&rt + NV_RT_HANDLE, 6);
+    _backend_nvidia_render_pipeline_release(&ctx, pipe);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #376 / #423, R1-1) — the pass records come from _nv_pass_pool: a frame
+# loop of begin / end allocates nothing once warm, and a second end is refused.
+fn test_nv_pass_record_pool() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var col[32];
+    memset(&col, 0, 32);
+    for (var w = 0; w < 20; w = w + 1) {
+        _backend_nvidia_render_pass_end(&ctx, _backend_nvidia_render_pass_begin(&ctx, &rt, &col));
+    }
+    var before = alloc_used();
+    for (var i = 0; i < 1000; i = i + 1) {
+        var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+        _backend_nvidia_render_pass_end(&ctx, p);
+    }
+    assert_eq(alloc_used() - before, 0, "1000 begin / end pairs allocate 0 bytes once warm");
+    var p1 = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    assert_eq(_recpool_is_live(_nv_pass_pool, p1), true, "a begun pass is a live pool record");
+    _backend_nvidia_render_pass_end(&ctx, p1);
+    var queued = _recpool_queued(_nv_pass_pool);
+    _backend_nvidia_render_pass_end(&ctx, p1);
+    assert_eq(_recpool_queued(_nv_pass_pool), queued, "a second end is refused by the pool");
+    assert_eq(load64(p1 + NV_PASS_RT), 0, "and the record stays zeroed");
+    return 0;
+}
+
+# 4.5.3 (audit #423) — the per-create records (buffer, texture, target, module,
+# pipeline) come from pools and go back at release; a pipeline create / release churn
+# allocates nothing once warm (each pipeline took 32 bytes from the bump heap).
+fn test_nv_record_pools() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    for (var w = 0; w < 20; w = w + 1) {
+        _backend_nvidia_render_pipeline_release(&ctx, _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0));
+    }
+    var before = alloc_used();
+    for (var i = 0; i < 200; i = i + 1) {
+        _backend_nvidia_render_pipeline_release(&ctx, _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0));
+    }
+    assert_eq(alloc_used() - before, 0, "200 pipeline create / release pairs allocate 0 bytes once warm");
+    assert_eq(load64(&vs + NV_SHMOD_REFS), 0, "and leave no module reference behind");
+    # Each release gives its record back (zeroed); a second release is refused by the pool.
+    var b = _nv_buf_record();
+    store64(b + NV_BUF_HANDLE, 5);
+    store64(b + NV_BUF_VA, 0x500000);
+    store64(b + NV_BUF_SIZE, 0x10000);
+    var q = _recpool_queued(_nv_buf_pool);
+    assert_eq(_backend_nvidia_buffer_release(&ctx, b), 0, "a buffer released");
+    assert_eq(_recpool_queued(_nv_buf_pool), q + 1, "its record back in the pool");
+    assert_eq(load64(b + NV_BUF_HANDLE), 0, "zeroed");
+    _backend_nvidia_buffer_release(&ctx, b);
+    assert_eq(_recpool_queued(_nv_buf_pool), q + 1, "a second release is refused");
+    var t = _nv_tex_record();
+    store64(t + NV_TEX_HANDLE, 5);
+    q = _recpool_queued(_nv_tex_pool);
+    _backend_nvidia_texture_release(&ctx, t);
+    assert_eq(_recpool_queued(_nv_tex_pool), q + 1, "a texture's record back in its pool");
+    var r = _nv_rt_record();
+    store64(r + NV_RT_HANDLE, 5);
+    q = _recpool_queued(_nv_rt_pool);
+    _backend_nvidia_render_target_release(&ctx, r);
+    assert_eq(_recpool_queued(_nv_rt_pool), q + 1, "a target's record back in its pool");
+    var sm = _nv_shmod_record();
+    store64(sm + NV_SHMOD_HANDLE, 5);
+    store64(sm + NV_SHMOD_VA, 0x600000);
+    q = _recpool_queued(_nv_shmod_pool);
+    _backend_nvidia_shader_module_release(&ctx, sm);
+    assert_eq(_recpool_queued(_nv_shmod_pool), q + 1, "a module's record back in its pool");
+    # A create that fails (fd -1: the BO create) gives its record back.
+    before = alloc_used();
+    for (var k = 0; k < 40; k = k + 1) {
+        _backend_nvidia_buffer_create(&ctx, 64, 0);
+        _backend_nvidia_texture_create_2d_rgba8(&ctx, 8, 8);
+        _backend_nvidia_render_target_create_2d_rgba8(&ctx, 8, 8);
+    }
+    assert(alloc_used() - before <= 3 * 17 * 64, "failed creates reuse their records");
+    return 0;
+}
+
+# 4.5.3 (audit #377) — NVIDIA VA reclaim. The cursor only advanced, so create / release
+# churn used up the 512 GiB below the kernel's split. A released data range is reused
+# by a create of the same span, a range that ends at the cursor moves it back (with the
+# free ranges it then reaches), a range whose unbind failed is not reused, and a
+# shader program's range never is (_nv_ctx_alloc_va takes nothing from the list).
+fn test_nv_va_reclaim() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + NV_CTX_VA_CURSOR, NV_VA_BASE);
+    var a = _nv_ctx_take_va(&ctx, 0x10000);
+    var b = _nv_ctx_take_va(&ctx, 0x20000);
+    var c = _nv_ctx_take_va(&ctx, 0x10000);
+    assert_eq(a, NV_VA_BASE, "a fresh context bumps: a");
+    assert_eq(c, NV_VA_BASE + 0x30000, "then b (128 KiB), then c");
+    var top = NV_VA_BASE + 0x40000;
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), top, "the cursor past c");
+    _nv_ctx_give_va(&ctx, a, 0x10000);
+    assert_eq(native_ctx_va_free_count(&ctx), 1, "a range below the cursor goes on the free list");
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), top, "the cursor stays");
+    assert_eq(_nv_ctx_alloc_va(&ctx, 0x10000), top, "a program's VA is new: the list is not used");
+    store64(&ctx + NV_CTX_VA_CURSOR, top);
+    assert_eq(_nv_ctx_take_va(&ctx, 0x20000), top, "another span does not take it");
+    store64(&ctx + NV_CTX_VA_CURSOR, top);
+    assert_eq(_nv_ctx_take_va(&ctx, 0x10000), a, "the same span reuses it");
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), top, "without moving the cursor");
+    assert_eq(native_ctx_va_free_count(&ctx), 0, "and it left the list");
+    # A range ending at the cursor moves it back, past the free ranges it reaches.
+    _nv_ctx_give_va(&ctx, a, 0x10000);
+    _nv_ctx_give_va(&ctx, c, 0x10000);
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), c, "c ended at the cursor: back to c");
+    _nv_ctx_give_va(&ctx, b, 0x20000);
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), NV_VA_BASE, "b and then a: back to the base");
+    assert_eq(native_ctx_va_free_count(&ctx), 0, "a left the list on the way");
+    # A release gives its range back only when its unbind succeeded.
+    var d = _nv_ctx_take_va(&ctx, 0x10000);
+    var e = _nv_ctx_take_va(&ctx, 0x10000);
+    _nv_release_va(&ctx, 0 - 9, d, 0x10000);
+    assert_eq(native_ctx_va_free_count(&ctx), 0, "a failed unbind: d is not reused");
+    _nv_release_va(&ctx, 0, d, 0x10000);
+    assert_eq(native_ctx_va_free_count(&ctx), 1, "a clean unbind: d is");
+    # A buffer release on fd -1 (its unbind fails) gives nothing back.
+    store64(&ctx + NV_CTX_FD, 0 - 1);
+    var rec[56];
+    memset(&rec, 0, 56);
+    store64(&rec + NV_BUF_HANDLE, 5);
+    store64(&rec + NV_BUF_VA, e);
+    store64(&rec + NV_BUF_SIZE, 0x10000);
+    var cur = load64(&ctx + NV_CTX_VA_CURSOR);
+    assert_eq(_backend_nvidia_buffer_release(&ctx, &rec), 0, "a buffer released");
+    assert_eq(native_ctx_va_free_count(&ctx), 1, "its range not listed (the unbind failed)");
+    assert_eq(load64(&ctx + NV_CTX_VA_CURSOR), cur, "nor the cursor moved back over it");
+    assert_eq(load64(&rec + NV_BUF_HANDLE), 0, "the record zeroed (not a pool record: refused, not queued)");
+    return 0;
+}
+
+# 4.5.3 (audit #374) — the draw's viewport is the exact half extent: the integer
+# width / 2 lost half a pixel at each end of an odd side (the last column / row went
+# undrawn), and a 1-wide target got scale 0 and drew nothing.
+fn test_nv_push_draw_exact_half_extent() {
+    var dp[56];
+    memset(&dp, 0, 56);
+    store64(&dp + NV_DRAW_RT_VA, 0x130000);
+    store64(&dp + NV_DRAW_RT_WIDTH, 101);
+    store64(&dp + NV_DRAW_RT_HEIGHT, 99);
+    store64(&dp + NV_DRAW_VS_VA, 0x140000);
+    store64(&dp + NV_DRAW_FS_VA, 0x150000);
+    var buf[512];
+    memset(&buf, 0, 512);
+    assert_eq(native_nv_push_draw(&buf, &dp, 3), 288, "the same 288-byte stream");
+    assert_eq(load32(&buf + 80) & 0xFFFFFFFF, 0x424A0000, "VIEWPORT_SCALE_X = 50.5 (101 / 2; was 50.0)");
+    assert_eq(load32(&buf + 84) & 0xFFFFFFFF, 0x42460000, "VIEWPORT_SCALE_Y = 49.5 (99 / 2; was 49.0)");
+    assert_eq(load32(&buf + 92) & 0xFFFFFFFF, 0x424A0000, "VIEWPORT_OFFSET_X = 50.5");
+    assert_eq(load32(&buf + 96) & 0xFFFFFFFF, 0x42460000, "VIEWPORT_OFFSET_Y = 49.5");
+    store64(&dp + NV_DRAW_RT_WIDTH, 1);
+    store64(&dp + NV_DRAW_RT_HEIGHT, 8192);
+    native_nv_push_draw(&buf, &dp, 3);
+    assert_eq(load32(&buf + 80) & 0xFFFFFFFF, 0x3F000000, "a 1-wide target: scale 0.5 (was 0, nothing drawn)");
+    assert_eq(load32(&buf + 84) & 0xFFFFFFFF, 0x45800000, "8192 / 2 = 4096.0");
+    store64(&dp + NV_DRAW_RT_WIDTH, 64);
+    store64(&dp + NV_DRAW_RT_HEIGHT, 64);
+    native_nv_push_draw(&buf, &dp, 3);
+    assert_eq(load32(&buf + 80) & 0xFFFFFFFF, 0x42000000, "even sides: the same bits as before (32.0)");
+    return 0;
+}
+
+# 4.5.3 (audit #422 / #469) — the surface configure's size check: NVIDIA's took the
+# size as a hint and adopted the connector's mode, so a consumer that filled the size
+# it asked for wrote past the smaller FB's mapping. Now the AMD contract: any other
+# size is refused, GPU_ERR_SURFACE_CONFIG with both sizes and no vendor named.
+# (The slot itself needs a KMS card: make test-nvidia-surface-present-e2e on chew.)
+fn test_nv_surface_size_check() {
+    gpu_error_clear();
+    assert_eq(_nv_surface_size_check(1920, 1080, 1920, 1080), 0, "the mode's size: configured");
+    assert_eq(gpu_last_error(), 0, "nothing recorded");
+    assert_eq(_nv_surface_size_check(1920, 1080, 3840, 2160), GPU_ERR_SURFACE_CONFIG, "larger: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "recorded as GPU_ERR_SURFACE_CONFIG");
+    var msg = gpu_last_error_message();
+    assert_eq(memeq(msg, "native surface: the connector's mode is 1920x1080, not the 3840x2160", 68), 1,
+      "with both sizes");
+    var amd = 0;
+    for (var i = 0; load8(msg + i) != 0; i = i + 1) {
+        if (load8(msg + i) == 65) { if (load8(msg + i + 1) == 77) { if (load8(msg + i + 2) == 68) { amd = 1; } } }
+    }
+    assert_eq(amd, 0, "naming no vendor (it said AMD)");
+    assert_eq(_nv_surface_size_check(1920, 1080, 1280, 720), GPU_ERR_SURFACE_CONFIG, "smaller: refused");
+    assert_eq(_nv_surface_size_check(1920, 1080, 1920, 1081), GPU_ERR_SURFACE_CONFIG, "one row more: refused");
+    assert_eq(_nv_surface_size_check(1920, 1080, 1921, 1080), GPU_ERR_SURFACE_CONFIG, "one column more: refused");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #341 / #381) — the SM's register budget for one block: 65,536 registers,
+# 255 a thread (NAK's gpr_limit_from_local_size). A compiled kernel's REGISTER_COUNT was
+# stored unchecked, so one past its block's budget was made and failed at its launch.
+# (The compile path's refusal: sm75_compile.tcyr, test_nv_spirv_register_budget.)
+fn test_nv_register_budget() {
+    assert_eq(_nv_gpr_limit(1024), 64, "1024 threads: 64 registers a thread");
+    assert_eq(_nv_gpr_limit(512), 128, "512: 128");
+    assert_eq(_nv_gpr_limit(384), 168, "384: 65536 / 384 = 170, down to 168");
+    assert_eq(_nv_gpr_limit(288), 168, "288 rounds up to 384: 168");
+    assert_eq(_nv_gpr_limit(257), 168, "257 rounds up to 384: 168");
+    assert_eq(_nv_gpr_limit(256), 255, "256: 256, capped at 255");
+    assert_eq(_nv_gpr_limit(129), 255, "129: 255");
+    assert_eq(_nv_gpr_limit(64), 255, "64: 255");
+    assert_eq(_nv_gpr_limit(1), 255, "1: 255");
+    assert_eq(_nv_gpr_limit(0), 255, "0 (never asked): no division by 0");
+    assert_eq(_nv_regs_fit(64, 1024), true, "64 registers x 1024 threads fit (65,536)");
+    assert_eq(_nv_regs_fit(65, 1024), false, "65 x 1024 do not");
+    assert_eq(_nv_regs_fit(72, 1024), false, "72 x 1024 do not (73,728)");
+    assert_eq(_nv_regs_fit(255, 256), true, "255 x 256 fit");
+    assert_eq(_nv_regs_fit(256, 256), false, "256 is past the 255 a thread has");
+    assert_eq(_nv_regs_fit(257, 1), false, "257 (R254 used + 2) is refused at any size");
+    assert_eq(_nv_regs_fit(4, 1), true, "the SASS default (4) fits a 1-thread block");
+    assert_eq(_nv_regs_fit(0, 1), false, "0 is no count");
+    assert(streq(gpu_shader_error_name(0 - SHMOD_ERR_REG_BUDGET), gpu_shader_error_name(0 - 9999)) == 0,
+      "SHMOD_ERR_REG_BUDGET has a name");
+    return 0;
+}
+
+# 4.5.3 (audit #383) — a SASS module whose program BO is refused (fd -1: GEM_NEW fails
+# with EBADF) says so: the SASS path returned 0 without setting the shader error, so
+# after any earlier success gpu_last_shader_error() read 0, "no error". (The SPIR-V path
+# has set SHMOD_ERR_BO_CREATE since 4.1.0.)
+fn test_nv_sass_create_bo_refused() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + NV_CTX_FD, 0 - 1);
+    var bytes[128];
+    memset(&bytes, 0, 128);
+    _gpu_set_last_shader_err(0);
+    assert_eq(_backend_nvidia_shader_module_create(&ctx, &bytes, 128, SHADER_SRC_SASS), 0, "fd -1: no SASS module");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_BO_CREATE, "SHMOD_ERR_BO_CREATE (it read 0, no error)");
+    _gpu_set_last_shader_err(0);
+    return 0;
+}
+
+# 4.5.3 (audit #247) — an unbound connector's CRTC (the configure itself needs a KMS card:
+# chew). It took crtc_ids[0] whatever that CRTC drove: on two heads, usually the other
+# monitor's, which the modeset then blanked and the release restored onto this connector.
+# Now an idle CRTC the connector's encoders can drive, or none (the configure refuses).
+fn test_nv_unbound_connector_crtc() {
+    var crtcs[16];
+    store32(&crtcs, 31);
+    store32(&crtcs + 4, 32);
+    store32(&crtcs + 8, 33);
+    assert_eq(_nv_pick_idle_crtc(3, 1, &crtcs, 2), 32, "31 drives another monitor: the idle 32");
+    assert_eq(_nv_pick_idle_crtc(3, 0, &crtcs, 2), 31, "both idle: the lowest");
+    assert_eq(_nv_pick_idle_crtc(3, 3, &crtcs, 2), 0, "every usable CRTC busy: none (refused)");
+    assert_eq(_nv_pick_idle_crtc(1, 1, &crtcs, 3), 0, "the one usable CRTC is busy: not an unusable idle one");
+    assert_eq(_nv_pick_idle_crtc(6, 2, &crtcs, 3), 33, "a mask past the first CRTC: 33");
+    assert_eq(_nv_pick_idle_crtc(0, 0, &crtcs, 3), 0, "no encoder mask: none");
+    assert_eq(_nv_pick_idle_crtc(4, 0, &crtcs, 2), 0, "a mask bit past the CRTC count: none");
+    assert_eq(_nv_pick_idle_crtc(3, 0, 0, 2), 0, "no CRTC list: none");
+    # A card that cannot be read gives no mask, and every CRTC counts as busy.
+    assert_eq(_nv_conn_possible_crtcs(0 - 1, 40), 0, "an unreadable connector: no mask");
+    assert_eq(_nv_busy_crtcs(0 - 1, &crtcs, 3), 7, "unreadable CRTCs: all busy");
+    # The release gives the CRTC back: a refused restore now switches it off (it was
+    # ignored). A pipe stands in for the card: both SETCRTCs fail with ENOTTY.
+    var fds[8];
+    memset(&fds, 0, 8);
+    assert_eq(sys_pipe(&fds), 0, "restore: pipe");
+    var s[296];
+    memset(&s, 0, 296);
+    store32(&s + NV_SURFACE_CONN_ID, 40);
+    store32(&s + NV_SURFACE_HAVE_SAVED, 1);
+    store32(&s + NV_SURFACE_SAVED + DRM_MODE_CRTC_FB_ID, 77);
+    assert_eq(_nv_surface_restore_console(load32(&fds), 31, &s), 0 - 25,
+      "a refused restore: the CRTC is switched off (the disable's -ENOTTY)");
+    store32(&s + NV_SURFACE_HAVE_SAVED, 0);
+    assert_eq(_nv_surface_restore_console(load32(&fds), 31, &s), 0 - 25, "nothing saved: switched off");
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
+    return 0;
+}
+
+# 4.5.3 (audit #382) — NVIDIA records keep the context that made them. Every context's
+# VA cursor starts at NV_VA_BASE, so one context's VA names another object in the next:
+# a module dispatched, a pass or pipeline drawn, or a record released through the wrong
+# context ran, drew into or freed that context's own object. Now refused (GPU_ERR_OTHER,
+# with the reason) before anything is written or freed. Records no create made (owner 0)
+# are judged by the other checks, as before. (The buffer, texture, target and module
+# creates need a nouveau BO; the pipeline create and the pass begin are made here.)
+fn test_nv_cross_context() {
+    var qa[256];
+    var pa[512];
+    var ka[512];
+    var ctx_a[216];
+    _nv_test_ctx(&ctx_a, 0 - 1, &qa, &pa, &ka);
+    var qb[256];
+    var pb[512];
+    var kb[512];
+    var ctx_b[216];
+    _nv_test_ctx(&ctx_b, 0 - 1, &qb, &pb, &kb);
+    memset(&qb, 0xA5, 256);
+    memset(&pb, 0xA5, 512);
+    memset(&kb, 0xA5, 512);
+    # A's module, dispatched, released or made into a pipeline through B.
+    var m[120];
+    _nv_t_mod(&m, 3, 0x200000);
+    store64(&m + NV_SHMOD_OWNER, &ctx_a);
+    var mem[64];
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_HANDLE, 5);
+    store64(&b + NV_BUF_VA, 0x400000);
+    store64(&b + NV_BUF_ADDR, &mem);
+    store64(&b + NV_BUF_SIZE, 64);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx_b, &m, 1, 1, 1, &b), GPU_ERR_OTHER,
+      "A's module: B's dispatch refuses it");
+    assert_eq(load32(&qb), 0xA5A5A5A5, "B's QMD untouched");
+    assert_eq(load32(&kb + 0x160), 0xA5A5A5A5, "B's param bank untouched");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    assert_eq(_backend_nvidia_shader_module_release(&ctx_b, &m), GPU_ERR_OTHER, "B does not release A's module");
+    assert_eq(load64(&m + NV_SHMOD_HANDLE), 3, "it is kept");
+    var fs[120];
+    _nv_t_mod(&fs, 4, 0x210000);
+    store64(&fs + NV_SHMOD_OWNER, &ctx_a);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pipeline_create(&ctx_b, &m, &fs, 0), 0, "no B pipeline from A's modules");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "GPU_ERR_OTHER, recorded");
+    assert_eq(load64(&m + NV_SHMOD_REFS), 0, "no reference taken");
+    # A's pipeline and pass, drawn, bound or ended through B.
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx_a, &m, &fs, 0);
+    assert(pipe != 0, "A's pipeline");
+    assert_eq(load64(pipe + NV_PIPE_OWNER), &ctx_a, "it names A");
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    store64(&rt + NV_RT_OWNER, &ctx_a);
+    var col[32];
+    memset(&col, 0, 32);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_begin(&ctx_b, &rt, &col), 0, "B begins no pass on A's target");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "GPU_ERR_OTHER, recorded");
+    var p = _backend_nvidia_render_pass_begin(&ctx_a, &rt, &col);
+    assert(p != 0, "A's pass");
+    assert_eq(load64(p + NV_PASS_CTX), &ctx_a, "it names A");
+    memset(&px, 0x55, 512);
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx_b, p, pipe, 3, 1), GPU_ERR_OTHER, "B draws no pass of A");
+    assert_eq(load32(&pb), 0xA5A5A5A5, "B's pushbuffer untouched");
+    assert_eq(load32(&px), 0x55555555, "the target not cleared");
+    assert_eq(_backend_nvidia_pass_draw(&ctx_b, p, 3, 1, 0, 0), GPU_ERR_OTHER, "nor through the render tier");
+    assert_eq(_backend_nvidia_pass_set_pipeline(&ctx_b, p, pipe), GPU_ERR_OTHER, "B binds nothing in A's pass");
+    assert_eq(load64(p + NV_PASS_PIPE), 0, "nothing stored");
+    assert_eq(_backend_nvidia_render_pass_end(&ctx_b, p), GPU_ERR_OTHER, "B does not end A's pass");
+    assert_eq(load64(p + NV_PASS_RT), &rt, "it is kept, its clear pending");
+    assert_eq(load32(&px), 0x55555555, "and not applied");
+    var p2 = _backend_nvidia_render_pass_begin(&ctx_a, &rt, &col);
+    _backend_nvidia_render_pass_draw(&ctx_a, p2, pipe, 3, 1);
+    assert_eq(load32(&px), 0, "A's own draw goes through: its clear lands (fd -1 then fails the submit)");
+    _backend_nvidia_render_pass_end(&ctx_a, p2);
+    assert_eq(_backend_nvidia_pass_set_pipeline(&ctx_a, p, pipe), 0, "A binds its pipeline");
+    assert_eq(_backend_nvidia_render_pass_end(&ctx_a, p), 0, "A ends its pass");
+    assert_eq(_backend_nvidia_pass_set_pipeline(&ctx_a, p, pipe), GPU_ERR_OTHER, "an ended pass binds nothing");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx_b, pipe), GPU_ERR_OTHER, "B does not release A's pipeline");
+    assert_eq(load64(&m + NV_SHMOD_REFS), 1, "its references kept");
+    assert_eq(_backend_nvidia_render_pipeline_release(&ctx_a, pipe), 0, "A does");
+    # A's buffer, texture and target through B: no copy, no wait on B, nothing freed.
+    store64(&b + NV_BUF_OWNER, &ctx_a);
+    memset(&mem, 0x33, 64);
+    var out[16];
+    memset(&out, 0, 16);
+    assert_eq(_backend_nvidia_buffer_read(&ctx_b, &b, 0, &out, 8), GPU_ERR_OTHER, "B reads no buffer of A");
+    assert_eq(load32(&out), 0, "nothing copied");
+    assert_eq(_backend_nvidia_buffer_write(&ctx_b, &b, 0, &out, 8), GPU_ERR_OTHER, "B writes none");
+    assert_eq(load32(&mem), 0x33333333, "nothing written");
+    assert_eq(_backend_nvidia_buffer_release(&ctx_b, &b), GPU_ERR_OTHER, "B releases none");
+    assert_eq(load64(&b + NV_BUF_HANDLE), 5, "the buffer kept");
+    assert_eq(_backend_nvidia_buffer_map(&ctx_b, &b), &mem, "map: the buffer's own mapping (touches no context)");
+    assert_eq(_backend_nvidia_buffer_read(&ctx_a, &b, 0, &out, 8), 0, "A reads its buffer");
+    assert_eq(_backend_nvidia_render_target_release(&ctx_b, &rt), GPU_ERR_OTHER, "B releases no target of A");
+    assert_eq(load64(&rt + NV_RT_HANDLE), 6, "the target kept");
+    var rb[512];
+    assert_eq(_backend_nvidia_rtier_target_read(&ctx_b, &rt, &rb, 20 * 4 * 4), GPU_ERR_OTHER, "B reads no target of A");
+    assert_eq(_backend_nvidia_texture_write(&ctx_b, &rt, &out, 8), GPU_ERR_OTHER, "B writes no texture of A");
+    assert_eq(_backend_nvidia_texture_read(&ctx_b, &rt, &out, 8), GPU_ERR_OTHER, "B reads none");
+    assert_eq(_backend_nvidia_texture_release(&ctx_b, &rt), GPU_ERR_OTHER, "B releases none");
+    assert_eq(load64(&rt + NV_TEX_HANDLE), 6, "kept");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #380) — gpu_shader_module_set_sass_info: a SASS module's launch metadata,
+# which the bytes do not carry. The create guesses the proof-of-life kernel's
+# (REGISTER_COUNT 4, nbind 0, a 1 x 1 x 1 block) and no public call could change them;
+# every NVIDIA render gate wrote NV_SHMOD_REGCOUNT by hand.
+fn test_nv_sass_info() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    var m[120];
+    _nv_t_mod(&m, 3, 0x200000);
+    store64(&m + NV_SHMOD_REGCOUNT, NV_SASS_STORE_DEADBEEF_REGCOUNT);
+    store64(&m + NV_SHMOD_OWNER, &ctx);
+    store64(&m + NV_SHMOD_SRC, SHADER_SRC_SASS);
+    gpu_error_clear();
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, NV_SASS_RENDER_VS_REGCOUNT, 0, 1, 1, 1), 0,
+      "the render VS's 24 registers");
+    assert_eq(load64(&m + NV_SHMOD_REGCOUNT), 24, "stored");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 64, 3, 1024, 1, 1), 0,
+      "64 registers, 3 bindings, 1024 threads");
+    assert_eq(load64(&m + NV_SHMOD_NBIND), 3, "the binding count stored");
+    assert_eq(load64(&m + NV_SHMOD_LOCALX), 1024, "the block stored");
+    # Out of range: refused, nothing changed.
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 65, 3, 1024, 1, 1), GPU_ERR_SHADER,
+      "65 x 1024 threads: past the SM's 64K registers");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    assert_eq(load64(&m + NV_SHMOD_REGCOUNT), 64, "nothing changed");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 3, 0, 1, 1, 1), GPU_ERR_SHADER, "regcount 3");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 256, 0, 1, 1, 1), GPU_ERR_SHADER, "regcount 256");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1025, 1, 1), GPU_ERR_SHADER, "x 1025");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1024, 2, 1), GPU_ERR_SHADER, "2048 threads");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1, 1, 65), GPU_ERR_SHADER, "z 65");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 0, 1, 1), GPU_ERR_SHADER, "x 0");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 17, 1, 1, 1), GPU_ERR_SHADER, "17 bindings");
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0 - 1, 1, 1, 1), GPU_ERR_SHADER, "-1 bindings");
+    assert_eq(load64(&m + NV_SHMOD_REGCOUNT) + load64(&m + NV_SHMOD_NBIND), 67, "nothing changed by any of them");
+    # A compiled module carries its compile's; another context's, a released one and one a
+    # pipeline already copied are refused.
+    store64(&m + NV_SHMOD_SRC, SHADER_SRC_SPIRV);
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1, 1, 1), GPU_ERR_SHADER, "a SPIR-V module");
+    store64(&m + NV_SHMOD_SRC, SHADER_SRC_SASS);
+    var other[216];
+    _nv_test_ctx(&other, 0 - 1, 0, 0, 0);
+    store64(&m + NV_SHMOD_OWNER, &other);
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1, 1, 1), GPU_ERR_OTHER, "another context's");
+    store64(&m + NV_SHMOD_OWNER, &ctx);
+    var fs[120];
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &m, &fs, 0);
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1, 1, 1), GPU_ERR_SHADER,
+      "a pipeline took its count: set it before");
+    _backend_nvidia_render_pipeline_release(&ctx, pipe);
+    store64(&m + NV_SHMOD_RELEASED, 1);
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, &m, 24, 0, 1, 1, 1), GPU_ERR_SHADER, "a released module");
+    store64(&m + NV_SHMOD_RELEASED, 0);
+    assert_eq(gpu_shader_module_set_sass_info(&ctx, 0, 24, 0, 1, 1, 1), GPU_ERR_SHADER, "no module");
+    assert_eq(gpu_shader_module_set_sass_info(0, &m, 24, 0, 1, 1, 1), GPU_ERR_OTHER, "no context");
+    # Only NVIDIA takes SASS.
+    var actx[216];
+    memset(&actx, 0, GPU_CONTEXT_SIZE);
+    store64(&actx + 32, backend_native_new());
+    gpu_error_clear();
+    assert_eq(gpu_shader_module_set_sass_info(&actx, &m, 24, 0, 1, 1, 1), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "native AMD refuses it");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    store64(&actx + 32, backend_wgpu_new());
+    assert_eq(gpu_shader_module_set_sass_info(&actx, &m, 24, 0, 1, 1, 1), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "wgpu too");
+    assert_eq(load64(&m + NV_SHMOD_REGCOUNT), 64, "and the module unchanged");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #429 / #474) — the v2 draw slot's counts. gpu_render_pass_draw reaches the
+# slot without the render tier's check, and NVIDIA's slot returned GPU_ERR_OTHER for an
+# instance count other than 1 (AMD's: the not-implemented code), with no reason, so a
+# portable consumer could not tell "instancing is not served natively" from a failure.
+# Now the tier's codes, each with its reason, before the pushbuffer or the clear.
+fn test_nv_draw_counts_v2() {
+    var push[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, &push, 0);
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    var col[32];
+    memset(&col, 0, 32);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    assert(p != 0, "v2 counts: a pass");
+    memset(&push, 0xA5, 512);
+    memset(&px, 0x55, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 3, 2), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "2 instances: AMD's code (it was GPU_ERR_OTHER)");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "recorded");   #skip-lint
+    assert_eq(memeq(gpu_last_error_message(), "native render tier: instance_count must be 1", 44), 1,
+      "with the reason");
+    assert_eq(load32(&push), 0xA5A5A5A5, "before the pushbuffer is written");
+    assert_eq(load32(&px), 0x55555555, "and before the pass's clear");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 3, 0), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "0 instances too");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, pipe, 0, 1), GPU_ERR_OTHER,
+      "0 vertices: GPU_ERR_OTHER (LOW-4)");
+    assert_eq(memeq(gpu_last_error_message(), "native render tier: vertex_count", 32), 1, "now with the reason");
+    # The public v2 call checks only the u32 range, then reaches the slot.
+    gpu_error_clear();
+    assert_eq(gpu_render_pass_draw(&ctx, p, pipe, 3, 2), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "gpu_render_pass_draw: the same code");
+    assert(load8(gpu_last_error_message()) != 0, "and the reason");
+    assert_eq(load32(&push), 0xA5A5A5A5, "nothing written");
+    _backend_nvidia_render_pass_end(&ctx, p);
+    _backend_nvidia_render_pipeline_release(&ctx, pipe);
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #476) — the binding argument of an NVIDIA dispatch, by module form. A
+# compiled (SPIR-V) kernel with no bindings was read as taking the v0 single pair: the
+# dispatch read bp+8, 8 bytes past the count-0 array gpu_compute_dispatch documents as the
+# portable form, and wrote them into c[0x0]+0x160, or refused the call (GPU_ERR_BUFFER)
+# when they were 0. A compiled module now takes the count-prefixed array at every count
+# (bp 0 too when it has no bindings, as on AMD and wgpu); a SASS module that declares no
+# array keeps the single pair. fd -1: an accepted dispatch fails at its submit, after the
+# QMD is built.
+fn test_nv_dispatch_bind_forms() {
+    var qmd[256];
+    var push[512];
+    var param[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, &qmd, &push, &param);
+    var m[120];
+    _nv_t_mod(&m, 3, 0x200000);
+    store64(&m + NV_SHMOD_SRC, SHADER_SRC_SPIRV);   # a compiled kernel with no bindings
+    assert_eq(_nv_bind_form(&m), _NV_BIND_NONE, "compiled, no bindings: no pointer");
+    var arr[16];   # the count-0 array, then a word that is not part of it
+    store64(&arr, 0);
+    store64(&arr + 8, 0x7777000);
+    memset(&qmd, 0xA5, 256);
+    memset(&param, 0xA5, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &arr), GPU_ERR_OTHER, "fd -1: the submit fails");
+    assert_eq(load32(&qmd + 0xC0), 0x200000, "after the QMD named the program: the array was taken");
+    assert_eq(load32(&param + 0x160), 0xA5A5A5A5, "and nothing past it was read into c[0x0]+0x160");
+    # The one reason recorded is the submit's (fd -1: no syncobj), not a refusal's.
+    var subm = "native NVIDIA: no syncobj";
+    assert_eq(memeq(gpu_last_error_message(), subm, 25), 1, "no refusal recorded");
+    store64(&arr + 8, 0);
+    memset(&qmd, 0xA5, 256);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &arr), GPU_ERR_OTHER, "a 0 after the array");
+    assert_eq(load32(&qmd + 0xC0), 0x200000, "is taken too (it was refused as a binding with no VA)");
+    assert_eq(memeq(gpu_last_error_message(), subm, 25), 1, "no refusal recorded");
+    memset(&qmd, 0xA5, 256);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, 0), GPU_ERR_OTHER, "bp 0: on to the submit");
+    assert_eq(load32(&qmd + 0xC0), 0x200000, "taken: it binds nothing (it was refused)");
+    assert_eq(load32(&param + 0x160), 0xA5A5A5A5, "no pointer written");
+    # A single pair is a count mismatch for a compiled module, as on AMD.
+    var pair[16];
+    store64(&pair, 5);
+    store64(&pair + 8, 0x400000);
+    memset(&qmd, 0xA5, 256);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &pair), GPU_ERR_OTHER, "a pair: refused");
+    assert_eq(load32(&qmd), 0xA5A5A5A5, "before anything is written");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    # bp 0 for a kernel that reads its buffers from it: refused, now with the reason.
+    store64(&m + NV_SHMOD_NBIND, 2);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, 0), GPU_ERR_OTHER, "2 bindings, bp 0: refused");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    store64(&m + NV_SHMOD_NBIND, 0);
+    store64(&m + NV_SHMOD_SRC, SHADER_SRC_SASS);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, 0), GPU_ERR_OTHER, "SASS, bp 0: refused");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    # A SASS module that declares no array keeps the single pair: its VA at +0x160.
+    assert_eq(_nv_bind_form(&m), _NV_BIND_PAIR, "SASS, no array: the pair");
+    memset(&param, 0xA5, 512);
+    _backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &pair);
+    assert_eq(load64(&param + 0x160), 0x400000, "the pair's VA at c[0x0]+0x160");
+    store64(&m + NV_SHMOD_SRC, 0);
+    assert_eq(_nv_bind_form(&m), _NV_BIND_PAIR, "a caller's own record (src 0): the pair");
+    store64(&m + NV_SHMOD_NBIND, 3);
+    assert_eq(_nv_bind_form(&m), _NV_BIND_ARRAY, "a declared array: the array");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit #491) — NVIDIA texture write / read take AMD's and wgpu's contract: `n` is
+# the image's width * height * 4, and a short `n`, a null pointer, an `n` <= 0 or a
+# released texture is GPU_ERR_BUFFER. A short `n` was taken (a partial copy that succeeded
+# here and failed on the other backends), and the rest returned GPU_ERR_TEXTURE.
+fn test_nv_texture_io_contract() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    var pix[16];
+    memset(&pix, 0, 16);
+    var t[72];   # the 56-byte record and the pool trailer
+    memset(&t, 0, 72);
+    store64(&t + NV_TEX_HANDLE, 3);
+    store64(&t + NV_TEX_VA, 0x500000);
+    store64(&t + NV_TEX_ADDR, &pix);
+    store64(&t + NV_TEX_SIZE, 16);
+    store32(&t + NV_TEX_WIDTH, 2);
+    store32(&t + NV_TEX_HEIGHT, 2);
+    var src[16];
+    for (var i = 0; i < 16; i = i + 1) { store8(&src + i, i + 1); }
+    var dst[24];
+    memset(&dst, 0, 24);
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, &src, 12), GPU_ERR_BUFFER,
+      "a short write: refused (it was taken)");
+    assert_eq(load8(&pix), 0, "nothing written");
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, &src, 20), GPU_ERR_BUFFER, "a long one: GPU_ERR_BUFFER");
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, 0, 16), GPU_ERR_BUFFER, "no source: GPU_ERR_BUFFER");
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, &src, 0), GPU_ERR_BUFFER, "n 0: GPU_ERR_BUFFER");
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, &src, 16), 0, "the whole texture: written");
+    assert_eq(load8(&pix + 15), 16, "every byte of it");
+    assert_eq(_backend_nvidia_texture_read(&ctx, &t, &dst, 12), GPU_ERR_BUFFER, "a short read: refused (it was taken)");
+    assert_eq(load8(&dst), 0, "nothing read");
+    assert_eq(_backend_nvidia_texture_read(&ctx, &t, 0, 16), GPU_ERR_BUFFER, "no destination: GPU_ERR_BUFFER");
+    assert_eq(_backend_nvidia_texture_read(&ctx, &t, &dst, 0 - 4), GPU_ERR_BUFFER, "n < 0: GPU_ERR_BUFFER");
+    assert_eq(_backend_nvidia_texture_read(&ctx, &t, &dst, 16), 0, "the whole texture: read");
+    assert_eq(memeq(&dst, &src, 16), 1, "the bytes round-trip");
+    store64(&t + NV_TEX_ADDR, 0);   # what a release leaves
+    assert_eq(_backend_nvidia_texture_write(&ctx, &t, &src, 16), GPU_ERR_BUFFER, "a released texture: AMD's code");
+    assert_eq(_backend_nvidia_texture_read(&ctx, &t, &dst, 16), GPU_ERR_BUFFER, "for the read too");
+    # A render target 20 texels wide: 80-byte rows 128 bytes apart (NV_RT_SIZE 512). The
+    # portable n is 20 * 4 * 4 = 320, as on AMD and wgpu; the write took any n up to 512
+    # raw, so those 320 bytes sheared into the first rows.
+    var px[512];
+    memset(&px, 0x55, 512);
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var img[320];
+    for (var k = 0; k < 320; k = k + 1) { store8(&img + k, k & 0xFF); }
+    assert_eq(_backend_nvidia_texture_write(&ctx, &rt, &img, 512), GPU_ERR_BUFFER,
+      "a target: its pitched size refused");
+    assert_eq(_backend_nvidia_texture_write(&ctx, &rt, &img, 320), 0, "a target: width * height * 4 written");
+    assert_eq(load8(&px + 128), 80, "row 1 at the 128-byte pitch (its first byte, 80)");
+    assert_eq(load8(&px + 3 * 128 + 79), 63, "the last row's last byte (319 & 0xFF)");
+    assert_eq(load32(&px + 80), 0x55555555, "the row padding untouched");
+    var back[320];
+    memset(&back, 0, 320);
+    assert_eq(_backend_nvidia_texture_read(&ctx, &rt, &back, 320), 0, "and read back tight");
+    assert_eq(memeq(&back, &img, 320), 1, "the same 320 bytes");
+    store32(&rt + NV_RT_FMT, MABDA_TEXFMT_R8);
+    assert_eq(_backend_nvidia_texture_read(&ctx, &rt, &back, 320), GPU_ERR_TEXTURE, "a record not RGBA8: refused");
+    return 0;
+}
+
+# A refusal with its code and its recorded reason (then cleared).
+fn _nv_t_refused(rc, code, msg, what): i64 {
+    assert_eq(rc, code, what);
+    assert_eq(gpu_last_error(), code, "  its code recorded");
+    assert_streq(gpu_last_error_message(), msg, "  with its reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# Bytes of the `n` at `p` that are not `b`.
+fn _nv_t_not(p, n, b): i64 {
+    var bad = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(p + i) != b) { bad = bad + 1; }
+    }
+    return bad;
+}
+
+# 4.5.3 (audit #431) — the NVIDIA slots' guards on a consumer's offsets, lengths and
+# records. gpu_buffer_write / _read and gpu_texture_write / _read check only the
+# context and the slot (and the buffer ones a null buffer, audit finding 472), so these
+# are the only bound between a caller's offset and length and the BO mapping; and
+# gpu_render_pass_draw checks only for null handles. The
+# buffer bound is overflow-safe: an n that wraps off + n past 2^63 is refused too (a
+# naive off + n > size took it). The legacy draw's refusals record their reasons since
+# audit R1-17. fd -1: a call that passed every guard would fail at its ioctl; none does.
+fn test_nv_slot_input_guards() {
+    var qmd[256];
+    var push[512];
+    var param[512];
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, &qmd, &push, &param);
+    var mem[64];
+    memset(&mem, 0x11, 64);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_HANDLE, 5);
+    store64(&b + NV_BUF_VA, 0x400000);
+    store64(&b + NV_BUF_ADDR, &mem);
+    store64(&b + NV_BUF_SIZE, 64);
+    var src[16];
+    for (var i = 0; i < 16; i = i + 1) { store8(&src + i, 0xC0 + i); }
+    var dst[16];
+    memset(&dst, 0, 16);
+    # The buffer write: null handles GPU_ERR_OTHER; the caller's pointer, length and
+    # offset GPU_ERR_BUFFER.
+    assert_eq(_backend_nvidia_buffer_write(0, &b, 0, &src, 8), GPU_ERR_OTHER, "write: null ctx");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, 0, 0, &src, 8), GPU_ERR_OTHER, "write: null buffer");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0, 0, 8), GPU_ERR_BUFFER, "write: null source");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0, &src, 0), GPU_ERR_BUFFER, "write: n 0");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0, &src, 0 - 8), GPU_ERR_BUFFER, "write: n < 0");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0 - 1, &src, 8), GPU_ERR_BUFFER, "write: off -1");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 65, &src, 1), GPU_ERR_BUFFER, "write: off past the end");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 64, &src, 1), GPU_ERR_BUFFER, "write: 1 byte past the end");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 60, &src, 8), GPU_ERR_BUFFER, "write: 4 bytes past the end");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 16, &src, 0x7FFFFFFFFFFFFFF8), GPU_ERR_BUFFER,
+      "write: an n whose off + n wraps negative");
+    assert_eq(_nv_t_not(&mem, 64, 0x11), 0, "no refused write wrote a byte");
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 48, &src, 16), 0, "write: the last 16 bytes");
+    assert_eq(load8(&mem + 47), 0x11, "  the byte before them kept");
+    assert_eq(load8(&mem + 48), 0xC0, "  the first at +48");
+    assert_eq(load8(&mem + 63), 0xCF, "  the last at +63");
+    # The read, symmetric.
+    assert_eq(_backend_nvidia_buffer_read(0, &b, 0, &dst, 8), GPU_ERR_OTHER, "read: null ctx");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, 0, 0, &dst, 8), GPU_ERR_OTHER, "read: null buffer");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0, 0, 8), GPU_ERR_BUFFER, "read: null destination");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0, &dst, 0), GPU_ERR_BUFFER, "read: n 0");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0 - 1, &dst, 8), GPU_ERR_BUFFER, "read: off -1");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 64, &dst, 1), GPU_ERR_BUFFER, "read: 1 byte past the end");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 60, &dst, 8), GPU_ERR_BUFFER, "read: 4 bytes past the end");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 16, &dst, 0x7FFFFFFFFFFFFFF8), GPU_ERR_BUFFER,
+      "read: an n whose off + n wraps negative");
+    assert_eq(_nv_t_not(&dst, 16, 0), 0, "no refused read copied a byte");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 48, &dst, 16), 0, "read: the last 16 bytes");
+    assert_eq(memeq(&dst, &src, 16), 1, "  the bytes written");
+    store64(&b + NV_BUF_ADDR, 0);   # what a release leaves
+    assert_eq(_backend_nvidia_buffer_write(&ctx, &b, 0, &src, 8), GPU_ERR_BUFFER, "write: a released buffer");
+    assert_eq(_backend_nvidia_buffer_read(&ctx, &b, 0, &dst, 8), GPU_ERR_BUFFER, "read: a released buffer");
+    # The texture slots' null handles (their bounds: test_nv_texture_io_contract).
+    var t[72];
+    memset(&t, 0, 72);
+    assert_eq(_backend_nvidia_texture_write(0, &t, &src, 16), GPU_ERR_OTHER, "texture write: null ctx");
+    assert_eq(_backend_nvidia_texture_write(&ctx, 0, &src, 16), GPU_ERR_OTHER, "texture write: null texture");
+    assert_eq(_backend_nvidia_texture_read(0, &t, &dst, 16), GPU_ERR_OTHER, "texture read: null ctx");
+    assert_eq(_backend_nvidia_texture_read(&ctx, 0, &dst, 16), GPU_ERR_OTHER, "texture read: null texture");
+    # The legacy draw: refused before the pushbuffer is written or the target cleared,
+    # each (audit R1-17) with its reason.
+    var px[512];
+    var rt[72];
+    _nv_t_rt(&rt, &px, 20, 4);
+    var vs[120];
+    var fs[120];
+    _nv_t_mod(&vs, 3, 0x200000);
+    _nv_t_mod(&fs, 4, 0x210000);
+    var pipe = _backend_nvidia_render_pipeline_create(&ctx, &vs, &fs, 0);
+    assert(pipe != 0, "guards: a pipeline");
+    var col[32];
+    memset(&col, 0, 32);
+    var p = _backend_nvidia_render_pass_begin(&ctx, &rt, &col);
+    assert(p != 0, "guards: a pass");
+    memset(&push, 0xA5, 512);
+    memset(&px, 0x55, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_pass_draw(0, p, pipe, 3, 1), GPU_ERR_OTHER, "draw: null ctx");
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, 0, pipe, 3, 1), GPU_ERR_OTHER, "draw: null pass");
+    assert_eq(_backend_nvidia_render_pass_draw(&ctx, p, 0, 3, 1), GPU_ERR_OTHER, "draw: null pipeline");
+    var sp[48];   # a pass record of this context with no target
+    memset(&sp, 0, 48);
+    store64(&sp + NV_PASS_CTX, &ctx);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, pipe, 3, 1), GPU_ERR_OTHER,
+      "native NVIDIA render pass: the pass has no target", "draw: a pass with no target");
+    var zrt[72];
+    memset(&zrt, 0, 72);   # a released target: its record zeroed
+    store64(&sp + NV_PASS_RT, &zrt);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, pipe, 3, 1), GPU_ERR_OTHER,
+      "native NVIDIA render pass: the target was released", "draw: a released target");
+    var sz = "native NVIDIA render pass: the target's size is out of range";
+    _nv_t_rt(&zrt, &px, 20, 4);
+    store32(&zrt + NV_RT_WIDTH, 0);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, pipe, 3, 1), GPU_ERR_OTHER, sz, "draw: width 0");
+    store32(&zrt + NV_RT_WIDTH, 20);
+    store32(&zrt + NV_RT_HEIGHT, 0);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, pipe, 3, 1), GPU_ERR_OTHER, sz, "draw: height 0");
+    store32(&zrt + NV_RT_HEIGHT, 4);
+    var gone = "native NVIDIA render pass: the pipeline was released (it names no program)";
+    var zp[72];
+    memset(&zp, 0, 72);   # what a pipeline's release leaves
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, &zp, 3, 1), GPU_ERR_OTHER, gone,
+      "draw: a released pipeline");
+    store64(&zp + NV_PIPE_VS_VA, 0x200000);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, &zp, 3, 1), GPU_ERR_OTHER, gone,
+      "draw: no fragment program");
+    store64(&zp + NV_PIPE_VS_VA, 0);
+    store64(&zp + NV_PIPE_FS_VA, 0x210000);
+    _nv_t_refused(_backend_nvidia_render_pass_draw(&ctx, &sp, &zp, 3, 1), GPU_ERR_OTHER, gone,
+      "draw: no vertex program");
+    assert_eq(load32(&push), 0xA5A5A5A5, "no refused draw wrote the pushbuffer");
+    assert_eq(_nv_t_not(&px, 512, 0x55), 0, "or touched the target");
+    _backend_nvidia_render_pass_end(&ctx, p);
+    _backend_nvidia_render_pipeline_release(&ctx, pipe);
+    # The dispatch: the grid, then the module's binding count, before the QMD or c[0x0].
+    var m[120];
+    _nv_t_mod(&m, 5, 0x220000);
+    memset(&qmd, 0xA5, 256);
+    memset(&param, 0xA5, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_compute_dispatch(0, &m, 1, 1, 1, &b), GPU_ERR_OTHER, "dispatch: null ctx");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, 0, 1, 1, 1, &b), GPU_ERR_OTHER, "dispatch: null module");
+    var wl = GPU_ERR_WORKGROUP_LIMIT;
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 0, 1, 1, &b), wl, "dispatch: x 0");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 0, 1, &b), wl, "dispatch: y 0");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 0 - 1, &b), wl, "dispatch: z -1");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 65536, 1, &b), wl, "dispatch: y 65536");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 65536, 1, 1, &b), wl, "dispatch: x 65536");
+    # A module poked past NV_MAX_BINDINGS (native_nv_shmod_set_bindings refuses 17), with
+    # an array whose count matches, so only the binding-count guard refuses it.
+    var arr[280];   # the count, then 17 (handle, va) pairs, every VA set
+    store64(&arr, 17);
+    for (var k = 0; k < 17; k = k + 1) {
+        store64(&arr + 8 + k * 16, k + 1);
+        store64(&arr + 16 + k * 16, 0x400000 + k * 0x10000);
+    }
+    store64(&m + NV_SHMOD_NBIND, 17);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &arr), GPU_ERR_OTHER, "dispatch: 17 bindings");
+    store64(&arr, 0 - 1);
+    store64(&m + NV_SHMOD_NBIND, 0 - 1);
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &m, 1, 1, 1, &arr), GPU_ERR_OTHER, "dispatch: -1 bindings");
+    assert_eq(_nv_t_not(&qmd, 256, 0xA5), 0, "no refused dispatch wrote the QMD");
+    assert_eq(_nv_t_not(&param, 512, 0xA5), 0, "or the param bank");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit R1-4) — a refused NVIDIA create says why. The render-target create (and the
+# buffer and texture creates, through the BO helper) returned a bare 0 for a BO that could
+# not be made, so gpu_last_error_message() kept an older error; gpu_render_target_create
+# documents the reason there. fd -1: GEM_NEW fails with EBADF, GPU_ERR_OTHER as AMD maps it.
+fn test_nv_create_reasons() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_render_target_create_2d_rgba8(&ctx, 64, 64), 0, "fd -1: no target");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the failed BO recorded, not the older error");
+    assert_eq(memeq(gpu_last_error_message(), "native NVIDIA: the BO create", 28), 1, "with the reason");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_target_create_2d_rgba8(&ctx, 0, 4), 0, "width 0: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE_DIMENSION, "GPU_ERR_TEXTURE_DIMENSION, recorded");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_render_target_create_2d_rgba8(&ctx, 16, 8193), 0, "height 8193: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_TEXTURE_DIMENSION, "recorded");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    gpu_error_clear();
+    assert_eq(gpu_render_target_create_2d_rgba8(&ctx, 64, 64), 0, "through the public call");
+    assert(load8(gpu_last_error_message()) != 0, "the reason is there");
+    gpu_error_clear();
+    assert_eq(gpu_render_target_create(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 1), 0, "the descriptor create too");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    # The buffer and texture creates share the BO helper.
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_buffer_create(&ctx, 64, 0), 0, "no buffer");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "the buffer's failed BO recorded");
+    assert_eq(memeq(gpu_last_error_message(), "native NVIDIA: the BO create", 28), 1, "with the BO's reason");
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_texture_create_2d_rgba8(&ctx, 8, 8), 0, "no texture");
+    assert(load8(gpu_last_error_message()) != 0, "with the reason");
+    # 4.5.3 (audit I2) — the buffer create's own size refusals say why too, GPU_ERR_BUFFER
+    # (a bare 0 before, so the older error stayed): past NV_BO_MAX_SIZE, and 0 bytes.
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_buffer_create(&ctx, NV_BO_MAX_SIZE + 1, 0), 0, "a buffer past 2 GiB: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded, not the older error");
+    assert_streq(gpu_last_error_message(), "native NVIDIA: a buffer past 2 GiB, the most one BO takes",
+      "with the reason");
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_buffer_create(&ctx, 0, 0), 0, "a 0-byte buffer: refused");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER recorded");
+    assert_streq(gpu_last_error_message(), "native NVIDIA: a buffer of 0 bytes or less", "with the reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit R1-2) — the NVIDIA surface record comes from _nv_surf_pool and goes back at
+# release (each configure took 296 bytes that nothing gave back). A pipe stands in for the
+# kiosk card (the console restore and the CRTC disable fail with ENOTTY); the configure
+# itself needs a KMS card (make test-nvidia-surface-present-e2e on chew).
+fn test_nv_surface_record_pool() {
+    var fds[8];
+    memset(&fds, 0, 8);
+    assert_eq(sys_pipe(&fds), 0, "surface pool: pipe");
+    var cfd = load32(&fds);
+    for (var w = 0; w < 20; w = w + 1) {
+        var s0 = _nv_surf_record();
+        store32(s0 + NV_SURFACE_CARD_FD, cfd);
+        _backend_nvidia_surface_release(0, s0);
+    }
+    var before = alloc_used();
+    for (var i = 0; i < 200; i = i + 1) {
+        var s1 = _nv_surf_record();
+        store32(s1 + NV_SURFACE_CARD_FD, cfd);
+        _backend_nvidia_surface_release(0, s1);
+    }
+    assert_eq(alloc_used() - before, 0, "200 surface records taken and released allocate 0 bytes once warm");
+    var s = _nv_surf_record();
+    assert_eq(_recpool_is_live(_nv_surf_pool, s), true, "the configure's record is a live pool record");
+    store32(s + NV_SURFACE_CARD_FD, cfd);
+    store32(s + NV_SURFACE_CRTC_ID, 31);
+    var q = _recpool_queued(_nv_surf_pool);
+    assert_eq(_backend_nvidia_surface_release(0, s), 0, "released");
+    assert_eq(_recpool_queued(_nv_surf_pool), q + 1, "its record back in the pool");
+    assert_eq(load32(s + NV_SURFACE_CRTC_ID) + load32(s + NV_SURFACE_CARD_FD), 0, "zeroed");
+    _backend_nvidia_surface_release(0, s);
+    assert_eq(_recpool_queued(_nv_surf_pool), q + 1, "a second release is refused by the pool");
+    assert(sys_fcntl(cfd, F_GETFD, 0) >= 0, "the kiosk card fd stays the consumer's (open)");
+    sys_close(cfd);
+    sys_close(load32(&fds + 4));
+    return 0;
+}
+
+# The record offsets _nv_data_release reads (handle, va, addr, size), packed one a byte.
+fn _nv_t_rec_offsets(h, va, addr, size): i64 {
+    return h | (va << 8) | (addr << 16) | (size << 24);
+}
+
+# 4.5.3 (audit #434) — the buffer, texture and render-target releases share one body
+# (_nv_data_release): the wait for a pending job, the unbind and BO release, the VA reuse,
+# the zeroing and the pool. Each slot held a copy, so each 4.5.3 fix was made three times,
+# and only the buffer's wait had a test. The body reads the three records at one set of
+# offsets. fd -1: a pending job's wait fails (EBADF), so every release is refused; with
+# none pending each goes, its unbind failing (no VA listed).
+fn test_nv_data_release_shared() {
+    var want = _nv_t_rec_offsets(0, 8, 16, 24);
+    assert_eq(_nv_t_rec_offsets(NV_BUF_HANDLE, NV_BUF_VA, NV_BUF_ADDR, NV_BUF_SIZE), want,
+      "buffer: handle +0, va +8, addr +16, size +24");
+    assert_eq(_nv_t_rec_offsets(NV_TEX_HANDLE, NV_TEX_VA, NV_TEX_ADDR, NV_TEX_SIZE), want, "texture: the same");
+    assert_eq(_nv_t_rec_offsets(NV_RT_HANDLE, NV_RT_VA, NV_RT_ADDR, NV_RT_SIZE), want, "render target: the same");
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    store64(&ctx + NV_CTX_PENDING_SYNC, 7);
+    var b[56];
+    memset(&b, 0, 56);
+    store64(&b + NV_BUF_HANDLE, 5);
+    store64(&b + NV_BUF_VA, 0x400000);
+    store64(&b + NV_BUF_SIZE, 64);
+    var t[72];
+    memset(&t, 0, 72);
+    store64(&t + NV_TEX_HANDLE, 6);
+    store64(&t + NV_TEX_VA, 0x500000);
+    store64(&t + NV_TEX_SIZE, 16);
+    var r[72];
+    memset(&r, 0, 72);
+    store64(&r + NV_RT_HANDLE, 7);
+    store64(&r + NV_RT_VA, 0x600000);
+    store64(&r + NV_RT_SIZE, 512);
+    gpu_error_clear();
+    assert_eq(_backend_nvidia_texture_release(&ctx, &t), GPU_ERR_OTHER, "a job pending: the texture release refused");
+    assert_eq(load64(&t + NV_TEX_HANDLE), 6, "  the texture kept");
+    assert_eq(_backend_nvidia_render_target_release(&ctx, &r), GPU_ERR_OTHER, "the target's refused");
+    assert_eq(load64(&r + NV_RT_HANDLE), 7, "  the target kept");
+    assert_eq(_backend_nvidia_buffer_release(&ctx, &b), GPU_ERR_OTHER, "the buffer's refused");
+    assert_eq(load64(&b + NV_BUF_HANDLE), 5, "  the buffer kept");
+    store64(&ctx + NV_CTX_PENDING_SYNC, 0);
+    assert_eq(_backend_nvidia_texture_release(&ctx, &t), 0, "none pending: the texture released");
+    assert_eq(load64(&t + NV_TEX_HANDLE) + load64(&t + NV_TEX_VA) + load64(&t + NV_TEX_SIZE), 0, "  zeroed");
+    assert_eq(_backend_nvidia_render_target_release(&ctx, &r), 0, "the target released");
+    assert_eq(load64(&r + NV_RT_HANDLE) + load64(&r + NV_RT_VA) + load64(&r + NV_RT_SIZE), 0, "  zeroed");
+    assert_eq(_backend_nvidia_buffer_release(&ctx, &b), 0, "the buffer released");
+    assert_eq(load64(&b + NV_BUF_HANDLE) + load64(&b + NV_BUF_VA) + load64(&b + NV_BUF_SIZE), 0, "  zeroed");
+    assert_eq(native_ctx_va_free_count(&ctx), 0, "no range listed: every unbind failed (fd -1)");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit I1, AMD parity) — the NVIDIA configure says why it failed, as AMD's does
+# (surface.tcyr, test_native_configure_records_reasons). No card fd, no render fd and KMS
+# discovery (/dev/null is not a card: MODE_GETRESOURCES gets ENOTTY) each returned a bare
+# 0, so gpu_last_error_message() kept an older error. The stages past discovery need a KMS
+# card (make test-nvidia-surface-present-e2e on chew); they refuse through
+# _nv_surface_refuse and _nv_surface_fb_failed, pinned here.
+fn test_nv_configure_records_reasons() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_surface_configure(&ctx, 256, 256), 0, "no card fd: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "no card fd: recorded, not the older error");
+    assert_streq(gpu_last_error_message(), "native NVIDIA surface: no DRM card fd on the context", "  its reason");
+    var fd = syscall(2, "/dev/null", 2, 0);
+    assert(fd > 0, "/dev/null opened");
+    gpu_ctx_set_native_card_fd(&ctx, fd);
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_surface_configure(&ctx, 256, 256), 0, "no render fd: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "no render fd: recorded");
+    assert_streq(gpu_last_error_message(), "native NVIDIA surface: the context has no render node fd",
+      "  its reason");
+    store64(&ctx + NV_CTX_FD, fd);
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(_backend_nvidia_surface_configure(&ctx, 256, 256), 0, "not a card: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "KMS discovery: recorded");
+    assert_eq(memeq(gpu_last_error_message(), "native NVIDIA surface: KMS discovery failed", 43), 1, "  its reason");
+    # Through the public kiosk entry, which leaves the reason to the slot.
+    store64(&ctx + NV_CTX_BACKEND, backend_nvidia_new());
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    assert_eq(gpu_surface_configure_native_kiosk(&ctx, fd, 256, 256), 0, "kiosk on a card that is not: 0");
+    assert_eq(memeq(gpu_last_error_message(), "native NVIDIA surface: KMS discovery failed", 43), 1,
+      "  the slot's reason");
+    syscall(3, fd);
+    # Past discovery: the state dropped (zeroed) and the reason recorded.
+    var st[96];
+    memset(&st, 0x5A, 96);
+    gpu_error_clear();
+    assert_eq(_nv_surface_refuse(&st, "native NVIDIA surface: no connected connector"), 0, "a stage refused: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "  recorded");
+    assert_streq(gpu_last_error_message(), "native NVIDIA surface: no connected connector", "  its reason");
+    assert_eq(_nv_t_not(&st, 96, 0), 0, "  the discovery state released");
+    memset(&st, 0x5A, 96);
+    gpu_error_clear();
+    assert_eq(_nv_surface_fb_failed(&st, 0 - 3), 0, "a scanout FB refused: 0");
+    assert_eq(gpu_last_error(), GPU_ERR_SURFACE_CONFIG, "  recorded");
+    var m = gpu_last_error_message();
+    assert_eq(memeq(m, "native NVIDIA surface: a scanout framebuffer failed", 51), 1, "  its reason");
+    var ml = strlen(m);
+    assert(ml > 51, "  past the reason, the stage");
+    if (ml > 51) { assert_eq(memeq(m + ml - 2, "-3", 2), 1, "  -3 (ADDFB2)"); }
+    assert_eq(_nv_t_not(&st, 96, 0), 0, "  the discovery state released");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (audit I3, AMD parity) — the texture write / read refusals record their reasons in
+# AMD's words (_native_tex_io_refuse_*). Round 2 (#491) set their codes, but they returned
+# bare, so a loader passing one on left an older call's error on the channel.
+fn test_nv_texture_io_reasons() {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    var pix[16];
+    memset(&pix, 0, 16);
+    var t[72];
+    memset(&t, 0, 72);
+    store64(&t + NV_TEX_HANDLE, 3);
+    store64(&t + NV_TEX_VA, 0x500000);
+    store64(&t + NV_TEX_ADDR, &pix);
+    store64(&t + NV_TEX_SIZE, 16);
+    store32(&t + NV_TEX_WIDTH, 2);
+    store32(&t + NV_TEX_HEIGHT, 2);
+    var src[24];
+    memset(&src, 7, 24);
+    var nul = "texture copy (native NVIDIA): a null context or texture";
+    var dat = "texture copy (native NVIDIA): a null host buffer, or n of 0 or less";
+    gpu_error_clear();
+    _nv_t_refused(_backend_nvidia_texture_write(0, &t, &src, 16), GPU_ERR_OTHER, nul, "write: null ctx");
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, 0, &src, 16), GPU_ERR_OTHER, nul, "write: null texture");
+    _nv_t_refused(_backend_nvidia_texture_read(0, &t, &src, 16), GPU_ERR_OTHER, nul, "read: null ctx");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, 0, &src, 16), GPU_ERR_OTHER, nul, "read: null texture");
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, &t, 0, 16), GPU_ERR_BUFFER, dat, "write: no source");
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, &t, &src, 0), GPU_ERR_BUFFER, dat, "write: n 0");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, &t, 0, 16), GPU_ERR_BUFFER, dat, "read: no destination");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, &t, &src, 0 - 4), GPU_ERR_BUFFER, dat, "read: n < 0");
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, &t, &src, 12), GPU_ERR_BUFFER,
+      "texture write (native NVIDIA): n is not level 0's data size", "write: a short n");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, &t, &src, 20), GPU_ERR_BUFFER,
+      "texture read (native NVIDIA): n is not level 0's data size", "read: a long n");
+    var lay = "texture copy (native NVIDIA): the record holds no RGBA8 image (its format or size is invalid)";
+    store32(&t + NV_TEX_FMT, MABDA_TEXFMT_R8);
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, &t, &src, 16), GPU_ERR_TEXTURE, lay, "write: not RGBA8");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, &t, &src, 16), GPU_ERR_TEXTURE, lay, "read: not RGBA8");
+    store32(&t + NV_TEX_FMT, MABDA_TEXFMT_RGBA8);
+    store64(&t + NV_TEX_ADDR, 0);   # what a release leaves
+    var rel = "texture copy (native NVIDIA): the texture was released (it has no mapping)";
+    _nv_t_refused(_backend_nvidia_texture_write(&ctx, &t, &src, 16), GPU_ERR_BUFFER, rel, "write: released");
+    _nv_t_refused(_backend_nvidia_texture_read(&ctx, &t, &src, 16), GPU_ERR_BUFFER, rel, "read: released");
+    assert_eq(_nv_t_not(&pix, 16, 0), 0, "no refused write wrote a byte");
     return 0;
 }
 
@@ -999,16 +2778,44 @@ fn main() {
     test_nv_backend_v0_slots();
     test_nv_backend_v1_texture_slots();
     test_nv_backend_v2_render_slots();
+    test_nv_buffer_copy_not_implemented();
     test_nv_tic_tsc_build();
     test_nv_tic_build_uint();
     test_nv_sass_sample_tex();
     test_nv_push_dispatch_sample();
     test_nv_push_draw();
+    test_nv_push_draw_odd_viewport();
     test_nv_sass_render();
     test_nv_kms_topology_constants();
     test_nv_backend_v3_surface_slots();
     test_nv_surface_logind_ownership();
     test_nv_bigbo_allocator();
     test_nv_fence_status_check();
+    test_nv_ctx_release_tears_down();
+    test_nv_submit_wait_pending();
+    test_nv_job_wait_seam();
+    test_nv_pipeline_release_pending();
+    test_nv_submit_reasons();
+    test_nv_module_refs();
+    test_nv_pass_clear();
+    test_nv_pass_record_pool();
+    test_nv_record_pools();
+    test_nv_va_reclaim();
+    test_nv_push_draw_exact_half_extent();
+    test_nv_surface_size_check();
+    test_nv_register_budget();
+    test_nv_sass_create_bo_refused();
+    test_nv_unbound_connector_crtc();
+    test_nv_cross_context();
+    test_nv_sass_info();
+    test_nv_draw_counts_v2();
+    test_nv_dispatch_bind_forms();
+    test_nv_texture_io_contract();
+    test_nv_slot_input_guards();
+    test_nv_create_reasons();
+    test_nv_surface_record_pool();
+    test_nv_data_release_shared();
+    test_nv_configure_records_reasons();
+    test_nv_texture_io_reasons();
     return assert_summary();
 }

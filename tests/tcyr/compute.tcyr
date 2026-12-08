@@ -110,6 +110,63 @@ fn test_audit_compute_pipeline_zero_storage_rejected() {
       "compute_pipeline_new(storage_count=0) returns 0");
     assert_eq(compute_pipeline_new(0, "", "main", -1), 0,
       "compute_pipeline_new(storage_count<0) returns 0");
+    # 4.5.3: past WebGPU's default maxStorageBuffersPerShaderStage (8) it is refused before
+    # the per-call alloc(storage_count * 120) and any wgpu call (no fn table is installed).
+    gpu_error_clear();
+    assert_eq(compute_pipeline_new(0, "", "main", 9), 0, "compute_pipeline_new(storage_count=9) returns 0");
+    assert_eq(gpu_last_error(), GPU_ERR_PIPELINE, "storage_count 9: the reason is recorded");
+    assert_eq(compute_pipeline_new(0, "", "main", 0x7FFFFFFF), 0, "a huge storage_count returns 0");
+    # Audit finding 1003: for 2^61 + 1 the product storage_count * 120 wraps to 120, so the
+    # alloc succeeded and the entry loop zeroed the heap past it until it faulted.
+    assert_eq(compute_pipeline_new(0, "", "main", 2305843009213693953), 0,
+      "storage_count 2^61 + 1 (its * 120 wraps to 120) returns 0");
+    # With no memory for the entries (alloc returns 0; made to happen by lowering ALLOC_MAX,
+    # as target_tier.tcyr does): 0 and recorded, before the loop (it wrote from address 0)
+    # or any wgpu call (no fn table is installed).
+    gpu_error_clear();   # the message buffer is made before allocations fail
+    var amax = ALLOC_MAX;
+    ALLOC_MAX = 64;      # alloc(120) fails
+    var r = compute_pipeline_new(0, "", "main", 1);
+    ALLOC_MAX = amax;
+    assert_eq(r, 0, "no memory for the layout entries returns 0");
+    assert_eq(gpu_last_error(), GPU_ERR_OUT_OF_MEMORY, "  GPU_ERR_OUT_OF_MEMORY recorded");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (docs): gpu_shader_module_create on native AMD tags the bytes SHADER_SRC_GFX9, which
+# the native slot has refused since 3.2.7; compute.cyr and the migration guide said it took
+# pre-compiled GFX9 ISA. This pins the real contract: 0, with the reason named. The slot
+# refuses the kind before it touches the (zeroed) context.
+fn test_native_amd_shader_module_create_refuses_gfx9() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, backend_native_new());
+    var isa[64];
+    memset(&isa, 0, 64);
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create(&ctx, &isa, 64), 0, "native AMD: gpu_shader_module_create -> 0");
+    assert_eq(gpu_last_shader_error(), 0 - SHMOD_ERR_SRC_KIND, "native AMD: the reason is SHMOD_ERR_SRC_KIND");
+    assert_neq(gpu_shader_error_name(gpu_last_shader_error()), gpu_shader_error_name(0 - 9999),
+      "native AMD: and it renders");
+    _gpu_set_last_shader_err(0);
+    return 0;
+}
+
+# 4.5.3: compute_pipeline_new returns 0 for a pipeline wgpu refuses, so compute_dispatch
+# guards a 0 pipeline (it read the handle from address 0). No fn table is installed: a call
+# into wgpu would fault.
+fn test_compute_dispatch_null_pipeline() {
+    var dims[12];
+    store32(&dims, 1);
+    store32(&dims + 4, 1);
+    store32(&dims + 8, 1);
+    assert_eq(compute_dispatch(0xD0, 0xD1, 0, 0xB6, &dims), 0, "compute_dispatch with no pipeline -> 0, no wgpu call");
+    # A released pipeline (compute_pipeline_release zeroes its handles) is a no-op too, not
+    # a NULL handed to wgpu.
+    var cp[24];
+    memset(&cp, 0, 24);
+    assert_eq(compute_dispatch(0xD0, 0xD1, &cp, 0xB6, &dims), 0, "compute_dispatch on a released pipeline -> 0");
     return 0;
 }
 
@@ -157,10 +214,85 @@ fn test_gpu_compute_dispatch_rejects_bad_dims() {
     assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 1, 0, 1, 0), GPU_ERR_WORKGROUP_LIMIT, "y=0 rejected");
     assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 1, 1, 0, 0), GPU_ERR_WORKGROUP_LIMIT, "z=0 rejected");
     assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 65536, 1, 1, 0), GPU_ERR_WORKGROUP_LIMIT, "x>65535 rejected");
+    # 4.5.3 (audit finding 402): y and z past the limit too (only x was pinned).
+    assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 1, 65536, 1, 0), GPU_ERR_WORKGROUP_LIMIT, "y>65535 rejected");
+    assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 1, 1, 65536, 0), GPU_ERR_WORKGROUP_LIMIT, "z>65535 rejected");
     assert_eq(_step3g_dispatch_count, 0, "slot never reached for invalid dims");
     # a valid dispatch still flows through to the slot
     assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 64, 1, 1, 0), 0xD15A, "valid dispatch reaches slot");
     assert_eq(_step3g_dispatch_count, 1, "slot fired once for valid dims");
+    # The limit itself, in every dimension, reaches the slot intact.
+    assert_eq(gpu_compute_dispatch(ctx, 0xBEEF, 65535, 65535, 65535, 0), 0xD15A, "65535 in x, y, z reaches the slot");
+    assert_eq(_step3g_dispatch_count, 2, "  once");
+    assert_eq(_step3g_dispatch_y + _step3g_dispatch_z, 2 * 65535, "  y and z intact");
+    return 0;
+}
+
+# 4.5.3 (audit finding 402): validate_dispatch's y and z bounds and the 65535 boundary had no
+# assertion: every over-limit test set only x, so either branch could go unnoticed. Pinned on
+# the function itself, on the v2 compute_dispatch (whose result is 0 either way: a counting
+# slot 26 shows whether it went on to create its encoder) and on the native AMD and NVIDIA
+# slots, which repeat the check before the counts become PM4 / QMD dimensions (the QMD's are
+# 16 bits). The slots get fd -1 and scratch for the QMD, pushbuffer and params, so a dispatch
+# a check let through fails (native AMD at its missing PM4 scratch, NVIDIA at its first
+# ioctl, EBADF) instead of writing through address 0.
+var _vd_enc_calls = 0;
+fn _vd_encoder(device, label): i64 {
+    _vd_enc_calls = _vd_enc_calls + 1;
+    return 0;   # no encoder: compute_dispatch returns here
+}
+
+fn test_validate_dispatch_bounds() {
+    var m = MABDA_MAX_DISPATCH_DIM;
+    var lim = GPU_ERR_WORKGROUP_LIMIT;
+    assert_eq(m, 65535, "the limit: WebGPU's default maxComputeWorkgroupsPerDimension");
+    assert_eq(validate_dispatch(65535, 65535, 65535, m), 0, "the limit itself is accepted");
+    assert_eq(validate_dispatch(65536, 1, 1, m), lim, "x past the limit");
+    assert_eq(validate_dispatch(1, 65536, 1, m), lim, "y past the limit");
+    assert_eq(validate_dispatch(1, 1, 65536, m), lim, "z past the limit");
+    assert_eq(validate_dispatch(0, 0, 0, m), 0, "0 passes: an upper bound only (the dispatchers refuse <= 0)");
+    # The v2 compute_dispatch: a count past the limit stops before the encoder (slot 26).
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    memset(&table, 0, 672);
+    store64(&table + 26 * 8, &_vd_encoder);
+    wgpu_ffi_init_table(&table);
+    _vd_enc_calls = 0;
+    var cp[24];   # a ComputePipeline record (handle, bgl, layout) with a handle
+    memset(&cp, 0, 24);
+    store64(&cp, 0xC0);
+    var dims[12];
+    for (var d = 0; d < 3; d = d + 1) {
+        store32(&dims, 1);
+        store32(&dims + 4, 1);
+        store32(&dims + 8, 1);
+        store32(&dims + d * 4, 65536);
+        assert_eq(compute_dispatch(0xD0, 0xD1, &cp, 0xB6, &dims), 0, "compute_dispatch: a count past 65535 -> 0");
+    }
+    assert_eq(_vd_enc_calls, 0, "  x, y or z past the limit: no encoder created");
+    store32(&dims, 65535);
+    store32(&dims + 4, 65535);
+    store32(&dims + 8, 65535);
+    assert_eq(compute_dispatch(0xD0, 0xD1, &cp, 0xB6, &dims), 0, "compute_dispatch at the limit");
+    assert_eq(_vd_enc_calls, 1, "  goes on to its encoder");
+    wgpu_ffi_init_table(0);
+    # The native slots refuse y / z past the limit before their first ioctl.
+    var ctx[216];
+    var shmod[96];
+    var bp[16];
+    var qmd[512];
+    var push[1024];
+    var param[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&shmod, 0, 96);
+    memset(&bp, 0, 16);
+    store64(&ctx + NV_CTX_FD, 0 - 1);   # also native AMD's fd (+0)
+    store64(&ctx + NV_CTX_QMD_ADDR, &qmd);
+    store64(&ctx + NV_CTX_PUSH_ADDR, &push);
+    store64(&ctx + NV_CTX_PARAM_ADDR, &param);
+    assert_eq(_backend_native_compute_dispatch(&ctx, &shmod, 1, 65536, 1, &bp), lim, "native AMD: y past the limit");
+    assert_eq(_backend_native_compute_dispatch(&ctx, &shmod, 1, 1, 65536, &bp), lim, "native AMD: z past the limit");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &shmod, 1, 65536, 1, &bp), lim, "NVIDIA: y past the limit");
+    assert_eq(_backend_nvidia_compute_dispatch(&ctx, &shmod, 1, 1, 65536, &bp), lim, "NVIDIA: z past the limit");
     return 0;
 }
 
@@ -217,6 +349,374 @@ fn test_ping_pong_new_ffi_calls_stack_aligned() {
     return 0;
 }
 
+# 4.5.3: compute_pipeline_release and ping_pong_release null-check and zero what they release,
+# like every other v2 release. A second call used to hand wgpu-native the same handles again
+# (dropping references it no longer held), and ping_pong_release(0) loaded from address 0.
+var _cr_buf_rel = 0;
+var _cr_cpipe_rel = 0;
+var _cr_bgl_rel = 0;
+var _cr_pl_rel = 0;
+var _cr_null_rel = 0;
+fn _cr_count_null(h): i64 {
+    if (h == 0) { _cr_null_rel = _cr_null_rel + 1; }
+    return 0;
+}
+fn _cr_buffer_release(h): i64 { _cr_buf_rel = _cr_buf_rel + 1; return _cr_count_null(h); }
+fn _cr_cpipe_release(h): i64 { _cr_cpipe_rel = _cr_cpipe_rel + 1; return _cr_count_null(h); }
+fn _cr_bgl_release(h): i64 { _cr_bgl_rel = _cr_bgl_rel + 1; return _cr_count_null(h); }
+fn _cr_pl_release(h): i64 { _cr_pl_rel = _cr_pl_rel + 1; return _cr_count_null(h); }
+
+fn test_v2_compute_releases_are_idempotent() {
+    var faketable[672];                       # WGPU_FN_COUNT (84) x 8
+    memset(&faketable, 0, 672);
+    store64(&faketable + 15 * 8, &_cr_buffer_release);
+    store64(&faketable + 22 * 8, &_cr_cpipe_release);
+    store64(&faketable + 24 * 8, &_cr_bgl_release);
+    store64(&faketable + 25 * 8, &_cr_pl_release);
+    wgpu_ffi_init_table(&faketable);
+    _cr_buf_rel = 0;
+    _cr_cpipe_rel = 0;
+    _cr_bgl_rel = 0;
+    _cr_pl_rel = 0;
+    _cr_null_rel = 0;
+    var cp[24];
+    store64(&cp, 0xC1);
+    store64(&cp + 8, 0xC2);
+    store64(&cp + 16, 0xC3);
+    assert_eq(compute_pipeline_release(&cp), 0, "compute_pipeline_release -> 0");
+    assert_eq(compute_pipeline_release(&cp), 0, "a second compute_pipeline_release -> 0");
+    assert_eq(_cr_cpipe_rel, 1, "the pipeline is released once over two calls");
+    assert_eq(_cr_bgl_rel, 1, "the bind group layout is released once");
+    assert_eq(_cr_pl_rel, 1, "the pipeline layout is released once");
+    assert_eq(compute_pipeline_handle(&cp) + compute_pipeline_bgl(&cp) + compute_pipeline_layout(&cp), 0,
+      "the released handles are zeroed");
+    var pp[24];
+    store64(&pp, 0xB1);
+    store64(&pp + 8, 0xB2);
+    store64(&pp + 16, 0);
+    assert_eq(ping_pong_release(&pp), 0, "ping_pong_release -> 0");
+    assert_eq(ping_pong_release(&pp), 0, "a second ping_pong_release -> 0");
+    assert_eq(_cr_buf_rel, 2, "each ping-pong buffer is released once over two calls");
+    assert_eq(ping_pong_source(&pp) + ping_pong_dest(&pp), 0, "the released buffers are zeroed");
+    assert_eq(_cr_null_rel, 0, "no NULL handle reached a wgpu release");
+    assert_eq(ping_pong_release(0), 0, "ping_pong_release(0) -> 0");
+    assert_eq(compute_pipeline_release(0), 0, "compute_pipeline_release(0) -> 0");
+    assert_eq(_cr_buf_rel + _cr_cpipe_rel + _cr_bgl_rel + _cr_pl_rel, 5, "the null calls release nothing");
+    wgpu_ffi_init_table(0);
+    return 0;
+}
+
+# 4.5.3 (4.3.1 LOW-1 completed): backend_get_slot returns 0 for a context with no backend,
+# and the texture / render dispatchers refuse it. The buffer, shader-module, dispatch and
+# context dispatchers fncalled the 0 (a jump to address 0); gpu_shader_module_create read the
+# null backend's kind first (a load from address 80). texture.tcyr builds the same context.
+fn test_dispatchers_refuse_a_context_without_slots() {
+    var ctx[216];
+    var be[1024];
+    var d[64];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&d, 0, 64);
+    assert_eq(gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0, "no backend: buffer create -> 0");
+    assert_eq(gpu_buffer_write(&ctx, 0x10, 0, &d, 4), GPU_ERR_BUFFER, "no backend: buffer write -> BUFFER");
+    assert_eq(gpu_buffer_read(&ctx, 0x10, 0, &d, 4), GPU_ERR_BUFFER, "no backend: buffer read -> BUFFER");
+    assert_eq(gpu_buffer_release(&ctx, 0x10), 0, "no backend: buffer release -> 0");
+    assert_eq(gpu_shader_module_create(&ctx, &d, 16), 0, "no backend: shader create -> 0");
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &d, 20), 0, "no backend: SPIR-V create -> 0");
+    assert_eq(gpu_shader_module_release(&ctx, 0x10), 0, "no backend: shader release -> 0");
+    assert_eq(gpu_compute_dispatch(&ctx, 0x10, 1, 1, 1, 0), GPU_ERR_OTHER, "no backend: dispatch -> OTHER");
+    assert_eq(gpu_device_wait_idle(&ctx), 0, "no backend: wait idle -> 0");
+    assert_eq(gpu_context_release(&ctx), 0, "no backend: context release -> 0");
+    # A backend with none of those slots filled takes the same path.
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    store64(&ctx + 32, &be);
+    assert_eq(gpu_buffer_create(&ctx, 64, GPU_BUFFER_USAGE_STORAGE), 0, "no slot: buffer create -> 0");
+    assert_eq(gpu_buffer_write(&ctx, 0x10, 0, &d, 4), GPU_ERR_BUFFER, "no slot: buffer write -> BUFFER");
+    assert_eq(gpu_buffer_read(&ctx, 0x10, 0, &d, 4), GPU_ERR_BUFFER, "no slot: buffer read -> BUFFER");
+    assert_eq(gpu_buffer_release(&ctx, 0x10), 0, "no slot: buffer release -> 0");
+    assert_eq(gpu_shader_module_create(&ctx, &d, 16), 0, "no slot: shader create -> 0");
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &d, 20), 0, "no slot: SPIR-V create -> 0");
+    assert_eq(gpu_shader_module_release(&ctx, 0x10), 0, "no slot: shader release -> 0");
+    assert_eq(gpu_compute_dispatch(&ctx, 0x10, 1, 1, 1, 0), GPU_ERR_OTHER, "no slot: dispatch -> OTHER");
+    assert_eq(gpu_device_wait_idle(&ctx), 0, "no slot: wait idle -> 0");
+    assert_eq(gpu_context_release(&ctx), 0, "no slot: context release -> 0");
+    return 0;
+}
+
+# 4.5.3 (audit finding 472): gpu_buffer_write / gpu_buffer_read of a null buffer is
+# GPU_ERR_BUFFER, recorded, on every backend. The native AMD and NVIDIA slots answer
+# GPU_ERR_OTHER for one and wgpu's GPU_ERR_BUFFER, so the same mistake read as two codes; the
+# dispatchers refuse it before the slot (the slots keep their codes, which native.tcyr and
+# nvidia.tcyr pin). And wgpu's 4-byte write rule, which native does not have, records why.
+# The real slots: every refusal here comes before any ioctl or wgpu call.
+fn test_buffer_rw_null_buffer_one_code() {
+    var ctx[216];
+    var be[1024];
+    var d[16];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    memset(&d, 0, 16);
+    store64(&ctx + 32, &be);
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_WRITE, &_backend_native_buffer_write);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_READ, &_backend_native_buffer_read);
+    gpu_error_clear();
+    assert_eq(gpu_buffer_write(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "AMD: write to a null buffer -> BUFFER");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "  recorded");
+    assert_eq(memeq(gpu_last_error_message(), "gpu_buffer_write: null buffer", 30), 1, "  with its reason");
+    gpu_error_clear();
+    assert_eq(gpu_buffer_read(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "AMD: read of a null buffer -> BUFFER");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "  recorded");
+    assert_eq(memeq(gpu_last_error_message(), "gpu_buffer_read: null buffer", 29), 1, "  with its reason");
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_WRITE, &_backend_nvidia_buffer_write);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_READ, &_backend_nvidia_buffer_read);
+    assert_eq(gpu_buffer_write(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "NVIDIA: write to a null buffer -> BUFFER");
+    assert_eq(gpu_buffer_read(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "NVIDIA: read of a null buffer -> BUFFER");
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_WRITE, &_backend_wgpu_buffer_write);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_READ, &_backend_wgpu_buffer_read);
+    assert_eq(gpu_buffer_write(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "wgpu: write to a null buffer -> BUFFER");
+    assert_eq(gpu_buffer_read(&ctx, 0, 0, &d, 4), GPU_ERR_BUFFER, "wgpu: read of a null buffer -> BUFFER");
+    # wgpu's 4-byte rule: refused before any wgpu call, with the reason.
+    gpu_error_clear();
+    assert_eq(gpu_buffer_write(&ctx, 0x10, 0, &d, 3), GPU_ERR_BUFFER, "wgpu: a 3-byte write -> BUFFER");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "  recorded");
+    var why = "gpu_buffer_write: on wgpu, off and n must be multiples of 4";
+    assert_eq(memeq(gpu_last_error_message(), why, 60), 1, "  with its reason");
+    gpu_error_clear();
+    assert_eq(gpu_buffer_write(&ctx, 0x10, 2, &d, 4), GPU_ERR_BUFFER, "wgpu: an offset of 2 -> BUFFER");
+    assert_eq(memeq(gpu_last_error_message(), why, 60), 1, "  the same reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# 4.5.3 (round-1 leftover R1-11): gpu_shader_module_create / _create_spirv refused a null
+# ctx, and since 4.5.3 a context with no backend or no shader-module slot, without touching
+# gpu_last_shader_error, so it read as the previous call's code: a stale compile code, or 0
+# ("no error") after a create that worked. Each refusal now sets -SHMOD_ERR_NULL_CTX, as
+# every backend slot does for a null ctx; a call that reaches a slot leaves it to the slot.
+var _shmod_slot_calls = 0;
+fn _shmod_ok_slot(ctx, p, n, kind): i64 {
+    _shmod_slot_calls = _shmod_slot_calls + 1;
+    _gpu_set_last_shader_err(0);   # a backend slot clears it on a create that works
+    return 0x5EAD;
+}
+
+fn test_shader_module_create_refusals_set_the_reason() {
+    var ctx[216];
+    var be[1024];
+    var d[64];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&d, 0, 64);
+    var want = 0 - SHMOD_ERR_NULL_CTX;
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+    assert_eq(gpu_shader_module_create(0, &d, 16), 0, "a null ctx -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  gpu_last_shader_error = -SHMOD_ERR_NULL_CTX, not the stale code");
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+    assert_eq(gpu_shader_module_create_spirv(0, &d, 20), 0, "SPIR-V: a null ctx -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  -SHMOD_ERR_NULL_CTX, not the stale code");
+    # No backend: the slot read 0 ("no error") after a create that worked.
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create(&ctx, &d, 16), 0, "no backend -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  -SHMOD_ERR_NULL_CTX, not 0");
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &d, 20), 0, "SPIR-V: no backend -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  -SHMOD_ERR_NULL_CTX, not 0");
+    # A backend without the shader-module slot.
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    store64(&ctx + 32, &be);
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create(&ctx, &d, 16), 0, "no slot -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  -SHMOD_ERR_NULL_CTX, not 0");
+    _gpu_set_last_shader_err(0);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &d, 20), 0, "SPIR-V: no slot -> 0");
+    assert_eq(gpu_last_shader_error(), want, "  -SHMOD_ERR_NULL_CTX, not 0");
+    assert_neq(gpu_shader_error_name(want), gpu_shader_error_name(0 - 9999), "  and it renders");
+    # A call that reaches the slot: the slot's own code stands (here its clear).
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_CREATE, &_shmod_ok_slot);
+    _shmod_slot_calls = 0;
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+    assert_eq(gpu_shader_module_create(&ctx, &d, 16), 0x5EAD, "a wired slot: its module");
+    assert_eq(gpu_last_shader_error(), 0, "  and its clear");
+    _gpu_set_last_shader_err(0 - SHMOD_ERR_VALIDATION);
+    assert_eq(gpu_shader_module_create_spirv(&ctx, &d, 20), 0x5EAD, "SPIR-V: a wired slot: its module");
+    assert_eq(gpu_last_shader_error(), 0, "  and its clear");
+    assert_eq(_shmod_slot_calls, 2, "  one slot call each");
+    _gpu_set_last_shader_err(0);
+    return 0;
+}
+
+# 4.5.3: releasing a 0 buffer or shader module (cleanup after a failed create) is a no-op on
+# every backend. The native slots always returned 0; on wgpu the 0 reached
+# wgpuBufferRelease(NULL) / wgpuShaderModuleRelease(NULL), which panic: a process abort.
+var _nr_slot_calls = 0;
+fn _nr_release_slot(ctx, h): i64 {
+    _nr_slot_calls = _nr_slot_calls + 1;
+    return 0;
+}
+
+fn test_release_dispatchers_skip_a_null_handle() {
+    var ctx[216];
+    var be[1024];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&be, 0, BACKEND_SIZE);
+    backend_set_slot(&be, BACKEND_SLOT_BUFFER_RELEASE, &_nr_release_slot);
+    backend_set_slot(&be, BACKEND_SLOT_SHADER_MODULE_RELEASE, &_nr_release_slot);
+    store64(&ctx + 32, &be);
+    _nr_slot_calls = 0;
+    assert_eq(gpu_buffer_release(&ctx, 0), 0, "gpu_buffer_release(ctx, 0) -> 0");
+    assert_eq(gpu_shader_module_release(&ctx, 0), 0, "gpu_shader_module_release(ctx, 0) -> 0");
+    assert_eq(_nr_slot_calls, 0, "a 0 handle never reaches the backend's release slot");
+    assert_eq(gpu_buffer_release(&ctx, 0xB0), 0, "a real buffer is released");
+    assert_eq(gpu_shader_module_release(&ctx, 0x5EAD), 0, "a real module is released");
+    assert_eq(_nr_slot_calls, 2, "real handles reach the slot");
+    return 0;
+}
+
+# 4.5.3: gfx9_compile hands gfx9_abi_assign's and gfx9_rsrc1's codes back unchanged, so a
+# kernel with @binding(8) or higher gets ABI_ERR_TOO_MANY_BINDINGS from a native AMD create.
+# gpu_shader_error_name rendered the whole ABI band (80-82) as the unrecognized fallback.
+fn test_shader_error_names_abi_band() {
+    var unk = gpu_shader_error_name(0 - 9999);
+    assert_neq(gpu_shader_error_name(0 - ABI_ERR_VGPR_OVERFLOW), unk, "ABI_ERR_VGPR_OVERFLOW named");
+    assert_neq(gpu_shader_error_name(0 - ABI_ERR_SGPR_OVERFLOW), unk, "ABI_ERR_SGPR_OVERFLOW named");
+    assert_neq(gpu_shader_error_name(0 - ABI_ERR_TOO_MANY_BINDINGS), unk, "ABI_ERR_TOO_MANY_BINDINGS named");
+    # The codes the ABI pass really returns render too: a module binding index 8 ...
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    for (var b = 0; b < 9; b = b + 1) { mir_set_bufvar(&m, 5 + b, b); }
+    var abi[64];
+    var rc = gfx9_abi_assign(&m, &abi);
+    assert_eq(rc, 0 - ABI_ERR_TOO_MANY_BINDINGS, "binding index 8 overflows USER_DATA");
+    assert_neq(gpu_shader_error_name(rc), unk, "the -82 a 9-binding module gets renders");
+    # ... and the RSRC1 field overflows.
+    assert_neq(gpu_shader_error_name(gfx9_rsrc1(300, 20)), unk, "gfx9_rsrc1's VGPR overflow renders");
+    assert_neq(gpu_shader_error_name(gfx9_rsrc1(4, 128)), unk, "gfx9_rsrc1's SGPR overflow renders");
+    # Anti-vacuous: an unassigned code still falls through.
+    assert_eq(gpu_shader_error_name(0 - 9998), unk, "an unassigned code renders as unrecognized");
+    return 0;
+}
+
+# 4.5.3 (audit finding 218): gpu_shader_error_name is a first-match lookup over every stage's
+# codes, and error.cyr's band list, the record a new code is checked against, had drifted
+# (staging 110-119, gisel 100-101, cmp 70-87; no abi, no sm75). This pins what the list
+# stands for: every code the lookup names is distinct, since two stages sharing one would
+# render the first stage's reason for the other's failure, and each renders its own reason.
+var _sec_n = 0;
+fn _sec_add(buf, code): i64 {
+    store64(buf + _sec_n * 8, code);
+    _sec_n = _sec_n + 1;
+    return 0;
+}
+
+fn test_shader_error_codes_distinct() {
+    var codes[1024];   # 128 codes of room
+    _sec_n = 0;
+    # mir 20-25, 30-32
+    _sec_add(&codes, MIR_ERR_UNSUPPORTED_OP);
+    _sec_add(&codes, MIR_ERR_UNSUPPORTED_TYPE);
+    _sec_add(&codes, MIR_ERR_CAP_EXCEEDED);
+    _sec_add(&codes, MIR_ERR_BAD_ACCESS_CHAIN);
+    _sec_add(&codes, MIR_ERR_OVERFLOW);
+    _sec_add(&codes, MIR_ERR_ID_OOR);
+    _sec_add(&codes, MIR_ERR_MOD_UNINIT);
+    _sec_add(&codes, MIR_ERR_VALS_OVERRUN);
+    _sec_add(&codes, MIR_ERR_BAD_INIT);
+    # lower 26-29, 33-35
+    _sec_add(&codes, LOWER_ERR_CONTROL_FLOW);
+    _sec_add(&codes, LOWER_ERR_NO_ENTRY);
+    _sec_add(&codes, LOWER_ERR_ARRAY_STRIDE);
+    _sec_add(&codes, LOWER_ERR_EXT_SET);
+    _sec_add(&codes, LOWER_ERR_SELECT_NOT_ADJACENT);
+    _sec_add(&codes, LOWER_ERR_SELECT_UNIFORM_COND);
+    _sec_add(&codes, LOWER_ERR_OUTBI_SHORT);
+    # regalloc 50-53, waitcnt 60-61
+    _sec_add(&codes, RA_ERR_SGPR_OVERFLOW);
+    _sec_add(&codes, RA_ERR_VGPR_OVERFLOW);
+    _sec_add(&codes, RA_ERR_CAP_TOO_LARGE);
+    _sec_add(&codes, RA_ERR_ALLOC_SHORT);
+    _sec_add(&codes, WC_ERR_CAP);
+    _sec_add(&codes, WC_ERR_TOO_MANY_IDS);
+    # cmp 70-79, 83-88; abi 80-82
+    _sec_add(&codes, CMP_ERR_UNSUPPORTED_OP);
+    _sec_add(&codes, CMP_ERR_UNSUPPORTED_OPERAND);
+    _sec_add(&codes, CMP_ERR_NO_VGPR_OPERAND);
+    _sec_add(&codes, CMP_ERR_BAD_SALU_OPERAND);
+    _sec_add(&codes, CMP_ERR_TWO_LITERALS);
+    _sec_add(&codes, CMP_ERR_TOO_MANY_IDS);
+    _sec_add(&codes, CMP_ERR_VOP3_LITERAL);
+    _sec_add(&codes, CMP_ERR_FLAT_CONST_OFFSET);
+    _sec_add(&codes, CMP_ERR_FLAT_NONVGPR);
+    _sec_add(&codes, CMP_ERR_BINDING_RANGE);
+    _sec_add(&codes, CMP_ERR_UNSUPPORTED_BUILTIN);
+    _sec_add(&codes, CMP_ERR_VALIDATE);
+    _sec_add(&codes, CMP_ERR_TABLE);
+    _sec_add(&codes, CMP_ERR_UNRESOLVED_LABEL);
+    _sec_add(&codes, CMP_ERR_TOO_MANY_BRANCHES);
+    _sec_add(&codes, CMP_ERR_ISA_OVERFLOW);
+    _sec_add(&codes, ABI_ERR_VGPR_OVERFLOW);
+    _sec_add(&codes, ABI_ERR_SGPR_OVERFLOW);
+    _sec_add(&codes, ABI_ERR_TOO_MANY_BINDINGS);
+    # gisel 100-106
+    _sec_add(&codes, GISEL_ERR_UNSUPPORTED_OP);
+    _sec_add(&codes, GISEL_ERR_CAP_EXCEEDED);
+    _sec_add(&codes, GISEL_ERR_NESTED_SELECTION);
+    _sec_add(&codes, GISEL_ERR_RETURN_IN_SELECTION);
+    _sec_add(&codes, GISEL_ERR_UNCLOSED_SELECTION);
+    _sec_add(&codes, GISEL_ERR_UNSTRUCTURED_CF);
+    _sec_add(&codes, GISEL_ERR_COND_NOT_COMPARE);
+    # staging 110-122
+    _sec_add(&codes, SHMOD_ERR_NULL_CTX);
+    _sec_add(&codes, SHMOD_ERR_NULL_WORDS);
+    _sec_add(&codes, SHMOD_ERR_TOO_SHORT);
+    _sec_add(&codes, SHMOD_ERR_ISA_EMPTY);
+    _sec_add(&codes, SHMOD_ERR_ISA_TOO_BIG);
+    _sec_add(&codes, SHMOD_ERR_VA_ALLOC);
+    _sec_add(&codes, SHMOD_ERR_BO_CREATE);
+    _sec_add(&codes, SHMOD_ERR_VA_MAP);
+    _sec_add(&codes, SHMOD_ERR_OOM);
+    _sec_add(&codes, SHMOD_ERR_F64_GATE);
+    _sec_add(&codes, SHMOD_ERR_SRC_KIND);
+    _sec_add(&codes, SHMOD_ERR_VALIDATION);
+    _sec_add(&codes, SHMOD_ERR_LOCAL_SIZE);
+    # sm75 130-139
+    _sec_add(&codes, SM75_ERR_UNSUPPORTED_OP);
+    _sec_add(&codes, SM75_ERR_CAP_EXCEEDED);
+    _sec_add(&codes, SM75_ERR_CONTROL_FLOW);
+    _sec_add(&codes, SM75_ERR_BAD_OPERAND);
+    _sec_add(&codes, SM75_ERR_TOO_MANY_BINDINGS);
+    _sec_add(&codes, SM75_ERR_REG_OVERFLOW);
+    _sec_add(&codes, SM75_ERR_ALLOC_SHORT);
+    _sec_add(&codes, SM75_ERR_SASS_OVERFLOW);
+    _sec_add(&codes, SM75_ERR_UNRESOLVED_LABEL);
+    _sec_add(&codes, SM75_ERR_SCHEDULE);
+    assert_eq(_sec_n, 71, "the 71 codes gpu_shader_error_name names");
+    var unk = gpu_shader_error_name(0 - 9999);
+    var same_code = 0;
+    var same_name = 0;
+    var unnamed = 0;
+    for (var i = 0; i < _sec_n; i = i + 1) {
+        var ci = load64(&codes + i * 8);
+        var ni = gpu_shader_error_name(0 - ci);
+        if (streq(ni, unk) == 1) { unnamed = unnamed + 1; }
+        for (var j = i + 1; j < _sec_n; j = j + 1) {
+            var cj = load64(&codes + j * 8);
+            if (ci == cj) { same_code = same_code + 1; }
+            if (streq(ni, gpu_shader_error_name(0 - cj)) == 1) { same_name = same_name + 1; }
+        }
+    }
+    assert_eq(same_code, 0, "no two shader-stage codes share a value");
+    assert_eq(same_name, 0, "no two render the same reason");
+    assert_eq(unnamed, 0, "none renders as unrecognized");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
@@ -229,6 +729,16 @@ fn main() {
     test_gpu_shader_module_dispatchers_null_ctx_safe();
     test_gpu_compute_dispatch_null_ctx_returns_err();
     test_gpu_compute_dispatch_rejects_bad_dims();
+    test_validate_dispatch_bounds();
     test_ping_pong_new_ffi_calls_stack_aligned();
+    test_shader_error_names_abi_band();
+    test_shader_error_codes_distinct();
+    test_v2_compute_releases_are_idempotent();
+    test_dispatchers_refuse_a_context_without_slots();
+    test_buffer_rw_null_buffer_one_code();
+    test_shader_module_create_refusals_set_the_reason();
+    test_release_dispatchers_skip_a_null_handle();
+    test_compute_dispatch_null_pipeline();
+    test_native_amd_shader_module_create_refuses_gfx9();
     return assert_summary();
 }

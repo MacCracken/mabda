@@ -2,7 +2,9 @@
 # error.cyr — GPU error codes and Result type
 # Ported from mabda/src/error.rs
 #
-# Uses the stdlib Result (lib/result.cyr): Ok(value) / Err(error_code)
+# Uses the stdlib Result (lib/result.cyr): Ok(value) / Err(gpu_err_ptr), a pointer to a
+# 16-byte GpuErr (below): read its code with gpu_err_code(v), never compare v itself with a
+# GPU_ERR_* (4.5.3: this said Err(error_code); the producers below always made a GpuErr).
 # Error codes are integer constants. For errors that carry context
 # (like a message pointer), use gpu_err_new(code, msg_ptr).
 #
@@ -48,9 +50,17 @@ enum GpuErrCode {
 # GpuErr struct
 # ================================================================
 
-# Create a GpuErr with code and optional detail string
+# 4.5.3 (audit #231): the GpuErr gpu_err_new hands out when alloc cannot (the heap is
+# exhausted). It stored through address 0 instead, so every Err made out of memory
+# faulted, among them the ones the out-of-memory paths return. chitra's chitra_err_new
+# keeps the same fallback. The record is shared: a later fallback overwrites the code and
+# detail an earlier one holds, so read such an Err right away, as the error slots below.
+var _gpu_err_fallback[2];   # one GpuErr: a top-level var x[N] is N x 8 bytes
+
+# Create a GpuErr with code and optional detail string. Never returns 0 (above).
 fn gpu_err_new(code, detail): i64 {
     var e = alloc(16);
+    if (e == 0) { e = &_gpu_err_fallback; }
     store64(e, code);
     store64(e + 8, detail);
     return e;
@@ -147,6 +157,11 @@ fn gpu_err_result_msg(code, msg): i64 {
 # (tag, payload), so it cannot arrive in one parameter: this takes BOTH halves,
 # exactly like the stdlib's own `result_unwrap(t, v)`. Call it as
 # `gpu_result_unwrap(t, v)` after `var t, v = f();`.
+# On Err it prints the error and ends the process with status 1. 4.5.3 (audit): through
+# exit_group(2). The raw exit(2) it made ends only the calling thread, so a process with
+# any other thread (every wgpu host: the launcher has made the device, and the Vulkan
+# driver its worker threads, before mabda_main runs) lost its main thread and hung
+# instead of exiting.
 fn gpu_result_unwrap(t, v): i64 {
     if (is_ok(t) == 1) { return v; }
     var e = v;
@@ -159,7 +174,7 @@ fn gpu_result_unwrap(t, v): i64 {
         syscall(1, 2, detail, strlen(detail));
     }
     syscall(1, 2, "\n", 1);
-    syscall(60, 1);
+    sys_exit_group(1);
     return 0;
 }
 
@@ -209,10 +224,10 @@ fn _gpu_set_last_shader_err(code): i64 { _gpu_last_shader_err = code; return 0; 
 fn gpu_last_shader_error(): i64 { return _gpu_last_shader_err; }
 
 # Staging-stage failures — the non-compile paths in _native_shader_compile_spirv.
-# Band 110-119, disjoint from every compiler band (mir 20-32, lower 26-29,
-# regalloc 50-52, waitcnt 60-61, cmp 70-87, gisel 100-101). Stored NEGATED like
-# the compiler codes so one accessor covers both.
-const SHMOD_ERR_NULL_CTX  = 110;   # ctx was 0
+# Band 110-123, disjoint from every compiler band (mir 20-25 / 30-32, lower 26-29 /
+# 33-40, regalloc 50-53, waitcnt 60-61, cmp 70-79 / 83-91, abi 80-82, gisel 100-106,
+# sm75 130-140). Stored NEGATED like the compiler codes so one accessor covers both.
+const SHMOD_ERR_NULL_CTX  = 110;   # ctx was 0, or had no backend / shader-module slot (4.5.3)
 const SHMOD_ERR_NULL_WORDS  = 111;   # words_ptr was 0
 const SHMOD_ERR_TOO_SHORT = 112;   # byte_len < 20 (shorter than a SPIR-V header)
 const SHMOD_ERR_ISA_EMPTY = 113;   # compile produced 0 bytes of ISA
@@ -221,10 +236,16 @@ const SHMOD_ERR_VA_ALLOC  = 115;   # context VA reservation failed
 const SHMOD_ERR_BO_CREATE = 116;   # GTT BO creation failed
 const SHMOD_ERR_VA_MAP    = 117;   # GEM_VA map failed
 const SHMOD_ERR_OOM       = 118;   # shmod struct allocation failed
-const SHMOD_ERR_F64_GATE  = 119;   # module uses f64 and MABDA_NATIVE_F64 is off
+const SHMOD_ERR_F64_GATE  = 119;   # module uses f64 and MABDA_NATIVE_F64 is off (it is 1 since F.7: not returned)
 const SHMOD_ERR_SRC_KIND  = 120;   # source kind not accepted natively (WGSL / raw GFX9)
 const SHMOD_ERR_VALIDATION  = 121;   # v4.3.0 — wgpu rejected the module; gpu_last_error_message() has naga's reason
-const SHMOD_ERR_LOCAL_SIZE  = 122;   # v4.4.0 (N9): LocalSize past NVIDIA's block limits (1024 x 1024 x 64, 1024 total)
+# v4.4.0 (N9): LocalSize 0 or past NVIDIA's block limits (1024 x 1024 x 64, 1024 total); since 4.5.3 also
+# AMD's (1..1024 a side, 1024 total, the group's waves resident on one CU: _native_local_size_fits).
+const SHMOD_ERR_LOCAL_SIZE  = 122;
+
+# 4.5.3 (audit #341 / #381), NVIDIA: the compiled kernel's REGISTER_COUNT does not fit one block
+# of its LocalSize on the SM (65,536 registers; at most 255 a thread; _nv_regs_fit).
+const SHMOD_ERR_REG_BUDGET  = 123;
 
 # ================================================================
 # v4.3.0 — the GPU error record (the render tier's error channel)
@@ -236,12 +257,22 @@ const SHMOD_ERR_LOCAL_SIZE  = 122;   # v4.4.0 (N9): LocalSize past NVIDIA's bloc
 # code, the API's message, and how many errors a take covered.
 #
 # Who writes it:
-#   - a creation call mabda scoped itself (shader module, render pipeline, bind
-#     group layout / pipeline layout / bind group, sampler) that the API
-#     rejected: the call returns 0 and the reason is recorded here;
+#   - a creation call mabda scoped itself (shader module, buffer (4.5.3), texture /
+#     view, render or compute pipeline, bind group layout / pipeline layout / bind
+#     group, sampler; and, since 4.5.3, the v2 builders compute_pipeline_new,
+#     rtb_build, depth_texture_new, the shader cache, growable_buffer_new / _update
+#     and the v2 texture creates) that the API rejected: the call returns 0
+#     (growable_buffer_update -1) and the reason is recorded here;
+#   - a refusal mabda makes itself before the API sees the call (among them, since
+#     4.5.3, a gpu_buffer_create size or usage, a compute_pipeline_new
+#     storage_count, a gpu_render_pass_draw count and a growable_buffer_update size
+#     or data);
 #   - gpu_error_scope_pop, when its scope caught an error;
 #   - gpu_error_take, for errors nothing scoped (the launcher recorded them);
-#   - gpu_render_pass_end, when the frame's command buffer was refused.
+#   - gpu_render_pass_end, when the frame's command buffer was refused, and (4.5.3)
+#     read_buffer / read_buffer_capped, when their copy was;
+#   - (4.5.3) profiler_record_pass, when it refuses a label length or cannot grow its
+#     pass buffer (GPU_ERR_OTHER; no GPU call is involved).
 # Single-slot and not thread-safe, like the shader-error slot above: read it right
 # after the call that failed. gpu_error_clear() resets it.
 const GPU_ERROR_MESSAGE_CAP = 2048;
@@ -249,6 +280,10 @@ var _gpu_err_msg = 0;         # GPU_ERROR_MESSAGE_CAP bytes, allocated on first 
 var _gpu_err_scratch = 0;     # same size: a pop that finds NO error must not clobber the record
 var _gpu_last_err = 0;
 var _gpu_err_count = 0;
+# 4.5.3 — how many records _gpu_err_record has made (gpu_error_clear leaves it). A
+# caller that must leave a reason when a callee may not record one (a backend slot
+# that returns 0 silently) compares it before and after the call: instance_buffer_update.
+var _gpu_err_seq = 0;
 
 fn _gpu_err_msg_buf(): i64 {
     if (_gpu_err_msg == 0) {
@@ -286,6 +321,7 @@ fn _gpu_err_record(code, msg, count): i64 {
     }
     _gpu_last_err = code;
     _gpu_err_count = count;
+    _gpu_err_seq = _gpu_err_seq + 1;
     return 0;
 }
 
@@ -297,6 +333,64 @@ fn _gpu_err_from_wgpu_type(t): i64 {
     if (t == 2) { return GPU_ERR_VALIDATION; }
     if (t == 3) { return GPU_ERR_OUT_OF_MEMORY; }
     return GPU_ERR_OTHER;
+}
+
+# 4.5.3 audit (finding 1011): the GPU_ERR_* for a wgpu error of type `t` with the message
+# at `msg` (NUL-terminated; at most GPU_ERROR_MESSAGE_CAP bytes read; 0 = none). As
+# _gpu_err_from_wgpu_type, except that a Validation error with a line that is wgpu-core's
+# lost-device text is GPU_ERR_DEVICE_LOST, and one with its out-of-memory text is
+# GPU_ERR_OUT_OF_MEMORY. wgpu-core 29 loses the device on any out-of-memory or unexpected
+# driver error in a create (Device::handle_hal_error); from then on every create and every
+# command-buffer finish fails with "Parent device is lost". wgpu-core wraps that DeviceError
+# transparently in each create's own error, so wgpu-native v29 reports it, and a create's
+# out-of-memory, as Validation (wgpu-native #650). A lost wgpu device read as an endless run
+# of validation errors, and recovery keyed on GPU_ERR_DEVICE_LOST, which the native backends
+# return, never ran. The two texts are wgpu-core 29.0.3's (DeviceError::Lost / ::OutOfMemory),
+# pinned to the wgpu-native version as the 0x0003xxxx feature numbers are: re-check them on
+# every bump. A whole line must match, so a shader's source that naga quotes in a diagnostic
+# (behind its line-number gutter) is never read as either.
+fn _gpu_err_from_wgpu(t, msg): i64 {
+    var code = _gpu_err_from_wgpu_type(t);
+    if (code != GPU_ERR_VALIDATION) { return code; }
+    if (_gpu_msg_has_line(msg, "Parent device is lost")) { return GPU_ERR_DEVICE_LOST; }
+    if (_gpu_msg_has_line(msg, "Not enough memory left.")) { return GPU_ERR_OUT_OF_MEMORY; }
+    return code;
+}
+
+# Whether a line of the message at `msg` (at most GPU_ERROR_MESSAGE_CAP bytes read, up to
+# its NUL) is `text` after the line's leading spaces. A `*_has_*` predicate, so `: bool`
+# (pinned in tests/tcyr/predicates.tcyr).
+fn _gpu_msg_has_line(msg, text): bool {
+    if (msg == 0) { return false; }
+    var tl = strlen(text);
+    var i = 0;   # the start of a line
+    while (i < GPU_ERROR_MESSAGE_CAP) {
+        var j = i;
+        while (j < GPU_ERROR_MESSAGE_CAP) {
+            if (load8(msg + j) != 0x20) { break; }
+            j = j + 1;
+        }
+        var k = 0;
+        while (k < tl) {
+            if (j + k >= GPU_ERROR_MESSAGE_CAP) { break; }
+            if (load8(msg + j + k) != load8(text + k)) { break; }
+            k = k + 1;
+        }
+        if (k == tl) {
+            if (j + tl >= GPU_ERROR_MESSAGE_CAP) { return true; }
+            var c = load8(msg + j + tl);
+            if (c == 0) { return true; }
+            if (c == 0x0A) { return true; }
+            if (c == 0x0D) { return true; }
+        }
+        while (i < GPU_ERROR_MESSAGE_CAP) {   # on to the next line
+            var d = load8(msg + i);
+            if (d == 0) { return false; }
+            i = i + 1;
+            if (d == 0x0A) { break; }
+        }
+    }
+    return false;
 }
 
 # @public — the GPU_ERR_* code of the most recent error mabda recorded from the

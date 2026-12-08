@@ -7,11 +7,18 @@
 # 1028 KiB and made overflow fail loud); this split stands on module
 # cohesion now, not on a toolchain limit.
 # This file owns the syscall-level foundation:
-#   - DRM ioctl encoding helpers + render-node open
-#   - GEM/BO lifecycle (create_gtt, create_vram, mmap_offset, close, release)
-#   - AMDGPU ctx + bo_list + va_map ioctls
-#   - DRM syncobj (create, destroy, wait)
-#   - DRM CS submit (3 variants: bo_list-by-handle, inline-bos, 4chunk-Mesa-shape)
+#   - DRM ioctl encoding helpers + render-node open (+ the EINTR retry)
+#   - GEM/BO lifecycle (create_gtt, mmap_offset, close, release)
+#   - AMDGPU ctx (+ the reset-state query) + bo_list + va_map ioctls
+#   - DRM syncobj (create, destroy, wait; the sync_file fence status;
+#     timeline wait / query and the CS syncobj chunk builders)
+#   - DRM CS submit (3 variants: inline-bos, 4chunk-Mesa-shape, timeline) and
+#     the pure builders of its IB / fence chunks and timeline chunk list (4.5.3)
+# 4.5.3 (audit #280): native_cs_submit (a 4th CS variant, the bo_list-by-handle
+# one, unused since the April 2026 spikes moved off it), native_bo_create_vram
+# and native_probe_device have no caller in mabda, its programs or its
+# consumers. Deprecated 4.5.3: they stay in this patch release (removing them
+# is the maintainer's call, v5.0); do not build on them.
 #
 # PM4 byte builders live in backend_native_pm4.cyr; GFX9 ISA shaders
 # + register addresses live in backend_native_shaders.cyr; the slot
@@ -27,7 +34,8 @@
 # ================================================================
 # DRM ioctl encoding mirrors include/uapi/asm-generic/ioctl.h:
 #   _IOC(dir, type, nr, size) = (dir << 30) | (size << 16) | (type << 8) | nr
-# Size field is 14 bits, type 8, nr 8, dir 2.
+# Size field is 14 bits, type 8, nr 8, dir 2. The four directions below
+# document the field; only _IOC_RW is referenced (nouveau's ioctl table).
 const _IOC_NONE  = 0;
 const _IOC_WRITE = 1;
 const _IOC_READ  = 2;
@@ -37,7 +45,7 @@ const _IOC_RW  = 3;
 const DRM_IOCTL_TYPE = 0x64;
 
 # drm_version: nr 0x00, RW, sizeof(struct drm_version) == 64 on x86_64
-#   0x64 | (3 << 30) | (64 << 16) | (0x64 << 8) | 0x00 == 0xC0406400
+#   (3 << 30) | (64 << 16) | (0x64 << 8) | 0x00 == 0xC0406400
 const DRM_VERSION_SIZE = 64;
 var DRM_IOCTL_VERSION = 0xC0406400;
 
@@ -68,7 +76,14 @@ var DRM_RENDER_NODE_PATH = "/dev/dri/renderD128";
 # `SYS_IOCTL = 9001` would have issued agnos syscall 9001. Every other
 # target keeps its peer's native SYS_IOCTL (x86_64 16, aarch64 29, Mach-O
 # 29; PE declines it with -38). CHANGELOG [4.1.5].
+# 4.5.3 (audit #277, #465): an ioctl a signal interrupted is issued again
+# (_native_ioctl_retry), as libdrm's drmIoctl does for every DRM ioctl.
 fn _mabda_ioctl(fd, request, argp): i64 {
+    return _native_ioctl_retry(&_native_ioctl_raw, fd, request, argp);
+}
+
+# The ioctl syscall itself, once (agnos: -ENOSYS, above).
+fn _native_ioctl_raw(fd, request, argp): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 38;
     #endif
@@ -77,27 +92,47 @@ fn _mabda_ioctl(fd, request, argp): i64 {
     #endif
 }
 
+const _NATIVE_ERRNO_EINTR = 4;
+
+# 4.5.3 (audit #277, #465) — `ioctl_fn(fd, request, argp)`, issued again for as long as it
+# answers -EINTR, and its last answer. A signal ends a blocking DRM ioctl (a syncobj wait;
+# a CS, KMS or nouveau call waiting on a lock) with -EINTR when its handler was installed
+# without SA_RESTART, or when the ioctl took an interruptible lock, and the ioctl then did
+# nothing: an interrupted CS queued no job. The syncobj waits take an ABSOLUTE deadline, so
+# the same request again still ends by it (past the deadline the kernel answers -ETIME
+# before it looks at signals). Until 4.5.3 the -EINTR went up as GPU_ERR_OTHER while the
+# job still ran. drmIoctl also retries -EAGAIN; this does not: each -EINTR takes a new
+# signal, where an -EAGAIN retry could spin with nothing to end it.
+fn _native_ioctl_retry(ioctl_fn, fd, request, argp): i64 {
+    var rc = fncall3(ioctl_fn, fd, request, argp);
+    while (rc == 0 - _NATIVE_ERRNO_EINTR) { rc = fncall3(ioctl_fn, fd, request, argp); }
+    return rc;
+}
+
 # ================================================================
 # Errno → GpuErr mapping (v3 Step 4f.i)
 # ================================================================
 # Native primitives return 0 on success or negative errno on
 # failure (Linux ABI convention). Slot wrappers and public
-# dispatchers want positive GPU_ERR_* codes from src/error.cyr.
-# Until v3.0 ships, we keep the existing GpuErrCode enum stable
-# and route specific errno values to the closest existing code:
+# dispatchers want positive GPU_ERR_* codes from src/error.cyr; each
+# errno goes to the closest code the enum has:
 #
-#   ENOMEM  (12)      → GPU_ERR_BUFFER          (BO alloc OOM)
-#   EPERM   (1)       → GPU_ERR_ADAPTER_NOT_FOUND (no DRM access)
-#   EACCES  (13)      → GPU_ERR_ADAPTER_NOT_FOUND (no DRM access)
-#   ENOENT  (2)       → GPU_ERR_ADAPTER_NOT_FOUND (no render node)
-#   EBUSY   (16)      → GPU_ERR_DEVICE_REQUEST   (device contention)
-#   ETIMEDOUT (110)   → GPU_ERR_SURFACE_TIMEOUT  (syncobj wait)
-#   ETIME   (62)      → GPU_ERR_SURFACE_TIMEOUT  (syncobj wait alt)
-#   default           → GPU_ERR_OTHER
+#   ENOMEM    (12)  → GPU_ERR_OUT_OF_MEMORY     (a BO, VA or kernel allocation; 4.5.3)
+#   EPERM     (1)   → GPU_ERR_ADAPTER_NOT_FOUND (no DRM access)
+#   EACCES    (13)  → GPU_ERR_ADAPTER_NOT_FOUND (no DRM access)
+#   ENOENT    (2)   → GPU_ERR_ADAPTER_NOT_FOUND (no render node; also a missing syncobj)
+#   EBUSY     (16)  → GPU_ERR_DEVICE_REQUEST    (device contention)
+#   ETIMEDOUT (110) → GPU_ERR_SURFACE_TIMEOUT   (syncobj wait, a compute one too)
+#   ETIME     (62)  → GPU_ERR_SURFACE_TIMEOUT   (syncobj wait alt)
+#   ECANCELED (125) → GPU_ERR_DEVICE_LOST       (a reset hit the context; v4.1.3)
+#   default         → GPU_ERR_OTHER
 #
-# Adding a new GPU_ERR_* code (e.g. INVALID_ARG, FENCE_TIMEOUT) is
-# a v3.0+1 follow-up (see docs/development/roadmap.md) — error.cyr enum
-# is part of the @public surface and should not churn during v3.0 stabilisation.
+# 4.5.3 (audit #278): until 4.5.3 ENOMEM mapped to GPU_ERR_BUFFER (the code for a refused
+# argument), a choice made before the enum had GPU_ERR_OUT_OF_MEMORY (v4.3.0), while the
+# wgpu backend and the native render graph report running out of memory as OUT_OF_MEMORY;
+# both native backends, AMD and NVIDIA, now do too.
+# Whether a compute wait's timeout and a missing syncobj get codes of their own (a
+# fence timeout, an invalid argument) is the maintainer's call: docs/development/roadmap.md.
 
 const _NATIVE_ERRNO_EPERM   =   1;
 const _NATIVE_ERRNO_ENOENT  =   2;
@@ -112,7 +147,7 @@ const _NATIVE_ERRNO_ECANCELED = 125;
 # absolute value (i.e. converted from negative-rc convention by
 # _native_neg_rc_to_gpu_err below).
 fn _native_errno_to_gpu_err(errno): i64 {
-    if (errno == _NATIVE_ERRNO_ENOMEM)    { return GPU_ERR_BUFFER; }
+    if (errno == _NATIVE_ERRNO_ENOMEM)    { return GPU_ERR_OUT_OF_MEMORY; }
     if (errno == _NATIVE_ERRNO_EPERM)     { return GPU_ERR_ADAPTER_NOT_FOUND; }
     if (errno == _NATIVE_ERRNO_EACCES)    { return GPU_ERR_ADAPTER_NOT_FOUND; }
     if (errno == _NATIVE_ERRNO_ENOENT)    { return GPU_ERR_ADAPTER_NOT_FOUND; }
@@ -148,11 +183,44 @@ fn native_ioc_encode(dir, size, type, nr): i64 {
     return (d * 0x40000000) | (s * 0x10000) | (t * 0x100) | n;
 }
 
+# 4.5.3 (audit) — Linux open(2) / fcntl(2) values, private so that no enum a consumer
+# defines can redefine them (the native backend is Linux-only; the stdlib's O_CLOEXEC is
+# not defined on every target the bundle compiles for).
+const _NATIVE_O_CLOEXEC       = 0x80000;
+const _NATIVE_F_DUPFD_CLOEXEC = 1030;
+
+# 4.5.3 (audit) — keep a descriptor the backend owns off stdio. The native paths read
+# fd <= 0 as "no fd" (the queue table, the context release, the surface), so a render
+# node that opened as fd 0 (the process had closed stdin) served a dispatch, then refused
+# every queue and was never closed. A descriptor in 0..2 moves to the lowest free one
+# from 3, close-on-exec, and the original is closed. Returns the descriptor, or a
+# negative errno with nothing left open.
+fn _native_fd_off_stdio(fd): i64 {
+    if (fd < 0) { return fd; }
+    if (fd > 2) { return fd; }
+    var nfd = sys_fcntl(fd, _NATIVE_F_DUPFD_CLOEXEC, 3);
+    sys_close(fd);
+    return nfd;
+}
+
+# 4.5.3 (audit #190) — open the DRM node at `path` read/write as the backend keeps
+# one: close-on-exec, as libdrm and Mesa open it, so a consumer that forks and execs
+# does not hand the child its DRM file (the GEM handles, the GPU VM and the contexts
+# on it; on a card node, its KMS objects), and never as one of fds 0..2
+# (_native_fd_off_stdio). Both opens use it: the render node (native_open_render_node)
+# and the NVIDIA card-node scan (native_nv_open_card_node). Returns the descriptor, or
+# the negative errno with nothing left open.
+fn _native_open_drm_node(path): i64 {
+    var fd = sys_open(path, O_RDWR | _NATIVE_O_CLOEXEC, 0);
+    return _native_fd_off_stdio(fd);
+}
+
 # Open /dev/dri/renderD128 for read/write. Returns fd on success or
 # the negative errno on failure (Linux syscall convention). No auth
 # needed — render nodes bypass the DRM master/auth dance.
+# 4.5.3 (audit): close-on-exec and never one of fds 0..2 (_native_open_drm_node).
 fn native_open_render_node(): i64 {
-    return sys_open(DRM_RENDER_NODE_PATH, O_RDWR, 0);
+    return _native_open_drm_node(DRM_RENDER_NODE_PATH);
 }
 
 # Issue DRM_IOCTL_VERSION in two passes against the given fd. First
@@ -167,32 +235,69 @@ fn native_open_render_node(): i64 {
 #   ver + 24     = pointer to heap name buffer (NUL-terminated string
 #                  of length name_len; caller does not free — alloc()
 #                  memory is process-lifetime in mabda today)
-# Returns 0 on success, negative errno on ioctl failure.
+# Returns 0 on success, negative errno on ioctl failure, with `ver` zeroed.
+# 4.5.3 (audit #225): pass 1's name_len comes from whatever answers the ioctl on the
+# node, which need not be a DRM driver (a bind mount, a CUSE device), so it is checked
+# before it sizes a buffer: past _NATIVE_DRM_NAME_MAX (or negative as an i64) it is -EINVAL.
+# Until 4.5.3 a length of 2 GiB or more made alloc return 0 and the memset fault. After
+# pass 2, name_len is clamped to the buffer's capacity and name_ptr is the buffer again,
+# whatever the reply wrote there; a failure zeroes `ver`, so no caller reads a stale length
+# or pointer.
 fn native_drm_version(fd, ver): i64 {
+    return _native_drm_version_with(fd, ver, &_mabda_ioctl);
+}
+
+# The longest driver name native_drm_version takes. DRM driver names are a few bytes
+# ("amdgpu" 6, "nouveau" 7, "panel-mipi-dbi" 14).
+const _NATIVE_DRM_NAME_MAX = 64;
+
+# native_drm_version through `ioctl_fn(fd, request, argp)` (_mabda_ioctl; a test's mock).
+fn _native_drm_version_with(fd, ver, ioctl_fn): i64 {
     # Zero the struct — caller is expected to have done this, but be
     # defensive since we're about to issue a kernel ioctl.
     memset(ver, 0, 64);
 
     # Pass 1: lengths only. All _ptr fields stay 0 so kernel skips
     # string writes but still reports required lengths.
-    var rc = _mabda_ioctl(fd, DRM_IOCTL_VERSION, ver);
-    if (rc != 0) { return rc; }
+    var rc = fncall3(ioctl_fn, fd, DRM_IOCTL_VERSION, ver);
+    if (rc != 0) {
+        memset(ver, 0, 64);
+        return rc;
+    }
 
     var name_len = load64(ver + 16);
     if (name_len == 0) { return 0; }
+    if (name_len < 0 || name_len > _NATIVE_DRM_NAME_MAX) {
+        memset(ver, 0, 64);
+        return 0 - 22;
+    }
 
     # Pass 2: allocate a buffer, point name_ptr at it, re-issue.
     # +1 for a defensive NUL terminator beyond the kernel's writeback.
     var name_buf = alloc(name_len + 1);
+    if (name_buf == 0) {
+        memset(ver, 0, 64);
+        return 0 - 12;
+    }
     memset(name_buf, 0, name_len + 1);
     store64(ver + 16, name_len);  # capacity
     store64(ver + 24, name_buf);
 
-    rc = _mabda_ioctl(fd, DRM_IOCTL_VERSION, ver);
-    if (rc != 0) { return rc; }
+    rc = fncall3(ioctl_fn, fd, DRM_IOCTL_VERSION, ver);
+    if (rc != 0) {
+        memset(ver, 0, 64);
+        return rc;
+    }
+    # The kernel reports the name's full length and leaves name_ptr alone; keep both true
+    # to the buffer whatever the reply wrote.
+    var got = load64(ver + 16);
+    if (got < 0 || got > name_len) { store64(ver + 16, name_len); }
+    store64(ver + 24, name_buf);
     return 0;
 }
 
+# Deprecated 4.5.3 (audit #280): no caller (the device-enum programs open the node and
+# call native_drm_version themselves); it stays in this patch release.
 # Convenience: full probe. Opens the render node, reads version,
 # closes fd. Fills `out` (64 bytes) with the drm_version struct.
 # Returns 0 on success, non-zero on failure (open or ioctl).
@@ -210,7 +315,7 @@ fn native_probe_device(out): i64 {
 # Kernel UAPI reference: /usr/include/drm/amdgpu_drm.h,
 #                        /usr/include/drm/drm.h (for generic GEM_CLOSE).
 # All numbers here are verifiable via native_ioc_encode; tests lock
-# them down in tests/tcyr/mabda.tcyr.
+# them down in tests/tcyr/native.tcyr.
 
 # DRM_COMMAND_BASE = 0x40 in drm.h; AMDGPU driver-specific ioctls
 # start there. We pre-compute the absolute nr for each ioctl.
@@ -237,8 +342,10 @@ const DRM_IOCTL_AMDGPU_GEM_CREATE = 0xC0206440;
 const DRM_IOCTL_AMDGPU_GEM_MMAP = 0xC0086441;
 const DRM_IOCTL_GEM_CLOSE       = 0x40086409;
 
-# Memory domain flags (bitwise OR for combinations; we only use CPU,
-# GTT, VRAM for Phase B.2 — the rest appear in later phases).
+# Memory domain flags (bitwise OR for combinations). Every amdgpu BO mabda
+# makes is GTT (native_bo_create_gtt; the deprecated native_bo_create_vram has
+# no caller); CPU and VRAM stay as the UAPI's values (tests/tcyr/native.tcyr
+# pins all three; the rest are not declared).
 const AMDGPU_GEM_DOMAIN_CPU    = 0x1;
 const AMDGPU_GEM_DOMAIN_GTT    = 0x2;
 const AMDGPU_GEM_DOMAIN_VRAM   = 0x4;
@@ -285,14 +392,16 @@ fn native_gem_close(fd, handle): i64 {
 # Convenience: create a CPU-visible GTT BO and mmap it. Populates
 # `out` (16 bytes):
 #   +0: handle       (u32 zero-extended to u64)
-#   +8: mapped_addr  (u64 from mmap return, or negative errno on failure)
-# Returns 0 on success, negative errno on failure (out+0 is valid if
-# we got past gem_create but failed at mmap; caller should gem_close
-# the handle in that case).
+#   +8: mapped_addr  (u64 from mmap return)
+# Returns 0 on success, negative errno on failure, with `out` zeroed and
+# nothing left open (a create that got past gem_create closes its handle,
+# _native_bo_create_domain below).
 fn native_bo_create_gtt(fd, size, out): i64 {
     return _native_bo_create_domain(fd, size, AMDGPU_GEM_DOMAIN_GTT, out);
 }
 
+# Deprecated 4.5.3 (audit #280): no caller (every BO mabda makes is GTT); it stays in
+# this patch release.
 # Shader BOs may need VRAM domain on some hardware — on Cezanne
 # (Vega APU) physical memory is shared, but the domain flag affects
 # residency semantics. Per Mesa rusticl behavior, shader code lives
@@ -301,16 +410,21 @@ fn native_bo_create_vram(fd, size, out): i64 {
     return _native_bo_create_domain(fd, size, AMDGPU_GEM_DOMAIN_VRAM, out);
 }
 
+# The GEM create flags _native_bo_create_domain asks for: a VRAM BO the CPU maps needs
+# AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED (bit 0), so it lands in the BAR-accessible part
+# of VRAM; a GTT BO is CPU-mappable as it is (0).
+fn _native_bo_domain_flags(domain): i64 {
+    if (domain == AMDGPU_GEM_DOMAIN_VRAM) { return 1; }   # CPU_ACCESS_REQUIRED
+    return 0;
+}
+
+# The create + mmap behind native_bo_create_gtt and the deprecated native_bo_create_vram.
 fn _native_bo_create_domain(fd, size, domain, out): i64 {
     store64(out + 0, 0);
     store64(out + 8, 0);
 
     var req[32];
-    # For VRAM-domain on APUs we need CPU_ACCESS_REQUIRED (bit 0) so
-    # the BO lands in BAR-accessible VRAM we can mmap.
-    var flags = 0;
-    if (domain == AMDGPU_GEM_DOMAIN_VRAM) { flags = 1; }  # CPU_ACCESS_REQUIRED
-    var rc = native_gem_create(fd, size, 4096, domain, flags, &req);
+    var rc = native_gem_create(fd, size, 4096, domain, _native_bo_domain_flags(domain), &req);
     if (rc != 0) { return rc; }
     var handle = native_gem_create_handle(&req);
     store64(out + 0, handle);
@@ -409,19 +523,20 @@ const AMDGPU_VM_PAGE_EXECUTABLE = 0x8;
 #                                R+W, R+X all tested) — only R+X
 #                                makes the dispatch land. AMDGPU
 #                                gates CP fetch through the execute
-#                                bit even though PM4 isn'"'"'t shader
+#                                bit even though PM4 isn't shader
 #                                code. The W bit is not required.
 #
 # Earlier this session a constants-init-order bug had _NATIVE_PERM_*
 # evaluating to 0 (referenced AMDGPU_VM_PAGE_* before they were
 # defined). The block now sits AFTER the AMDGPU_VM_PAGE_* defs,
 # which Cyrius initialises in declaration order. The CPU regression
-# test in tests/tcyr/mabda_v3.tcyr locks the values so further
+# test in tests/tcyr/native.tcyr locks the values so further
 # narrowing trips a test before reaching hardware.
+#
+# No role maps W and X together. The bring-up R | W | X set
+# (_NATIVE_PERM_FULL) is gone (4.5.3, audit): no mapping used it, and
+# it sat ready for one to pick up.
 
-var _NATIVE_PERM_FULL   = AMDGPU_VM_PAGE_READABLE
-| AMDGPU_VM_PAGE_WRITEABLE
-| AMDGPU_VM_PAGE_EXECUTABLE;
 var _NATIVE_PERM_SHADER = AMDGPU_VM_PAGE_READABLE
 | AMDGPU_VM_PAGE_EXECUTABLE;
 var _NATIVE_PERM_DATA   = AMDGPU_VM_PAGE_READABLE
@@ -429,9 +544,11 @@ var _NATIVE_PERM_DATA   = AMDGPU_VM_PAGE_READABLE
 var _NATIVE_PERM_IB     = AMDGPU_VM_PAGE_READABLE
 | AMDGPU_VM_PAGE_EXECUTABLE;
 
-# Sensible default for a first-BO VA base — 2 MiB into the GPU VA
-# space, well above any kernel-reserved low region. Phase B.3.a only
-# supports one-BO-at-a-time; a full VA allocator lands in B.3.b.
+# The GPU VA the Phase B.3.a setup spike (programs/native_submit_setup.cyr)
+# maps its one BO at: 2 MiB into the GPU VA space, well above any
+# kernel-reserved low region. The backend does not use it: each context
+# carves its VAs from its own regions (native_ctx_alloc_texture_va,
+# native_ctx_alloc_rt_va and their siblings in backend_native.cyr, v3.1 on).
 const NATIVE_GPU_VA_BASE = 0x200000;
 
 # Context lifecycle. `req` is caller-owned 16 bytes.
@@ -505,7 +622,14 @@ fn _native_ctx_lost_now(fd, ctx_id): i64 {
 # context. `waited_ns` is how long the wait blocked. The kernel can signal a timed-out job
 # before it records the reset, so a slow completion settles 100 ms and asks again.
 fn native_ctx_check_reset(fd, ctx_id, waited_ns): i64 {
-    if (_native_ctx_lost_now(fd, ctx_id) != 0) { return 0 - _NATIVE_ERRNO_ECANCELED; }
+    return _native_ctx_check_reset_with(fd, ctx_id, waited_ns, &_native_ctx_lost_now);
+}
+
+# native_ctx_check_reset with its reset query `lost_fn(fd, ctx_id)` (1 = lost) passed in,
+# so a test can drive the slow path (the settle and the second query) on the CPU; on HW
+# it runs only after a wait of 1 s or more. 4.5.3 (audit #276).
+fn _native_ctx_check_reset_with(fd, ctx_id, waited_ns, lost_fn): i64 {
+    if (fncall2(lost_fn, fd, ctx_id) != 0) { return 0 - _NATIVE_ERRNO_ECANCELED; }
     if (waited_ns < _NATIVE_SLOW_WAIT_NS) { return 0; }
     var ts[16];
     var rem[16];
@@ -516,7 +640,7 @@ fn native_ctx_check_reset(fd, ctx_id, waited_ns): i64 {
         memcpy(&ts, &rem, 16);
         slept = syscall(35, &ts, &rem);
     }
-    if (_native_ctx_lost_now(fd, ctx_id) != 0) { return 0 - _NATIVE_ERRNO_ECANCELED; }
+    if (fncall2(lost_fn, fd, ctx_id) != 0) { return 0 - _NATIVE_ERRNO_ECANCELED; }
     return 0;
 }
 
@@ -526,6 +650,19 @@ fn _native_mono_ns(): i64 {
     memset(&t, 0, 16);
     if (syscall(228, 1, &t) != 0) { return 0 - 1; }
     return load64(&t + 0) * 1000000000 + load64(&t + 8);
+}
+
+# How long a native submit's wait may block (the syncobj deadline's budget).
+const _NATIVE_SUBMIT_WAIT_NS = 15000000000;
+
+# 4.5.3 — the absolute CLOCK_MONOTONIC deadline `budget_ns` from now, the form the
+# SYNCOBJ_WAIT / TIMELINE_WAIT ioctls take, or -1 when the clock read fails. One
+# helper for every native deadline (each site computed its own from a raw
+# clock_gettime); each caller keeps its own clock-failure branch.
+fn _native_deadline_ns(budget_ns): i64 {
+    var now = _native_mono_ns();
+    if (now < 0) { return 0 - 1; }
+    return now + budget_ns;
 }
 
 # Wait for `handle` to signal, then check `ctx_id` for a reset. Returns 0 or a negative errno
@@ -616,9 +753,12 @@ const DRM_IOCTL_SYNCOBJ_WAIT  = 0xC02864C3;
 const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL       = 0x1;
 const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT  = 0x2;
 
-# Create a syncobj. Returns handle on success, negative errno on
-# failure. Handle returned via writable req+0.
+# Create a syncobj. Returns 0, or negative errno; the handle goes to
+# out_handle_ptr (8 bytes), 0 on failure. 4.5.3 (audit #283): it is zeroed
+# first, as native_syncobj_fence_status zeroes its status; a failure used to
+# leave the caller's buffer as it was.
 fn native_syncobj_create(fd, out_handle_ptr): i64 {
+    store64(out_handle_ptr, 0);
     var req[8];
     store32(&req + 0, 0);
     store32(&req + 4, 0);
@@ -800,9 +940,11 @@ fn native_syncobj_timeline_wait(fd, handle, point, timeout_ns): i64 {
 }
 
 # Read back `handle`'s last-signaled timeline point into
-# out_point_ptr. Returns 0 on success, negative errno on failure.
-# (HW-gated; used to verify point accounting end-to-end.)
+# out_point_ptr. Returns 0 on success, negative errno on failure, when
+# out_point_ptr reads 0 (4.5.3, audit #283: a failure used to leave it as
+# it was). (HW-gated; used to verify point accounting end-to-end.)
 fn native_syncobj_timeline_query(fd, handle, out_point_ptr): i64 {
+    store64(out_point_ptr, 0);
     var handles[8];
     store64(&handles + 0, handle);
     var points[8];
@@ -848,6 +990,33 @@ const AMDGPU_HW_IP_GFX    = 0;
 const AMDGPU_HW_IP_COMPUTE  = 1;
 const AMDGPU_HW_IP_DMA    = 2;   # SDMA ring (v3.1 Q.5 TRANSFER queue)
 
+# 4.5.3 (audit #279) — pure byte-builders for the CS chunk payloads, so their layout is
+# CPU-testable apart from the (HW-gated) submit, as native_build_cs_chunk_syncobj's is.
+# Every submit below wrote the IB chunk by hand (four copies) and the fence chunk (two),
+# and only a HW gate would have seen a slip in one copy.
+#
+# The 32-byte drm_amdgpu_cs_chunk_ib at `buf`: _pad +0, flags +4, va_start +8 (u64),
+# ib_bytes +16, ip_type +20, ip_instance +24, ring +28; _pad, ip_instance and ring
+# are 0. Returns 0.
+fn native_build_cs_chunk_ib(buf, ib_va, ib_bytes, ip_type, ib_flags): i64 {
+    memset(buf, 0, DRM_AMDGPU_CS_CHUNK_IB_SIZE);
+    store32(buf + 4,  ib_flags);
+    store64(buf + 8,  ib_va);
+    store32(buf + 16, ib_bytes);
+    store32(buf + 20, ip_type);
+    return 0;
+}
+
+# The 8-byte drm_amdgpu_cs_chunk_fence at `buf`: the fence BO's KMS handle +0 and the
+# offset +4 the kernel writes the IB's completion seqno at. Returns 0.
+fn native_build_cs_chunk_fence(buf, fence_kh, fence_offset): i64 {
+    store32(buf + 0, fence_kh);
+    store32(buf + 4, fence_offset);
+    return 0;
+}
+
+# Deprecated 4.5.3 (audit #280): no caller since the April 2026 spikes moved to
+# native_cs_submit_inline_bos; it stays in this patch release.
 # Submit a command stream with one IB chunk + one SYNCOBJ_OUT chunk.
 # Returns 0 on success (CS ioctl accepted). The syncobj becomes
 # signaled when the GPU finishes the submission; caller waits via
@@ -862,23 +1031,12 @@ const AMDGPU_HW_IP_DMA    = 2;   # SDMA ring (v3.1 Q.5 TRANSFER queue)
 #   ip_type        — AMDGPU_HW_IP_COMPUTE or AMDGPU_HW_IP_GFX
 #   syncobj_handle — pre-created syncobj to signal on completion (or 0 to omit)
 fn native_cs_submit(fd, ctx_id, bo_list_handle, ib_va, ib_bytes, ip_type, syncobj_handle): i64 {
-    # Build IB chunk payload (32 bytes).
+    # Build IB chunk payload (32 bytes; flags 0).
     var ib_chunk[32];
-    memset(&ib_chunk, 0, 32);
-    store32(&ib_chunk + 0,  0);         # _pad
-    store32(&ib_chunk + 4,  0);         # flags
-    store64(&ib_chunk + 8,  ib_va);
-    store32(&ib_chunk + 16, ib_bytes);
-    store32(&ib_chunk + 20, ip_type);
-    store32(&ib_chunk + 24, 0);         # ip_instance
-    store32(&ib_chunk + 28, 0);         # ring
+    native_build_cs_chunk_ib(&ib_chunk, ib_va, ib_bytes, ip_type, 0);
 
-    # Build SYNCOBJ_OUT chunk payload. The kernel treats this chunk as
-    # an array of drm_amdgpu_cs_chunk_sem (4 bytes: handle only) — NOT
-    # the 16-byte drm_amdgpu_cs_chunk_syncobj (which is timeline-only).
-    # Getting this wrong manifests as -EINVAL because the kernel reads
-    # more "handles" than you meant and 0-valued slots fail syncobj
-    # lookup. See feedback memory & CHANGELOG note for v3 Phase B.3.d.
+    # SYNCOBJ_OUT chunk payload: one 4-byte handle (drm_amdgpu_cs_chunk_sem; see the
+    # note in native_cs_submit_inline_bos).
     var syncobj_chunk[4];
     store32(&syncobj_chunk + 0, syncobj_handle);
 
@@ -923,7 +1081,7 @@ fn native_cs_submit(fd, ctx_id, bo_list_handle, ib_va, ib_bytes, ip_type, syncob
 # array of {handle u32, priority u32} entries. cs.in.bo_list_handle is
 # unused (the BO list is reconstructed from the chunk).
 #
-# Caller pre-builds bo_list_in (24 bytes) with:
+# Caller pre-builds bo_list_in (24 bytes; _native_bo_list_in below) with:
 #   off  0: operation    = 0xFFFFFFFF  (sentinel — kernel infers from chunk)
 #   off  4: list_handle  = 0xFFFFFFFF  (sentinel)
 #   off  8: bo_number    = N
@@ -936,15 +1094,14 @@ fn native_cs_submit(fd, ctx_id, bo_list_handle, ib_va, ib_bytes, ip_type, syncob
 #   3. IB
 fn native_cs_submit_inline_bos(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_type, syncobj_handle): i64 {
     var ib_chunk[32];
-    memset(&ib_chunk, 0, 32);
-    store32(&ib_chunk + 0,  0);
-    store32(&ib_chunk + 4,  0);
-    store64(&ib_chunk + 8,  ib_va);
-    store32(&ib_chunk + 16, ib_bytes);
-    store32(&ib_chunk + 20, ip_type);
-    store32(&ib_chunk + 24, 0);
-    store32(&ib_chunk + 28, 0);
+    native_build_cs_chunk_ib(&ib_chunk, ib_va, ib_bytes, ip_type, 0);
 
+    # The SYNCOBJ_OUT payload (here, in native_cs_submit_4chunk and in the deprecated
+    # native_cs_submit): the kernel reads it as an array of drm_amdgpu_cs_chunk_sem
+    # (4 bytes: the handle only), NOT the 16-byte drm_amdgpu_cs_chunk_syncobj of the
+    # timeline chunks. A 16-byte entry (length_dw 4) reads as four handles, and the zero
+    # ones fail the syncobj lookup: -EINVAL. (Kernel UAPI: include/uapi/drm/amdgpu_drm.h;
+    # found in B.3.d, see docs/archive/issues/2026-04-21-gfx9-store-blocker.md.)
     var syncobj_chunk[4];
     store32(&syncobj_chunk + 0, syncobj_handle);
 
@@ -993,6 +1150,18 @@ fn native_cs_submit_inline_bos(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_t
     return _mabda_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &req);
 }
 
+# 4.5.3 (audit) — fill the 24-byte inline bo_list_in at `dst` (the layout above) for
+# `n` {handle, priority} entries at `entries`. Every native submit driver open-coded
+# these five stores. Returns 0.
+fn _native_bo_list_in(dst, entries, n): i64 {
+    store32(dst +  0, 0xFFFFFFFF);
+    store32(dst +  4, 0xFFFFFFFF);
+    store32(dst +  8, n);
+    store32(dst + 12, 8);
+    store64(dst + 16, entries);
+    return 0;
+}
+
 # Submit a CS using the full 4-chunk Mesa-rusticl shape:
 # BO_HANDLES + SYNCOBJ_OUT + FENCE + IB, with caller-provided IB flags.
 # This is the byte-shape that the working session-25b C spike uses
@@ -1032,21 +1201,13 @@ fn native_cs_submit_4chunk(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_type,
     # a misaligned offset reach the kernel.
     if ((fence_offset & 3) != 0) { return 0 - 22; }   # -EINVAL
     var ib_chunk[32];
-    memset(&ib_chunk, 0, 32);
-    store32(&ib_chunk + 0,  0);
-    store32(&ib_chunk + 4,  ib_flags);
-    store64(&ib_chunk + 8,  ib_va);
-    store32(&ib_chunk + 16, ib_bytes);
-    store32(&ib_chunk + 20, ip_type);
-    store32(&ib_chunk + 24, 0);
-    store32(&ib_chunk + 28, 0);
+    native_build_cs_chunk_ib(&ib_chunk, ib_va, ib_bytes, ip_type, ib_flags);
 
     var syncobj_chunk[4];
     store32(&syncobj_chunk + 0, syncobj_handle);
 
     var fence_chunk[8];
-    store32(&fence_chunk + 0, fence_kh);
-    store32(&fence_chunk + 4, fence_offset);
+    native_build_cs_chunk_fence(&fence_chunk, fence_kh, fence_offset);
 
     var chunks_4[64];
     memset(&chunks_4, 0, 64);
@@ -1080,6 +1241,60 @@ fn native_cs_submit_4chunk(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_type,
     return _mabda_ioctl(fd, DRM_IOCTL_AMDGPU_CS, &req_4);
 }
 
+# 4.5.3 (audit #279) — the timeline submit's chunk list, moved here from
+# native_cs_submit_timeline so its order and length_dw values are CPU-tested: a
+# TIMELINE_WAIT miscount makes the kernel read fewer waits, so the submit races its
+# producer instead of failing. One 16-byte drm_amdgpu_cs_chunk {chunk_id u32,
+# length_dw u32, chunk_data u64} per payload goes into `chunks`, a pointer to it into
+# `ptrs`, in the order
+#   BO_HANDLES (6 dw), [TIMELINE_WAIT (4 dw per wait)], TIMELINE_SIGNAL (4), FENCE (2), IB (8)
+# with TIMELINE_WAIT only when n_waits != 0. The payloads are the caller's: bo_list_in
+# (24 B), wait_chunk (n_waits x 16 B), signal_chunk (16), fence_chunk (8), ib_chunk (32).
+# `chunks` holds 5 x 16 bytes and `ptrs` 5 x 8; only the returned count of each is
+# written. Returns the chunk count: 4, or 5 with a wait.
+fn native_build_cs_timeline_chunks(chunks, ptrs, bo_list_in, wait_chunk, n_waits,
+  signal_chunk, fence_chunk, ib_chunk): i64 {
+    var co = 0;     # byte cursor into chunks
+    var po = 0;     # byte cursor into ptrs
+
+    store32(chunks + co + 0, AMDGPU_CHUNK_ID_BO_HANDLES);
+    store32(chunks + co + 4, 6);                    # bo_list_in = 24 B = 6 dw
+    store64(chunks + co + 8, bo_list_in);
+    store64(ptrs + po, chunks + co);
+    co = co + 16;
+    po = po + 8;
+
+    if (n_waits != 0) {
+        store32(chunks + co + 0, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT);
+        store32(chunks + co + 4, 4 * n_waits);     # n x chunk_syncobj (16 B = 4 dw)
+        store64(chunks + co + 8, wait_chunk);
+        store64(ptrs + po, chunks + co);
+        co = co + 16;
+        po = po + 8;
+    }
+
+    store32(chunks + co + 0, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL);
+    store32(chunks + co + 4, 4);                    # chunk_syncobj = 16 B = 4 dw
+    store64(chunks + co + 8, signal_chunk);
+    store64(ptrs + po, chunks + co);
+    co = co + 16;
+    po = po + 8;
+
+    store32(chunks + co + 0, AMDGPU_CHUNK_ID_FENCE);
+    store32(chunks + co + 4, 2);                    # cs_chunk_fence = 8 B = 2 dw
+    store64(chunks + co + 8, fence_chunk);
+    store64(ptrs + po, chunks + co);
+    co = co + 16;
+    po = po + 8;
+
+    store32(chunks + co + 0, AMDGPU_CHUNK_ID_IB);
+    store32(chunks + co + 4, 8);                    # cs_chunk_ib = 32 B = 8 dw
+    store64(chunks + co + 8, ib_chunk);
+    store64(ptrs + po, chunks + co);
+    co = co + 16;
+    return co / 16;
+}
+
 # v3.1 Q.3 — timeline-syncobj CS submit (queue-targeted path). Same
 # Mesa 4-chunk shape as native_cs_submit_4chunk (BO_HANDLES + FENCE + IB;
 # its header records what is and is not established about the FENCE
@@ -1091,8 +1306,8 @@ fn native_cs_submit_4chunk(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_type,
 # with `n_waits` > 0 the submission first waits for each (syncobj, point)
 # pair at `waits` (u64 syncobj, u64 point; at most QUEUE_PEND_SLOTS, 4.5.0:
 # it took one pair). Returns 0 on accepted, negative errno on failure.
-# (HW-gated; the wait chunk's bytes are CPU-tested via
-# native_build_cs_wait_chunk.)
+# (HW-gated; its payloads and chunk list are CPU-tested through
+# native_build_cs_chunk_ib / _chunk_fence / _wait_chunk / _timeline_chunks.)
 fn native_cs_submit_timeline(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_type,
   signal_syncobj, signal_point, waits, n_waits, fence_kh, fence_offset, ib_flags): i64 {
     if ((fence_offset & 3) != 0) { return 0 - 22; }   # -EINVAL: DWORD-align guard
@@ -1105,77 +1320,29 @@ fn native_cs_submit_timeline(fd, ctx_id, bo_list_in_ptr, ib_va, ib_bytes, ip_typ
     if (signal_point == 0) { return 0 - 22; }
 
     var ib_chunk[32];
-    memset(&ib_chunk, 0, 32);
-    store32(&ib_chunk + 0,  0);
-    store32(&ib_chunk + 4,  ib_flags);
-    store64(&ib_chunk + 8,  ib_va);
-    store32(&ib_chunk + 16, ib_bytes);
-    store32(&ib_chunk + 20, ip_type);
-    store32(&ib_chunk + 24, 0);
-    store32(&ib_chunk + 28, 0);
+    native_build_cs_chunk_ib(&ib_chunk, ib_va, ib_bytes, ip_type, ib_flags);
 
     # SIGNAL chunk: flags unused on signal; the GPU signals (handle,
     # point) on completion.
     var signal_chunk[16];
     native_build_cs_chunk_syncobj(&signal_chunk, signal_syncobj, 0, signal_point);
 
-    var wait_chunk[64];   # QUEUE_PEND_SLOTS x 16 B
+    var wait_chunk[QUEUE_PEND_SLOTS * 16];   # one 16-B chunk_syncobj per wait (audit #282)
     var include_wait = n_waits != 0;
     if (include_wait == 1) {
         if (native_build_cs_wait_chunk(&wait_chunk, waits, n_waits) != 0) { return 0 - 22; }
     }
 
     var fence_chunk[8];
-    store32(&fence_chunk + 0, fence_kh);
-    store32(&fence_chunk + 4, fence_offset);
+    native_build_cs_chunk_fence(&fence_chunk, fence_kh, fence_offset);
 
-    # Chunk descriptors (16 bytes each) + parallel pointer array.
+    # Chunk descriptors (16 bytes each, at most 5) + parallel pointer array.
     var chunks[80];
     memset(&chunks, 0, 80);
     var chunk_ptrs[40];
     memset(&chunk_ptrs, 0, 40);
-
-    var co = 0;     # byte cursor into chunks
-    var po = 0;     # byte cursor into chunk_ptrs
-
-    store32(&chunks + co + 0, AMDGPU_CHUNK_ID_BO_HANDLES);
-    store32(&chunks + co + 4, 6);                    # bo_list_in = 24 B = 6 dw
-    store64(&chunks + co + 8, bo_list_in_ptr);
-    store64(&chunk_ptrs + po, &chunks + co);
-    co = co + 16;
-    po = po + 8;
-
-    if (include_wait == 1) {
-        store32(&chunks + co + 0, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT);
-        store32(&chunks + co + 4, 4 * n_waits);     # n x chunk_syncobj (16 B = 4 dw)
-        store64(&chunks + co + 8, &wait_chunk);
-        store64(&chunk_ptrs + po, &chunks + co);
-        co = co + 16;
-        po = po + 8;
-    }
-
-    store32(&chunks + co + 0, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL);
-    store32(&chunks + co + 4, 4);                    # chunk_syncobj = 16 B = 4 dw
-    store64(&chunks + co + 8, &signal_chunk);
-    store64(&chunk_ptrs + po, &chunks + co);
-    co = co + 16;
-    po = po + 8;
-
-    store32(&chunks + co + 0, AMDGPU_CHUNK_ID_FENCE);
-    store32(&chunks + co + 4, 2);                    # cs_chunk_fence = 8 B = 2 dw
-    store64(&chunks + co + 8, &fence_chunk);
-    store64(&chunk_ptrs + po, &chunks + co);
-    co = co + 16;
-    po = po + 8;
-
-    store32(&chunks + co + 0, AMDGPU_CHUNK_ID_IB);
-    store32(&chunks + co + 4, 8);                    # cs_chunk_ib = 32 B = 8 dw
-    store64(&chunks + co + 8, &ib_chunk);
-    store64(&chunk_ptrs + po, &chunks + co);
-    co = co + 16;
-    po = po + 8;
-
-    var num_chunks = 4 + include_wait;
+    var num_chunks = native_build_cs_timeline_chunks(&chunks, &chunk_ptrs, bo_list_in_ptr,
+      &wait_chunk, n_waits, &signal_chunk, &fence_chunk, &ib_chunk);
 
     var req[24];
     memset(&req, 0, 24);

@@ -55,11 +55,11 @@ longer in `dist/mabda.deps`; nor are chitra's `thread` / `sankoch` (see below).
 
 ### Opt-in feature deps
 
-Two mabda features pull additional deps. Declare them **only** if you
-build with the matching `-D` flag — otherwise they are compiled out and
-you don't need the dep:
+Three mabda features pull additional deps. Declare each **only** if you
+use it: the first two are compiled out unless you build with the
+matching `-D` flag, and the third needs no flag:
 
-- **PNG / baseline-JPEG asset loading** (`gpu_texture_load_png` /
+- **PNG / JPEG asset loading** (baseline and progressive JPEG; `gpu_texture_load_png` /
   `gpu_texture_load_jpeg` in `src/asset_load.cyr`, gated on `#ifdef MABDA_PNG` /
   `#ifdef MABDA_JPEG`) — build with `-D MABDA_PNG` and/or `-D MABDA_JPEG`, add the
   `chitra` decoder (one dep serves both formats), and add its two stdlib deps
@@ -72,6 +72,12 @@ you don't need the dep:
   tag = "1.4.1"
   modules = ["dist/chitra.cyr"]
   ```
+
+  A PNG / JPEG load is held to a decoded-bytes budget, its RGBA8 output (width x height x 4):
+  256 MiB by default, which fits an 8192 x 8192 texture. A larger image is refused with
+  `GPU_ERR_IMAGE_DECODE` before it is decoded, and the reason names the budget; change it with
+  `gpu_image_set_max_decoded_bytes(n)` (`n` <= 0 restores the default). The decode's memory is
+  returned when the load ends (4.5.3; before, every load kept its pixels and working buffers).
 
 - **logind surface delegation** (`gpu_surface_configure_native_logind`,
   gated on `#ifdef MABDA_LOGIND`) — build with `-D MABDA_LOGIND`, add
@@ -170,34 +176,56 @@ your project's `deps/` directory). Its `main()` does exactly five things:
    stack-protected wgpu callee reads). It runs after `_cyrius_init`, which
    resets the flag. Defined in `lib/thread_local.cyr` — hence the include
    in section 2.
-3. **Pre-initialize the GPU.** `wgpuCreateInstance` →
-   `wgpuInstanceRequestAdapter` → `wgpuAdapterRequestDevice` →
-   `wgpuDeviceGetQueue`. Packages the four handles into a
-   `WgpuPreinit` struct.
-4. **Build the function table** (81 slots since 4.3.0). Populates function pointers for every
-   wgpu entry mabda uses. Slots 28/42/48
+3. **Pre-initialize the GPU.** `wgpuCreateInstance` (Vulkan only, with the
+   SPIR-V shader-source feature) → `wgpuInstanceRequestAdapter` →
+   `wgpuAdapterRequestDevice` → `wgpuDeviceGetQueue`. Packages the four
+   handles into a `WgpuPreinit` struct. The device request enables the
+   adapter's BC / ETC2 / ASTC texture compression, ShaderF64 and
+   TimestampQuery features (TimestampQuery since 4.5.3), and installs an
+   uncaptured-error callback that records an error instead of wgpu-native's
+   default panic (4.3.0).
+4. **Build the function table** (84 slots since 4.5.2), then report the slot
+   count through the weak `mabda_wgpu_launcher_slots` (4.3.0), so mabda refuses
+   a call whose slot an older launcher lacks instead of reading past the table.
+   Populates function pointers for every wgpu entry mabda uses. Slots 28/42/48
    (`wgpuCommandEncoderCopyBufferToBuffer` / `...ResolveQuerySet` /
    `wgpuQueueWriteTexture`) are the raw all-scalar wgpu functions, called
    directly via `fncall6` (the old "`fncall6`-plus-wgpu crash" was a
    `%fs`/TLS misdiagnosis resolved in cyrius 6.3.26; struct-packing
    retired at v4.0.2). The shims that remain:
-   - `wgpu_shim_buffer_map` — natural 6-arg async→sync bridge
+   - `wgpu_shim_buffer_map` (slot 10) — natural 6-arg async→sync bridge
      (`wgpuBufferMapAsync` + `wgpuDevicePoll`); called via `fncall6`
    - `wgpu_shim_command_encoder_begin_render_pass` /
-     `..._copy_texture_to_buffer` — genuine struct-by-value descriptors,
-     packed into `WgpuBeginPassArgs` / `WgpuCopyTexToBufArgs`
-   - `wgpu_shim_queue_submit_one` — 1-command submit convenience
-   - `wgpu_shim_create_command_encoder` / `..._finish` — label-taking
-     wrappers (wgpu v29 is sensitive to descriptor padding)
-   - `wgpu_shim_get_timestamp_period_bits` — f32→i64 bit reinterpret
+     `..._copy_texture_to_buffer` (slots 58/64) — genuine struct-by-value
+     descriptors, packed into `WgpuBeginPassArgs` / `WgpuCopyTexToBufArgs`
+   - `wgpu_shim_queue_submit_one` (slot 35) — 1-command submit; since 4.3.0
+     it skips a NULL command buffer and releases the one it submits
+   - `wgpu_shim_create_command_encoder` / `..._finish` (slots 26/29) —
+     label-taking wrappers (wgpu v29 is sensitive to descriptor padding);
+     since 4.3.0 the finish runs in an error scope and returns NULL for a
+     command buffer wgpu refuses, so the submit never sees an invalid one
+   - `wgpu_shim_adapter_get_info` (slot 36, 4.5.3) — `wgpuAdapterGetInfo`,
+     then frees wgpu's strings (`wgpuAdapterInfoFreeMembers` takes the
+     struct by value). The views point at launcher-owned copies (each at
+     most 255 bytes), valid until the next call; the caller never frees them
+   - `wgpu_shim_get_timestamp_period_bits` (slot 43) — the queue's timestamp
+     period (nanoseconds per tick) as its f32 bit pattern; 0 for a null
+     queue. Until 4.5.3 it returned 1.0 for every queue
    - `wgpu_shim_request_adapter` / `wgpu_shim_request_device` (slots 1/2)
      and `wgpu_shim_device_poll` (slot 39) — callback-struct simplifiers
+   - `wgpu_shim_render_pass_set_viewport` (slot 70, six floats),
+     `wgpu_shim_pop_error_scope` / `wgpu_shim_take_uncaptured_error`
+     (slots 74/75, the error channel), `wgpu_shim_instance_create_surface_wayland`
+     (slot 78, a chained descriptor), `wgpu_shim_surface_get_capabilities`
+     (slot 79, frees wgpu's arrays by value) and `wgpu_shim_debug_op`
+     (slot 80, labels by value) — the render tier's shims (4.3.0)
    - `wgpu_shim_create_shader_module_spirv` (slot 66) — the raw-SPIR-V
      passthrough creator. wgpu-native v29.0.1.1 has no passthrough device
-     feature, so `gpu_wgpu_spirv_passthrough_supported` always answers 0
-     and nothing should reach this slot.
+     feature, so `gpu_wgpu_spirv_passthrough_supported` always answers 0,
+     and since 4.5.3 the Cyrius wrapper returns 0 without calling the slot.
 5. **Call `mabda_main(fn_table_ptr, preinit_ptr)`**, passing a null
-   preinit pointer when step 3 failed.
+   preinit pointer when step 3 failed. Since 4.5.3 it first prints which
+   step failed on stderr (see "Debugging tips").
 
 ## 4. Build it
 
@@ -274,9 +302,9 @@ in the tree and still the cross-vendor default. Retirement happens
 **per vendor**, and only once that vendor's native backend is in
 production:
 
-- **AMD-on-wgpu — deprecated at v4.0.1.** Still works: a context that
-  resolves to an AMD adapter under `MABDA_BACKEND_KIND == WGPU` warns
-  and continues. Build with `-D MABDA_AMD_WGPU_STRICT` to turn the
+- **AMD-on-wgpu — deprecated at v4.0.1.** Still works: a
+  `gpu_context_from_preinit` context on an AMD adapter warns once and
+  continues. Build with `-D MABDA_AMD_WGPU_STRICT` to turn the
   warning into a hard reject once you've moved to the native AMD
   backend (`gpu_context_new_native`). Actual retirement is deferred.
 - **NVIDIA-on-wgpu — slated to deprecate at v5.0**, in favor of the
@@ -293,8 +321,10 @@ To move off the wgpu launcher today (native AMD or NVIDIA), you skip
 the C launcher entirely and call the native entry points directly —
 `gpu_context_new_native()` (AMD, amdgpu DRM/GFX9) or
 `gpu_context_new_native_nvidia()` (NVIDIA, nouveau DRM/SM75) — instead
-of the launcher's `gpu_context_from_preinit(preinit_ptr)`. Backend is
-selected at compile time via `MABDA_BACKEND_KIND`.
+of the launcher's `gpu_context_from_preinit(preinit_ptr)`. The
+constructor you call picks the backend; no build flag does
+(`MABDA_BACKEND_KIND`, in `src/backend.cyr`, is a runtime variable that
+only `gpu_context_from_preinit` reads, and a `-D` define cannot set it).
 
 **What stays, on every backend:**
 
@@ -324,20 +354,30 @@ please file it at
 - If `gpu_context_from_preinit` returns an error, the launcher's GPU
   pre-init failed: `main()` still calls `mabda_main`, with a null preinit
   pointer, when instance creation, the adapter request or the device
-  request fails. The reference launcher asks for the Vulkan backend only
-  (`extras.backends = WGPUInstanceBackend_Vulkan` in `preinit_gpu`), so a
-  host with no Vulkan driver gets no adapter. `WGPU_BACKENDS=...` does not
-  change that (the pinned `libwgpu_native.a` has no `WGPU_BACKEND*`
-  environment lookup); edit `extras.backends` in your copy of the launcher
-  instead.
+  request fails, and mabda reports `GPU_ERR_ADAPTER_NOT_FOUND` whichever
+  step it was. Since 4.5.3 the reference launcher prints the failing step
+  on stderr (`wgpu_main.c: GPU pre-init failed: ...`) and, for a failed
+  adapter or device request, wgpu's own reason
+  (`wgpu_main.c: requestAdapter failed (status N): ...` /
+  `requestDevice failed`). The reference launcher asks for the Vulkan
+  backend only (`extras.backends = WGPUInstanceBackend_Vulkan` in
+  `preinit_gpu`), so a host with no Vulkan driver gets no adapter.
+  `WGPU_BACKENDS=...` does not change that (the pinned `libwgpu_native.a`
+  has no `WGPU_BACKEND*` environment lookup); edit `extras.backends` in
+  your copy of the launcher instead.
 - If you get a `Shader not provided` panic from wgpu-native, check
   that `WGPU_STYPE_SHADER_SOURCE_WGSL` is `0x02` in your FFI
   constants — mabda's v2.0 tree shipped with the wrong value and was
   silently compiled. Fixed in v2.1.0.
-- If `wgpuDeviceCreateQuerySet` panics, you forgot to opt the device
-  into `TIMESTAMP_QUERY` when requesting it. Mabda's
+- GPU timestamps need a device created with `TIMESTAMP_QUERY`. The
+  reference launcher requests it when the adapter has it (4.5.3; before,
+  it never did, so `gpu_timestamps_new` refused on every adapter). A copy
+  of an older launcher needs that edit. Mabda's
   `gpu_timestamps_supported(device)` checks `wgpuDeviceHasFeature`,
-  not `wgpuAdapterHasFeature` — the distinction matters.
+  not `wgpuAdapterHasFeature` — the distinction matters — and
+  `gpu_timestamps_new` refuses a device without the feature. Resolved
+  timestamps are raw ticks: multiply by the queue's period
+  (`gpu_timestamps_period_bits`, an f32 bit pattern of nanoseconds per tick).
 - If a surface configured via `surface_state_new` misbehaves on
   < 2.3.0, you're hitting the HIGH-1 shadow bug fixed in 2.3.0.
   Bump your mabda tag to 2.3.0 or later. See
@@ -347,10 +387,10 @@ please file it at
 
 Mabda runs a security audit each P(-1) / release pass; the dated
 findings + remediation records live in
-[`docs/audit/`](audit/), running through
-[`2026-09-16-audit.md`](audit/2026-09-16-audit.md) as of the v4.1.3
-baseline (the `2026-04-19-audit.md` pass referenced above is the older
-2.3.0 stdlib-candidate record, retained for history). Every HIGH / MED
+[`docs/audit/`](audit/), one `YYYY-MM-DD-*audit.md` file per pass, so the
+newest date is the current record (the `2026-04-19-audit.md` pass
+referenced above is the older 2.3.0 stdlib-candidate record, retained for
+history). Every HIGH / MED
 finding lands with a regression assertion in the relevant
 `tests/tcyr/*.tcyr` domain suite. See
 [`SECURITY.md`](../SECURITY.md) for the reporting policy.

@@ -12,6 +12,12 @@
 #
 # Proves the uniform-driven draw-time selection genuinely picks the slice (the
 # wgpu counterpart of native's +56 descriptor tail). Linked with deps/wgpu_main.c.
+#
+# 4.5.3 (audit #110): a layered draw binds its context's buffer for that layer, made and
+# written once (_wgpu_layer_buffer) instead of one per draw. So one pass also draws two
+# layers: layer A bound and drawn into the left half (scissor), then layer B into the
+# right half; a draw that bound another layer's buffer shows one layer on both halves.
+# Run with layers new to the context (2 then 0) and with layers it already has (1, 3).
 
 include "src/lib.cyr"
 
@@ -124,6 +130,65 @@ fn _select_layer(ctx, tex, samp, k): i64 {
     return bad;
 }
 
+# One pass, two draws (4.5.3, audit #110): layer `a` into the left half (x 0..31), layer
+# `b` into the right half (x 32..63), each through gpu_render_pass_bind_texture_layer and
+# a scissor. Checks x = 8 and 31 (layer a) and x = 32 and 56 (layer b) on row 32. 0 ok.
+fn _select_two_layers(ctx, tex, samp, a, b): i64 {
+    var device = gpu_ctx_device(ctx);
+    var queue  = gpu_ctx_queue(ctx);
+    var W = 64;
+    var H = 64;
+    var wgsl = _layer_select_wgsl();
+    var shmod = gpu_shader_module_create(ctx, wgsl, strlen(wgsl));
+    if (shmod == 0) { return 1; }
+    var pipe = gpu_render_pipeline_create(ctx, shmod, shmod, WGPU_TEXTURE_FORMAT_RGBA8_UNORM);
+    if (pipe == 0) { return 1; }
+    var rt = gpu_render_target_create_2d_rgba8(ctx, W, H);
+    if (rt == 0) { return 1; }
+    var clear = color_new(F64_0, F64_0, F64_0, F64_1);
+    var pass = gpu_render_pass_begin(ctx, rt, clear);
+    if (pass == 0) { return 1; }
+    if (gpu_render_pass_bind_texture_layer(ctx, pass, tex, samp, a) != 0) { return 1; }
+    if (gpu_render_pass_set_scissor(ctx, pass, 0, 0, W / 2, H) != 0) { return 1; }
+    if (gpu_render_pass_draw(ctx, pass, pipe, 3, 1) != 0) { return 1; }
+    if (gpu_render_pass_bind_texture_layer(ctx, pass, tex, samp, b) != 0) { return 1; }
+    if (gpu_render_pass_set_scissor(ctx, pass, W / 2, 0, W / 2, H) != 0) { return 1; }
+    if (gpu_render_pass_draw(ctx, pass, pipe, 3, 1) != 0) { return 1; }
+    if (gpu_render_pass_end(ctx, pass) != 0) { return 1; }
+    var BPR = 256;
+    var BUF_SIZE = 16384;
+    var read_usage = WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_COPY_DST;
+    var read_buf = wgpu_device_create_buffer(device, wgpu_buffer_descriptor("two-readback", read_usage, BUF_SIZE, 0));
+    if (read_buf == 0) { return 1; }
+    var enc = wgpu_device_create_command_encoder(device, "two-enc");
+    var cargs = alloc(72);
+    memset(cargs, 0, 72);
+    store64(cargs + 0,  load64(rt + 0));
+    store64(cargs + 32, read_buf);
+    store32(cargs + 48, BPR);
+    store32(cargs + 52, H);
+    store32(cargs + 56, W);
+    store32(cargs + 60, H);
+    store32(cargs + 64, 1);
+    wgpu_command_encoder_copy_texture_to_buffer(enc, cargs);
+    var cmd = wgpu_command_encoder_finish(enc, "two-cmd");
+    if (cmd == 0) { return 1; }
+    wgpu_queue_submit_one(queue, cmd);
+    var status = wgpu_buffer_map_sync(device, read_buf, WGPU_MAP_MODE_READ, 0, BUF_SIZE);
+    if (status != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) { return 1; }
+    var mapped = wgpu_buffer_get_const_mapped_range(read_buf, 0, BUF_SIZE);
+    if (mapped == 0) { return 1; }
+    var row = mapped + (H / 2) * BPR;
+    var bad = 0;
+    if (load8(row + 8 * 4) != 0x40 + a * 0x20)  { bad = 1; }
+    if (load8(row + 31 * 4) != 0x40 + a * 0x20) { bad = 1; }
+    if (load8(row + 32 * 4) != 0x40 + b * 0x20) { bad = 1; }
+    if (load8(row + 56 * 4) != 0x40 + b * 0x20) { bad = 1; }
+    if (load8(row + 56 * 4 + 1) != 0x80)        { bad = 1; }
+    wgpu_buffer_unmap(read_buf);
+    return bad;
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     color_init();
     wgpu_ffi_init_table(fn_table_ptr);
@@ -172,6 +237,14 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
         return _fail("draw-time layer 3 mismatch");
     }
     _pass("RT = uniform-selected layer for layers 1 and 3");
+
+    if (_select_two_layers(_gpu_ctx, tex, samp, 2, 0) != 0) {
+        return _fail("one pass, layers 2 | 0: a half shows the wrong layer");
+    }
+    if (_select_two_layers(_gpu_ctx, tex, samp, 1, 3) != 0) {
+        return _fail("one pass, layers 1 | 3: a half shows the wrong layer");
+    }
+    _pass("one pass, two draws: each half shows its own layer (new layers 2 | 0, cached 1 | 3)");
 
     _e2e_summary();
     return 0;

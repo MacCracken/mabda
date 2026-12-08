@@ -10,12 +10,21 @@
 #
 # Texture: 8x8 RGBA8, full chain (4 levels: 8x8, 4x4, 2x2, 1x1).
 #
+# 4.5.3 (audit): then non-power-of-two and non-square full chains (5x3, 6x6, 1x8,
+# 4x1, 3x3, 12x10, 13x7), whose odd-width and one-tall levels the GPU kernel used
+# to read at the wrong pitch or past the level; those levels are now filtered on
+# the CPU, so every level must match a reference that clamps the 2x2 block to the
+# source's last column / row. And an R8 chain is refused (it used to be written
+# at RGBA8 offsets, past its BO).
+#
 # Exit codes:
 #   0  — every generated level matches the CPU reference
 #   1  — gpu_context_new_native failed
 #   2  — gpu_texture_create_2d_rgba8_mipped returned 0
 #   3  — gpu_texture_generate_mipmaps returned non-zero
 #   4  — a generated level mismatched the reference
+#   5  — 4.5.3: a non-power-of-two chain failed or mismatched the reference
+#   6  — 4.5.3: an R8 chain was not refused with GPU_ERR_FORMAT_UNSUPPORTED
 
 include "src/lib.cyr"
 
@@ -52,6 +61,77 @@ fn cpu_downsample(src_ptr, dst_ptr, dst_w, dst_h): i64 {
         y = y + 1;
     }
     return 0;
+}
+
+# 4.5.3 — the box filter for any source size: destination texel (x, y) averages
+# source columns 2x, 2x+1 and rows 2y, 2y+1, each clamped to the last column / row
+# of the sw x sh source, (a+b+c+d)>>2 per channel. For a 2x-sized source it is
+# cpu_downsample.
+fn cpu_downsample_any(src_ptr, sw, sh, dst_ptr, dst_w, dst_h): i64 {
+    for (var y = 0; y < dst_h; y = y + 1) {
+        for (var x = 0; x < dst_w; x = x + 1) {
+            var xa = x * 2;
+            var xb = x * 2 + 1;
+            var ya = y * 2;
+            var yb = y * 2 + 1;
+            if (xa > sw - 1) { xa = sw - 1; }
+            if (xb > sw - 1) { xb = sw - 1; }
+            if (ya > sh - 1) { ya = sh - 1; }
+            if (yb > sh - 1) { yb = sh - 1; }
+            var out = 0;
+            for (var ch = 0; ch < 4; ch = ch + 1) {
+                var s = (load32(src_ptr + (ya * sw + xa) * 4) >> (ch * 8)) & 0xFF;
+                s = s + ((load32(src_ptr + (ya * sw + xb) * 4) >> (ch * 8)) & 0xFF);
+                s = s + ((load32(src_ptr + (yb * sw + xa) * 4) >> (ch * 8)) & 0xFF);
+                s = s + ((load32(src_ptr + (yb * sw + xb) * 4) >> (ch * 8)) & 0xFF);
+                out = out | ((s >> 2) << (ch * 8));
+            }
+            store32(dst_ptr + (y * dst_w + x) * 4, out);
+        }
+    }
+    return 0;
+}
+
+# 4.5.3 — one non-power-of-two full chain: create, write level 0 through the
+# mapping, generate, then check every level against cpu_downsample_any applied to
+# the previous REFERENCE level. Returns the mismatching texels, or -1 when the
+# create or the generate failed.
+fn npot_chain_bad(ctx, w, h): i64 {
+    var levels = mip_level_count(w, h);
+    var tex = gpu_texture_create_2d_rgba8_mipped(ctx, w, h, levels);
+    if (tex == 0) { return 0 - 1; }
+    var base = load64(tex + NATIVE_TEX_FIELD_ADDR);
+    var ref = alloc(w * h * 4);
+    var nxt = alloc(w * h * 4);
+    for (var y = 0; y < h; y = y + 1) {
+        for (var x = 0; x < w; x = x + 1) {
+            var cr = (x * 37 + y * 11) & 0xFF;
+            var cg = (x * 5 + y * 71 + 3) & 0xFF;
+            var cb = (255 - x * 23 - y * 9) & 0xFF;
+            var ca = (x * y * 13 + 200) & 0xFF;
+            var px = cr | (cg << 8) | (cb << 16) | (ca << 24);
+            store32(ref + (y * w + x) * 4, px);
+            store32(base + (y * w + x) * 4, px);
+        }
+    }
+    var rc = gpu_texture_generate_mipmaps(ctx, tex);
+    if (rc != 0) {
+        print_cstr("  generate rc="); print_i64(rc); print_cstr("\n");
+        gpu_texture_release(ctx, tex);
+        return 0 - 1;
+    }
+    var bad = 0;
+    for (var l = 1; l < levels; l = l + 1) {
+        var sw = mip_level_dim(w, l - 1);
+        var sh = mip_level_dim(h, l - 1);
+        var dw = mip_level_dim(w, l);
+        var dh = mip_level_dim(h, l);
+        cpu_downsample_any(ref, sw, sh, nxt, dw, dh);
+        bad = bad + verify_level(base, w, h, l, nxt, dw, dh);
+        gpu_copy_bytes(ref, nxt, dw * dh * 4);
+    }
+    gpu_texture_release(ctx, tex);
+    return bad;
 }
 
 # Compare a GPU level (at gpu_base + native_mip_level_offset) against an
@@ -152,8 +232,48 @@ fn main(): i64 {
         return 4;
     }
     print_cstr("verify OK: levels 1-3 match the 2x2 box-filter reference\n");
-
     gpu_texture_release(ctx, tex);
+
+    # 4.5.3 (audit): non-power-of-two and non-square chains.
+    var shapes[112];
+    store64(&shapes + 0, 5);   store64(&shapes + 8, 3);
+    store64(&shapes + 16, 6);  store64(&shapes + 24, 6);
+    store64(&shapes + 32, 1);  store64(&shapes + 40, 8);
+    store64(&shapes + 48, 4);  store64(&shapes + 56, 1);
+    store64(&shapes + 64, 3);  store64(&shapes + 72, 3);
+    store64(&shapes + 80, 12); store64(&shapes + 88, 10);
+    store64(&shapes + 96, 13); store64(&shapes + 104, 7);
+    for (var s = 0; s < 7; s = s + 1) {
+        var sw = load64(&shapes + s * 16);
+        var sh = load64(&shapes + s * 16 + 8);
+        var nb = npot_chain_bad(ctx, sw, sh);
+        print_cstr("  "); print_i64(sw); print_cstr("x"); print_i64(sh);
+        print_cstr(" chain: "); print_i64(nb); print_cstr(" bad\n");
+        if (nb != 0) {
+            print_cstr("FAIL: a non-power-of-two chain mismatched the clamped reference\n");
+            gpu_context_release(ctx);
+            return 5;
+        }
+    }
+    print_cstr("verify OK: 5x3 6x6 1x8 4x1 3x3 12x10 13x7 chains match the clamped reference\n");
+
+    # 4.5.3 (audit): the downsample is RGBA8; an R8 chain is refused, not written
+    # at RGBA8 offsets past its BO.
+    var r8 = gpu_texture_create_2d_fmt_mipped(ctx, 16, 16, MABDA_TEXFMT_R8, 0);
+    if (r8 == 0) {
+        print_cstr("FAIL: an R8 chain\n");
+        gpu_context_release(ctx);
+        return 6;
+    }
+    var r8rc = gpu_texture_generate_mipmaps(ctx, r8);
+    gpu_texture_release(ctx, r8);
+    if (r8rc != GPU_ERR_FORMAT_UNSUPPORTED) {
+        print_cstr("FAIL: an R8 chain was not refused (rc="); print_i64(r8rc); print_cstr(")\n");
+        gpu_context_release(ctx);
+        return 6;
+    }
+    print_cstr("verify OK: an R8 chain is refused (GPU_ERR_FORMAT_UNSUPPORTED)\n");
+
     gpu_context_release(ctx);
     print_cstr("OK — native mipmap generation works on AMD hardware\n");
     return 0;

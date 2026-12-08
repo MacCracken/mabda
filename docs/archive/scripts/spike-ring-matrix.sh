@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# ARCHIVED (4.5.3), kept for the post-mortem record: see docs/archive/scripts/README.md.
+# Do not run it. It hangs the GPU by design (up to two faulting attempts, each a MODE2
+# reset), it reads devcoredump from card0, and it writes into docs/issues/, which moved
+# to docs/archive/issues/.
+#
 # Session 23 — sweep the spike across ring/ip_instance combinations to test the
 # "fault is ring-specific" hypothesis from Session 22 handoff (Priority 2).
 # Also snapshots /sys/class/drm/card0/device/devcoredump/data immediately after

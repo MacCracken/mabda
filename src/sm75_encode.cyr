@@ -91,8 +91,9 @@ const SM75_RND_RM = 1;   # toward -inf (FLOOR)
 const SM75_RND_RP = 2;
 const SM75_RND_RZ = 3;   # toward zero (TRUNC)
 
-# MUFU functions (bits 74-79).
+# MUFU functions (bits 74-79; NAK's MuFuOp codes). RCP64H (6) and RSQ64H (7) are above.
 const SM75_MUFU_RCP = 4;
+const SM75_MUFU_SQRT = 8;
 
 # Special registers for S2R (bits 72-79).
 const SM75_SR_TID_X = 0x21;
@@ -177,8 +178,9 @@ fn _sm75_psrc(ins, lo, notbit, p, neg): i64 {
 
 # The src1 / src2 operand of an ALU op in one of the three kinds, at the slot NAK's
 # encode_alu_base picks, plus the form bits. `b` is the second source, `c` the third
-# (SM75_RZ + SM75_K_REG when absent). Returns 0, or -1 for a combination the
-# hardware has no form for (two non-register sources).
+# (SM75_RZ + SM75_K_REG when absent). Returns 0, or -SM75_ERR_BAD_OPERAND (sm75_isel.cyr's
+# code; an unnamed -1 before 4.5.3) for a combination the hardware has no form for (two
+# non-register sources).
 fn _sm75_alu_srcs(ins, b, bk, c, ck): i64 {
     var form = 1;
     var c_slot = 0;
@@ -194,7 +196,7 @@ fn _sm75_alu_srcs(ins, b, bk, c, ck): i64 {
             form = 5;
         }
     } else {
-        if (bk != SM75_K_REG) { return 0 - 1; }
+        if (bk != SM75_K_REG) { return 0 - SM75_ERR_BAD_OPERAND; }
         sm75_set(ins, 64, 8, b);
         if (ck == SM75_K_IMM) { sm75_set(ins, 32, 32, c); form = 2; }
         if (ck == SM75_K_CB) {
@@ -218,12 +220,22 @@ fn _sm75_alu(ins, opcode, d, a, b, bk, c, ck): i64 {
 # ================================================================
 # Integer
 # ================================================================
-# IADD3 d, a, b, c — d = a + b + c. `negb` / `negc` negate b / c (registers only), which
-# is how SUB is spelled. Carry-out predicates are PT (none); carry-in !PT (none).
+# IADD3 d, a, b, c — d = a + b + c. `negb` negates b in the src1 slot (a register or c[]:
+# forms 1 / 5, bit 63), which is how SUB is spelled. Any other form is refused with
+# -SM75_ERR_BAD_OPERAND (4.5.3): there bit 63 is an immediate's top bit, and with an immediate /
+# c[] c the register b moves to the src2 slot, whose negate is bit 75 (NAK encode_alu_src2).
+# Carry-out predicates are PT (none); carry-in !PT (none).
 fn sm75_enc_iadd3(ins, d, a, b, bk, c, ck, negb): i64 {
     var r = _sm75_alu(ins, SM75_OP_IADD3, d, a, b, bk, c, ck);
     if (r < 0) { return r; }
-    if (negb == 1) { sm75_set(ins, 63, 1, 1); }
+    if (negb == 1) {
+        var form = sm75_get(ins, 9, 3);
+        var in_src1 = 0;
+        if (form == 1) { in_src1 = 1; }
+        if (form == 5) { in_src1 = 1; }
+        if (in_src1 == 0) { return 0 - SM75_ERR_BAD_OPERAND; }
+        sm75_set(ins, 63, 1, 1);
+    }
     _sm75_psrc(ins, 87, 90, SM75_PT, 1);
     _sm75_psrc(ins, 77, 80, SM75_PT, 1);
     sm75_set(ins, 81, 3, SM75_PT);
@@ -260,7 +272,9 @@ fn sm75_enc_lop3(ins, d, a, b, bk, c, ck, lut): i64 {
 # SHL = SHF.L.U32 d, a, s, RZ. SHR = SHF.R.U32.HI d, RZ, s, a. ASHR = SHF.R.S32.HI.
 #
 # A REGISTER shift amount gets .W (wrap: shift mod 32), as ptxas emits for `x >> (y & 31)`
-# and as GFX9's v_lshrrev masks, so an out-of-range SPIR-V shift agrees across vendors.
+# and as GFX9's v_lshrrev masks, so an out-of-range SPIR-V shift agrees across vendors. An
+# immediate amount stays in clamp mode (no .W, as pinned): sm75_isel reduces a constant amount
+# mod 32 first (_s75_shamt, 4.5.3), and below 32 clamp and wrap agree.
 fn sm75_enc_shf(ins, d, lo, s, sk, hi, type, right, dhigh): i64 {
     var r = _sm75_alu(ins, SM75_OP_SHF, d, lo, s, sk, hi, SM75_K_REG);
     if (r < 0) { return r; }
@@ -306,17 +320,19 @@ fn sm75_enc_mov(ins, d, s, sk): i64 {
 # ================================================================
 # Float
 # ================================================================
-# FADD d, a, b — b of any kind; a register / c[] b sits in src1, an immediate in src2
-# (NAK's rule). `negb` negates a register b (SUB); negate an immediate in its bits.
+# FADD d, a, b — b of any kind (NAK's rule): a register b sits in src1 (form 1), an immediate or
+# c[] b in src2 (form 2 / 3) with RZ in the src2 register slot. `negb` negates a register b (bit
+# 63: SUB); negate an immediate in its bits (sm75_isel flips its sign). `negb` with a non-register
+# b is refused with -SM75_ERR_BAD_OPERAND (4.5.3: it was dropped, and the SUB encoded an ADD).
 fn sm75_enc_fadd(ins, d, a, b, bk, negb): i64 {
-    var r = 0;
     if (bk == SM75_K_REG) {
-        r = _sm75_alu(ins, SM75_OP_FADD, d, a, b, bk, 0, SM75_K_NONE);
+        var r = _sm75_alu(ins, SM75_OP_FADD, d, a, b, bk, 0, SM75_K_NONE);
+        if (r < 0) { return r; }
         if (negb == 1) { sm75_set(ins, 63, 1, 1); }
-    } else {
-        r = _sm75_alu(ins, SM75_OP_FADD, d, a, SM75_RZ, SM75_K_REG, b, bk);
+        return 0;
     }
-    return r;
+    if (negb == 1) { return 0 - SM75_ERR_BAD_OPERAND; }
+    return _sm75_alu(ins, SM75_OP_FADD, d, a, SM75_RZ, SM75_K_REG, b, bk);
 }
 
 # FMUL d, a, b (PDIV field 84-86 = 4, none). src2 stays 0: ptxas leaves it unset (NAK

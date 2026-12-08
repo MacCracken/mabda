@@ -23,12 +23,14 @@ fn _wgpu_ctier_launcher_ok(): i64 {
 # ================================================================
 # Compute pipelines
 # ================================================================
-# Pipeline record (16 B): WGPUComputePipeline +0, the WGPUPipelineLayout it was
-# made with +8 (0 for a derived layout).
+# Pipeline record (24 B, the pipeline pool's: src/backend_wgpu.cyr): the
+# WGPUComputePipeline +0, the WGPUPipelineLayout it was made with +8 (0 for a
+# derived layout), _WGPU_KIND_COMPUTE +16 (4.5.3: a render pipeline's record is
+# refused here, and this one by the render calls).
 # WGPUComputePipelineDescriptor (80 B, offsetof): label +8, layout +24, compute
 # +32 (WGPUComputeState, 48 B: module +8, entryPoint +16, constantCount +32,
-# constants +40). WGPUPipelineLayoutDescriptor (48 B): bindGroupLayoutCount +24,
-# bindGroupLayouts +32.
+# constants +40). The pipeline layout: _wgpu_pipeline_layout_make
+# (src/backend_wgpu_rtier.cyr).
 fn _wgpu_compute_pipeline_make(ctx, module, entry, label, layout): i64 {
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
@@ -61,26 +63,18 @@ fn _backend_wgpu_compute_pipeline_create_desc(ctx, cd): i64 {
     if (cd == 0) { return 0; }
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
-    var device = gpu_ctx_device(ctx);
     var layout = 0;
     var gc = load64(cd + 24);
+    # 4.5.3: the descriptor holds GPU_COMPUTE_MAX_GROUPS layouts. The public create
+    # refuses a corrupt count; a direct call read past the descriptor (its pool
+    # trailer, then the next record) for the handles.
+    if (gc < 0) { _wgpu_ctier_fail(GPU_ERR_PIPELINE, "compute pipeline: corrupt group count"); return 0; }
+    if (gc > GPU_COMPUTE_MAX_GROUPS) {
+        _wgpu_ctier_fail(GPU_ERR_PIPELINE, "compute pipeline: corrupt group count");
+        return 0;
+    }
     if (gc > 0) {
-        var hs = rs + _WGPU_RS_BGL_HANDLES;
-        for (var g = 0; g < gc; g = g + 1) {
-            store64(hs + g * 8, load64(cd + 32 + g * 8));
-        }
-        var pl = rs + _WGPU_RS_PL_DESC;
-        memset(pl, 0, 48);
-        store64(pl + 24, gc);
-        store64(pl + 32, hs);
-        var scoped = _wgpu_scope_open(device);
-        layout = wgpu_device_create_pipeline_layout(device, pl);
-        if (scoped == 0) {
-            if (_wgpu_scope_close(ctx, device) != 0) {
-                if (layout != 0) { wgpu_pipeline_layout_release(layout); }
-                return 0;
-            }
-        }
+        layout = _wgpu_pipeline_layout_make(ctx, rs, cd + 32, gc);
         if (layout == 0) { return 0; }
     }
     var h = _wgpu_compute_pipeline_make(ctx, load64(cd), load64(cd + 8), load64(cd + 16), layout);
@@ -88,7 +82,7 @@ fn _backend_wgpu_compute_pipeline_create_desc(ctx, cd): i64 {
         if (layout != 0) { wgpu_pipeline_layout_release(layout); }
         return 0;
     }
-    var p = _wgpu_pipe_rec_new(h, layout);   # 4.5.2: pooled, given back on release
+    var p = _wgpu_pipe_rec_new(h, layout, _WGPU_KIND_COMPUTE);   # 4.5.2: pooled, given back on release
     if (p == 0) {
         wgpu_compute_pipeline_release(h);
         if (layout != 0) { wgpu_pipeline_layout_release(layout); }
@@ -97,8 +91,20 @@ fn _backend_wgpu_compute_pipeline_create_desc(ctx, cd): i64 {
     return p;
 }
 
+# true (the reason recorded) when `pipe`, given to a compute call, is a render
+# pipeline (4.5.3: src/backend_wgpu.cyr, _WGPU_KIND_*).
+fn _wgpu_cpipe_refused(pipe): bool {
+    if (_wgpu_rec_kind(pipe) != _WGPU_KIND_RENDER) { return false; }
+    _wgpu_ctier_fail(GPU_ERR_PIPELINE,
+      "compute pipeline call: a render pipeline was given (gpu_render_pass_set_pipeline / _release)");
+    return true;
+}
+
 fn _backend_wgpu_compute_pipeline_release(ctx, pipe): i64 {
     if (pipe == 0) { return 0; }
+    # 4.5.3: a render pipeline is refused, untouched (wgpuComputePipelineRelease
+    # dropped it as the wrong type).
+    if (_wgpu_cpipe_refused(pipe)) { return GPU_ERR_PIPELINE; }
     if (load64(pipe) != 0) { wgpu_compute_pipeline_release(load64(pipe)); }
     if (load64(pipe + 8) != 0) { wgpu_pipeline_layout_release(load64(pipe + 8)); }
     store64(pipe, 0);
@@ -110,9 +116,11 @@ fn _backend_wgpu_compute_pipeline_release(ctx, pipe): i64 {
 # ================================================================
 # Compute passes
 # ================================================================
-# Pass record (32 B): WGPUCommandEncoder +0, WGPUComputePassEncoder +8. The
-# per-context record (render state) is reused; a second pass begun while one is
-# open gets a fresh record. WGPUComputePassDescriptor (32 B): label +8,
+# Pass record (32 B): WGPUCommandEncoder +0, WGPUComputePassEncoder +8,
+# _WGPU_KIND_COMPUTE +16 while the pass is open (4.5.3: a render pass record is
+# refused by these calls, and this one by the render pass calls; src/backend_wgpu.cyr),
+# +24 reserved. The per-context record (render state) is reused; a second pass begun
+# while one is open gets a fresh record. WGPUComputePassDescriptor (32 B): label +8,
 # timestampWrites +24.
 fn _backend_wgpu_compute_pass_begin(ctx): i64 {
     if (ctx == 0) { return 0; }
@@ -141,12 +149,28 @@ fn _backend_wgpu_compute_pass_begin(ctx): i64 {
     memset(p, 0, 32);
     store64(p, encoder);
     store64(p + 8, pe);
+    store64(p + 16, _WGPU_KIND_COMPUTE);   # 4.5.3
     return p;
 }
 
+# true (the reason recorded) when `cp`, given to a compute pass call, is a render
+# pass (4.5.3: its encoder at +8 is a WGPURenderPassEncoder).
+fn _wgpu_cpass_refused(cp): bool {
+    if (_wgpu_rec_kind(cp) != _WGPU_KIND_RENDER) { return false; }
+    _wgpu_ctier_fail(GPU_ERR_OTHER, "compute pass call: a render pass (gpu_render_pass_begin's) was given");
+    return true;
+}
+
+# The compute pass encoder, or 0: an ended pass, or a render pass (refused above).
+fn _wgpu_cpass_encoder(cp): i64 {
+    if (_wgpu_cpass_refused(cp)) { return 0; }
+    return load64(cp + 8);
+}
+
 fn _backend_wgpu_compute_pass_set_pipeline(ctx, cp, pipe): i64 {
-    var pe = load64(cp + 8);
+    var pe = _wgpu_cpass_encoder(cp);
     if (pe == 0) { return GPU_ERR_OTHER; }
+    if (_wgpu_cpipe_refused(pipe)) { return GPU_ERR_PIPELINE; }   # 4.5.3: a render pipeline
     var h = load64(pipe);
     if (h == 0) { return GPU_ERR_PIPELINE; }
     wgpu_compute_pass_set_pipeline(pe, h);
@@ -154,49 +178,47 @@ fn _backend_wgpu_compute_pass_set_pipeline(ctx, cp, pipe): i64 {
 }
 
 fn _backend_wgpu_compute_pass_set_bind_group(ctx, cp, group, bg, n, offsets): i64 {
-    var pe = load64(cp + 8);
+    var pe = _wgpu_cpass_encoder(cp);
     if (pe == 0) { return GPU_ERR_OTHER; }
     wgpu_compute_pass_set_bind_group(pe, group, bg, n, offsets);
     return 0;
 }
 
 fn _backend_wgpu_compute_pass_dispatch(ctx, cp, x, y, z): i64 {
-    var pe = load64(cp + 8);
+    var pe = _wgpu_cpass_encoder(cp);
     if (pe == 0) { return GPU_ERR_OTHER; }
     wgpu_compute_pass_dispatch(pe, x, y, z);
     return 0;
 }
 
-# End, release the pass encoder (slot 81), finish and submit. A command buffer the
-# launcher refused becomes GPU_ERR_VALIDATION with the reason recorded.
+# End, release the pass encoder (slot 81), finish and submit
+# (_wgpu_finish_submit, src/backend_wgpu.cyr). A command buffer the launcher
+# refused becomes GPU_ERR_VALIDATION with the reason recorded.
 fn _wgpu_compute_close(ctx, encoder, pe): i64 {
     if (pe != 0) {
         wgpu_compute_pass_end(pe);
         wgpu_compute_pass_encoder_release(pe);
     }
-    var rc = 0;
-    if (encoder != 0) {
-        var cmd = wgpu_command_encoder_finish(encoder, 0);
-        if (cmd != 0) {
-            wgpu_queue_submit_one(gpu_ctx_queue(ctx), cmd);
-        } else {
-            rc = _backend_wgpu_error_take(ctx);
-            if (rc == 0) { rc = GPU_ERR_VALIDATION; }
-            _gpu_scope_note_pending(ctx, rc);
-        }
-        wgpu_command_encoder_release(encoder);
-    }
-    return rc;
+    if (encoder == 0) { return 0; }
+    return _wgpu_finish_submit(ctx, encoder);
 }
 
 fn _backend_wgpu_compute_pass_end(ctx, cp): i64 {
+    # 4.5.3: a render pass is refused, untouched (it was ended and released as a
+    # compute pass encoder, and its record offered to the compute pass pool).
+    if (_wgpu_cpass_refused(cp)) { return GPU_ERR_OTHER; }
+    var kind = _wgpu_rec_kind(cp);
     var rc = _wgpu_compute_close(ctx, load64(cp), load64(cp + 8));
     store64(cp, 0);
     store64(cp + 8, 0);
+    store64(cp + 16, 0);
     # 4.5.2: a second open pass's record goes back to its pool; the context's own
-    # record (in the render state) stays.
+    # record (in the render state) stays. 4.5.3: only a pass this backend began (its
+    # kind still set), as for render passes (_backend_wgpu_render_pass_end).
     var rs = load64(ctx + CTX_OFF_RENDER_STATE);
-    if (cp != rs + _WGPU_RS_CPASS) { _recpool_give(_wgpu_cpass_pool, cp); }
+    if (kind == _WGPU_KIND_COMPUTE) {
+        if (cp != rs + _WGPU_RS_CPASS) { _recpool_give(_wgpu_cpass_pool, cp); }
+    }
     return rc;
 }
 
@@ -216,24 +238,33 @@ fn _wgpu_cpass_rec_new(): i64 {
 # from it, so read-write / read-only storage and uniform bindings mix freely.
 # `bp` is the count-prefixed binding array the native compiled path takes: bp+0 =
 # count, then count x 16-byte pairs whose first word is the buffer (the second,
-# the native GPU VA, is not read here); pair k binds @group(0) @binding(k), whole.
+# the native GPU VA, is not read here); pair k binds @group(0) @binding(k), whole
+# (4.5.3: by its size, so a size-0 buffer is refused, GPU_ERR_BUFFER recorded).
 # bp = 0 binds nothing. The pipeline and its group-0 layout are made on a
 # module's first dispatch and cached (the dispatch cache below) until the module
-# is released. Submitted in order with later work: gpu_buffer_read waits for it.
+# is released: gpu_shader_module_release on any context, or shader_cache_release.
+# Submitted in order with later work: gpu_buffer_read waits for it.
 const _WGPU_DISPATCH_CACHE_N = 32;   # modules cached; the oldest is evicted past it
 const _WGPU_DISPATCH_MAX_BINDINGS = 16;
+const _WGPU_DISPATCH_LINK = 776;         # 8 + _WGPU_DISPATCH_CACHE_N x 24
+const _WGPU_DISPATCH_CACHE_SIZE = 784;   # _WGPU_DISPATCH_LINK + 8
 
 # The dispatch cache (allocated once per context, its pointer in the render
 # state): +0 next eviction index, then _WGPU_DISPATCH_CACHE_N x 24-byte entries
-# (module +0, pipeline +8, group-0 layout +16).
+# (module +0, pipeline +8, group-0 layout +16), then +776 the next cache on the
+# list of every context's cache (4.5.3), headed by _wgpu_dispatch_caches.
+var _wgpu_dispatch_caches = 0;
+
 fn _wgpu_dispatch_cache(ctx): i64 {
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
     var c = load64(rs + _WGPU_RS_MODULES);
     if (c == 0) {
-        c = alloc(8 + _WGPU_DISPATCH_CACHE_N * 24);
+        c = alloc(_WGPU_DISPATCH_CACHE_SIZE);
         if (c == 0) { return 0; }
-        memset(c, 0, 8 + _WGPU_DISPATCH_CACHE_N * 24);
+        memset(c, 0, _WGPU_DISPATCH_CACHE_SIZE);
+        store64(c + _WGPU_DISPATCH_LINK, _wgpu_dispatch_caches);
+        _wgpu_dispatch_caches = c;
         store64(rs + _WGPU_RS_MODULES, c);
     }
     return c;
@@ -246,8 +277,28 @@ fn _wgpu_dispatch_entry_clear(e): i64 {
     return 0;
 }
 
+# The group-0 layout of the dispatch pipeline `h`, scoped: 0 (the reason recorded,
+# the layout released) when wgpu refuses it. 4.5.3: the fetch ran outside a scope,
+# so for a module whose entry point binds nothing (no group 0 in its derived
+# layout, while the dispatch passes buffers) wgpu's reason went to the uncaptured
+# record, the invalid layout it hands back anyway was cached, and every later
+# dispatch of the module failed at its bind group with a secondary reason.
+fn _wgpu_dispatch_group0(ctx, h): i64 {
+    var device = gpu_ctx_device(ctx);
+    var scoped = _wgpu_scope_open(device);
+    var bgl = wgpu_compute_pipeline_get_bind_group_layout(h, 0);
+    if (scoped == 0) {
+        if (_wgpu_scope_close(ctx, device) != 0) {
+            if (bgl != 0) { wgpu_bind_group_layout_release(bgl); }
+            return 0;
+        }
+    }
+    return bgl;
+}
+
 # The cache entry for `shmod`, created (pipeline + group-0 layout when `need_bgl`)
-# on first use. 0 on failure (reason recorded).
+# on first use. 0 on failure (reason recorded); a cached entry whose layout fetch
+# failed keeps its pipeline and fetches again next time.
 fn _wgpu_dispatch_entry(ctx, shmod, need_bgl): i64 {
     var c = _wgpu_dispatch_cache(ctx);
     if (c == 0) { return 0; }
@@ -257,7 +308,7 @@ fn _wgpu_dispatch_entry(ctx, shmod, need_bgl): i64 {
         if (load64(e) == shmod) {
             if (need_bgl == 1) {
                 if (load64(e + 16) == 0) {
-                    store64(e + 16, wgpu_compute_pipeline_get_bind_group_layout(load64(e + 8), 0));
+                    store64(e + 16, _wgpu_dispatch_group0(ctx, load64(e + 8)));
                     if (load64(e + 16) == 0) { return 0; }
                 }
             }
@@ -278,7 +329,7 @@ fn _wgpu_dispatch_entry(ctx, shmod, need_bgl): i64 {
     store64(slot_e, shmod);
     store64(slot_e + 8, h);
     if (need_bgl == 1) {
-        var bgl = wgpu_compute_pipeline_get_bind_group_layout(h, 0);
+        var bgl = _wgpu_dispatch_group0(ctx, h);
         if (bgl == 0) {
             _wgpu_dispatch_entry_clear(slot_e);
             return 0;
@@ -288,16 +339,22 @@ fn _wgpu_dispatch_entry(ctx, shmod, need_bgl): i64 {
     return slot_e;
 }
 
-# Forget `shmod` (from _backend_wgpu_shader_module_release): its cached pipeline
-# would otherwise outlive it and match a later module at the same address.
+# Forget `shmod` before it is released (_backend_wgpu_shader_module_release,
+# shader_cache_release): a pipeline cached for it would otherwise outlive it and
+# match a later module at the same address. 4.5.3: in every context's cache, not
+# only `ctx`'s (which may be 0). A module dispatched on two contexts kept its
+# entry on the one it was not released on, and shader_cache_release, which has
+# no context, forgot nothing: the next module wgpu-native placed at the freed
+# address ran the released module's kernel.
 fn _wgpu_dispatch_forget(ctx, shmod): i64 {
-    var rs = load64(ctx + CTX_OFF_RENDER_STATE);
-    if (rs == 0) { return 0; }
-    var c = load64(rs + _WGPU_RS_MODULES);
-    if (c == 0) { return 0; }
-    for (var i = 0; i < _WGPU_DISPATCH_CACHE_N; i = i + 1) {
-        var e = c + 8 + i * 24;
-        if (load64(e) == shmod) { _wgpu_dispatch_entry_clear(e); }
+    if (shmod == 0) { return 0; }
+    var c = _wgpu_dispatch_caches;
+    while (c != 0) {
+        for (var i = 0; i < _WGPU_DISPATCH_CACHE_N; i = i + 1) {
+            var e = c + 8 + i * 24;
+            if (load64(e) == shmod) { _wgpu_dispatch_entry_clear(e); }
+        }
+        c = load64(c + _WGPU_DISPATCH_LINK);
     }
     return 0;
 }
@@ -322,10 +379,20 @@ fn _backend_wgpu_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     if (n > _WGPU_DISPATCH_MAX_BINDINGS) {
         return _wgpu_ctier_fail(GPU_ERR_BUFFER, "compute dispatch: more than 16 bindings");
     }
+    # 4.5.3 audit (finding 1007): each buffer is bound whole by its size (slot 13), not
+    # WGPU_WHOLE_SIZE, which reached Vulkan as a VK_WHOLE_SIZE range over wgpu's padding
+    # (_backend_wgpu_bind_group_create's header). A size-0 buffer has no range: refused here.
+    var sizes[128];   # _WGPU_DISPATCH_MAX_BINDINGS x 8
     for (var k = 0; k < n; k = k + 1) {
-        if (load64(bp + 8 + k * 16) == 0) {
+        var kb = load64(bp + 8 + k * 16);
+        if (kb == 0) {
             return _wgpu_ctier_fail(GPU_ERR_BUFFER, "compute dispatch: a null buffer in the binding array");
         }
+        var ks = wgpu_buffer_get_size(kb);
+        if (ks <= 0) {
+            return _wgpu_ctier_fail(GPU_ERR_BUFFER, "compute dispatch: a buffer of size 0 in the binding array");
+        }
+        store64(&sizes + k * 8, ks);
     }
     var need = n > 0;
     var e = _wgpu_dispatch_entry(ctx, shmod, need);
@@ -341,7 +408,7 @@ fn _backend_wgpu_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
             var w = ents + b * 56;
             store32(w + 8, b);
             store64(w + 16, load64(bp + 8 + b * 16));
-            store64(w + 32, WGPU_WHOLE_SIZE);
+            store64(w + 32, load64(&sizes + b * 8));   # offset 0, the whole buffer
         }
         var bgd = rs + _WGPU_RS_DESC;
         memset(bgd, 0, 48);
@@ -366,11 +433,17 @@ fn _backend_wgpu_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     var cpd[32];
     memset(&cpd, 0, 32);
     var pe = wgpu_command_encoder_begin_compute_pass(encoder, &cpd);
-    if (pe != 0) {
-        wgpu_compute_pass_set_pipeline(pe, load64(e + 8));
-        if (bg != 0) { wgpu_compute_pass_set_bind_group(pe, 0, bg, 0, 0); }
-        wgpu_compute_pass_dispatch(pe, x, y, z);
+    if (pe == 0) {
+        # 4.5.3: refused as _backend_wgpu_compute_pass_begin refuses it. The empty
+        # encoder was finished and submitted, and the dispatch that never ran
+        # returned 0.
+        wgpu_command_encoder_release(encoder);
+        if (bg != 0) { wgpu_bind_group_release(bg); }
+        return _wgpu_ctier_fail(GPU_ERR_OTHER, "compute dispatch: the compute pass did not begin");
     }
+    wgpu_compute_pass_set_pipeline(pe, load64(e + 8));
+    if (bg != 0) { wgpu_compute_pass_set_bind_group(pe, 0, bg, 0, 0); }
+    wgpu_compute_pass_dispatch(pe, x, y, z);
     var rc = _wgpu_compute_close(ctx, encoder, pe);
     if (bg != 0) { wgpu_bind_group_release(bg); }
     return rc;
