@@ -1,7 +1,13 @@
-# A native Windows (PE) build opens the drive-relative `/dev/dri/renderD128` read-write — a planted file is returned as the GPU render node — OPEN
+# A native Windows (PE) build opens the drive-relative `/dev/dri/renderD128` read-write — a planted file is returned as the GPU render node — RESOLVED
 
-**Status:** 🟡 **OPEN** — measured 2026-12-13 against mabda 4.5.3 (`8d4450c`), on cass with the file planted.
-**Placement:** mabda's next patch release (after 4.5.3) — the user places it.
+**Status:** ✅ **RESOLVED in mabda 4.5.4** (2026-12-18): `_native_open_drm_node` (so
+`native_open_render_node` and `native_probe_device`) and `native_nv_open_card_node` have a
+`CYRIUS_TARGET_WIN` arm that answers -ENOENT and opens nothing, the Linux body compiled out. On cass
+(Windows 11) with the plants in place, the repro below prints `render node fd: -2` (224 before).
+The same class in `src/wlclient.cyr` is fixed with it: `_wlc_lib_base` opened `/proc/self/maps`,
+reachable in a Windows build through `wlc_connect`, which then took its libc address from the
+planted file. CPU: `tests/tcyr/windows_paths.tcyr`. CHANGELOG [4.5.4].
+**Filed as:** open, measured 2026-12-13 against mabda 4.5.3 (`8d4450c`), on cass with the file planted.
 **Discovered:** 2026-12-13, by cyrius 6.7.20's review of its Windows path rule (its w4lib lane, wine's file trace); the plant
 measured on cass (Windows 11). Reported to this repo by the cyrius session; cyrius vendors this repo's release byte-identical
 and refolds the fix once it is released here.
