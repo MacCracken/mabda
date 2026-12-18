@@ -55,10 +55,12 @@ Nothing changes in a Linux build, and no public name or signature changes.
   the 2.8.9 copy now draws from every command; it still fails on any other in `programs/`.
 
 ### Tests
-- **`windows_paths.tcyr`** (new, 12 assertions) compiles the Windows arms into the Linux suite: the
-  stdlib first, then `CYRIUS_TARGET_WIN` defined over mabda's sources. Each path it passes opens on
-  the host, so without the arms it fails (the render node, the probe and the maps read). `cyrius
-  test --win` runs the same rows in a Windows build.
+- **`windows_paths.tcyr`** (new, 12 assertions) compiles the Windows arms into the Linux suite by
+  defining `CYRIUS_TARGET_WIN` in a Linux build. The define reaches the stdlib too, so the compile
+  prints a "duplicate fn" warning for each fn the Windows and Linux files both have; the Linux one
+  runs. Each path it passes opens on the host, so without the arms it fails (the render node, the
+  probe and the maps read; the card scan answers -ENOENT either way on a box with no nouveau card).
+  `cyrius test --win` runs the same rows in a Windows build.
 
 ### Verified
 - **On Windows 11**, with a plain file planted at `C:\dev\dri\renderD128` and `card0`, and a maps file at
