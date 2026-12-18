@@ -104,7 +104,7 @@ the root manifest only, so a consumer resolves them only by declaring
 the matching block below (both commented out in `cyrius.cyml`). chitra's
 own `thread` and `sankoch` do not come with it either: since
 4.1.7 `dist/mabda.deps` lists only the leaves the default (flag-off)
-bundle needs, so a PNG/JPEG build declares them in `[deps].stdlib`:
+bundle needs, so a PNG/JPEG build declares them itself:
 
 - **`-D MABDA_PNG`** / **`-D MABDA_JPEG`** (PNG / JPEG decode, baseline and progressive) →
   `[deps.chitra]` (tag `1.4.1`) and `[deps.sankoch]` (tag `2.8.9`; on cyrius 6.7.21 and later the
