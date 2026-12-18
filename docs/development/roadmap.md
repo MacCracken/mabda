@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.3**. Module/assertion/bundle counts live in the
+> **v4.5.4**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -12,7 +12,8 @@ sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21
 2026-06-19; v4.0–v4.0.2 2026-07-02; v4.0.3–v4.2.0 and the render tier MB1–MB5, v4.3.0–v4.3.1,
 2026-11-16; v4.4.0, compilers + NVIDIA, 2026-11-17; v4.5.0, textures + language, 2026-11-17;
 v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remaining filings and the
-BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07).
+BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07; v4.5.4, no drive-relative opens in
+a Windows build, 2026-12-18).
 
 ## The Long Arc
 
@@ -37,7 +38,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.3  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.4  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -217,6 +218,9 @@ across every supported vendor.
   needs cyrius to ship checked `dyn`.
 - **M10: samvada's `sys_recvmsg` is undefined on x86_64-windows** (`cyrius distlib` warns; mabda
   reaches it only under `-D MABDA_LOGIND`) — to be filed in samvada once its tree is clean.
+- **M12: chitra 1.4.1 does not compile beside cyrius 6.7.21's `sankoch` leaf** (2.10 renamed
+  `ERR_OOM` to `SANKOCH_ERR_OOM`), so since 4.5.4 mabda's tree takes sankoch from its tag 2.8.9
+  (`[deps.sankoch]`). Needs a chitra release on the new names; then back to the leaf.
 - **M11: `cyrius fmt --check dist/mabda.cyr` refuses the file** (>1028 KB, cyrfmt's `_MAX_FILE`) —
   cyrius's cap to raise; CI fmt-checks the sources only.
 - **wgpu-native fatal errors** (4.5.3 audit #1010) — on the pinned v29.0.1.1 a device loss, or a

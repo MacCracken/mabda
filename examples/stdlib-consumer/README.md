@@ -91,7 +91,7 @@ Notes on the steps:
   `no GPU available` to stderr and exits 1.
 
 `cyrius deps` reads `cyrius.cyml`, clones mabda at the tag pinned
-there (`4.5.3`) into the dep cache `$HOME/.cyrius/deps/mabda/4.5.3/`,
+there (`4.5.4`) into the dep cache `$HOME/.cyrius/deps/mabda/4.5.4/`,
 and copies its `dist/mabda.cyr` bundle into `lib/mabda.cyr` (a real
 file, not a symlink). The consumer then includes it with
 `include "lib/mabda.cyr"`.
@@ -102,12 +102,13 @@ This minimal example uses neither. mabda's own `cyrius.cyml` marks
 chitra and samvada `optional = true`, and cyrius reads `[features]` from
 the root manifest only, so a consumer resolves them only by declaring
 the matching block below (both commented out in `cyrius.cyml`). chitra's
-`thread` + `sankoch` stdlib leaves do not come with it either: since
+own `thread` and `sankoch` do not come with it either: since
 4.1.7 `dist/mabda.deps` lists only the leaves the default (flag-off)
 bundle needs, so a PNG/JPEG build declares them in `[deps].stdlib`:
 
 - **`-D MABDA_PNG`** / **`-D MABDA_JPEG`** (PNG / JPEG decode, baseline and progressive) →
-  `[deps.chitra]` (tag `1.4.1`), plus `thread` + `sankoch` in `[deps].stdlib`
+  `[deps.chitra]` (tag `1.4.1`) and `[deps.sankoch]` (tag `2.8.9`; on cyrius 6.7.21 and later the
+  `sankoch` stdlib leaf does not compile with chitra 1.4.1), plus `thread` in `[deps].stdlib`
   (one chitra dep serves both formats).
 - **KTX2 Zstandard / ZLIB supercompression** (4.5.0, no flag) → `sankoch` in `[deps].stdlib`
   and `include "lib/sankoch.cyr"`, then register its decoders:
@@ -123,7 +124,7 @@ bundle needs, so a PNG/JPEG build declares them in `[deps].stdlib`:
 This example is the **`@public`-API-stability regression test across
 the wgpu → native transition**. The pure-Cyrius native backends have
 now landed (AMD in v3.0, NVIDIA in v4.0), and `src/main.cyr` still
-compiles against the v4.5.3 mabda tag. None of its code changes has
+compiles against the v4.5.4 mabda tag. None of its code changes has
 been a mabda API change:
 
 - **v4.1.1** moved to the cyrius 6.6.0 `Result` pair-bind

@@ -13,28 +13,66 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
-## [Unreleased]
+## [4.5.4] — 2026-12-18
 
-### Changed
-- **`make seat-closeout-amd` / `-nvidia` refuse to start where the seat gates cannot pass.** From a
-  terminal inside a desktop session (`XDG_SESSION_TYPE` wayland / x11, or `WAYLAND_DISPLAY` /
-  `DISPLAY` set), over ssh, or while the display manager is active, `scripts/seat-closeout.sh` now
-  exits 3 before any gate runs, with the reason and the commands (stop the display manager from a
-  text console, run, start it again) in its log. It used to run every gate and fail the DRM-master
-  ones with `EACCES`, as the first 4.5.3 seat run did from a Hyprland terminal.
-  `SEAT_CLOSEOUT_FORCE=1` runs anyway and logs the skipped check. `make check-kernel-log` (CI)
-  holds each refusal, that no `make` ran before it, and the override.
+**A Windows build no longer opens `/dev/dri` or `/proc`.** Windows roots a `/`-rooted path on the
+current drive, and any local user may create `C:\dev` or `C:\proc` there, so the two places where
+mabda opens a Linux-only path read whatever file that user had planted. Filed by cyrius 6.7.20's
+review of its Windows path rule
+(`docs/development/issues/archived/2026-12-13-mabda-pe-build-opens-drive-relative-dev-dri.md`).
+Nothing changes in a Linux build, and no public name or signature changes.
 
 ### Fixed
-- **`programs/nvidia_surface_present_e2e.cyr` no longer promises 3 s a phase.** Its 180 frames are
-  paced by the program's own CPU fill of the test card, about 150 ms (9 vblanks) a frame at chew's
-  2560x1440, so a phase runs about 27 s, the same since 4.4.0 for both layouts. The expectation
-  line and the header say so.
+- **The DRM node opens open nothing in a Windows build and answer -ENOENT**, what a missing node
+  answers on Linux, so a native context is refused with `GPU_ERR_ADAPTER_NOT_FOUND` there:
+  `_native_open_drm_node` (behind `native_open_render_node`, `native_probe_device`,
+  `gpu_context_new_native` and `gpu_context_new_native_nvidia`) and `native_nv_open_card_node`,
+  each with a `CYRIUS_TARGET_WIN` arm and the Linux body compiled out. With a plain file planted at
+  `C:\dev\dri\renderD128`, `native_open_render_node()` returned a read-write handle to it as the
+  GPU's render node (224 on Windows 11), and `native_probe_device` went on to ask it for a DRM
+  version (-38). Every DRM ioctl is unrouted on Windows, so the context was refused there already.
+- **`wlc_connect` (`dist/mabda-wlclient.cyr`) no longer reads `/proc/self/maps` in a Windows
+  build**: `_wlc_lib_base` answers 0 there, so the connect returns -1 with "libc.so.6 is not
+  loaded". Its open is a raw `open` syscall, which cyrius routes to CreateFileW. A planted
+  `C:\proc\self\maps` naming a libc.so.6 chose the address the client read as libc's ELF header and
+  looked up the `dlopen` and `dlsym` it calls in; on Windows 11 the process died there with an
+  access violation. Found while fixing the filing.
+
+### Changed
+- **The toolchain pin moves 6.7.18 → 6.7.21**, and `cyrius.lock` with it. samvada 1.1.2, chitra
+  1.4.1 and sankoch 2.8.9 stay at the commits already locked; `cyrius deps` brings one more stdlib
+  leaf, `lib/alloc_scope.cyr`. mabda's own sources needed no change.
+- **sankoch is a git dep of mabda's tree (`[deps.sankoch]`, tag 2.8.9, optional), not the stdlib
+  leaf.** 6.7.21's leaf is sankoch 2.10.2, which renamed `ERR_OOM` to `SANKOCH_ERR_OOM`; chitra 1.4.1
+  reads the old name, so beside that leaf every compile of mabda's tree, and `cyrius distlib`,
+  stopped at `undefined variable 'ERR_OOM'`. 2.8.9 is the tag chitra pins. It and chitra are
+  `scope = "test"` now: a build that decodes no PNG / JPEG no longer has them in its compile, and
+  `dist/mabda.deps` keeps its nine leaves. **A consumer building with `-D MABDA_PNG` /
+  `-D MABDA_JPEG` on cyrius 6.7.21 needs the same tag**: take `sankoch` out of `[deps].stdlib` and
+  declare `[deps.sankoch]` (`docs/stdlib-integration.md`). One that uses sankoch only for KTX2 keeps
+  the leaf (the `asset_load` suite passes on 2.10.2 too).
+- **`make build-gpu-programs` ignores cyrius's "./lib/ shadows version-pinned" warning**, which
+  the 2.8.9 copy now draws from every command; it still fails on any other in `programs/`.
+
+### Tests
+- **`windows_paths.tcyr`** (new, 12 assertions) compiles the Windows arms into the Linux suite: the
+  stdlib first, then `CYRIUS_TARGET_WIN` defined over mabda's sources. Each path it passes opens on
+  the host, so without the arms it fails (the render node, the probe and the maps read). `cyrius
+  test --win` runs the same rows in a Windows build.
 
 ### Verified
-- The 4.5.3 seat runs, on `a70cd6b`: `make seat-closeout-amd` on the Cezanne, 88 of 88 native gates
-  and the example consumer on a clean boot; `make seat-closeout-nvidia` on chew, 23 of 23 with no
-  reboot; `make test-surface-wayland-e2e`, 24 of 24 on both boxes.
+- **On Windows 11**, with a plain file planted at `C:\dev\dri\renderD128` and `card0`, and a maps file at
+  `C:\proc\self\maps`: the filing's program prints `render node fd: -2` (224 with 4.5.3),
+  `native_nv_open_card_node` and `native_probe_device` answer -2, and `wlc_connect` returns -1 with its
+  reason (4.5.3: an access violation). The plants are removed. Under wine's file trace neither program
+  opens a `/`-rooted path.
+- **`windows_paths.tcyr`**: 12 of 12 on x86_64 Linux, on aarch64 (qemu), in a Windows build under wine
+  and on Windows 11. With the three sources reverted, 4 rows fail on Linux and 3 on Windows 11.
+- **CI's gates on x86_64, all green on 6.7.21**: 35 CPU suites (4.5.3: 34), 17,894 assertions
+  (17,882), the raw-include test, lint, deferrals, fmt, vet, the static gates, fixtures, fuzz, the
+  compile check of all 132 programs, the example's link and `distlib --check`. The bench was not run.
+- **Not run:** the GPU gates. No Linux code path changed, and both bundles differ from 4.5.3's by
+  the fix and the version line alone.
 
 ## [4.5.3] — 2026-12-07
 
@@ -2410,6 +2448,27 @@ Comment, header-block and guide text that contradicted the code, corrected witho
 - soorat moves to 4.5.3: its `surface.tcyr` stand-in context becomes `u8[216]` (or
   `GPU_CONTEXT_SIZE`) and its two struct-size pins follow (`GPU_CONTEXT_SIZE` 216,
   `BACKEND_SIZE` 672). Then v5.0 (`docs/development/roadmap.md`).
+
+### Changed after the audit (in the 4.5.3 tag)
+- **`make seat-closeout-amd` / `-nvidia` refuse to start where the seat gates cannot pass.** From a
+  terminal inside a desktop session (`XDG_SESSION_TYPE` wayland / x11, or `WAYLAND_DISPLAY` /
+  `DISPLAY` set), over ssh, or while the display manager is active, `scripts/seat-closeout.sh` now
+  exits 3 before any gate runs, with the reason and the commands (stop the display manager from a
+  text console, run, start it again) in its log. It used to run every gate and fail the DRM-master
+  ones with `EACCES`, as the first 4.5.3 seat run did from a Hyprland terminal.
+  `SEAT_CLOSEOUT_FORCE=1` runs anyway and logs the skipped check. `make check-kernel-log` (CI)
+  holds each refusal, that no `make` ran before it, and the override.
+
+### Fixed after the audit (in the 4.5.3 tag)
+- **`programs/nvidia_surface_present_e2e.cyr` no longer promises 3 s a phase.** Its 180 frames are
+  paced by the program's own CPU fill of the test card, about 150 ms (9 vblanks) a frame at chew's
+  2560x1440, so a phase runs about 27 s, the same since 4.4.0 for both layouts. The expectation
+  line and the header say so.
+
+### Verified after the audit
+- The 4.5.3 seat runs, on `a70cd6b`: `make seat-closeout-amd` on the Cezanne, 88 of 88 native gates
+  and the example consumer on a clean boot; `make seat-closeout-nvidia` on chew, 23 of 23 with no
+  reboot; `make test-surface-wayland-e2e`, 24 of 24 on both boxes.
 
 ## [4.5.2] — 2026-12-07
 

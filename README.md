@@ -9,7 +9,7 @@ all AGNOS GPU consumers build upon.
 Written in [Cyrius](https://github.com/MacCracken/cyrius), the AGNOS
 systems language.
 
-Version: 4.5.3 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
+Version: 4.5.4 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
 behind one stable public API. GA (3.0.0, 2026-06-02) added the pure-Cyrius
 **native AMD** path (amdgpu DRM / GFX9 / PM4); v3.1–v3.4 grew it — multi-queue,
 block-compressed + array/cube textures, an in-tree SPIR-V→GFX9 f64 compute
@@ -42,7 +42,9 @@ compilers, the asset loaders, the render graph and the build, each repair pinned
 them native AMD submits that could restage a queued job's command stream (each IB slice is now
 owned until its job retires), a GFX9 register choice that corrupted f64 values, and native AMD
 targets and textures whose rows were not a multiple of 256 bytes drawing and sampling at the wrong
-pitch (a 1366-wide window, a 36-wide texture); the context record is 216 bytes. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware
+pitch (a 1366-wide window, a 36-wide texture); the context record is 216 bytes. **v4.5.4** stops a Windows
+build opening `/dev/dri/*` and `/proc/self/maps`, which Windows roots on the current drive, and moves to
+cyrius 6.7.21. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware
 support* below.
 
 ## Features
@@ -121,8 +123,8 @@ bundle's own leaves (`dist/mabda.deps`). (The C launcher + `wgpu_ffi_init_table`
 launcher. The constructor picks the backend: no build flag does.)
 
 Extra deps opt in via compile flags: **PNG / JPEG asset loading**
-(`-D MABDA_PNG` / `-D MABDA_JPEG`) both pull `[deps.chitra]` (tag 1.4.1) + stdlib
-`thread`/`sankoch` (include their `lib/*.cyr` before `mabda`); **logind master
+(`-D MABDA_PNG` / `-D MABDA_JPEG`) both pull `[deps.chitra]` (tag 1.4.1) +
+`[deps.sankoch]` (tag 2.8.9) + stdlib `thread` (include their `lib/*.cyr` before `mabda`); **logind master
 delegation** (`-D MABDA_LOGIND`) pulls `[deps.samvada]` (tag 1.1.2; the consumer
 calls `samvada_native_init()` first — pure-Cyrius dbus, no C shim). **KTX2 zstd / zlib
 supercompression** (4.5.0) needs no flag: the consumer includes sankoch and registers its
@@ -222,7 +224,8 @@ backend is in production. Each retirement is gated on every consumer
 on that vendor having flipped voluntarily; calendar dates are not
 the gate.
 
-Linux is the only OS the native backend targets. macOS and Windows
+Linux is the only OS the native backend targets. A Windows build opens no DRM
+node: its native contexts answer `GPU_ERR_ADAPTER_NOT_FOUND` (4.5.4). macOS and Windows
 consumers stay on `wgpu`; cross-OS support beyond v5.1 is gated on a
 non-wgpu story for those targets, which is not currently scoped.
 See [ADR 006](docs/adr/006-native-cyrius-gpu-backend.md) for the
@@ -230,7 +233,7 @@ multi-backend rationale.
 
 ## Build
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.7.18+ and gcc
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.7.21+ and gcc
 (for the GPU integration test only — CPU tests and benchmarks need
 only `cyrius`).
 
@@ -298,7 +301,7 @@ mabda/
 │                        the soak and seat-closeout runners, fixture generators, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
-├── VERSION              4.5.3
+├── VERSION              4.5.4
 └── CHANGELOG.md
 ```
 

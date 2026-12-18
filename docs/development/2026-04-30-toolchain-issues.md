@@ -2,8 +2,9 @@
 
 **Date filed:** 2026-04-30 (v3.0.0-rc.1 cut)
 **Toolchain at filing:** `cyrius 5.7.48` (mabda's pin at filing; bumped to `5.11.28` 2026-05-12 ahead of rc.3 soak)
-**Last re-checked against:** `cyrius 6.7.18` (mabda 4.3.0, 2026-11-16) — the full CI gate set passes on 6.7.18
-with no source change for the toolchain move; E4 is new. (Before: `cyrius 6.7.5`, mabda 4.2.0 — A3, A4, B3, D3 and E3
+**Last re-checked against:** `cyrius 6.7.21` (mabda 4.5.4, 2026-12-18) — the CI gate set passes on 6.7.21 with
+sankoch taken from its tag 2.8.9: chitra 1.4.1 does not compile beside 6.7.21's `sankoch` leaf (roadmap M12); the
+entries below were not each re-run. (Before: `cyrius 6.7.18`, mabda 4.3.0 — no source change; E4 new. Earlier: `cyrius 6.7.5`, mabda 4.2.0 — A3, A4, B3, D3 and E3
 fixed upstream in 6.6.5; C4 relaxed. Earlier: `cyrius 6.5.29`, mabda 4.0.10 — Class A resolved upstream; see A1.)
 **Audience:** mabda contributors + the cyrius toolchain team. Each
 entry is the smallest reproducible footprint we hit; cross-referenced
