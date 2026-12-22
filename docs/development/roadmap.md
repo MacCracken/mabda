@@ -43,8 +43,8 @@ below).
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
                         binding code leave the tree
-  blocked upstream ─▶  WebGPU / WASM, trait Backend, two toolchain / samvada items —
-                        each lands in the first mabda release after its blocker clears
+  blocked upstream ─▶  WebGPU / WASM, wgpu-native's fatal errors and fixes, a stdlib name on
+                        Windows — each lands in the first mabda release after its blocker clears
 ```
 
 Every item the roadmap carries is in one of these. Version numbers are the order of work,
@@ -211,15 +211,11 @@ across every supported vendor.
 ## Blocked upstream — each lands in the first mabda release after its blocker clears
 
 - **WebGPU / WASM target** — needs the Cyrius WASM backend in the compiler.
-- **S7: a `trait Backend`** for the hand-rolled `backend_get_slot` / `BACKEND_SLOT_*` dispatch —
-  needs cyrius to ship checked `dyn`.
-- **M10: samvada's `sys_recvmsg` is undefined on x86_64-windows** (`cyrius distlib` warns; mabda
-  reaches it only under `-D MABDA_LOGIND`) — to be filed in samvada once its tree is clean.
-- **M12: chitra 1.4.1 does not compile beside cyrius 6.7.21's `sankoch` leaf** (2.10 renamed
-  `ERR_OOM` to `SANKOCH_ERR_OOM`), so since 4.5.4 mabda's tree takes sankoch from its tag 2.8.9
-  (`[deps.sankoch]`). Needs a chitra release on the new names; then back to the leaf.
-- **M11: `cyrius fmt --check dist/mabda.cyr` refuses the file** (>1028 KB, cyrfmt's `_MAX_FILE`) —
-  cyrius's cap to raise; CI fmt-checks the sources only.
+- **M10: `sys_recvmsg` is undefined on x86_64-windows** (`cyrius distlib` warns for both bundles; still
+  so on cyrius 6.8.0 with samvada 1.1.2, its newest tag). samvada calls it, and mabda reaches it only
+  under `-D MABDA_LOGIND`. The missing name is the stdlib's: its Windows syscall file has
+  `sys_sendmsg` (-38) and no `sys_recvmsg`, which every other target has. Reported to cyrius on
+  2026-12-22.
 - **wgpu-native fatal errors** (4.5.3 audit #1010) — on the pinned v29.0.1.1 a device loss, or a
   validation error wgpu raises at submit, aborts the process: `handle_error_fatal` runs in
   `wgpuQueueSubmit`, `wgpuDevicePoll`, `wgpuBufferGetConstMappedRange`, `wgpuSurfaceConfigure`,
@@ -248,6 +244,10 @@ vendors.
 
 Each is tracked here until the maintainer places it in a release (the source comments point
 at these names):
+- **S7: a `trait Backend`** for the hand-rolled `backend_get_slot` / `BACKEND_SLOT_*` dispatch. Its
+  blocker cleared: cyrius has checked `dyn` since 6.7.8, and a `b: dyn Backend` parameter over two
+  implementations builds and runs on 6.8.0. It is an internal refactor of every backend call, and
+  v5.1 may take the indirection out, so whether and when to do it is the maintainer's call.
 - **Texture-encoder follow-ons** (4.5.0 shipped BC7 and 4.5.2 BC1 / BC3 / BC4 / BC5; the decision is
   in `issues/archived/2026-10-13-gpu-texture-compression-encoder.md`): an **ASTC encoder**, which the
   Cezanne's texture unit cannot check (it does not sample ASTC), so a reference decoder would be

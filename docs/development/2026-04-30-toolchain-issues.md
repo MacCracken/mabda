@@ -2,9 +2,10 @@
 
 **Date filed:** 2026-04-30 (v3.0.0-rc.1 cut)
 **Toolchain at filing:** `cyrius 5.7.48` (mabda's pin at filing; bumped to `5.11.28` 2026-05-12 ahead of rc.3 soak)
-**Last re-checked against:** `cyrius 6.7.21` (mabda 4.5.4, 2026-12-18) — the CI gate set passes on 6.7.21 with
-sankoch taken from its tag 2.8.9: chitra 1.4.1 does not compile beside 6.7.21's `sankoch` leaf (roadmap M12); the
-entries below were not each re-run. (Before: `cyrius 6.7.18`, mabda 4.3.0 — no source change; E4 new. Earlier: `cyrius 6.7.5`, mabda 4.2.0 — A3, A4, B3, D3 and E3
+**Last re-checked against:** `cyrius 6.8.0` (mabda 4.5.5, 2026-12-22) — the CI gate set passes on 6.8.0 with no source
+change. E5 and E6 no longer hold, and `cyrius fmt --check` takes `dist/mabda.cyr`; the other entries below were not
+each re-run. (Before: `cyrius 6.7.21`, mabda 4.5.4 — sankoch taken from its tag 2.8.9, because chitra 1.4.1 did not
+compile beside 6.7.21's `sankoch` leaf; chitra 1.4.2 does, and the leaf is back since 4.5.5.) (Before: `cyrius 6.7.18`, mabda 4.3.0 — no source change; E4 new. Earlier: `cyrius 6.7.5`, mabda 4.2.0 — A3, A4, B3, D3 and E3
 fixed upstream in 6.6.5; C4 relaxed. Earlier: `cyrius 6.5.29`, mabda 4.0.10 — Class A resolved upstream; see A1.)
 **Audience:** mabda contributors + the cyrius toolchain team. Each
 entry is the smallest reproducible footprint we hit; cross-referenced
@@ -503,8 +504,12 @@ unconditionally, NOT silent on no-drift
 - **Upstream**: nothing to file — the wrapper already follows the pin; only direct `cycc` callers
   need to.
 
-### E5. distlib's Requires block counts names inside an `#ifdef` that is off (found 4.5.0, cyrius 6.7.18) — worked around in-tree
+### E5. distlib's Requires block counts names inside an `#ifdef` that is off (found 4.5.0, cyrius 6.7.18) — ✅ **no longer true on 6.8.0**
 
+- **Re-checked on 6.8.0** (mabda 4.5.5): direct `zstd_decompress` / `zlib_decompress_capped` calls in
+  `src/asset_load.cyr` under a define nothing sets leave `dist/mabda.deps` at its nine leaves, and
+  the bundle includes no `lib/sankoch.cyr`. Which release changed it was not traced. The decoders stay
+  registered by the consumer: that is public API since 4.5.0. The history below is kept.
 - **Symptom**: a stdlib call that only an `#ifdef`'d block makes still puts that leaf in the
   bundle's `# Requires` include block (and `dist/mabda.deps`), unconditionally, for every
   consumer. Found with KTX2 supercompression: direct `zstd_decompress` /
@@ -524,8 +529,11 @@ unconditionally, NOT silent on no-drift
 - **Upstream**: not filed. This is cyrius distlib's behaviour (sankoch is only the leaf it pulled
   in); whether to raise it there is the maintainer's call.
 
-### E6. Every cyrius compile re-copies the git-dep bundles into `lib/` (found 4.5.3, cyrius 6.7.18) — worked around in-tree
+### E6. Every cyrius compile re-copies the git-dep bundles into `lib/` (found 4.5.3, cyrius 6.7.18) — ✅ **no longer true on 6.8.0**
 
+- **Re-checked on 6.8.0** (mabda 4.5.5): both files keep their mtime across a `cyrius build`, a
+  `cyrius check` and a `cyrius test`. The Makefile's exclusion below stays: it does no harm, and the
+  tags in `cyrius.cyml` already stand for the bundles. The history below is kept.
 - **Symptom**: `lib/samvada.cyr` and `lib/chitra.cyr` get a new mtime at every `cyrius build`,
   `cyrius test` and `cyrius check`, with the same bytes, while the stdlib leaves keep theirs. A
   make rule that lists them goes stale at each compile, so a roll-up that builds its gates with
