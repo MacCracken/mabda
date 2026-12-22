@@ -95,20 +95,23 @@ disassembly). The new kernels are in the corpus, so the next `make test-native-s
   The SM75 schedule checker no longer carries state past an EXIT.
 
 ### Verified
-- **CI's gates on x86_64 with cyrius 6.8.0**: 35 CPU suites, 18,200 assertions (4.5.4: 17,894), the raw-include
+- **CI's gates on x86_64 with cyrius 6.8.0**: 35 CPU suites, 18,206 assertions (4.5.4: 17,894), the raw-include
   test, lint, deferrals, fmt, vet, the static gates, the ranga and f64 fixtures, five fuzz harnesses, the compile check of
   all 132 programs, the example consumer's object and `distlib --check`. The box has no GNU make and no SPIRV-Tools, so the
   recipes were run line by line, and what needs either was not run here: the Makefile's own self-tests and
   `make check-cf-fixtures` (the fixture was assembled by a scratch assembler that reproduces 4.5.4's byte for
   byte; CI runs `spirv-as` and `spirv-val` over the kernels).
-- **The compilers, in simulation**: every corpus kernel gives its lanes on both ISAs; of 14,000 random
-  GFX9 kernels with `break` / `continue` inside ifs all that compile run right (5 of the first 3,000 read
-  a mask nobody had saved before), and so do 5,000 with their blocks in another valid order; 1,536 f32
-  compares over special values match IEEE. Every kernel that compiled before keeps its exact code
-  unless it has one of the fixed shapes: 1,337 random ones and the 71 modules embedded in `programs/` and `tests/`,
-  ranga's among them.
+- **The compilers, in simulation**: every corpus kernel gives its lanes on both ISAs; of 14,000 random GFX9
+  kernels with `break` / `continue` inside ifs all that compile run right (5 of the first 3,000 read a mask
+  nobody had saved before), and so do 5,000 with their blocks in another valid order. A second generator
+  made 27,000 more, with uniform loads, f32 and unordered compares, f32 `Ldexp`, FToU and escapes from
+  either arm of an if: all that compile run right on both ISAs, up to the sign of an f64 min / max of +0 and
+  -0 on SM75, which GLSL leaves open. 1,536 f32 compares over special values match IEEE. Every kernel that
+  compiled before keeps its exact code unless it has one of the fixed shapes: 1,337 random ones and the 71
+  modules embedded in `programs/` and `tests/`, ranga's among them.
 - **`asset_load.tcyr` on Windows 11** 787 passed and 25 failed before the KTX2 fix, 812 and 0 with it; **on
-  arm64 macOS** 792 and 20 before, 812 and 0.
+  arm64 macOS** 792 and 20 before, 812 and 0. It passes on an Intel Mac and on aarch64 Linux too (a
+  Raspberry Pi, with `compiler_lower`, `compiler_compile`, `render`, `buffer` and `windows_paths`).
 - **Not run:** every GPU gate (`make test-gpu`, `test-native-all`, `test-nvidia-all`): this cut was made on a
   box with neither a Cezanne nor an NVIDIA card. The bench was run for its exit code, not its times.
 
