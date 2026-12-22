@@ -22,7 +22,7 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
 
 | Construct | Refused with | Where / why |
 | --- | --- | --- |
-| `OpConvertFToU` (WGSL `u32(f)`) | `MIR_ERR_UNSUPPORTED_OP` (-20) | Not lowered; `OpConvertFToS` is. *Shared.* |
+| `OpConvertFToU` of an **f64**, and a **vector** int / float conversion (`OpConvertFToU`, `FToS`) | `MIR_ERR_UNSUPPORTED_TYPE` (-21); a vector `FToS` is `MIR_ERR_UNSUPPORTED_OP` (-20) | No op converts an f64 to a u32; the conversions are scalar. The f32 scalar `FToU` compiles since 4.5.5. *Shared.* |
 | f32 float compares (`OpFOrd*` on f32) | `MIR_ERR_UNSUPPORTED_TYPE` (-21) | f64 only (F.7f.8). *Shared.* |
 | Unordered compares `OpFUnord*` (any width) | `MIR_ERR_UNSUPPORTED_OP` | Not lowered; GFX9's 0x69.. VOPC set is not wired (code read). *Shared.* |
 | Vector `OpSelect` | `MIR_ERR_UNSUPPORTED_TYPE` | Scalar results only (code read). *Shared.* |
@@ -56,6 +56,9 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
   uniform value stored (`o[lid.x] = WorkgroupId.x + 9`), all `CMP_ERR_FLAT_NONVGPR` (-78) on GFX9
   while SM75 compiled them. isel copies the operand into a VGPR ahead of the access
   (`_gisel_flat_srcs`; the `flat_uniform_*` control-flow kernels).
+- **`OpConvertFToU` from f32** (WGSL `u32(f)`), `MIR_ERR_UNSUPPORTED_OP` (-20) on both back ends: it
+  is the unsigned-division macro's `MIR_OP_CVT_U_F32`, `v_cvt_u32_f32` and `F2I.U32` toward zero
+  (the `cvt_f_to_u` kernel). *Shared.*
 
 ## Closed in 4.5.3 (why some old comments no longer apply)
 
