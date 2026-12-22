@@ -1038,7 +1038,8 @@ fn test_spirv_lower_vec_construct_extract() {
     return 0;
 }
 
-# N.10a — construct guards: wrong operand arity and a vector operand both fail loud.
+# N.10a — construct guards: too few or too many components, or another base type, fail loud. A vector
+# operand gives its own components (4.5.5; any was refused).
 fn test_spirv_lower_vec_construct_guards() {
     var buf[64];
     store32(&buf + 12, 32);
@@ -1059,12 +1060,26 @@ fn test_spirv_lower_vec_construct_guards() {
     store32(&buf + 24, 6); store32(&buf + 28, 13);
     store32(&buf + 32, 10); store32(&buf + 36, 11);
     assert_eq(_spirv_lower_composite_construct(&buf, 5, 5, &types, &m) < 0, 1, "wrong arity fails");
-    # a vector operand (%20) → nested-vector fails loud (deferred — see docs/archive/punchlists/3-2-punchlist.md)
+    # a vector operand (%20) among three: four components for a vec3
     mir_set_vector(&m, 20, MIR_T_F32 | (2 << 8), 10 | (11 << 16));
     store32(&buf + 20, (6 << 16) | 80);
     store32(&buf + 24, 6); store32(&buf + 28, 14);
     store32(&buf + 32, 20); store32(&buf + 36, 11); store32(&buf + 40, 10);
-    assert_eq(_spirv_lower_composite_construct(&buf, 5, 6, &types, &m) < 0, 1, "vector operand fails");
+    assert_eq(_spirv_lower_composite_construct(&buf, 5, 6, &types, &m), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "vec3(vec2, a, b) has a component too many");
+    # vec3(b, vec2): the scalar, then the vector's two
+    mir_set_const(&m, 12, MIR_T_F32, 0);
+    store32(&buf + 20, (5 << 16) | 80);
+    store32(&buf + 32, 12); store32(&buf + 36, 20);
+    assert_eq(_spirv_lower_composite_construct(&buf, 5, 5, &types, &m), 0, "vec3(b, vec2) builds");
+    assert_eq(mir_vec_comp(&m, 14, 0), 12, "  b");
+    assert_eq(mir_vec_comp(&m, 14, 1), 10, "  the vec2's x");
+    assert_eq(mir_vec_comp(&m, 14, 2), 11, "  and y");
+    assert_eq(mir_n_instrs(&m), 0, "  with no instruction");
+    mir_set_vector(&m, 21, MIR_T_U32 | (2 << 8), 10 | (11 << 16));
+    store32(&buf + 36, 21);
+    assert_eq(_spirv_lower_composite_construct(&buf, 5, 5, &types, &m), 0 - MIR_ERR_UNSUPPORTED_TYPE,
+      "a uvec2 in a vec3 is refused");
     return 0;
 }
 
@@ -2023,10 +2038,10 @@ fn test_spirv_lower_ftou() {
     return 0;
 }
 
-# 4.5.5 — an ordered compare of two f32 values widens both (MIR_OP_FCONVERT to f64), then takes the
-# f64 compare; it was MIR_ERR_UNSUPPORTED_TYPE. An f64 compare lowers as before, with no convert.
-# Operands of two widths, or vectors, are refused.
-fn test_spirv_lower_ford_f32() {
+# 4.5.5 — a compare of two f32 values widens both (MIR_OP_FCONVERT to f64), then takes the f64
+# compare; it was MIR_ERR_UNSUPPORTED_TYPE. An f64 compare lowers as before, with no convert.
+# Operands of two widths, or vectors, are refused. The unordered compares lower too.
+fn test_spirv_lower_float_compares() {
     var buf[64];
     memset(&buf, 0, 64);
     store32(&buf + 0, 0x07230203); store32(&buf + 4, 0x00010300);
@@ -2065,6 +2080,27 @@ fn test_spirv_lower_ford_f32() {
         assert_eq(mir_instr_flags(&m, 2) >> 8, _spirv_fcmp_to_vopc(op), "    with its predicate");
         i = i + 1;
     }
+    # the unordered six (181 .. 191): the opposite ordered compare, its mask inverted
+    var opp[48];
+    store64(&opp + 0, SPIRV_OP_FORD_NOTEQUAL); store64(&opp + 8, SPIRV_OP_FORD_EQUAL);
+    store64(&opp + 16, SPIRV_OP_FORD_GREATERTHANEQUAL); store64(&opp + 24, SPIRV_OP_FORD_LESSTHANEQUAL);
+    store64(&opp + 32, SPIRV_OP_FORD_GREATERTHAN); store64(&opp + 40, SPIRV_OP_FORD_LESSTHAN);
+    i = 0;
+    while (i < 6) {
+        var uop = SPIRV_OP_FUNORD_EQUAL + i * 2;
+        store32(&buf + 20, (5 << 16) | uop);
+        mir_mod_init(&m, &vals, 2560, &instrs, 1024, &ptrs, 128, &blocks, 32, 32);
+        _mir_set_val(&m, 7, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+        _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
+        assert_eq(_spirv_lower_one_instr(&buf, 5, 5, uop, &types, 0, 0, &m, &lsz), 0, "an unordered compare lowers");
+        assert_eq(mir_instr_flags(&m, 0) >> 8, _spirv_fcmp_to_vopc(load64(&opp + i * 8)), "  the opposite compare");
+        assert_eq(mir_instr_op(&m, 3), MIR_OP_CNDMASK, "  then the mask");
+        assert_eq(mir_instr_a(&m, 3), mir_instr_result(&m, 2), "    -1 when it does not hold");
+        assert_eq(mir_instr_b(&m, 3), mir_instr_result(&m, 1), "    0 when it does");
+        assert_eq(_spirv_op_has_result(uop), true, "  its result <id> is checked");
+        i = i + 1;
+    }
+    store32(&buf + 20, (5 << 16) | SPIRV_OP_FORD_LESSTHAN);
     mir_mod_init(&m, &vals, 2560, &instrs, 1024, &ptrs, 128, &blocks, 32, 32);
     _mir_set_val(&m, 7, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
     _mir_set_val(&m, 8, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);
@@ -3381,7 +3417,7 @@ fn main(): i64 {
     test_spirv_lower_untrusted_ids_bounded();
     test_spirv_lower_fdiv_f32_const_operand();
     test_spirv_lower_ftou();
-    test_spirv_lower_ford_f32();
+    test_spirv_lower_float_compares();
     test_spirv_lower_utof();
     test_spirv_lower_descriptor_set();
     test_spirv_lower_workgroup_size();

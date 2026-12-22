@@ -10,7 +10,7 @@
 # f64, vector composites), the compute builtins, OpAccessChain / OpLoad / OpStore of a bound
 # buffer (N.2b-2; vecN elements since N.10c), OpCompositeConstruct / Extract, the integer and
 # float ALU (OpUDiv / OpUMod / OpSDiv / OpSRem / OpSMod / OpFDiv expand to macros), integer and
-# ordered f64 compares, OpSelect, the conversions, the GLSL.std.450 math it names, and structured
+# float compares, OpSelect, the conversions, the GLSL.std.450 math it names, and structured
 # control flow: OpSelectionMerge / OpBranch / OpBranchConditional (N.7), OpLoopMerge and OpPhi
 # (4.1.0). Debug information (OpLine / OpNoLine, a NonSemantic.* OpExtInst) lowers to nothing
 # (4.5.3). Anything else fails loud: MIR_ERR_UNSUPPORTED_OP, or the LOWER_ERR_* naming the shape
@@ -59,6 +59,12 @@ const SPIRV_OP_FORD_LESSTHAN     = 184;
 const SPIRV_OP_FORD_GREATERTHAN  = 186;
 const SPIRV_OP_FORD_LESSTHANEQUAL  = 188;
 const SPIRV_OP_FORD_GREATERTHANEQUAL = 190;
+const SPIRV_OP_FUNORD_EQUAL        = 181;   # 4.5.5 — the unordered six: true when an operand is a NaN
+const SPIRV_OP_FUNORD_NOTEQUAL     = 183;
+const SPIRV_OP_FUNORD_LESSTHAN     = 185;
+const SPIRV_OP_FUNORD_GREATERTHAN  = 187;
+const SPIRV_OP_FUNORD_LESSTHANEQUAL  = 189;
+const SPIRV_OP_FUNORD_GREATERTHANEQUAL = 191;
 const SPIRV_OP_SELECT         = 169;   # F.7f.8 — cond ? x : y (v_bfi_b32 blend)
 const SPIRV_OP_RETURN         = 253;
 # Debug lines (4.5.3, audit #329): they lower to nothing, in a body and among a block's phis.
@@ -439,8 +445,7 @@ fn _spirv_cmp_to_mir(op): i64 {
 }
 
 # Ordered float comparison SPIR-V opcode → the GFX9 f64 VOPC opcode (or 0 if not an ordered float
-# cmp); an f32 compare is widened to f64 (4.5.5). F.7f.8. (Unordered OpFUnord* not wired; open, in
-# docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md.)
+# cmp); an f32 compare is widened to f64 (4.5.5). F.7f.8.
 fn _spirv_fcmp_to_vopc(op): i64 {
     if (op == SPIRV_OP_FORD_LESSTHAN) { return GFX9_VOPC_V_CMP_LT_F64; }
     if (op == SPIRV_OP_FORD_GREATERTHAN) { return GFX9_VOPC_V_CMP_GT_F64; }
@@ -451,11 +456,25 @@ fn _spirv_fcmp_to_vopc(op): i64 {
     return 0;
 }
 
+# 4.5.5 — an unordered comparison is the negation of the opposite ordered one (a <u b is
+# !(a >= b), true for a NaN): the ORDERED opcode whose inverted mask it is, or 0 for any other op.
+# glslang writes a plain `a != b` as OpFUnordNotEqual.
+fn _spirv_funord_opposite(op): i64 {
+    if (op == SPIRV_OP_FUNORD_EQUAL) { return SPIRV_OP_FORD_NOTEQUAL; }
+    if (op == SPIRV_OP_FUNORD_NOTEQUAL) { return SPIRV_OP_FORD_EQUAL; }
+    if (op == SPIRV_OP_FUNORD_LESSTHAN) { return SPIRV_OP_FORD_GREATERTHANEQUAL; }
+    if (op == SPIRV_OP_FUNORD_GREATERTHAN) { return SPIRV_OP_FORD_LESSTHANEQUAL; }
+    if (op == SPIRV_OP_FUNORD_LESSTHANEQUAL) { return SPIRV_OP_FORD_GREATERTHAN; }
+    if (op == SPIRV_OP_FUNORD_GREATERTHANEQUAL) { return SPIRV_OP_FORD_LESSTHAN; }
+    return 0;
+}
+
 # OpFOrd*(result, a, b) → an i32 bool (0/1). f64 compare → VCC (MIR_OP_F64_CMP, opcode in flags),
 # then cndmask(0, 1) reads VCC → result. The compare + cndmask are emitted adjacently (mabda-
 # generated, so VCC is live by construction); the bool is then a normal VGPR value (order-independent,
 # unlike a bare VCC). f64-const operands are materialized first (VOP3/VOPC has no 64-bit literal). F.7f.8.
-fn _spirv_lower_fcmp(m, vopc, a, b, result): i64 {
+# `inv` 1 writes the inverted mask (an unordered compare, 4.5.5).
+fn _spirv_lower_fcmp(m, vopc, a, b, result, inv): i64 {
     var ma = _spirv_f64_arg(m, a);  if (ma < 0) { return ma; }
     var mb = _spirv_f64_arg(m, b);  if (mb < 0) { return mb; }
     var ec = mir_emit(m, MIR_OP_F64_CMP, 0, MIR_T_U32, ma, mb, 0, vopc << 8);  if (ec < 0) { return ec; }
@@ -465,7 +484,9 @@ fn _spirv_lower_fcmp(m, vopc, a, b, result): i64 {
     # OpSelect of int consts still gets 0/1 (bfi(mask,1,0)). result = VCC ? -1 : 0. The result type is
     # MIR_T_BOOL — the MARKER that distinguishes a 0/-1 select mask (which OpSelect requires) from an
     # integer-compare bool (MIR_T_U32, lowered to VCC/SCC not a mask). (F.7f.8 review.)
-    var er = mir_emit(m, MIR_OP_CNDMASK, result, MIR_T_BOOL, z, ones, 0, 0);    if (er < 0) { return er; }
+    var no = if (inv == 1) { ones } else { z };
+    var yes = if (inv == 1) { z } else { ones };
+    var er = mir_emit(m, MIR_OP_CNDMASK, result, MIR_T_BOOL, no, yes, 0, 0);    if (er < 0) { return er; }
     return 0;
 }
 
@@ -1294,12 +1315,11 @@ fn _spirv_lower_smod(ptr, off, wc, m): i64 {
     return 0;
 }
 
-# OpCompositeConstruct %vecT %r %c0 %c1 [%c2 %c3] — build a vecN from N scalar components.
-# GFX9 has no vector registers, so this emits NO instructions: the result is a MIR_VK_VECTOR
-# packing the operand <id>s, which consumers (extract / component-wise ops / store) read back
-# via mir_vec_comp. MVP: exactly `count` SCALAR operands (a vector operand, or fewer/more than
-# count, fails loud; broader Construct is open — docs/development/issues/
-# 2026-12-07-native-gfx9-compiler-open-limits.md). N.10a.
+# OpCompositeConstruct %vecT %r %c0 [%c1 %c2 %c3] — build a vecN from scalars and smaller vectors
+# (vec4(v3, 1.0)), whose components together must be exactly N. GFX9 has no vector registers, so
+# this emits NO instructions: the result is a MIR_VK_VECTOR packing the scalar <id>s, a vector
+# operand's own components among them (4.5.5), which consumers (extract / component-wise ops /
+# store) read back via mir_vec_comp. Fewer or more components than N fail loud. N.10a.
 fn _spirv_lower_composite_construct(ptr, off, wc, types, m): i64 {
     if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var idb = spirv_hdr_id_bound(ptr);
@@ -1307,25 +1327,38 @@ fn _spirv_lower_composite_construct(ptr, off, wc, types, m): i64 {
     if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
     var count = mir_type_count(rty);
     if (count < 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    if (wc - 3 != count) { return 0 - MIR_ERR_UNSUPPORTED_OP; }   # scalar-per-component MVP
+    if (wc - 3 > count) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     # 4.5.3 (audit #335): the result <id> too, for the OpConstantComposite the seed pass hands here
     # (the dispatcher checks a body OpCompositeConstruct's), and each constituent by id_bound.
     var rr = _spirv_check_label(ptr, spirv_word(ptr, off + 2));
     if (rr < 0) { return rr; }
     var packed = 0;
+    var n = 0;           # components placed
     var i = 0;
-    while (i < count) {
+    while (i < wc - 3) {
         var c = _spirv_operand(ptr, m, spirv_word(ptr, off + 3 + i));
         if (c < 0) { return c; }
-        if (c >= 0x10000) { return 0 - MIR_ERR_ID_OOR; }          # 16-bit component-pack ceiling (defensive)
-        # Components must be scalar CONST/SSA values — the kinds the back end resolves as a
-        # VMOV/op source. This rejects a nested vector operand, a raw builtin, a pointer, or
-        # an undefined id (nested/mixed vectors are open, with broader Construct above).
-        var ck = mir_val_kind(m, c);
-        if (ck != MIR_VK_CONST) { if (ck != MIR_VK_SSA) { return 0 - MIR_ERR_UNSUPPORTED_OP; } }
-        packed = packed | (c << (i * 16));
+        var nc = 1;
+        if (mir_is_vector(m, c) == 1) {
+            nc = mir_type_count(mir_val_type(m, c));
+            if (mir_type_base(mir_val_type(m, c)) != mir_type_base(rty)) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        }
+        if (n + nc > count) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        var j = 0;
+        while (j < nc) {
+            var e = if (mir_is_vector(m, c) == 1) { mir_vec_comp(m, c, j) } else { c };
+            if (e >= 0x10000) { return 0 - MIR_ERR_ID_OOR; }      # 16-bit component-pack ceiling (defensive)
+            # Components must be scalar CONST/SSA values — the kinds the back end resolves as a
+            # VMOV/op source. This rejects a raw builtin, a pointer, or an undefined id.
+            var ck = mir_val_kind(m, e);
+            if (ck != MIR_VK_CONST) { if (ck != MIR_VK_SSA) { return 0 - MIR_ERR_UNSUPPORTED_OP; } }
+            packed = packed | (e << (n * 16));
+            n = n + 1;
+            j = j + 1;
+        }
         i = i + 1;
     }
+    if (n != count) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     return mir_set_vector(m, spirv_word(ptr, off + 2), rty, packed);
 }
 
@@ -1729,6 +1762,7 @@ fn _spirv_op_has_result(op): bool {
     if (op == SPIRV_OP_SMOD) { return true; }
     if (_spirv_cmp_to_mir(op) != 0) { return true; }
     if (_spirv_fcmp_to_vopc(op) != 0) { return true; }
+    if (_spirv_funord_opposite(op) != 0) { return true; }
     if (op == SPIRV_OP_SELECT) { return true; }
     if (_spirv_alu_to_mir(op) != 0) { return true; }
     if (op == SPIRV_OP_EXT_INST) { return true; }
@@ -1849,11 +1883,12 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         var cb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (cb < 0) { return cb; }
         return mir_emit(m, cop, spirv_word(ptr, off + 2), MIR_T_U32, ca, cb, 0, 0);
     }
-    # Ordered float comparison → a 0/-1 mask (F.7f.8), through the f64 compare. 4.5.5: an f32 one
-    # widens both operands first. Every f32 is exact in f64 and a NaN stays one, so the answer is
-    # the f32 compare's. (Unordered and vector compares are open limits, docs/development/issues/
-    # 2026-12-07-native-gfx9-compiler-open-limits.md.) Operand type checked from the first operand.
-    var fvopc = _spirv_fcmp_to_vopc(op);
+    # Float comparison → a 0/-1 mask (F.7f.8), through the f64 compare. 4.5.5: an f32 one widens
+    # both operands first (every f32 is exact in f64 and a NaN stays one, so the answer is the f32
+    # compare's), and an unordered one inverts the opposite ordered mask. (Vector compares are an
+    # open limit, docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md.)
+    var uopp = _spirv_funord_opposite(op);
+    var fvopc = _spirv_fcmp_to_vopc(if (uopp != 0) { uopp } else { op });
     if (fvopc != 0) {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var fa = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (fa < 0) { return fa; }   # 4.5.3
@@ -1866,7 +1901,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
             fty = MIR_T_F64;
         }
         if (fty != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        return _spirv_lower_fcmp(m, fvopc, fa, fb, spirv_word(ptr, off + 2));
+        return _spirv_lower_fcmp(m, fvopc, fa, fb, spirv_word(ptr, off + 2), if (uopp != 0) { 1 } else { 0 });
     }
     if (op == SPIRV_OP_SELECT) { return _spirv_lower_select(ptr, off, wc, types, m); }
     var mop = _spirv_alu_to_mir(op);
@@ -1946,12 +1981,16 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
             return 0;
         }
         # Ldexp(x, k) = x * 2^k. f64 reuses MIR_OP_F64_LDEXP (a=f64 x0, b=i32 exponent x1). The 2^k
-        # primitive consumers use for a hand-rolled exp. f32 Ldexp (v_ldexp_f32) is unwired — no
-        # native f32 consumer (the f32 path runs on wgpu, per the F.7f arithmetic-only decision); it
-        # fails loud below (an open limit, listed with the others in docs/development/issues/
-        # 2026-12-07-native-gfx9-compiler-open-limits.md).
+        # primitive consumers use for a hand-rolled exp. 4.5.5: f32 goes through it too, widened
+        # and then narrowed: the f64 product is exact, so there is one rounding.
         if (glsl == GLSL_STD450_LDEXP) {
-            if (mir_type_base(ety) != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+            if (ety == MIR_T_F32) {
+                var lw = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, x0, 0, 0, 0);      if (lw < 0) { return lw; }
+                var ls = _udiv_op(m, MIR_OP_F64_LDEXP, MIR_T_F64, lw, x1, 0, 0);    if (ls < 0) { return ls; }
+                var ln = mir_emit(m, MIR_OP_FCONVERT, rid, ety, ls, 0, 0, 0);       if (ln < 0) { return ln; }
+                return 0;
+            }
+            if (ety != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
             var ed = mir_emit(m, MIR_OP_F64_LDEXP, rid, ety, x0, x1, 0, 0);
             if (ed < 0) { return ed; }
             return 0;
