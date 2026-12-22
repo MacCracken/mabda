@@ -29,9 +29,8 @@ disassembly). The new kernels are in the corpus, so the next `make test-native-s
 **Upgrading.** What a consumer can see:
 - **A native kernel with one of the shapes under *Fixed* computes other values than before**, the right
   ones. Nothing to change; the compile happens at `gpu_shader_module_create_spirv`.
-- **Two shapes that compiled and read the wrong bytes are refused**: a column of a `row_major` matrix,
-  and an array of blocks (`bufs[i].member`), with `MIR_ERR_BAD_ACCESS_CHAIN` in
-  `gpu_last_shader_error()`.
+- **A column of a `row_major` matrix is refused** with `MIR_ERR_BAD_ACCESS_CHAIN` in
+  `gpu_last_shader_error()`: it compiled and read the wrong bytes.
 - **A lost wgpu device is `GPU_ERR_DEVICE_LOST`** from `gpu_compute_dispatch` and in
   `gpu_last_error()` after `rg_execute` / `rg_execute_mq`, where it was `GPU_ERR_VALIDATION`.
 - **`-D MABDA_PNG` / `-D MABDA_JPEG`**: move `[deps.chitra]` to 1.4.2, take `[deps.sankoch]` out if you
@@ -48,8 +47,9 @@ disassembly). The new kernels are in the corpus, so the next `make test-native-s
   chain was always taken for an array index of the result's own size. `s.b` in
   `buffer B { struct { vec2 a; float b; } s; }` read byte 4, not 8, and a column of a matrix whose
   `MatrixStride` is not its vector's std430 size (a std140 `mat2`) came from the wrong place. A
-  member now uses its `Offset` and a column its `MatrixStride`; what still cannot be addressed is
-  refused (above). Arrays and vectors in a block were right and do not change.
+  member now uses its `Offset`, a member of block 0 in an array of blocks (`bufs[0].b`) too, and a
+  column its `MatrixStride`; what still cannot be addressed is refused (above). Arrays and vectors in
+  a block were right and do not change.
 - **A phi whose merge block comes before its arms (native AMD).** SPIR-V allows the order header, merge,
   then, else. An integer operation on such a phi gave every lane lane 0's value. glslang does not
   emit that order.
