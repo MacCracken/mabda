@@ -158,6 +158,8 @@ const LOWER_ERR_ENTRY_AMBIGUOUS = 40;
 const SPIRV_DECO_ARRAY_STRIDE = 6;    # OpDecorate %arrayType ArrayStride <n>
 const SPIRV_OP_MEMBER_DECORATE = 72;  # OpMemberDecorate %struct <member> <decoration> <operands>
 const SPIRV_DECO_OFFSET       = 35;   # OpMemberDecorate %struct <member> Offset <bytes>
+const SPIRV_DECO_COL_MAJOR    = 5;    # OpMemberDecorate %struct <member> ColMajor (a matrix member)
+const SPIRV_DECO_MATRIX_STRIDE = 7;   # OpMemberDecorate %struct <member> MatrixStride <bytes>
 
 # ================================================================
 # Gap-closing pass: OpDecorate BuiltIn → a per-<id> side-table
@@ -663,15 +665,106 @@ fn _spirv_finish_ptr(m, rid, binding, elem, off_id, const_off, dynamic): i64 {
     return 0;
 }
 
-# OpAccessChain, MVP shape: pointer -> struct{ runtimearray<scalar or vecN> }, exactly two
-# indices: result-type(w1, pointer-to-element), result(w2, %ptr), base(w3, %var),
-# member-index(w4, const = 0), array-index(w5, id). Records a (binding, byte-
-# offset) access; byte offset = array_index * element_stride, in the VGPR off_id: a
-# constant index (overflow-guarded) is copied into one, a dynamic index multiplied
-# into one by a synth IMUL. Deeper nesting / non-zero member / non-pointer result-type all
-# fail loud (open: docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md). The
-# dynamic-index range vs the array length is an N.6/audit gate (runtime length not statically
-# known here).
+# ---- the block an access chain walks (4.5.5) ----------------------------------------------
+# Both scans read the module-level instructions before word `lim`, the chain's own offset (types,
+# decorations and global variables all precede the functions).
+
+# The type <id> the variable `base` points at (its OpVariable's pointer type, resolved), or 0.
+fn _spirv_var_pointee(ptr, lim, types, base, idb): i64 {
+    var off = SPIRV_HEADER_WORDS;
+    while (off < lim) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0; }
+        if (spirv_op(w0) == SPIRV_OP_VARIABLE && wc >= 4) {
+            if (spirv_word(ptr, off + 2) == base) {
+                var pt = spirv_word(ptr, off + 1);
+                if (pt >= idb) { return 0; }
+                if (spirv_type_kind(types, pt) != SPIRV_TYK_POINTER) { return 0; }
+                var pointee = spirv_type_p1(types, pt);
+                if (pointee >= idb) { return 0; }
+                return pointee;
+            }
+        }
+        off = off + wc;
+    }
+    return 0;
+}
+
+# The operand of `OpMemberDecorate <sid> <member> <which> [operand]`: 0 for a decoration that takes
+# none, -1 when the member has no such decoration.
+fn _spirv_member_deco(ptr, lim, sid, member, which): i64 {
+    var off = SPIRV_HEADER_WORDS;
+    while (off < lim) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0 - 1; }
+        if (spirv_op(w0) == SPIRV_OP_MEMBER_DECORATE && wc >= 4) {
+            if (spirv_word(ptr, off + 1) == sid && spirv_word(ptr, off + 2) == member) {
+                if (spirv_word(ptr, off + 3) == which) {
+                    if (wc < 5) { return 0; }
+                    return spirv_word(ptr, off + 4);
+                }
+            }
+        }
+        off = off + wc;
+    }
+    return 0 - 1;
+}
+
+# What the second index of a chain into the block at `base` does, by the type of the block's
+# member 0. ⛔ Until 4.5.5 nothing read that type: every second index was an array index and moved
+# by the std430 stride of the RESULT type, so `s.b` in `struct { struct { vec2 a; float b; } s; }`
+# read byte 4 (index 1 * 4) where b sits at byte 8, a row_major matrix column read four
+# consecutive words, and the first index of an array of blocks was taken for the member index.
+# Each compiled on both native back ends and read or wrote the wrong bytes.
+#   an array, a runtime array, a vector   index * `stride` (the pre-pass has checked ArrayStride)
+#   a struct                              the index names a member: that member's Offset
+#   a ColMajor matrix                     column * MatrixStride
+# Writes the byte step to *step and returns 0, or, for a struct member, writes its byte offset and
+# returns 1. Anything else (a RowMajor matrix, whose column is not contiguous; an array of blocks;
+# a layout with no decoration) is refused with MIR_ERR_BAD_ACCESS_CHAIN.
+fn _spirv_chain_step(ptr, lim, types, consts, base, aidx, idb, stride, step): i64 {
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    store64(step, stride);
+    var block = _spirv_var_pointee(ptr, lim, types, base, idb);
+    if (spirv_type_kind(types, block) != SPIRV_TYK_STRUCT) { return bad; }
+    var t0 = spirv_type_p1(types, block);
+    if (t0 == 0) { return bad; }
+    if (t0 >= idb) { return bad; }
+    var kind = spirv_type_kind(types, t0);
+    if (kind == SPIRV_TYK_RUNTIME_ARRAY) { return 0; }
+    if (kind == SPIRV_TYK_ARRAY) { return 0; }
+    if (kind == SPIRV_TYK_VECTOR) { return 0; }
+    if (kind == SPIRV_TYK_STRUCT) {
+        # SPIR-V requires a constant member index.
+        if (spirv_const_type(consts, aidx) == 0) { return bad; }
+        var member = spirv_const_value(consts, aidx);
+        if (member >= spirv_type_p0(types, t0)) { return bad; }
+        var at = _spirv_member_deco(ptr, lim, t0, member, SPIRV_DECO_OFFSET);
+        if (at < 0) { return bad; }
+        store64(step, at);
+        return 1;
+    }
+    # OpTypeMatrix has no table kind; its layout decorations are the member's in the block.
+    if (kind != SPIRV_TYK_NONE) { return bad; }
+    if (_spirv_member_deco(ptr, lim, block, 0, SPIRV_DECO_COL_MAJOR) < 0) { return bad; }
+    var cols = _spirv_member_deco(ptr, lim, block, 0, SPIRV_DECO_MATRIX_STRIDE);
+    if (cols <= 0) { return bad; }
+    store64(step, cols);
+    return 0;
+}
+
+# OpAccessChain into member 0 of a bound block, exactly two indices: result-type(w1,
+# pointer-to-element), result(w2, %ptr), base(w3, %var), member-index(w4, const = 0), index(w5,
+# id). The element is a scalar or a vecN: of member 0's (runtime) array, a component of its vector,
+# a member of its struct (4.5.5), or a column of its ColMajor matrix (4.5.5). Records a (binding,
+# byte-offset) access; the byte offset, index * step or the member's Offset (_spirv_chain_step),
+# goes in the VGPR off_id: a constant one (overflow-guarded) is copied into one, a dynamic index
+# multiplied into one by a synth IMUL. Deeper nesting / a non-zero member / a non-pointer
+# result-type all fail loud (open: docs/development/issues/
+# 2026-12-07-native-gfx9-compiler-open-limits.md). The dynamic-index range vs the array length is
+# an N.6/audit gate (runtime length not statically known here).
 fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     var idb = spirv_hdr_id_bound(ptr);
     if (wc != 6) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
@@ -718,6 +811,11 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     # MVP: single-member struct, the member index must be the constant 0.
     if (spirv_const_type(consts, midx) == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
     if (spirv_const_value(consts, midx) != 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    # What the index steps over is member 0's type, not the result's (4.5.5).
+    var step[8];
+    var how = _spirv_chain_step(ptr, off, types, consts, base, aidx, idb, stride, &step);
+    if (how < 0) { return how; }
+    stride = load64(&step);
     # constant array index -> materialize the constant byte offset into a VGPR. The index
     # must be an INTEGER constant (else its bits would be reinterpreted as the index), and
     # the byte offset must not overflow i32. The FLAT load/store emitter requires the per-lane
@@ -732,7 +830,8 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
             if (aty != MIR_T_U32) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
         }
         var civ = spirv_const_value(consts, aidx);
-        if (civ > (0x7FFFFFFF / stride)) { return 0 - MIR_ERR_OVERFLOW; }
+        if (how == 1) { civ = 1; }          # a struct member: its Offset, once
+        if (civ > 0) { if (stride > (0x7FFFFFFF / civ)) { return 0 - MIR_ERR_OVERFLOW; } }
         var coff = mir_alloc_synth_id(m);
         if (coff < 0) { return coff; }
         var em = mir_emit(m, MIR_OP_VMOV, coff, MIR_T_U32, civ * stride, 0, 0, MIR_FLAG_A_IMM);
