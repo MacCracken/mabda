@@ -2028,6 +2028,86 @@ fn test_cf_cvt_f_to_u_isa() {
     return 0;
 }
 
+# The byte offset the SOPP branch at p goes to (simm16 dwords from the next instruction).
+fn _isa_branch_to(isa, p): i64 {
+    var d = load32(isa + p) & 0xFFFF;
+    if (d >= 0x8000) { d = d - 0x10000; }
+    return p + 4 + d * 4;
+}
+
+# Every branch of an ISA that lands on an EXEC restore (s_or_b64 exec, exec, s[p] or s_mov_b64
+# exec, s[p]) must come after that pair was saved (s_and_saveexec_b64 s[p], vcc or s_mov_b64
+# s[p], exec): returns how many come before it, so would restore a pair they never saved.
+fn _isa_unsaved_restores(isa, len): i64 {
+    var bad = 0;
+    var p = 0;
+    while (p < len) {
+        var w = load32(isa + p);
+        var op = (w >> 16) & 0x7F;
+        var br = (w & 0xFF800000) == 0xBF800000 && (op == 2 || op == 4 || op == 5 || op == 8);
+        if (br) {
+            var t = _isa_branch_to(isa, p);
+            var pair = 0;
+            # s_or_b64 exec, exec, s[pair] ; s_mov_b64 exec, s[pair]
+            if ((load32(isa + t) & 0xFFFF00FF) == 0x87FE007E) { pair = (load32(isa + t) >> 8) & 0xFF; }
+            if ((load32(isa + t) & 0xFFFFFF80) == 0xBEFE0100) { pair = load32(isa + t) & 0x7F; }
+            if (pair != 0) {
+                var save = _isa_find(isa, len, 0xFFFFFFFF, 0xBE80206A | (pair << 16));
+                var lsave = _isa_find(isa, len, 0xFFFFFFFF, 0xBE80017E | (pair << 16));
+                if (save < 0) { save = lsave; }
+                if (lsave >= 0 && lsave < save) { save = lsave; }
+                if (save < 0 || p < save) { bad = bad + 1; }
+            }
+        }
+        p = p + 4;
+    }
+    return bad;
+}
+
+# 4.5.5 — a branch from outside a divergent region that targets the label the region ends at must
+# land after the region's EXEC restore: it never saved that pair. Two `continue` guards in one loop
+# are the shape: the second if ends at the latch, where the first one's skip goes. The skip ran
+# the second if's restore with an earlier iteration's mask, so a lane that had left the loop ran
+# the latch again (lane 5 of loop_two_continues gave 1002 for 1001 in simulation).
+fn test_cf_shared_end_label_isa() {
+    var isa[8192];
+    var len = _cfk_compile("loop_two_continues", &isa);
+    assert_eq(len > 0, 1, "loop_two_continues compiles");
+    # the latch: s_or_b64 exec, exec, s[96:97] (the second if), then s_or_b64 exec, exec, s[98:99]
+    var r2 = _isa_find(&isa, len, 0xFFFFFFFF, 0x87FE607E);
+    assert_eq(r2 > 0, 1, "  the second if's restore");
+    assert_eq(load32(&isa + r2 + 4), 0x87FE627E, "  then the first's");
+    var into = 0;
+    var past = 0;
+    var p = 0;
+    while (p < r2) {
+        if ((load32(&isa + p) & 0xFFFF0000) == 0xBF880000) {           # s_cbranch_execz
+            if (_isa_branch_to(&isa, p) == r2) { into = into + 1; }
+            if (_isa_branch_to(&isa, p) == r2 + 4) { past = past + 1; }
+        }
+        p = p + 4;
+    }
+    assert_eq(into, 1, "  one skip runs both restores: the second if's own");
+    assert_eq(past, 1, "  the first if's lands past the second's restore");
+    # The other way in: a uniform branch into the middle of a region (to a merge block inside it)
+    # saves the pair on its way, s_mov_b64 s[98:99], exec.
+    len = _cfk_compile("loop_uniform_into_region", &isa);
+    assert_eq(len > 0, 1, "loop_uniform_into_region compiles");
+    var sv = _isa_find(&isa, len, 0xFFFFFFFF, 0xBEE2017E);
+    assert_eq(sv > 0, 1, "  the uniform path saves EXEC into the region's pair");
+    assert_eq(load32(&isa + sv + 4) & 0xFFFF0000, 0xBF820000, "  right before its s_branch");
+    # over the whole corpus: no branch restores a pair saved only after it
+    var k = 0;
+    while (k < CFK_COUNT) {
+        if (cfk_refuse(k) == 0) {
+            len = _cfk_compile(cfk_name(k), &isa);
+            assert_eq(_isa_unsaved_restores(&isa, len), 0, cfk_name(k));
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main(): i64 {
     test_gfx9_abi_rsrc();
     test_gfx9_compile_f64_fma();
@@ -2079,5 +2159,6 @@ fn main(): i64 {
     test_cf_debug_info_compiles_alike();
     test_cf_flat_uniform_isa();
     test_cf_cvt_f_to_u_isa();
+    test_cf_shared_end_label_isa();
     return assert_summary();
 }
