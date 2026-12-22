@@ -23,7 +23,7 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
 | Construct | Refused with | Where / why |
 | --- | --- | --- |
 | `OpConvertFToU` of an **f64**, and a **vector** int / float conversion (`OpConvertFToU`, `FToS`) | `MIR_ERR_UNSUPPORTED_TYPE` (-21); a vector `FToS` is `MIR_ERR_UNSUPPORTED_OP` (-20) | No op converts an f64 to a u32; the conversions are scalar. The f32 scalar `FToU` compiles since 4.5.5. *Shared.* |
-| f32 float compares (`OpFOrd*` on f32) | `MIR_ERR_UNSUPPORTED_TYPE` (-21) | f64 only (F.7f.8). *Shared.* |
+| Float compares of **vectors** (`OpFOrd*`) | `MIR_ERR_UNSUPPORTED_TYPE` (-21) | Scalar operands only; f32 ones compile since 4.5.5. *Shared.* |
 | Unordered compares `OpFUnord*` (any width) | `MIR_ERR_UNSUPPORTED_OP` | Not lowered; GFX9's 0x69.. VOPC set is not wired (code read). *Shared.* |
 | Vector `OpSelect` | `MIR_ERR_UNSUPPORTED_TYPE` | Scalar results only (code read). *Shared.* |
 | f32 GLSL `Ldexp` | `MIR_ERR_UNSUPPORTED_TYPE` | f64 only (code read). *Shared.* |
@@ -59,6 +59,10 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
 - **`OpConvertFToU` from f32** (WGSL `u32(f)`), `MIR_ERR_UNSUPPORTED_OP` (-20) on both back ends: it
   is the unsigned-division macro's `MIR_OP_CVT_U_F32`, `v_cvt_u32_f32` and `F2I.U32` toward zero
   (the `cvt_f_to_u` kernel). *Shared.*
+- **Ordered compares of f32** (`OpFOrd*`), `MIR_ERR_UNSUPPORTED_TYPE` (-21) on both: the operands are
+  widened to f64 (exact for every f32, a NaN stays one) and take the f64 compare (`cmp_f32`,
+  `cmp_f32_nan`). A native f32 compare (`v_cmp_*_f32`, `FSETP`) would save two converts; it is an
+  optimization, and SM75 has no FSETP encoder yet. *Shared.*
 
 ## Closed in 4.5.3 (why some old comments no longer apply)
 
