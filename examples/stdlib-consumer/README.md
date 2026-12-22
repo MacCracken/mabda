@@ -107,8 +107,7 @@ own `thread` and `sankoch` do not come with it either: since
 bundle needs, so a PNG/JPEG build declares them itself:
 
 - **`-D MABDA_PNG`** / **`-D MABDA_JPEG`** (PNG / JPEG decode, baseline and progressive) →
-  `[deps.chitra]` (tag `1.4.1`) and `[deps.sankoch]` (tag `2.8.9`; on cyrius 6.7.21 and later the
-  `sankoch` stdlib leaf does not compile with chitra 1.4.1), plus `thread` in `[deps].stdlib`
+  `[deps.chitra]` (tag `1.4.2`), plus `thread` and `sankoch` in `[deps].stdlib`
   (one chitra dep serves both formats).
 - **KTX2 Zstandard / ZLIB supercompression** (4.5.0, no flag) → `sankoch` in `[deps].stdlib`
   and `include "lib/sankoch.cyr"`, then register its decoders:

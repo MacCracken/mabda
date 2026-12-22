@@ -62,22 +62,19 @@ matching `-D` flag, and the third needs no flag:
 - **PNG / JPEG asset loading** (baseline and progressive JPEG; `gpu_texture_load_png` /
   `gpu_texture_load_jpeg` in `src/asset_load.cyr`, gated on `#ifdef MABDA_PNG` /
   `#ifdef MABDA_JPEG`) — build with `-D MABDA_PNG` and/or `-D MABDA_JPEG`, add the
-  `chitra` decoder (one dep serves both formats), and supply the two deps its bundle
-  excludes: `thread` in the `stdlib` list above, and `sankoch`. On cyrius 6.7.21 and later take
-  sankoch from its tag 2.8.9, as below, and not as a `stdlib` leaf: the leaf's 2.10 renamed the
-  error codes chitra 1.4.1 reads (`ERR_OOM`), so chitra does not compile beside it (4.5.4):
+  `chitra` decoder (one dep serves both formats), and add the two stdlib leaves its bundle
+  excludes, `thread` and `sankoch`, to the `stdlib` list above:
 
   ```cyml
   [deps.chitra]
   git = "https://github.com/MacCracken/chitra.git"
-  tag = "1.4.1"
+  tag = "1.4.2"
   modules = ["dist/chitra.cyr"]
-
-  [deps.sankoch]
-  git = "https://github.com/MacCracken/sankoch.git"
-  tag = "2.8.9"
-  modules = ["dist/sankoch.cyr"]
   ```
+
+  chitra 1.4.2 needs sankoch 2.9.0 or later, the stdlib's leaf since cyrius 6.7.19. If your
+  manifest followed mabda 4.5.4, take its `[deps.sankoch]` (tag 2.8.9) out: chitra 1.4.2 does not
+  compile beside that one.
 
   A PNG / JPEG load is held to a decoded-bytes budget, its RGBA8 output (width x height x 4):
   256 MiB by default, which fits an 8192 x 8192 texture. A larger image is refused with
@@ -101,7 +98,7 @@ matching `-D` flag, and the third needs no flag:
 - **KTX2 Zstandard / ZLIB supercompression** (4.5.0; `gpu_texture_load_ktx2` on a file with
   `supercompressionScheme` 2 or 3). There is no define, and mabda never names sankoch: you bring
   the decoders. Add `sankoch` to the `stdlib` list above (a stdlib leaf; a PNG / JPEG build
-  already has it, from `[deps.sankoch]`), `include "lib/sankoch.cyr"`, and register its decoders once before loading:
+  already has it), `include "lib/sankoch.cyr"`, and register its decoders once before loading:
 
   ```cyrius
   gpu_ktx2_set_zstd_decoder(&zstd_decompress);          # scheme 2

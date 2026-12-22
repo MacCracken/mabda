@@ -75,9 +75,9 @@ WGPU_DIR   ?= deps/wgpu-native
 # `cyrius build`) fills it, and a bare lib/*.cyr that matches nothing is a missing file to make.
 # A stdlib leaf is rewritten only when its bytes change, so it costs a rebuild only then. The
 # git-dep bundles (GITDEP_LIBS: lib/<name>.cyr and lib/<name>_* for each [deps.<name>], today
-# lib/samvada.cyr, lib/chitra.cyr and lib/sankoch.cyr) are left out: every cyrius compile, `cyrius test` and
-# `cyrius check` included, unlinks and re-copies them, the same bytes under a new mtime
-# (docs/development/2026-04-30-toolchain-issues.md E6), so listing them would make each
+# lib/samvada.cyr and lib/chitra.cyr) are left out: before cyrius 6.8.0 every compile, `cyrius test`
+# and `cyrius check` included, unlinked and re-copied them, the same bytes under a new mtime
+# (docs/development/2026-04-30-toolchain-issues.md E6), so listing them made each
 # `cyrius build` in a roll-up turn every binary built before it stale. Their tags in cyrius.cyml
 # stand for them (cyrius.lock refuses a repointed tag). That leaves two cases to you: build/%.o
 # compiles lib/ as it stands (cycc resolves nothing), so after a [deps.*] tag bump run
@@ -1522,7 +1522,7 @@ test-native-texture-sample-e2e: build/native_texture_sample_e2e
 	./build/native_texture_sample_e2e
 
 # ⚠ -D MABDA_PNG is REQUIRED: gpu_texture_load_png is opt-in (it pulls
-# [deps.chitra] + [deps.sankoch]), so without the flag it compiles out and this
+# [deps.chitra] + thread/sankoch), so without the flag it compiles out and this
 # gate fails with a bare "FAIL: load_png" that looks like a decoder bug. The flag
 # was missing from this recipe from the target's introduction until v4.0.11, when
 # `make test-native-all` surfaced the gate as red — it had simply never been run.
@@ -2044,8 +2044,7 @@ check-gate-rollups:
 # cyrius stdlib and are filtered out — they are tracked upstream, not here.
 # Each program is checked with the -D flags its own build rule in this file passes
 # (native_present_logind_e2e needs -D MABDA_LOGIND for samvada_*), so the check
-# compiles what the build compiles. cyrius's warning that lib/ shadows the pinned stdlib is not a
-# program's: [deps.sankoch] puts sankoch 2.8.9 there on purpose (4.5.4, cyrius.cyml).
+# compiles what the build compiles.
 # Closes the Issue-2-class bug (missing includes compiling silently) from
 # docs/archive/issues/2026-04-19-phase0-build-broken.md. Until 4.5.3 it was in
 # neither CI nor test-all, so it had not run since it was written.
@@ -2057,8 +2056,7 @@ build-gpu-programs: check-program-write-lengths
 		defs=$$(grep -F '$$(CYRIUS) build ' $(firstword $(MAKEFILE_LIST)) | grep -F " $$f " \
 			| grep -oE -- '-D [A-Za-z_][A-Za-z0-9_]*' | sort -u | tr '\n' ' '); \
 		out=$$($(CYRIUS) check $$defs $$f 2>&1); rc=$$?; \
-		flagged=$$(echo "$$out" | grep -E '(warning|error):' \
-			| grep -vE '(warning|error):lib/|^warning: \./lib/ shadows version-pinned ' || true); \
+		flagged=$$(echo "$$out" | grep -E '(warning|error):' | grep -vE '(warning|error):lib/' || true); \
 		if [ $$rc -ne 0 ] || [ -n "$$flagged" ]; then \
 			echo "$$f (cyrius check $$defs: exit $$rc):"; echo "$$out"; fail=1; \
 		fi; \

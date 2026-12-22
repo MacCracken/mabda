@@ -123,8 +123,8 @@ bundle's own leaves (`dist/mabda.deps`). (The C launcher + `wgpu_ffi_init_table`
 launcher. The constructor picks the backend: no build flag does.)
 
 Extra deps opt in via compile flags: **PNG / JPEG asset loading**
-(`-D MABDA_PNG` / `-D MABDA_JPEG`) both pull `[deps.chitra]` (tag 1.4.1) +
-`[deps.sankoch]` (tag 2.8.9) + stdlib `thread` (include their `lib/*.cyr` before `mabda`); **logind master
+(`-D MABDA_PNG` / `-D MABDA_JPEG`) both pull `[deps.chitra]` (tag 1.4.2) + stdlib
+`thread`/`sankoch` (include their `lib/*.cyr` before `mabda`); **logind master
 delegation** (`-D MABDA_LOGIND`) pulls `[deps.samvada]` (tag 1.1.2; the consumer
 calls `samvada_native_init()` first — pure-Cyrius dbus, no C shim). **KTX2 zstd / zlib
 supercompression** (4.5.0) needs no flag: the consumer includes sankoch and registers its
