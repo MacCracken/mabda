@@ -645,7 +645,12 @@ fn _ktx2_level_span(bytes, len, idx, scheme, expected, min_off): i64 {
     return 0;
 }
 
-fn _ktx2_page_up(n): i64 { return ((n + 4095) / 4096) * 4096; }
+# The unit a decoded level is mapped and guarded in: a multiple of every page size mabda meets
+# (4 KiB; 16 KiB on Apple Silicon; up to 64 KiB on aarch64 Linux). ⛔ 4.5.5: it was 4096, and
+# mprotect refuses a 4 KiB-aligned guard on a kernel with larger pages, which the load took for
+# "no memory": most zstd / ZLIB KTX2 files were refused on arm64 macOS.
+const _KTX2_GUARD = 65536;
+fn _ktx2_page_up(n): i64 { return ((n + _KTX2_GUARD - 1) / _KTX2_GUARD) * _KTX2_GUARD; }
 
 # Unmap a decoded level's mapping, recording a failure on the error channel (it cannot fail
 # for the exact range mmap returned, but its return is checked: checklist item 5).
@@ -678,21 +683,26 @@ fn _ktx2_level_data(bytes, len, idx, scheme, expected, min_off, mapped_out): i64
     var fp = _ktx2_zstd_fn;
     if (scheme == KTX2_SC_ZLIB) { fp = _ktx2_zlib_fn; }
     if (fp == 0) { return 0 - GPU_ERR_FORMAT_UNSUPPORTED; }
-    # The level ends exactly where a PROT_NONE page begins, so a decoder that writes past its
-    # buffer faults instead of overwriting whatever was mapped next (4.5.0 audit).
+    # The level ends exactly where a PROT_NONE guard begins, so a decoder that writes past its
+    # buffer faults instead of overwriting whatever was mapped next (4.5.0 audit). A Windows build
+    # has no mprotect (cyrius's cyr_mprotect answers -38 there), so it decodes with the guard
+    # mapped but writable, and dst_cap alone holds the decoder. ⛔ Until 4.5.5 that -38 refused
+    # every supercompressed load on Windows as GPU_ERR_OUT_OF_MEMORY.
     var body = _ktx2_page_up(expected);
-    var base = mmap_anon(body + 4096);
+    var base = mmap_anon(body + _KTX2_GUARD);
     if (base == 0) { return 0 - GPU_ERR_OUT_OF_MEMORY; }
-    if (cyr_mprotect(base + body, 4096, 0) != 0) {
-        _ktx2_unmap(base, body + 4096);
+    #ifndef CYRIUS_TARGET_WIN
+    if (cyr_mprotect(base + body, _KTX2_GUARD, 0) != 0) {
+        _ktx2_unmap(base, body + _KTX2_GUARD);
         return 0 - GPU_ERR_OUT_OF_MEMORY;
     }
+    #endif
     var dst = base + body - expected;
     var got = 0 - 1;
     if (scheme == KTX2_SC_ZSTD) { got = fncall4(fp, bytes + boff, blen, dst, expected); }
     if (scheme == KTX2_SC_ZLIB) { got = fncall5(fp, bytes + boff, blen, dst, expected, expected); }
     if (got != expected) {
-        _ktx2_unmap(base, body + 4096);
+        _ktx2_unmap(base, body + _KTX2_GUARD);
         return 0 - GPU_ERR_CONTAINER_PARSE;                           # corrupt, short or long
     }
     store64(mapped_out, 1);
@@ -704,7 +714,7 @@ fn _ktx2_level_data(bytes, len, idx, scheme, expected, min_off, mapped_out): i64
 fn _ktx2_level_done(addr, expected, mapped): i64 {
     if (mapped == 1) {
         var body = _ktx2_page_up(expected);
-        _ktx2_unmap(addr + expected - body, body + 4096);
+        _ktx2_unmap(addr + expected - body, body + _KTX2_GUARD);
     }
     return 0;
 }
