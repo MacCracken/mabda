@@ -741,6 +741,38 @@ fn _gisel_to_vgpr(m, out, k, cap, id): i64 {
     return sid;
 }
 
+# ---- uniform values in SGPRs feeding a FLAT access (4.5.5) --------------------------------
+# GFX9's FLAT forms take the byte offset, and a store its data, from VGPRs only. A uniform value
+# (WorkgroupId.x, and what the scalar ALU makes of it) sits in an SGPR, so o[WorkgroupId.x] = v
+# and o[lid.x] = WorkgroupId.x stopped at encode with CMP_ERR_FLAT_NONVGPR where SM75, with one
+# register file, compiled them. Copy each of ops[0] (the offset) and ops[1] (a store's data, 0 for
+# a load or an immediate) that sits in an SGPR into a synth VGPR (v_mov_b32 at records k, k + 1),
+# rewriting ops[] to the copies. Anything else is left for the encoder: a constant value goes
+# through its scratch VGPR, a constant offset and an f64 value outside a pair still fail loud
+# (_cmp_vgpr_operand). Returns the new k, or a negative error.
+fn _gisel_flat_srcs(m, out, k, cap, ops): i64 {
+    var cap_ids = load64(m + 64);
+    var kk = k;
+    var j = 0;
+    while (j < 2) {
+        var id = load64(ops + j * 8);
+        var copy = 0;
+        if (id > 0) { if (id < cap_ids) { if (mir_val_kind(m, id) == MIR_VK_SSA) {
+                    if (mir_type_base(mir_val_type(m, id)) != MIR_T_F64) {
+                        if (_gisel_in_vgpr(m, out, kk, id) == 0) { copy = 1; }
+                    }
+                } } }
+        if (copy == 1) {
+            var sid = _gisel_to_vgpr(m, out, kk, cap, id);
+            if (sid < 0) { return sid; }
+            store64(ops + j * 8, sid);
+            kk = kk + 1;
+        }
+        j = j + 1;
+    }
+    return kk;
+}
+
 # MIR_OP_ISELECT: dst = cond ? tv : fv, cond an integer compare. Returns the new k.
 #   uniform cond, uniform 32-bit integer result, both values outside VGPRs
 #       -> s_cmp (if stale); s_cselect_b32 dst, tv, fv
@@ -1094,7 +1126,7 @@ fn gfx9_isel(m, out, out_len): i64 {
     var pr = _gisel_cf_prepass(m, n, cap_ids, &lpos, &lend, &lexit, &ldiv);
     if (pr < 0) { return pr; }
     var stk[384];      # GISEL_CF_MAX_DEPTH (8) * _CF_REC (48)
-    var sops[16];      # a SALU op's a / b after _gisel_salu_srcs (#1018)
+    var sops[16];      # a SALU op's a / b after _gisel_salu_srcs (#1018), a FLAT access's offset / data
     var depth = 0;
     var fl_id = 0;     # the condition whose flag the record at fl_k set
     var fl_k = 0 - 1;
@@ -1373,6 +1405,17 @@ fn gfx9_isel(m, out, out_len): i64 {
             if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
             a = load64(&sops + 0);
             b = load64(&sops + 8);
+        }
+        # A FLAT access reads a uniform offset or stored value through a VGPR copy (4.5.5).
+        if (op == MIR_OP_LOAD || op == MIR_OP_STORE) {
+            var data = if (op == MIR_OP_STORE && (ifl & MIR_FLAG_C_IMM) == 0) { c } else { 0 };
+            store64(&sops + 0, a);
+            store64(&sops + 8, data);
+            k = _gisel_flat_srcs(m, out, k, cap, &sops);
+            if (k < 0) { return k; }
+            if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+            a = load64(&sops + 0);
+            if (data != 0) { c = load64(&sops + 8); }
         }
         var rc = _gisel_one(m, out, k, op, res, a, b, c, ifl);
         if (rc < 0) { return rc; }

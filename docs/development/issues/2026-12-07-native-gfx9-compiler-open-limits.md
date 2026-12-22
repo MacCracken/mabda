@@ -22,7 +22,6 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
 
 | Construct | Refused with | Where / why |
 | --- | --- | --- |
-| A buffer indexed by a **uniform** value, e.g. `o[WorkgroupId.x] = v` | `CMP_ERR_FLAT_NONVGPR` (-78) | A FLAT access's offset must be a VGPR and isel inserts no SGPR-to-VGPR copy (`_cmp_vgpr_operand`). Per-workgroup result stores hit this. |
 | `OpConvertFToU` (WGSL `u32(f)`) | `MIR_ERR_UNSUPPORTED_OP` (-20) | Not lowered; `OpConvertFToS` is. *Shared.* |
 | f32 float compares (`OpFOrd*` on f32) | `MIR_ERR_UNSUPPORTED_TYPE` (-21) | f64 only (F.7f.8). *Shared.* |
 | Unordered compares `OpFUnord*` (any width) | `MIR_ERR_UNSUPPORTED_OP` | Not lowered; GFX9's 0x69.. VOPC set is not wired (code read). *Shared.* |
@@ -50,6 +49,13 @@ code is what `gpu_last_shader_error()` returns), or read from the code where not
 - **Two literals in one 2-source VOP3.** `_emit_vop3_2src` has one scratch VGPR, so it refuses
   (`CMP_ERR_VOP3_LITERAL`). Lowering never produces this (an integer op over two constants is
   const-folded, an f64 constant goes into a register pair first): a backstop.
+
+## Closed in 4.5.5 (CPU checks and an ISA simulator only: no Cezanne or NVIDIA run yet)
+
+- **A FLAT access with a uniform operand**: `o[WorkgroupId.x] = v`, `a[WorkgroupId.x + 3]`, and a
+  uniform value stored (`o[lid.x] = WorkgroupId.x + 9`), all `CMP_ERR_FLAT_NONVGPR` (-78) on GFX9
+  while SM75 compiled them. isel copies the operand into a VGPR ahead of the access
+  (`_gisel_flat_srcs`; the `flat_uniform_*` control-flow kernels).
 
 ## Closed in 4.5.3 (why some old comments no longer apply)
 
