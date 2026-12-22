@@ -9,7 +9,7 @@ all AGNOS GPU consumers build upon.
 Written in [Cyrius](https://github.com/MacCracken/cyrius), the AGNOS
 systems language.
 
-Version: 4.5.4 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
+Version: 4.5.5 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
 behind one stable public API. GA (3.0.0, 2026-06-02) added the pure-Cyrius
 **native AMD** path (amdgpu DRM / GFX9 / PM4); v3.1–v3.4 grew it — multi-queue,
 block-compressed + array/cube textures, an in-tree SPIR-V→GFX9 f64 compute
@@ -43,8 +43,10 @@ them native AMD submits that could restage a queued job's command stream (each I
 owned until its job retires), a GFX9 register choice that corrupted f64 values, and native AMD
 targets and textures whose rows were not a multiple of 256 bytes drawing and sampling at the wrong
 pitch (a 1366-wide window, a 36-wide texture); the context record is 216 bytes. **v4.5.4** stops a Windows
-build opening `/dev/dri/*` and `/proc/self/maps`, which Windows roots on the current drive, and moves to
-cyrius 6.7.21. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware
+build opening `/dev/dri/*` and `/proc/self/maps`, which Windows roots on the current drive. **v4.5.5**
+repairs native SPIR-V kernels that computed wrong values with no error (two `continue` guards in a loop on
+AMD, a nested struct or a matrix in a buffer on both), loads supercompressed KTX2 on Windows and arm64
+macOS, and moves to cyrius 6.8.0. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware
 support* below.
 
 ## Features
@@ -233,7 +235,7 @@ multi-backend rationale.
 
 ## Build
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.7.21+ and gcc
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.0+ and gcc
 (for the GPU integration test only — CPU tests and benchmarks need
 only `cyrius`).
 
@@ -301,7 +303,7 @@ mabda/
 │                        the soak and seat-closeout runners, fixture generators, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
-├── VERSION              4.5.4
+├── VERSION              4.5.5
 └── CHANGELOG.md
 ```
 

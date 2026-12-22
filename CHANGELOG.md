@@ -13,6 +13,105 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.5] — 2026-12-22
+
+**Native SPIR-V kernels that compiled and computed wrong values, and supercompressed KTX2 loads on
+Windows and arm64 macOS.** Three defects in the in-tree SPIR-V compilers gave wrong results with no
+error: one in the lowering both share (native AMD and NVIDIA) and two in the GFX9 back end. The two
+compilers also take six constructs they refused. The pin moves to cyrius 6.8.0. No public function is
+added, removed or renamed, and no signature changes.
+
+⚠ **The compiler changes have not run on a GPU.** They are checked on the CPU: the control-flow
+corpus and random kernels, compiled and run in a simulation of each ISA (GFX9 from llvm-mc's
+disassembly). The new kernels are in the corpus, so the next `make test-native-spirv-control-flow-e2e`
+(Cezanne) and `make test-nvidia-spirv-compute-e2e` (TU116) run them.
+
+**Upgrading.** What a consumer can see:
+- **A native kernel with one of the shapes under *Fixed* computes other values than before**, the right
+  ones. Nothing to change; the compile happens at `gpu_shader_module_create_spirv`.
+- **Two shapes that compiled and read the wrong bytes are refused**: a column of a `row_major` matrix,
+  and an array of blocks (`bufs[i].member`), with `MIR_ERR_BAD_ACCESS_CHAIN` in
+  `gpu_last_shader_error()`.
+- **A lost wgpu device is `GPU_ERR_DEVICE_LOST`** from `gpu_compute_dispatch` and in
+  `gpu_last_error()` after `rg_execute` / `rg_execute_mq`, where it was `GPU_ERR_VALIDATION`.
+- **`-D MABDA_PNG` / `-D MABDA_JPEG`**: move `[deps.chitra]` to 1.4.2, take `[deps.sankoch]` out if you
+  added it for 4.5.4, and list `sankoch` in `[deps].stdlib` again (`docs/stdlib-integration.md`).
+  chitra 1.4.2 needs sankoch 2.9.0 or later, the stdlib's since cyrius 6.7.19.
+
+### Fixed
+- **Two `continue` guards in one loop (native AMD).** `for (…) { if (a) continue; … if (b) continue; … }`
+  compiled, and lanes that had already left the loop could run on: a branch that skips a divergent
+  region to the label where it ends also ran the region's EXEC restore, with a mask an earlier
+  iteration had saved, or none had. A uniform `continue` before a divergent one, and a uniform if / else
+  whose else part holds a divergent `continue`, had the same defect. SM75 keeps no such mask and was right.
+- **An access chain into a nested struct or a matrix (native AMD and NVIDIA).** The second index of a
+  chain was always taken for an array index of the result's own size. `s.b` in
+  `buffer B { struct { vec2 a; float b; } s; }` read byte 4, not 8, and a column of a matrix whose
+  `MatrixStride` is not its vector's std430 size (a std140 `mat2`) came from the wrong place. A
+  member now uses its `Offset` and a column its `MatrixStride`; what still cannot be addressed is
+  refused (above). Arrays and vectors in a block were right and do not change.
+- **A phi whose merge block comes before its arms (native AMD).** SPIR-V allows the order header, merge,
+  then, else. An integer operation on such a phi gave every lane lane 0's value. glslang does not
+  emit that order.
+- **Zstandard and ZLIB KTX2 files load on Windows and on arm64 macOS.** Every one was refused on
+  Windows and most on Apple Silicon, with `GPU_ERR_OUT_OF_MEMORY` and "no memory to decode a
+  supercompressed level": the guard page behind each decoded level needs an mprotect, which Windows
+  has not, and was 4 KiB where those Macs' pages are 16 KiB. On Windows a level now decodes without
+  the guard, its size still the decoder's limit. Broken since 4.5.0.
+- **`GPU_ERR_DEVICE_LOST` and `GPU_ERR_OUT_OF_MEMORY` from two more wgpu paths**: the render graph's
+  refused command buffer, on the open error scope too, and a refused bind group in
+  `gpu_compute_dispatch`, which returned `GPU_ERR_VALIDATION` beside the code it had recorded. 4.5.3
+  taught the other paths to read wgpu's text.
+- **`read_buffer` / `read_buffer_capped` return 0 when the result cannot be allocated**, with
+  `GPU_ERR_OUT_OF_MEMORY` recorded; the process died on a write to address 0.
+
+### Changed
+- **Both native compilers take SPIR-V they refused** (`docs/development/issues/`
+  `2026-12-07-native-gfx9-compiler-open-limits.md`, whose table was re-checked row by row):
+  `OpConvertFToU` from f32 (WGSL `u32(f)`); `OpFOrd*` on f32; `OpFUnord*` on f32 and f64 (glslang's
+  plain `a != b`); GLSL `Ldexp` on f32; and `OpCompositeConstruct` with a vector among its operands
+  (`vec4(v3, 1.0)`). An f32 compare and `Ldexp` go through f64, exactly.
+- **Native AMD takes a uniform index and a uniform stored value**, `o[gl_WorkGroupID.x] = v` and
+  `o[i] = gl_WorkGroupID.x` (`CMP_ERR_FLAT_NONVGPR` before; NVIDIA took them). A value loaded from a
+  buffer is per lane to the compiler whatever its index.
+- **The toolchain pin moves 6.7.21 → 6.8.0**, and `cyrius.lock` with it. mabda's sources needed no
+  change for it.
+- **chitra 1.4.1 → 1.4.2, and sankoch is the stdlib leaf again** (2.10.2): chitra 1.4.2 compiles beside
+  it. In mabda's own manifest the leaf is test-scoped (`[test] stdlib`, with `assert` and `bench`), so
+  `dist/mabda.deps` keeps its nine leaves. samvada stays at 1.1.2.
+- **The texture-compression issue is closed and archived**; what it left (an ASTC encoder, a GPU
+  encoder, KTX2 supercompression encode, a BC1 cluster fit) is on the roadmap. The roadmap's
+  blocked list loses three entries: cyrfmt takes `dist/mabda.cyr`, chitra compiles beside the leaf, and
+  cyrius has the checked `dyn` a `trait Backend` waited for.
+
+### Tests
+- **16 control-flow kernels** (47 → 63) in `tests/spirv/control_flow/`, with three new heads (a nested
+  struct, a ColMajor and a RowMajor matrix); both compilers and both hardware gates run the corpus. A row over the
+  whole corpus checks that no branch reaches an EXEC restore whose mask it did not save.
+- Rows for each fix above that fail without it, in `compiler_lower`, `compiler_backend`,
+  `compiler_compile`, `render`, `target_tier`, `buffer`, `asset_load` and `windows_paths` (which compiles the
+  Windows arms into the Linux suite).
+- `compiler_backend`'s two ifs closing at one label had pinned the defective order; it pins the right one.
+  The SM75 schedule checker no longer carries state past an EXIT.
+
+### Verified
+- **CI's gates on x86_64 with cyrius 6.8.0**: 35 CPU suites, 18,200 assertions (4.5.4: 17,894), the raw-include
+  test, lint, deferrals, fmt, vet, the static gates, the ranga and f64 fixtures, five fuzz harnesses, the compile check of
+  all 132 programs, the example consumer's object and `distlib --check`. The box has no GNU make and no SPIRV-Tools, so the
+  recipes were run line by line, and what needs either was not run here: the Makefile's own self-tests and
+  `make check-cf-fixtures` (the fixture was assembled by a scratch assembler that reproduces 4.5.4's byte for
+  byte; CI runs `spirv-as` and `spirv-val` over the kernels).
+- **The compilers, in simulation**: every corpus kernel gives its lanes on both ISAs; of 14,000 random
+  GFX9 kernels with `break` / `continue` inside ifs all that compile run right (5 of the first 3,000 read
+  a mask nobody had saved before), and so do 5,000 with their blocks in another valid order; 1,536 f32
+  compares over special values match IEEE. Every kernel that compiled before keeps its exact code
+  unless it has one of the fixed shapes: 1,337 random ones and the 71 modules embedded in `programs/` and `tests/`,
+  ranga's among them.
+- **`asset_load.tcyr` on Windows 11** 787 passed and 25 failed before the KTX2 fix, 812 and 0 with it; **on
+  arm64 macOS** 792 and 20 before, 812 and 0.
+- **Not run:** every GPU gate (`make test-gpu`, `test-native-all`, `test-nvidia-all`): this cut was made on a
+  box with neither a Cezanne nor an NVIDIA card. The bench was run for its exit code, not its times.
+
 ## [4.5.4] — 2026-12-18
 
 **A Windows build no longer opens `/dev/dri` or `/proc`.** Windows roots a `/`-rooted path on the
