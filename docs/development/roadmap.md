@@ -51,15 +51,12 @@ Every item the roadmap carries is in one of these. Version numbers are the order
 not dates. A release that finds it needs a new launcher slot asks first: every slot forces
 every consumer to rebuild its launcher copy (84 slots since 4.5.2).
 
-Open but in no release: the texture-encoder follow-ons still outside a release (the ASTC
-encoder, a GPU compute encoder, KTX2 supercompression *encode*; BC1 / BC3 / BC4 / BC5 shipped in
-4.5.2 beside 4.5.0's BC7), tracked in `issues/2026-10-13-gpu-texture-compression-encoder.md`,
-and the native GFX9 compiler's open limits (each fails loud: a buffer indexed by a uniform
-value, `OpConvertFToU`, f32 and unordered float compares, vector `OpSelect`, f32 `Ldexp`, a bool
-`OpPhi` of integer compares, ...), tracked in
+Open but in no release: the texture-encoder follow-ons and everything else under "Awaiting
+placement" below, and the native SPIR-V compilers' open limits (each fails loud: a divergent
+`if (c) break;` as glslang writes it, vector compares and `OpSelect`, a bool `OpPhi` of integer
+compares, access chains past member 0's elements, ...), tracked in
 `issues/2026-12-07-native-gfx9-compiler-open-limits.md`. They wait for a consumer's request or
-the maintainer's call. ASTC cannot be checked against the Cezanne's texture unit, which does not
-sample it.
+the maintainer's call.
 
 ### wgpu retirement policy
 
@@ -247,10 +244,15 @@ New work lands in the release it belongs to, or here with its blocker named. Bef
 anything hardware-blocked, check the box (`lspci`): the dev box's GPU has been swapped between
 vendors.
 
-## Awaiting placement — open work the 4.5.3 audit found, no blocker, no release yet
+## Awaiting placement — open work with no blocker and no release yet (most of it found by the 4.5.3 audit)
 
 Each is tracked here until the maintainer places it in a release (the source comments point
 at these names):
+- **Texture-encoder follow-ons** (4.5.0 shipped BC7 and 4.5.2 BC1 / BC3 / BC4 / BC5; the decision is
+  in `issues/archived/2026-10-13-gpu-texture-compression-encoder.md`): an **ASTC encoder**, which the
+  Cezanne's texture unit cannot check (it does not sample ASTC), so a reference decoder would be
+  the only check; a **GPU compute encoder**, checked against the CPU reference, if it pays; **KTX2
+  supercompression *encode***; and a **BC1 cluster fit** (about 1 dB on photographs).
 - **Legacy bitmask DDS**: a legacy uncompressed (bitmask, non-FourCC) DDS such as A8R8G8B8 /
   X8R8G8B8 is refused (`GPU_ERR_CONTAINER_PARSE`, with a reason naming the layout). Loading one
   means reading its DDPF_RGB bit count, channel masks and byte order into an RGBA8 / BGRA8
