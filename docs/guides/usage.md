@@ -1,6 +1,6 @@
 # Usage Guide
 
-> Written against mabda 4.5.5 / Cyrius 6.8.0. See
+> Written against mabda 4.5.6 / Cyrius 6.8.0. See
 > [`docs/stdlib-integration.md`](../stdlib-integration.md) for
 > consumer-project setup (manifest, deps, launcher build rule), and
 > [`render-graph.md`](render-graph.md) if you want to orchestrate
@@ -14,7 +14,7 @@ Pull mabda in as a dep in your `cyrius.cyml`:
 ```cyml
 [deps.mabda]
 git = "https://github.com/MacCracken/mabda.git"
-tag = "4.5.5"
+tag = "4.5.6"
 modules = ["dist/mabda.cyr"]
 ```
 
@@ -300,6 +300,24 @@ NVIDIA they do nothing and return 0.
 `debug_compute_*` take a raw wgpu encoder instead: a `WGPUCommandEncoder`, or the
 `WGPURenderPassEncoder` that `rpb_pass_begin` returns. Never give them a tier
 pass. A tier pass is a mabda record, and wgpu-native would read it as an encoder.
+
+## Memory: `alloc_reset()` and `alloc_push`
+
+What mabda keeps for itself between calls (its record pools and lists, the preset
+colours, the BC tables, the error record) is not on the program's heap (4.5.6). A
+program may call `alloc_reset()`, or run part of its work inside an `alloc_push`
+scope, and go on calling mabda. What a call handed the program is the program's:
+
+- **A context, a render graph, a `Color`, a cache and an Err's payload are `alloc()`
+  blocks.** `alloc_reset()` takes them, so release the context and what was made on it
+  first, and make a new context after. A context also makes some of its state on the
+  first call that needs it: do not use one inside a scope that ends before it does.
+- **The records behind the object handles and the `gpu_*_new` descriptors are
+  mabda's.** `alloc_reset()` does not take one back, so release each one
+  (`gpu_*_release`, `gpu_*_free`), or it stays in use.
+- **Such a record made inside an `alloc_push` scope is the scope's**, and goes with
+  it. Release a GPU object before the scope's allocator is reset: the record is
+  memory, the object is the driver's.
 
 ## Error Handling
 

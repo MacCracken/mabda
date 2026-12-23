@@ -13,6 +13,67 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.6] — 2026-12-23
+
+**mabda's own state survives `alloc_reset()` and an `alloc_push` scope.** mabda took memory with
+`alloc()` once and kept the address in a global: the record pools, four lists, the preset
+colours, the BC tables, the SPIR-V label table, the error record and the Wayland client's tables. After
+the program's `alloc_reset()`, or the reset of the scope the first call ran in, that memory was the
+program's. The next call wrote over the program's data, or read it as mabda's: a wrong colour, wrong
+texels, a crash. Filed by cyrius 6.8.1's review. No public function is added, removed or renamed, and no
+signature changes. The pin stays 6.8.0.
+
+**Upgrading.** What a consumer can see:
+- **`alloc_reset()` no longer takes back a record you did not release.** The records behind the object
+  handles and the `gpu_*_new` descriptors made outside a scope are mabda's own memory now. Release each
+  one (`gpu_*_release`, `gpu_*_free`), or it stays in use. One made inside an `alloc_push` scope is still
+  the scope's and goes with it.
+- **A context, a render graph, a `Color` and an Err's payload are still ordinary `alloc()` blocks**, taken
+  by a reset like any other. `docs/guides/usage.md` has the rules in a section of its own.
+- **The bundle needs cyrius 6.7.19 or later** (`alloc_push`'s own helpers in `lib/alloc.cyr`).
+
+### Fixed
+- **The 26 record pools** (native AMD, NVIDIA and wgpu objects, passes and surfaces, and the `gpu_*_new`
+  descriptors). A take after a reset read its record size from the program's data and could hand one
+  address out twice, or crash. A pool's header is static now and its records are cut from private
+  mappings, reused as before.
+- **The wgpu lists**: the contexts that share a device, the layer buffers and the dispatch caches. A
+  context release, a layered draw or a shader module's release after a reset walked the program's data. A
+  context's layer node and dispatch cache are also given back with it; both stayed for the life of the
+  process, up to 2.9 KB a context.
+- **The native view set** (a render graph's transients), which every native object release reads.
+- **The error record.** `gpu_last_error_message()` read the program's data and each new error was written
+  over it. The buffers are static, so recording an error needs no memory; with none left it crashed.
+- **The preset colours** (`COLOR_WHITE()` and the six others), **the BC7 table and the BC1 / BC3 / BC4 /
+  BC5 table** (wrong texels with no error, or a crash) and **the SPIR-V label table** (each native compile
+  wrote up to 8 KiB of offsets over the program's data).
+- **The Wayland client's xdg-shell tables** (`dist/mabda-wlclient.cyr`): a second `wlc_connect` after a
+  reset handed libwayland the program's data as its interfaces and callbacks.
+
+### Changed
+- On cyrius-x (cx) and AGNOS, which have no private anonymous mapping, the kept memory is the global
+  heap's and is taken again after an `alloc_reset()`.
+
+### Tests
+- **`tests/tcyr/kept_reset.tcyr` and `tests/tcyr/kept_scope.tcyr`**: 12 rows for what a global keeps, each a
+  first call, a reset, the freed memory filled by the program, and the call again. The answer must be right
+  and the program's block unchanged, after `alloc_reset()` in the one and after a scope's reset in the
+  other. All 24 fail on 4.5.5, 14 of them by a crash. A loop of 100 resets takes no more memory and
+  leaves the mapping count flat.
+- Two rows in `render_tier` and `target_tier` counted on records of two pools being neighbours on the
+  heap. They make the neighbour themselves now, and `target_tier`'s asserts it.
+
+### Verified
+- **`make test-all` on x86_64 with cyrius 6.8.0**: 38 CPU suites, 18,292 assertions (4.5.5: 36 and 18,209), the
+  static gates, five fuzz harnesses, the compile check of all 132 programs, the example consumer's object
+  and `distlib --check`. The box has no SPIRV-Tools and no wgpu-native, so `make check-cf-fixtures` and the
+  example's link were not run there.
+- **`kept_reset`, `kept_scope` and `target_tier`** pass on aarch64 Linux (a Raspberry Pi), arm64 macOS, an Intel Mac
+  and Windows 11, and the two new suites on cx (`cxvm`). An AGNOS build was not run.
+- The filing's program prints `changed bytes 0` against `dist/mabda.cyr` (23 on 4.5.5).
+- **Not run:** every GPU gate (`make test-gpu`, `test-native-all`, `test-nvidia-all`): the box has no supported
+  GPU. The records and lists changed here are the ones those gates use, so run them on the next box that has one.
+
 ## [4.5.5] — 2026-12-22
 
 **Native SPIR-V kernels that compiled and computed wrong values, and supercompressed KTX2 loads on

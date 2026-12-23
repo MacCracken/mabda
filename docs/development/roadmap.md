@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.5**. Module/assertion/bundle counts live in the
+> **v4.5.6**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -14,7 +14,7 @@ sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21
 v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remaining filings and the
 BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07; v4.5.4, no drive-relative opens in
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
-arm64 macOS, 2026-12-22).
+arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23).
 
 ## The Long Arc
 
@@ -39,7 +39,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.5  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.6  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
