@@ -160,6 +160,16 @@ fn _mabda_keep(n): i64 {
     #endif
 }
 
+# Give back a block `_mabda_keep(n)` answered. Heap on cx and agnos, where one block is never freed.
+fn _mabda_drop(p, n): i64 {
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    cyr_munmap(p, n);
+    #endif
+    #endif
+    return 0;
+}
+
 # How many times alloc_reset() has taken back what _mabda_keep answered: cx's and agnos's count,
 # and 0 where the blocks are mappings.
 fn _mabda_keep_resets(): i64 {
@@ -210,18 +220,21 @@ fn _mabda_kept_lost(mark): i64 {
 # A record taken inside an alloc_push scope is still the scope's: alloc() serves it, and it goes
 # with the scope whether it was given back or not. So it is never queued. The pool counts it as
 # owed instead, and cuts one record of its own for a later take inside a scope: a loop that makes
-# and releases inside one long scope settles on the queue, as it does outside.
+# and releases inside one long scope settles on the queue, as it does outside. (Such a later record
+# is the pool's: one never given back stays in use.)
 #
 # Pool (_RECPOOL_SIZE = 72 bytes, one of the _RECPOOL_MAX static headers):
 #   +0:  head  (the oldest queued record, 0 = none)
 #   +8:  tail  (the newest queued record)
 #   +16: queued (count)
 #   +24: payload size (bytes)
-#   +32: the chunk's next free byte (4.5.6)
-#   +40: the chunk's end
+#   +32: the chunk records are cut from, 0 at first (4.5.6)
+#   +40: the bytes cut so far (_mabda_used)
 #   +48: owed: records alloc() served inside a scope that were given back
 #   +56: list: the records in use that their owner links together (_recpool_list_add; 0 = none)
 #   +64: the heap's reset count the records date from (_mabda_kept_lost; cx and agnos)
+# Chunk: +0 the offset of its next free byte, +8 where cutting ends, then the records from
+# +_RECPOOL_CHUNK_HDR.
 # Record: the payload [0, size), then a 16-byte trailer the payload never covers:
 #   +size:     the queue link (the next queued record; 0 while taken)
 #   +size + 8: the state, tagged with the record's pool p: _RECPOOL_LIVE ^ p (taken),
@@ -240,7 +253,8 @@ fn _mabda_kept_lost(mark): i64 {
 const _RECPOOL_SIZE       = 72;
 const _RECPOOL_QUARANTINE = 16;
 const _RECPOOL_CHUNK      = 32768;   # bytes mapped at a time (a larger record: its size + the room)
-const _RECPOOL_ROOM       = 4096;    # of them never cut, at the chunk's end
+const _RECPOOL_CHUNK_HDR  = 16;
+const _RECPOOL_ROOM       = 4608;    # of them never cut, at the chunk's end
 const _RECPOOL_MAX        = 48;      # mabda has 30 pools (the _recpool_new calls in src/); the rest are the tests'
 const _RECPOOL_LIVE = 0x4556494C4C4F4F50;   # "POOLLIVE"
 const _RECPOOL_LENT = 0x544E454C4C4F4F50;   # "POOLLENT"
@@ -320,18 +334,39 @@ fn _recpool_take_kept(p): i64 {
     return r;
 }
 
-# The next `n` bytes of the pool's chunk, a new chunk when they do not fit, or 0.
+# The next `n` bytes of the pool's chunk, a new chunk when they do not fit, or 0. The count in the
+# chunk moves atomically, so two threads that each make a record at once get one each, as alloc()
+# served them through 4.5.5; the queue is still one thread's (above).
 fn _recpool_cut(p, n): i64 {
-    var r = load64(p + 32);
-    if (r + n > load64(p + 40)) {
-        var chunk = _RECPOOL_CHUNK;
-        if (n + _RECPOOL_ROOM > chunk) { chunk = n + _RECPOOL_ROOM; }
-        r = _mabda_keep(chunk);
-        if (r == 0) { return 0; }
-        store64(p + 40, r + chunk - _RECPOOL_ROOM);
+    while (1 == 1) {
+        var chunk = load64(p + 32);
+        if (chunk != 0) {
+            var at = atomic_fetch_add(chunk, n);
+            if (at + n <= load64(chunk + 8)) {
+                atomic_fetch_add(p + 40, n);
+                return chunk + at;
+            }
+        }
+        var size = _RECPOOL_CHUNK;
+        if (_RECPOOL_CHUNK_HDR + n + _RECPOOL_ROOM > size) { size = _RECPOOL_CHUNK_HDR + n + _RECPOOL_ROOM; }
+        var fresh = _mabda_keep(size);
+        if (fresh == 0) { return 0; }
+        store64(fresh, _RECPOOL_CHUNK_HDR);
+        store64(fresh + 8, size - _RECPOOL_ROOM);
+        # Another thread's chunk is in already: that one serves both.
+        if (atomic_cas(p + 32, chunk, fresh) == 0) { _mabda_drop(fresh, size); }
     }
-    store64(p + 32, r + n);
-    return r;
+    return 0;
+}
+
+# The global heap's use and the bytes every pool has cut: what mabda and the program have taken and
+# alloc_used() alone no longer shows. The tests' and the GPU gates' growth checks read it.
+fn _mabda_used(): i64 {
+    var n = alloc_used();
+    for (var i = 0; i < _recpool_count; i = i + 1) {
+        if (i < _RECPOOL_MAX) { n = n + load64(&_recpool_headers + i * _RECPOOL_SIZE + 40); }
+    }
+    return n;
 }
 
 # ---- a pool's list (4.5.6) ----
