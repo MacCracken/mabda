@@ -1479,6 +1479,16 @@ fn _mabda_keep(n): i64 {
     #endif
 }
 
+# Give back a block `_mabda_keep(n)` answered. Heap on cx and agnos, where one block is never freed.
+fn _mabda_drop(p, n): i64 {
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    cyr_munmap(p, n);
+    #endif
+    #endif
+    return 0;
+}
+
 # How many times alloc_reset() has taken back what _mabda_keep answered: cx's and agnos's count,
 # and 0 where the blocks are mappings.
 fn _mabda_keep_resets(): i64 {
@@ -1529,18 +1539,22 @@ fn _mabda_kept_lost(mark): i64 {
 # A record taken inside an alloc_push scope is still the scope's: alloc() serves it, and it goes
 # with the scope whether it was given back or not. So it is never queued. The pool counts it as
 # owed instead, and cuts one record of its own for a later take inside a scope: a loop that makes
-# and releases inside one long scope settles on the queue, as it does outside.
+# and releases inside one long scope settles on the queue, as it does outside. (Such a later record
+# is the pool's: one never given back stays in use.) What a context or a surface keeps in a record
+# is never the scope's (_recpool_keep).
 #
 # Pool (_RECPOOL_SIZE = 72 bytes, one of the _RECPOOL_MAX static headers):
 #   +0:  head  (the oldest queued record, 0 = none)
 #   +8:  tail  (the newest queued record)
 #   +16: queued (count)
 #   +24: payload size (bytes)
-#   +32: the chunk's next free byte (4.5.6)
-#   +40: the chunk's end
+#   +32: the chunk records are cut from, 0 at first (4.5.6)
+#   +40: the bytes cut so far (_mabda_used)
 #   +48: owed: records alloc() served inside a scope that were given back
 #   +56: list: the records in use that their owner links together (_recpool_list_add; 0 = none)
 #   +64: the heap's reset count the records date from (_mabda_kept_lost; cx and agnos)
+# Chunk: +0 the offset of its next free byte, +8 where cutting ends, then the records from
+# +_RECPOOL_CHUNK_HDR.
 # Record: the payload [0, size), then a 16-byte trailer the payload never covers:
 #   +size:     the queue link (the next queued record; 0 while taken)
 #   +size + 8: the state, tagged with the record's pool p: _RECPOOL_LIVE ^ p (taken),
@@ -1559,7 +1573,8 @@ fn _mabda_kept_lost(mark): i64 {
 const _RECPOOL_SIZE       = 72;
 const _RECPOOL_QUARANTINE = 16;
 const _RECPOOL_CHUNK      = 32768;   # bytes mapped at a time (a larger record: its size + the room)
-const _RECPOOL_ROOM       = 4096;    # of them never cut, at the chunk's end
+const _RECPOOL_CHUNK_HDR  = 16;
+const _RECPOOL_ROOM       = 4608;    # of them never cut, at the chunk's end
 const _RECPOOL_MAX        = 48;      # mabda has 30 pools (the _recpool_new calls in src/); the rest are the tests'
 const _RECPOOL_LIVE = 0x4556494C4C4F4F50;   # "POOLLIVE"
 const _RECPOOL_LENT = 0x544E454C4C4F4F50;   # "POOLLENT"
@@ -1618,7 +1633,7 @@ fn _recpool_lend(p): i64 {
 }
 
 # _recpool_take for a record that must outlive any scope: a node of a list a global heads
-# (_recpool_list_add).
+# (_recpool_list_add), or what _recpool_keep copies to.
 fn _recpool_take_kept(p): i64 {
     if (p == 0) { return 0; }
     _recpool_refresh(p);
@@ -1639,18 +1654,39 @@ fn _recpool_take_kept(p): i64 {
     return r;
 }
 
-# The next `n` bytes of the pool's chunk, a new chunk when they do not fit, or 0.
+# The next `n` bytes of the pool's chunk, a new chunk when they do not fit, or 0. The count in the
+# chunk moves atomically, so two threads that each make a record at once get one each, as alloc()
+# served them through 4.5.5; the queue is still one thread's (above).
 fn _recpool_cut(p, n): i64 {
-    var r = load64(p + 32);
-    if (r + n > load64(p + 40)) {
-        var chunk = _RECPOOL_CHUNK;
-        if (n + _RECPOOL_ROOM > chunk) { chunk = n + _RECPOOL_ROOM; }
-        r = _mabda_keep(chunk);
-        if (r == 0) { return 0; }
-        store64(p + 40, r + chunk - _RECPOOL_ROOM);
+    while (1 == 1) {
+        var chunk = load64(p + 32);
+        if (chunk != 0) {
+            var at = atomic_fetch_add(chunk, n);
+            if (at + n <= load64(chunk + 8)) {
+                atomic_fetch_add(p + 40, n);
+                return chunk + at;
+            }
+        }
+        var size = _RECPOOL_CHUNK;
+        if (_RECPOOL_CHUNK_HDR + n + _RECPOOL_ROOM > size) { size = _RECPOOL_CHUNK_HDR + n + _RECPOOL_ROOM; }
+        var fresh = _mabda_keep(size);
+        if (fresh == 0) { return 0; }
+        store64(fresh, _RECPOOL_CHUNK_HDR);
+        store64(fresh + 8, size - _RECPOOL_ROOM);
+        # Another thread's chunk is in already: that one serves both.
+        if (atomic_cas(p + 32, chunk, fresh) == 0) { _mabda_drop(fresh, size); }
     }
-    store64(p + 32, r + n);
-    return r;
+    return 0;
+}
+
+# The global heap's use and the bytes every pool has cut: what mabda and the program have taken and
+# alloc_used() alone no longer shows. The tests' and the GPU gates' growth checks read it.
+fn _mabda_used(): i64 {
+    var n = alloc_used();
+    for (var i = 0; i < _recpool_count; i = i + 1) {
+        if (i < _RECPOOL_MAX) { n = n + load64(&_recpool_headers + i * _RECPOOL_SIZE + 40); }
+    }
+    return n;
 }
 
 # ---- a pool's list (4.5.6) ----
@@ -1685,6 +1721,21 @@ fn _recpool_list_drop(p, r, link): i64 {
         at = load64(at) + link;
     }
     return 0;
+}
+
+# The record `r`, just taken from `p`, for a context or a surface to keep: `r` itself, or, when an
+# alloc_push scope served it (the scope's reset would take it from under its keeper), a copy in a
+# record of the pool's own, `r` given back. 0 when there is no memory for the copy; `r` is then
+# still the caller's.
+fn _recpool_keep(p, r): i64 {
+    if (_recpool_is_live(p, r) == 0) { return 0; }
+    var size = load64(p + 24);
+    if (load64(r + size + 8) == (_RECPOOL_LIVE ^ p)) { return r; }
+    var kept = _recpool_take_kept(p);
+    if (kept == 0) { return 0; }
+    memcpy(kept, r, size);
+    _recpool_give(p, r);
+    return kept;
 }
 
 # Give a record back. true when the pool took it; false when refused (a null pool or
@@ -10277,7 +10328,7 @@ const GPU_ERROR_SCOPE_MAX_DEPTH = 32;
 fn _gpu_scope_pending_table(ctx): i64 {
     var t = load64(ctx + CTX_OFF_ERROR_SCOPE_PENDING);
     if (t == 0) {
-        t = alloc(GPU_ERROR_SCOPE_MAX_DEPTH * 8);
+        t = _alloc_unscoped(GPU_ERROR_SCOPE_MAX_DEPTH * 8);   # 4.5.6: the context's, never a scope's
         if (t == 0) { return 0; }
         memset(t, 0, GPU_ERROR_SCOPE_MAX_DEPTH * 8);
         store64(ctx + CTX_OFF_ERROR_SCOPE_PENDING, t);
@@ -10433,10 +10484,14 @@ const _WGPU_RS_SURFACE    = 9128;   # the newest kind 0 / 1 surface record on it
 const _WGPU_RS_SURF_LIVE  = 9136;   # 16 x live kind 0 / 1 record (ptr, 0 = free)  =  128
 const _WGPU_RS_SIZE       = 9264;
 
+# 4.5.6: from the global heap whatever alloc_push scope is open, like the rest of what a context
+# makes after it was made (its queues, error scope table, IB owners and VA free lists). It came from
+# the scope, so a context whose first pass or dispatch ran inside one read and wrote the program's
+# data through it once that scope's allocator was reset.
 fn _wgpu_render_state(ctx): i64 {
     var rs = load64(ctx + CTX_OFF_RENDER_STATE);
     if (rs == 0) {
-        rs = alloc(_WGPU_RS_SIZE);
+        rs = _alloc_unscoped(_WGPU_RS_SIZE);
         if (rs == 0) { return 0; }
         memset(rs, 0, _WGPU_RS_SIZE);
         store64(ctx + CTX_OFF_RENDER_STATE, rs);
@@ -11669,8 +11724,13 @@ fn _wgpu_blit_pipeline(ctx, fmt): i64 {
     if (gpu_pipeline_desc_target(&d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL) != 0) { return 0; }
     pipe = _backend_wgpu_render_pipeline_create_desc(ctx, &d);
     if (pipe == 0) { return 0; }
-    store64(cache + 8 + idx * 8, pipe);
-    return pipe;
+    var kept = _recpool_keep(_wgpu_pipe_pool, pipe);   # 4.5.6: the context's, never an alloc_push scope's
+    if (kept == 0) {
+        _backend_wgpu_render_pipeline_release(ctx, pipe);
+        return 0;
+    }
+    store64(cache + 8 + idx * 8, kept);
+    return kept;
 }
 
 # Release the blit cache (from _wgpu_render_state_release). 4.5.3: each cached
@@ -12458,8 +12518,12 @@ fn _wgpu_surface_fill(ctx, ss, w, h, fmt, pm, usage, alpha): i64 {
     if (frame == 0) {
         frame = _wgpu_tex_new(0, 0, fmt, w, h, 1, 1, 1, WGPU_TEX_KIND_SURFACE, usage,
           WGPU_TEXTURE_VIEW_DIMENSION_2D);
-        if (frame == 0) { return _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the frame record"); }
-        store64(ss + 64, frame);
+        var kept = _recpool_keep(_wgpu_tex_pool, frame);   # 4.5.6: the surface's, never an alloc_push scope's
+        if (kept == 0) {
+            _recpool_give(_wgpu_tex_pool, frame);
+            return _wgpu_surface_fail(GPU_ERR_OUT_OF_MEMORY, "surface: no memory for the frame record");
+        }
+        store64(ss + 64, kept);
     } else {
         store64(frame + 16, fmt);
         store32(frame + 72, usage);
@@ -26628,7 +26692,7 @@ const _NATIVE_IB_DESC_BYTES = 64;
 fn _native_ib_sync(ctx): i64 {
     var t = load64(ctx + CTX_OFF_IB_OWNERS);
     if (t != 0) { return t; }
-    t = alloc(_NATIVE_IB_SYNC_BYTES);
+    t = _alloc_unscoped(_NATIVE_IB_SYNC_BYTES);   # 4.5.6: the context's, never an alloc_push scope's
     if (t == 0) { return 0; }
     memset(t, 0, _NATIVE_IB_SYNC_BYTES);
     store64(ctx + CTX_OFF_IB_OWNERS, t);
@@ -30362,7 +30426,7 @@ const _NATIVE_VA_REGION_RT  = 1;           # [_NATIVE_RT_VA_BASE, + _NATIVE_RT_V
 fn _native_va_free_list(ctx): i64 {
     var fl = native_ctx_va_free(ctx);
     if (fl != 0) { return fl; }
-    fl = alloc(_NATIVE_VA_FREE_BYTES);
+    fl = _alloc_unscoped(_NATIVE_VA_FREE_BYTES);   # 4.5.6: the context's, never an alloc_push scope's
     if (fl == 0) { return 0; }
     memset(fl, 0, _NATIVE_VA_FREE_BYTES);
     native_ctx_set_va_free(ctx, fl);
@@ -49908,9 +49972,10 @@ const QUEUE_STRUCT_SIZE    = 96;
 # filler binds them (Q.2 / Q.3). Returns 0 when alloc does (the heap is
 # exhausted): 4.5.3 (audit #231), the memset stored through address 0.
 # Both queue_get fillers hand the 0 on; native's destroys the syncobj
-# it had just made for the queue.
+# it had just made for the queue. 4.5.6: the context keeps it, so it is
+# the global heap's whatever alloc_push scope is open.
 fn queue_new(kind): i64 {
-    var q = alloc(QUEUE_STRUCT_SIZE);
+    var q = _alloc_unscoped(QUEUE_STRUCT_SIZE);
     if (q == 0) { return 0; }
     memset(q, 0, QUEUE_STRUCT_SIZE);
     store64(q + QUEUE_OFF_KIND, kind);

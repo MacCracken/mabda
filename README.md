@@ -47,8 +47,8 @@ build opening `/dev/dri/*` and `/proc/self/maps`, which Windows roots on the cur
 repairs native SPIR-V kernels that computed wrong values with no error (two `continue` guards in a loop on
 AMD, a nested struct or a matrix in a buffer on both), loads supercompressed KTX2 on Windows and arm64
 macOS, and moves to cyrius 6.8.0. **v4.5.6** keeps what mabda holds between calls (record pools, lists, tables,
-the error record) out of the program's heap, so an `alloc_reset()` or an `alloc_push` scope no longer breaks
-the next call. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
+the error record) out of the program's heap, and what a context keeps out of an `alloc_push` scope, so neither an
+`alloc_reset()` nor a frame's arena breaks the next call. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
 
 ## Features
 

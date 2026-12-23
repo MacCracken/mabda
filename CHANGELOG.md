@@ -15,19 +15,19 @@ for the immediate forward pointer.
 
 ## [4.5.6] — 2026-12-23
 
-**mabda's own state survives `alloc_reset()` and an `alloc_push` scope.** mabda took memory with
-`alloc()` once and kept the address in a global: the record pools, four lists, the preset
-colours, the BC tables, the SPIR-V label table, the error record and the Wayland client's tables. After
-the program's `alloc_reset()`, or the reset of the scope the first call ran in, that memory was the
-program's. The next call wrote over the program's data, or read it as mabda's: a wrong colour, wrong
-texels, a crash. Filed by cyrius 6.8.1's review. No public function is added, removed or renamed, and no
-signature changes. The pin stays 6.8.0.
+**mabda's own state survives `alloc_reset()` and an `alloc_push` scope, and a context can be used inside a
+frame's arena.** mabda took memory with `alloc()` once and kept the address in a global: the record pools,
+four lists, the preset colours, the BC tables, the SPIR-V label table, the error record and the Wayland
+client's tables. After the program's `alloc_reset()`, or the reset of the scope the first call ran in, that
+memory was the program's. The next call wrote over the program's data, or read it as mabda's: a wrong
+colour, wrong texels, a crash. Filed by cyrius 6.8.1's review. No public function is added, removed or
+renamed, and no signature changes. The pin stays 6.8.0.
 
 **Upgrading.** What a consumer can see:
 - **`alloc_reset()` no longer takes back a record you did not release.** The records behind the object
   handles and the `gpu_*_new` descriptors made outside a scope are mabda's own memory now. Release each
-  one (`gpu_*_release`, `gpu_*_free`), or it stays in use. One made inside an `alloc_push` scope is still
-  the scope's and goes with it.
+  one (`gpu_*_release`, `gpu_*_free`), or it stays in use. One made inside an `alloc_push` scope can be the
+  scope's own memory: release it before that scope's allocator is reset.
 - **A context, a render graph, a `Color` and an Err's payload are still ordinary `alloc()` blocks**, taken
   by a reset like any other. `docs/guides/usage.md` has the rules in a section of its own.
 - **The bundle needs cyrius 6.7.19 or later** (`alloc_push`'s own helpers in `lib/alloc.cyr`).
@@ -41,6 +41,11 @@ signature changes. The pin stays 6.8.0.
   context release, a layered draw or a shader module's release after a reset walked the program's data. A
   context's layer node and dispatch cache are also given back with it; both stayed for the life of the
   process, up to 2.9 KB a context.
+- **A context or a surface made before a scope and first used inside it.** A context makes its render state,
+  error scope table, queues, mip blit pipelines, IB owners and VA free lists on the first call that needs
+  them, and a surface its frame record at its first configuration. Inside a scope that memory was the
+  scope's, so a frame loop that resets an arena after each frame read and wrote its next frame's data through
+  the context, and crashed. They are the global heap's or a pool's now.
 - **The native view set** (a render graph's transients), which every native object release reads.
 - **The error record.** `gpu_last_error_message()` read the program's data and each new error was written
   over it. The buffers are static, so recording an error needs no memory; with none left it crashed.
@@ -51,6 +56,7 @@ signature changes. The pin stays 6.8.0.
   reset handed libwayland the program's data as its interfaces and callbacks.
 
 ### Changed
+- A context made inside an `alloc_push` scope keeps up to 10 KB on the global heap, no longer in the scope.
 - On cyrius-x (cx) and AGNOS, which have no private anonymous mapping, the kept memory is the global
   heap's and is taken again after an `alloc_reset()`.
 
@@ -59,12 +65,16 @@ signature changes. The pin stays 6.8.0.
   first call, a reset, the freed memory filled by the program, and the call again. The answer must be right
   and the program's block unchanged, after `alloc_reset()` in the one and after a scope's reset in the
   other. All 24 fail on 4.5.5, 14 of them by a crash. A loop of 100 resets takes no more memory and
-  leaves the mapping count flat.
+  leaves the mapping count flat. A context and a surface first used inside a scope keep what they made there.
+  Four threads making records of one pool at once get one each, as they did when `alloc()` served them.
+- **The growth checks see the pools' memory.** The checks that a create, a pass or a refused call takes no
+  memory read `alloc_used()`, which no longer counts a record, so a create that lost its record on every
+  failure would have passed. They read `_mabda_used()`, which adds what the pools have cut.
 - Two rows in `render_tier` and `target_tier` counted on records of two pools being neighbours on the
   heap. They make the neighbour themselves now, and `target_tier`'s asserts it.
 
 ### Verified
-- **`make test-all` on x86_64 with cyrius 6.8.0**: 38 CPU suites, 18,292 assertions (4.5.5: 36 and 18,209), the
+- **`make test-all` on x86_64 with cyrius 6.8.0**: 38 CPU suites, 18,304 assertions (4.5.5: 36 and 18,209), the
   static gates, five fuzz harnesses, the compile check of all 132 programs, the example consumer's object
   and `distlib --check`. The box has no SPIRV-Tools and no wgpu-native, so `make check-cf-fixtures` and the
   example's link were not run there.

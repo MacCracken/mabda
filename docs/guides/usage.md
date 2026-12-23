@@ -310,14 +310,20 @@ scope, and go on calling mabda. What a call handed the program is the program's:
 
 - **A context, a render graph, a `Color`, a cache and an Err's payload are `alloc()`
   blocks.** `alloc_reset()` takes them, so release the context and what was made on it
-  first, and make a new context after. A context also makes some of its state on the
-  first call that needs it: do not use one inside a scope that ends before it does.
+  first, and make a new context after.
+- **A context, and a surface, made outside a scope can be used inside one.** What they
+  make on the first call that needs it is theirs, not the scope's, so a frame loop may
+  reset its arena after each frame.
+- **What grows as you fill it takes its new memory from the open scope, as a `Vec`
+  does**: a render graph (its build and its schedule too), a profiler, a shader or
+  bind-group cache, frame resources, the `bglb_*` and `rpb_*` builders. Fill one that
+  outlives the scope outside it, and build and schedule a graph there.
 - **The records behind the object handles and the `gpu_*_new` descriptors are
-  mabda's.** `alloc_reset()` does not take one back, so release each one
-  (`gpu_*_release`, `gpu_*_free`), or it stays in use.
-- **Such a record made inside an `alloc_push` scope is the scope's**, and goes with
-  it. Release a GPU object before the scope's allocator is reset: the record is
-  memory, the object is the driver's.
+  mabda's.** Release each one (`gpu_*_release`, `gpu_*_free`): `alloc_reset()` does not
+  take it back, so it stays in use. On AGNOS the reset does take it: release it before.
+- **Inside an `alloc_push` scope such a record can be the scope's own memory.** Release it
+  before the scope's allocator is reset, and do not leave it to the scope: a scope that
+  has released one record may be handed one of mabda's for the next.
 
 ## Error Handling
 
