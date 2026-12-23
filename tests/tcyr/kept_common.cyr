@@ -352,25 +352,13 @@ fn km_views(phase): i64 {
 # An object dropped with a reset, never released, leaves its address in a list, and the heap or the
 # scope issues that address again: the new object there is not the old one.
 fn km_stale(): i64 {
+    if (_km_way == 1) { return _km_stale_view(); }
     _km_table();
-    if (_km_way == 1) {
-        alloc_push(_km_scope());
-    } else {
-        alloc_reset();   # the next allocation is the heap's first, before and after
-    }
+    alloc_reset();   # the next allocation is the heap's first, before and after
     memset(&_km_ctx, 0, 256);
     var rs = _wgpu_render_state(_km_ctx_at(0));
     store64(_wgpu_layer_node(rs, 1) + _WGPU_LAYER_NODE_HDR, 0xB0FE);
-    var t = 0;
-    if (_km_way == 1) {   # outside a scope a record is mabda's, never at an address the heap issues
-        _native_tex_pool = 0;   # a pool with nothing given back: the scope serves its records
-        t = _native_tex_record();
-        native_view_register(t);
-        alloc_pop();
-        alloc_push(_km_scope());
-    } else {
-        alloc_reset();
-    }
+    alloc_reset();
     memset(&_km_ctx, 0, 256);
     assert_eq(_wgpu_render_state(_km_ctx_at(0)), rs, "a render state where a dropped one was");
     assert_eq(_wgpu_layer_node(rs, 0), 0, "  has no layer buffers");
@@ -378,11 +366,80 @@ fn km_stale(): i64 {
         assert_eq(_km_rel_n, 1, "  and the dropped one's were released, once");
         assert_eq(_km_rel_last, 0xB0FE, "  that one");
     }
-    if (_km_way == 1) {
-        assert_eq(_native_tex_record(), t, "a texture record where a dropped graph's view was");
-        assert_eq(native_is_view(t), 0, "  is no view");
-        alloc_pop();
-    }
+    return 0;
+}
+
+# Outside a scope a record is mabda's, never at an address the heap issues; inside one it can be.
+fn _km_stale_view(): i64 {
+    _native_tex_pool = 0;   # a pool with nothing given back: the scope serves its records
+    alloc_push(_km_scope());
+    var t = _native_tex_record();
+    native_view_register(t);
+    alloc_pop();
+    alloc_push(_km_scope());
+    assert_eq(_native_tex_record(), t, "a texture record where a dropped graph's view was");
+    assert_eq(native_is_view(t), 0, "  is no view");
+    alloc_pop();
+    return 0;
+}
+
+# ================================================================
+# A context made before the scope, first used inside it
+# ================================================================
+fn _km_handle(a): i64 { return 0x77; }
+fn _km_no_error(a): i64 { return 0; }
+
+# A frame loop: the context and the window surface are the program's, each frame's work is in a
+# scope whose arena is reset after it. What the context and the surface keep from the first frame
+# (made on first use) must not be that frame's.
+fn km_context(): i64 {
+    for (var i = 0; i < 84; i = i + 1) { store64(&_km_tab + i * 8, &_km_handle); }
+    store64(&_km_tab + 73 * 8, &_km_no_error);   # the error scope's push and pop
+    store64(&_km_tab + 74 * 8, &_km_no_error);
+    _fn_table = &_km_tab;
+    _wgpu_launcher_slots = 84;
+    _wgpu_pipe_pool = 0;   # pools with nothing given back: the scope serves their records
+    _wgpu_tex_pool = 0;
+    memset(&_km_ctx, 0, 256);
+    var ctx = _km_ctx_at(0);
+    for (var h = 0; h < 32; h = h + 8) { store64(ctx + h, 0x10 + h); }
+    store64(ctx + 32, backend_wgpu_new());
+    var ss = _wgpu_surface_record_new();
+    store64(ss, 0x99);
+    store64(ss + 56, 2);
+
+    alloc_push(_km_scope());
+    var rs = _wgpu_render_state(ctx);
+    assert_eq(gpu_error_scope_push(ctx), 0, "an error scope");
+    assert_eq(gpu_error_scope_pop(ctx), 0, "  closed");
+    var q = gpu_queue_get(ctx, QUEUE_KIND_COMPUTE);
+    var pipe = _wgpu_blit_pipeline(ctx, MABDA_TEXFMT_RGBA8);
+    assert_eq(_wgpu_surface_fill(ctx, ss, 64, 48, MABDA_TEXFMT_RGBA8, 1, 2, 0), 0, "the surface configured");
+    var va = _native_va_free_list(ctx);   # native AMD's and NVIDIA's part of a context
+    var ib = _native_ib_sync(ctx);
+    alloc_pop();
+    var p = _km_fill(alloc_via(_km_scope(), KM_PLANT));
+
+    assert_eq(load64(rs + _WGPU_RS_BLIT + 8), pipe, "the context's render state is its own");
+    assert_eq(load64(pipe), 0x77, "  its mip blit pipeline too");
+    assert_eq(load64(load64(ctx + CTX_OFF_ERROR_SCOPE_PENDING)), 0, "  its error scope table");
+    assert_eq(gpu_queue_get(ctx, QUEUE_KIND_COMPUTE), q, "  its queue");
+    assert_eq(load64(q + QUEUE_OFF_KIND), QUEUE_KIND_COMPUTE, "    of its kind");
+    assert_eq(load64(va), 0, "  its VA free lists");
+    assert_eq(load64(ib), 0, "  its IB owners");
+    var frame = load64(ss + 64);
+    assert_eq(load64(frame + 16), MABDA_TEXFMT_RGBA8, "the surface's frame record is its own");
+    assert_eq(load32(frame + 28), 48, "  as it was configured");
+    _wgpu_surface_fill(ctx, ss, 32, 24, MABDA_TEXFMT_BGRA8, 1, 2, 0);
+    gpu_error_scope_push(ctx);
+    gpu_error_scope_pop(ctx);
+    assert_eq(_km_changed(p), 0, "  and the program's block is as it wrote it");
+
+    # What the context kept goes back when it is released.
+    _wgpu_render_state_release(ctx);
+    assert_eq(_recpool_is_live(_wgpu_pipe_pool, pipe), 0, "the blit pipeline's record given back");
+    _wgpu_surface_record_free(ss);
+    assert_eq(_recpool_is_live(_wgpu_tex_pool, frame), 0, "  and the frame's, with its surface");
     return 0;
 }
 
