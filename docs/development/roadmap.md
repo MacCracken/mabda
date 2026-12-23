@@ -16,6 +16,22 @@ BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-1
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
 arm64 macOS, 2026-12-22).
 
+Build and test commands, the release gate and the rules a change must meet are in
+[`CLAUDE.md`](../../CLAUDE.md).
+
+## Start here
+
+Two items lost their blocker in December 2026, wait for no release and need no GPU to write:
+
+1. **Check the bundle's formatting in CI.** `cyrius fmt --check dist/mabda.cyr` used to refuse the
+   file for its size, so the fmt step in `ci.yml` and `make fmt-check` read the sources only. The
+   formatter takes files up to 64 MB since cyrius 6.7.19, and the bundle passes. Add it to both.
+   Done when a misformatted line planted in a copy of the bundle fails the step.
+2. **S7, the `trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to
+   do it, since v5.1 may take the indirection out.
+
+After them comes v5.0.
+
 ## The Long Arc
 
 Mabda is the **public GPU API** for the Cyrius ecosystem. It shipped
@@ -249,6 +265,10 @@ at these names):
   blocker cleared: cyrius has checked `dyn` since 6.7.8, and a `b: dyn Backend` parameter over two
   implementations builds and runs on 6.8.0. It is an internal refactor of every backend call, and
   v5.1 may take the indirection out, so whether and when to do it is the maintainer's call.
+  If yes, the first step is to move one group of slots and time a call before and after.
+  `backend_get_slot` answers 0 for a null backend or an unfilled slot, and callers turn that into an
+  error code: keep that path. Done when a backend that lacks a method no longer compiles, the refusal
+  tests still pass, and no bench row is slower than its noise.
 - **Texture-encoder follow-ons** (4.5.0 shipped BC7 and 4.5.2 BC1 / BC3 / BC4 / BC5; the decision is
   in `issues/archived/2026-10-13-gpu-texture-compression-encoder.md`): an **ASTC encoder**, which the
   Cezanne's texture unit cannot check (it does not sample ASTC), so a reference decoder would be
