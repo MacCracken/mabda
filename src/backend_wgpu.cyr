@@ -1221,30 +1221,32 @@ fn _backend_wgpu_render_pipeline_release(ctx, pipe): i64 {
 # it and released it. Now a context keeps one buffer per layer, made and written on
 # that layer's first draw and released with the context (_backend_wgpu_ctx_release):
 # its 16 bytes never change, so each later draw binds it as it is. The buffers live in
-# a node keyed by the context's render state, on the list _wgpu_layer_nodes (one node a
-# context that drew a layer; the list never shrinks). Node (2064 bytes):
+# a node keyed by the context's render state, on the list of _wgpu_layer_pool (one node a
+# context that drew a layer, given back when the context is released). Node (2064 bytes):
 #   +0:  the render state (the key)   +8: the next node
 #   +16: MABDA_MAX_TEXTURE_ARRAY_LAYERS (256) x WGPUBuffer, 0 until that layer is drawn
+# 4.5.6: the nodes were alloc() blocks a global headed, so they did not survive an alloc_reset()
+# or the scope the first layered draw ran in; the list walked the program's data (src/resource.cyr).
 # The binds refuse a layer >= MABDA_MAX_TEXTURE_ARRAY_LAYERS, and so does the lookup.
 const _WGPU_LAYER_NODE_HDR = 16;
-var _wgpu_layer_nodes = 0;
+var _wgpu_layer_pool = 0;
 
 # The node of render state `rs`, or 0; made (zeroed, at the list's head) when `make`
 # is 1 and there is none. 0 on allocation failure.
 fn _wgpu_layer_node(rs, make): i64 {
-    var n = _wgpu_layer_nodes;
+    var n = _recpool_list(_wgpu_layer_pool);
     while (n != 0) {
         if (load64(n) == rs) { return n; }
         n = load64(n + 8);
     }
     if (make != 1) { return 0; }
-    var size = _WGPU_LAYER_NODE_HDR + MABDA_MAX_TEXTURE_ARRAY_LAYERS * 8;
-    n = alloc(size);
+    if (_wgpu_layer_pool == 0) {
+        _wgpu_layer_pool = _recpool_new(_WGPU_LAYER_NODE_HDR + MABDA_MAX_TEXTURE_ARRAY_LAYERS * 8);
+    }
+    n = _recpool_take_kept(_wgpu_layer_pool);
     if (n == 0) { return 0; }
-    memset(n, 0, size);
     store64(n, rs);
-    store64(n + 8, _wgpu_layer_nodes);
-    _wgpu_layer_nodes = n;
+    _recpool_list_add(_wgpu_layer_pool, n, 8);
     return n;
 }
 
@@ -1274,19 +1276,25 @@ fn _wgpu_layer_buffer(ctx, rs, layer): i64 {
     return b;
 }
 
-# Release the context's layer buffers and zero their slots (from the context release,
+# Release the context's layer buffers and give its node back (from the context release,
 # before the device goes). A context that drew no layer has no node: nothing to do.
 fn _wgpu_layer_buffers_release(ctx): i64 {
     var rs = load64(ctx + CTX_OFF_RENDER_STATE);
     if (rs == 0) { return 0; }
+    return _wgpu_layer_node_drop(rs);
+}
+
+# Release the buffers of render state `rs`'s node and give the node back, if it has one. Also
+# when a render state is made (_wgpu_render_state): a context the program dropped with an
+# alloc_reset(), never released, left its node behind under an address the heap may issue again.
+fn _wgpu_layer_node_drop(rs): i64 {
     var node = _wgpu_layer_node(rs, 0);
     if (node == 0) { return 0; }
     for (var i = 0; i < MABDA_MAX_TEXTURE_ARRAY_LAYERS; i = i + 1) {
-        var slot = node + _WGPU_LAYER_NODE_HDR + i * 8;
-        if (load64(slot) != 0) { wgpu_buffer_release(load64(slot)); }
-        store64(slot, 0);
+        var b = load64(node + _WGPU_LAYER_NODE_HDR + i * 8);
+        if (b != 0) { wgpu_buffer_release(b); }
     }
-    return 0;
+    return _recpool_list_drop(_wgpu_layer_pool, node, 8);
 }
 
 # 4.5.3 audit: refused before anything is encoded: a compute pass or pipeline (their
