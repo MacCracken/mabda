@@ -1,0 +1,221 @@
+# tests/tcyr/kept_common.cyr — what mabda keeps in its globals, across alloc_reset() and an
+# alloc_push scope (4.5.6). NOT a .tcyr: kept_reset.tcyr and kept_scope.tcyr include it. Each row
+# must make the process's first call of what it tests, and that call can be outside a scope or
+# inside one, not both, so the two ways are two programs.
+#
+# A row is a function row(phase): phase 0 makes the first call, phase 1 makes later ones and answers
+# 1 when they are right. Between the two the memory the first call allocated goes back to the
+# program (_km_way 0: alloc_reset(); 1: the reset of the arena the scope named), and the program
+# fills it with 0x55. Phase 1 must answer right and leave that block as the program wrote it.
+# Through 4.5.5 every row failed: a wrong answer, bytes of the program's changed, or a crash.
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+const KM_PLANT = 262144;   # past what any row's first call allocates
+const KM_ARENA = 278528;   # the scope's arena
+
+var _km_way = 0;
+var _km_arena = 0;   # the scope's Allocator, made again after each alloc_reset()
+
+fn _km_fill(p): i64 {
+    memset(p, 0x55, KM_PLANT);
+    return p;
+}
+
+# The bytes of the program's block that are no longer what it wrote.
+fn _km_changed(p): i64 {
+    var n = 0;
+    for (var i = 0; i < KM_PLANT; i = i + 8) {
+        if (load64(p + i) != 0x5555555555555555) { n = n + 8; }
+    }
+    return n;
+}
+
+fn _km_row(row, name): i64 {
+    var p = 0;
+    if (_km_way == 0) {
+        fncall1(row, 0);
+        alloc_reset();
+        p = alloc(KM_PLANT);
+    } else {
+        _km_arena = arena_allocator(KM_ARENA);
+        assert_eq(alloc_push(_km_arena), 0, "the scope opens");
+        fncall1(row, 0);
+        alloc_pop();
+        reset_via(_km_arena);
+        p = alloc_via(_km_arena, KM_PLANT);
+    }
+    _km_fill(p);
+    assert_eq(fncall1(row, 1), 1, name);
+    assert_eq(_km_changed(p), 0, "  and the program's block is as it wrote it");
+    return 0;
+}
+
+# ================================================================
+# The record pools
+# ================================================================
+const KM_POOLS = 26;
+
+# Pool `k`: its global, made as its first record makes it.
+fn _km_pool(k): i64 {
+    if (k == 0)  { _native_buf_record();    return _native_buf_pool; }
+    if (k == 1)  { _native_tex_record();    return _native_tex_pool; }
+    if (k == 2)  { _native_shmod_record();  return _native_shmod_pool; }
+    if (k == 3)  { _native_rt_record();     return _native_rt_pool; }
+    if (k == 4)  { _native_pipe_record();   return _native_pipe_pool; }
+    if (k == 5)  { _native_surf_record();   return _native_surf_pool; }
+    if (k == 6)  { _kms_state_take();       return _native_kms_state_pool; }
+    if (k == 7)  { _nv_buf_record();        return _nv_buf_pool; }
+    if (k == 8)  { _nv_tex_record();        return _nv_tex_pool; }
+    if (k == 9)  { _nv_shmod_record();      return _nv_shmod_pool; }
+    if (k == 10) { _nv_rt_record();         return _nv_rt_pool; }
+    if (k == 11) { _nv_pipe_record();       return _nv_pipe_pool; }
+    if (k == 12) { _nv_surf_record();       return _nv_surf_pool; }
+    if (k == 13) { _wgpu_tex_new(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11); return _wgpu_tex_pool; }
+    if (k == 14) { _wgpu_pass_rec_new();    return _wgpu_pass_pool; }
+    if (k == 15) { _wgpu_cpass_rec_new();   return _wgpu_cpass_pool; }
+    if (k == 16) { _wgpu_pipe_rec_new(1, 2, _WGPU_KIND_RENDER); return _wgpu_pipe_pool; }
+    if (k == 17) { _wgpu_surface_record_new(); return _wgpu_surface_pool; }
+    if (k == 18) { gpu_bind_group_layout_new(); return _gpu_bgl_pool; }
+    if (k == 19) { gpu_bind_group_new(1);   return _gpu_bg_pool; }
+    if (k == 20) { gpu_compute_desc_new(1, "cs"); return _gpu_compute_desc_pool; }
+    if (k == 21) { gpu_pipeline_desc_new(1, "vs"); return _gpu_pipe_desc_pool; }
+    if (k == 22) { gpu_pass_desc_new();     return _gpu_pass_desc_pool; }
+    if (k == 23) { gpu_surface_caps_new();  return _gpu_surface_caps_pool; }
+    # The two pass pools are made inside a pass's begin, which needs a context: here as there.
+    if (k == 24) {
+        if (_native_pass_pool == 0) { _native_pass_pool = _recpool_new(NATIVE_PASS_STRUCT_SIZE); }
+        return _native_pass_pool;
+    }
+    if (_nv_pass_pool == 0) { _nv_pass_pool = _recpool_new(NV_PASS_STRUCT_SIZE); }
+    return _nv_pass_pool;
+}
+
+# `n` records taken from `p`, all live at once and every byte of them written, then all given back.
+# 1 when each take answered a zeroed record of its own and each give took it.
+fn _km_churn(p, n): i64 {
+    var size = load64(p + 24);
+    var hold[320];
+    for (var i = 0; i < n; i = i + 1) {
+        var r = _recpool_take(p);
+        if (r == 0) { return 0; }
+        for (var b = 0; b < size; b = b + 8) { if (load64(r + b) != 0) { return 0; } }
+        memset(r, 0x40 + i, size);
+        store64(&hold + i * 8, r);
+    }
+    for (var j = 0; j < n; j = j + 1) {
+        var q = load64(&hold + j * 8);
+        if (load8(q) != 0x40 + j) { return 0; }
+        if (load8(q + size - 1) != 0x40 + j) { return 0; }
+        if (_recpool_give(p, q) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Every pool: 20 records live at once before (past the quarantine, so the queue is in use) and after.
+fn km_pools(phase): i64 {
+    var ok = 1;
+    for (var k = 0; k < KM_POOLS; k = k + 1) {
+        if (_km_churn(_km_pool(k), 20) == 0) { ok = 0; }
+    }
+    return ok;
+}
+
+fn km_rows(way): i64 {
+    _km_way = way;
+    _km_row(&km_pools, "the record pools");
+    return 0;
+}
+
+# ================================================================
+# Growth
+# ================================================================
+
+# The process's mappings, or -1 where /proc is not Linux's.
+fn _km_mappings(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open("/proc/self/maps", 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var buf[4096];
+    var n = 0;
+    while (1 == 1) {
+        var r = sys_read(fd, &buf, 4096);
+        if (r <= 0) { break; }
+        for (var i = 0; i < r; i = i + 1) { if (load8(&buf + i) == 10) { n = n + 1; } }
+    }
+    sys_close(fd);
+    return n;
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - 1;
+    #endif
+}
+
+# Where every pool's next record would be cut: it moves when a pool takes memory.
+fn _km_cuts(): i64 {
+    var sum = 0;
+    for (var i = 0; i < _recpool_count; i = i + 1) {
+        sum = sum + load64(&_recpool_headers + i * _RECPOOL_SIZE + 32);
+    }
+    return sum;
+}
+
+# One round of everything above, as a program's own loop makes it: what it takes it gives back.
+fn _km_round(): i64 {
+    var pd = gpu_pass_desc_new();
+    var l = gpu_bind_group_layout_new();
+    gpu_pass_desc_free(pd);
+    gpu_bind_group_layout_free(l);
+    return 0;
+}
+
+# 100 rounds, the heap or the scope's arena reset after each: once every pool's quarantine is full
+# nothing more is mapped and no pool cuts a record.
+fn km_flat(): i64 {
+    if (_km_way == 1) { _km_arena = arena_allocator(KM_ARENA); }
+    var maps = 0;
+    var cuts = 0;
+    for (var i = 0; i < 140; i = i + 1) {
+        if (i == 40) {
+            maps = _km_mappings();
+            cuts = _km_cuts();
+        }
+        if (_km_way == 0) {
+            _km_round();
+            alloc_reset();
+        } else {
+            alloc_push(_km_arena);
+            _km_round();
+            alloc_pop();
+            reset_via(_km_arena);
+        }
+    }
+    assert_eq(_km_cuts(), cuts, "100 resets: no pool took more memory");
+    if (maps < 0) {
+        assert_skip("the mapping count (no /proc/self/maps here)");
+        return 0;
+    }
+    assert_eq(_km_mappings(), maps, "  and the process has as many mappings");
+    return 0;
+}
+
+# A record made inside a scope is the scope's: given back it is refused a second time and never
+# queued. A loop inside one long scope settles all the same: the scope's arena stops growing.
+fn km_long_scope(): i64 {
+    var p = _recpool_new(64);
+    var al = arena_allocator(KM_ARENA);
+    var used = 0;
+    alloc_push(al);
+    var first = _recpool_take(p);
+    assert_eq(_recpool_give(p, first), 1, "a record of the scope's given back");
+    assert_eq(_recpool_give(p, first), 0, "  is refused a second time");
+    assert_eq(_recpool_queued(p), 0, "  and is not queued");
+    for (var i = 0; i < 300; i = i + 1) {
+        if (i == 100) { used = arena_used(load64(al + 32)); }
+        _recpool_give(p, _recpool_take(p));
+    }
+    assert_eq(arena_used(load64(al + 32)), used, "300 records in one scope: its arena stopped growing");
+    assert_eq(_recpool_queued(p), _RECPOOL_QUARANTINE + 1, "  they came from the queue");
+    alloc_pop();
+    return 0;
+}

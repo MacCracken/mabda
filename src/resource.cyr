@@ -132,6 +132,61 @@ fn frame_resources_release_textures(fr): i64 {
 }
 
 # ================================================================
+# 4.5.6 — what mabda keeps for the life of the process
+# ================================================================
+# alloc_reset() gives every alloc() block back to the program, and the reset of an allocator an
+# alloc_push scope named gives back what was allocated inside that scope. Through 4.5.5 mabda took
+# such a block once and kept its address in a global: the error record's two buffers, the record
+# pools, the wgpu lists, the native views, the preset colours, the BC tables, the SPIR-V label table.
+# After either reset the next call wrote into the program's data, or read it as mabda's own state.
+# What a global of mabda's points at is now one of
+#   - static, where its size is fixed and small (up to 4 KiB);
+#   - _mabda_keep's: a private anonymous mapping, which no reset touches.
+# cx and agnos have no such mapping (mmap_anon answers 0 there): the block is the global heap's,
+# whatever scope is open, and its owner asks _mabda_kept_lost whether an alloc_reset() has taken it
+# since. ALLOC_MAX bounds the block, as it did when it was an alloc().
+fn _mabda_keep(n): i64 {
+    if (n > ALLOC_MAX) { return 0; }
+    #ifdef CYRIUS_TARGET_CX
+    return _alloc_unscoped(n);
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _alloc_unscoped(n);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    return mmap_anon(n);
+    #endif
+    #endif
+}
+
+# How many times alloc_reset() has taken back what _mabda_keep answered: cx's and agnos's count,
+# and 0 where the blocks are mappings.
+fn _mabda_keep_resets(): i64 {
+    #ifdef CYRIUS_TARGET_CX
+    return _cx_heap_resets;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _agnos_heap_resets;
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #endif
+}
+
+# 1 when a reset has taken a kept block since the last call with this `mark` (the address of the
+# i64, 0 at first, its owner keeps beside the block's address), else 0. On 1 the owner forgets the
+# block and takes it again.
+fn _mabda_kept_lost(mark): i64 {
+    var resets = _mabda_keep_resets();
+    if (load64(mark) == resets) { return 0; }
+    store64(mark, resets);
+    return 1;
+}
+
+# ================================================================
 # 4.5.2 — record pools (soorat's L41)
 # ================================================================
 # A pool hands out records of one payload size and takes them back. Before 4.5.2
@@ -147,15 +202,31 @@ fn frame_resources_release_textures(fr): i64 {
 # pool holds at most its peak live count plus the quarantine. Like the rest of
 # mabda's object calls, a pool is not locked: make and release from one thread.
 #
-# Pool (_RECPOOL_SIZE = 32 bytes):
+# 4.5.6: a pool outlives alloc_reset() and every alloc_push scope (the section above). Its header
+# is static and its records are cut from chunks of _mabda_keep's; both were alloc() blocks, so
+# after a reset a take read its record size from the program's data and the queue's links ran
+# through it. alloc_reset() no longer takes a record back, so release what you make.
+#
+# A record taken inside an alloc_push scope is still the scope's: alloc() serves it, and it goes
+# with the scope whether it was given back or not. So it is never queued. The pool counts it as
+# owed instead, and cuts one record of its own for a later take inside a scope: a loop that makes
+# and releases inside one long scope settles on the queue, as it does outside.
+#
+# Pool (_RECPOOL_SIZE = 72 bytes, one of the _RECPOOL_MAX static headers):
 #   +0:  head  (the oldest queued record, 0 = none)
 #   +8:  tail  (the newest queued record)
 #   +16: queued (count)
 #   +24: payload size (bytes)
+#   +32: the chunk's next free byte (4.5.6)
+#   +40: the chunk's end
+#   +48: owed: records alloc() served inside a scope that were given back
+#   +56: list: the records in use that their owner links together (_recpool_list_add; 0 = none)
+#   +64: the heap's reset count the records date from (_mabda_kept_lost; cx and agnos)
 # Record: the payload [0, size), then a 16-byte trailer the payload never covers:
 #   +size:     the queue link (the next queued record; 0 while taken)
-#   +size + 8: the state, tagged with the record's pool p: _RECPOOL_LIVE ^ p (taken)
-#              or _RECPOOL_FREE ^ p (queued)
+#   +size + 8: the state, tagged with the record's pool p: _RECPOOL_LIVE ^ p (taken),
+#              _RECPOOL_LENT ^ p (taken inside a scope: the scope's; 4.5.6)
+#              or _RECPOOL_FREE ^ p (given back)
 # Only a record of this pool that is taken comes back: one given twice, one of another
 # pool, and one no pool issued (a caller's stack record) are refused rather than queued.
 # 4.5.3: the tag carries the pool. With one tag for all pools, a pool handed a shorter
@@ -164,22 +235,42 @@ fn frame_resources_release_textures(fr): i64 {
 # it. The check reads the word size + 8 past the pointer (where this pool's trailer
 # would be), past the end of anything shorter than size + 16 bytes: give a pool only
 # pointers mabda made, or a zeroed record of size + 16 bytes (the tests' stack records).
-const _RECPOOL_SIZE       = 32;
+# 4.5.6: that read stays inside the mapping for another pool's last record too: no record is
+# cut from the last _RECPOOL_ROOM bytes of a chunk, more than any pool's record.
+const _RECPOOL_SIZE       = 72;
 const _RECPOOL_QUARANTINE = 16;
+const _RECPOOL_CHUNK      = 32768;   # bytes mapped at a time (a larger record: its size + the room)
+const _RECPOOL_ROOM       = 4096;    # of them never cut, at the chunk's end
+const _RECPOOL_MAX        = 48;      # mabda has 30 pools (the _recpool_new calls in src/); the rest are the tests'
 const _RECPOOL_LIVE = 0x4556494C4C4F4F50;   # "POOLLIVE"
+const _RECPOOL_LENT = 0x544E454C4C4F4F50;   # "POOLLENT"
 const _RECPOOL_FREE = 0x454552464C4F4F50;   # "POOLFREE"
 
+var _recpool_headers: i64[432];   # _RECPOOL_MAX headers of _RECPOOL_SIZE bytes
+var _recpool_count = 0;           # headers handed out
+
+# A pool of `size`-byte records, or 0 (a size under 1, or no header left).
 fn _recpool_new(size): i64 {
     if (size <= 0) { return 0; }
-    var p = alloc(_RECPOOL_SIZE);
-    if (p == 0) { return 0; }
-    memset(p, 0, _RECPOOL_SIZE);
+    var i = atomic_fetch_add(&_recpool_count, 1);   # two threads may each be making a pool
+    if (i >= _RECPOOL_MAX) { return 0; }
+    var p = &_recpool_headers + i * _RECPOOL_SIZE;
     store64(p + 24, size);
     return p;
 }
 
+# Forget every record of `p` when an alloc_reset() has taken them (cx and agnos).
+fn _recpool_refresh(p): i64 {
+    if (_mabda_kept_lost(p + 64) == 0) { return 0; }
+    var size = load64(p + 24);
+    memset(p, 0, 64);
+    store64(p + 24, size);
+    return 0;
+}
+
 fn _recpool_queued(p): i64 {
     if (p == 0) { return 0; }
+    _recpool_refresh(p);
     return load64(p + 16);
 }
 
@@ -187,6 +278,31 @@ fn _recpool_queued(p): i64 {
 # record is zeroed again: a write through a stale handle while it was queued is wiped.
 fn _recpool_take(p): i64 {
     if (p == 0) { return 0; }
+    _recpool_refresh(p);
+    if (_alloc_routes() == 1) {
+        if (load64(p + 16) <= _RECPOOL_QUARANTINE) {
+            if (load64(p + 48) == 0) { return _recpool_lend(p); }
+            store64(p + 48, load64(p + 48) - 1);
+        }
+    }
+    return _recpool_take_kept(p);
+}
+
+# A record of the open alloc_push scope's own (above), or 0.
+fn _recpool_lend(p): i64 {
+    var size = load64(p + 24);
+    var r = alloc(size + 16);
+    if (r == 0) { return 0; }
+    memset(r, 0, size + 8);
+    store64(r + size + 8, _RECPOOL_LENT ^ p);
+    return r;
+}
+
+# _recpool_take for a record that must outlive any scope: a node of a list a global heads
+# (_recpool_list_add).
+fn _recpool_take_kept(p): i64 {
+    if (p == 0) { return 0; }
+    _recpool_refresh(p);
     var size = load64(p + 24);
     var r = 0;
     if (load64(p + 16) > _RECPOOL_QUARANTINE) {
@@ -196,7 +312,7 @@ fn _recpool_take(p): i64 {
         store64(p, load64(r + size));
         store64(p + 16, load64(p + 16) - 1);
     } else {
-        r = alloc(size + 16);
+        r = _recpool_cut(p, (size + 16 + 7) & (0 - 8));
         if (r == 0) { return 0; }
     }
     memset(r, 0, size + 8);
@@ -204,14 +320,33 @@ fn _recpool_take(p): i64 {
     return r;
 }
 
-# Give a record back. true when it was queued; false when refused (a null pool or
+# The next `n` bytes of the pool's chunk, a new chunk when they do not fit, or 0.
+fn _recpool_cut(p, n): i64 {
+    var r = load64(p + 32);
+    if (r + n > load64(p + 40)) {
+        var chunk = _RECPOOL_CHUNK;
+        if (n + _RECPOOL_ROOM > chunk) { chunk = n + _RECPOOL_ROOM; }
+        r = _mabda_keep(chunk);
+        if (r == 0) { return 0; }
+        store64(p + 40, r + chunk - _RECPOOL_ROOM);
+    }
+    store64(p + 32, r + n);
+    return r;
+}
+
+# Give a record back. true when the pool took it; false when refused (a null pool or
 # record, or one that is not a taken record of this pool: given already, another
 # pool's, or never taken from a pool).
 fn _recpool_give(p, r): bool {
     if (_recpool_is_live(p, r) == 0) { return false; }
     var size = load64(p + 24);
+    var lent = load64(r + size + 8) == (_RECPOOL_LENT ^ p);
     memset(r, 0, size + 8);
     store64(r + size + 8, _RECPOOL_FREE ^ p);
+    if (lent) {   # the scope's memory: never queued
+        store64(p + 48, load64(p + 48) + 1);
+        return true;
+    }
     var tail = load64(p + 8);
     if (tail == 0) { store64(p, r); } else { store64(tail + size, r); }
     store64(p + 8, r);
@@ -219,10 +354,13 @@ fn _recpool_give(p, r): bool {
     return true;
 }
 
-# true when `r` is a record of `p` that is taken (not queued, not another pool's,
+# true when `r` is a record of `p` that is taken (not given back, not another pool's,
 # not foreign).
 fn _recpool_is_live(p, r): bool {
     if (p == 0) { return false; }
     if (r == 0) { return false; }
-    return load64(r + load64(p + 24) + 8) == (_RECPOOL_LIVE ^ p);
+    _recpool_refresh(p);
+    var state = load64(r + load64(p + 24) + 8);
+    if (state == (_RECPOOL_LENT ^ p)) { return true; }
+    return state == (_RECPOOL_LIVE ^ p);
 }
