@@ -316,7 +316,7 @@ fmt-check:
 	@# formatted file to stdout the way 5.x did, so the old diff-against-stdout
 	@# gate false-failed every file. Mirror CI (.github/workflows/ci.yml).
 	@fail=0; \
-	for f in $(LINT_FILES); do \
+	for f in $(LINT_FILES) dist/*.cyr; do \
 		[ -e "$$f" ] || continue; \
 		if ! $(CYRIUS) fmt $$f --check > /dev/null 2>&1; then \
 			echo "needs fmt: $$f"; fail=1; \
