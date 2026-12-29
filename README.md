@@ -9,7 +9,7 @@ all AGNOS GPU consumers build upon.
 Written in [Cyrius](https://github.com/MacCracken/cyrius), the AGNOS
 systems language.
 
-Version: 4.5.6 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
+Version: 4.5.7 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
 behind one stable public API. GA (3.0.0, 2026-06-02) added the pure-Cyrius
 **native AMD** path (amdgpu DRM / GFX9 / PM4); v3.1–v3.4 grew it — multi-queue,
 block-compressed + array/cube textures, an in-tree SPIR-V→GFX9 f64 compute
@@ -48,7 +48,7 @@ repairs native SPIR-V kernels that computed wrong values with no error (two `con
 AMD, a nested struct or a matrix in a buffer on both), loads supercompressed KTX2 on Windows and arm64
 macOS, and moves to cyrius 6.8.0. **v4.5.6** keeps what mabda holds between calls (record pools, lists, tables,
 the error record) out of the program's heap, and what a context keeps out of an `alloc_push` scope, so neither an
-`alloc_reset()` nor a frame's arena breaks the next call. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
+`alloc_reset()` nor a frame's arena breaks the next call. **v4.5.7** moves to cyrius 6.8.6. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
 
 ## Features
 
@@ -236,7 +236,7 @@ multi-backend rationale.
 
 ## Build
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.0+ and gcc
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.6+ and gcc
 (for the GPU integration test only — CPU tests and benchmarks need
 only `cyrius`).
 
@@ -304,7 +304,7 @@ mabda/
 │                        the soak and seat-closeout runners, fixture generators, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
-├── VERSION              4.5.6
+├── VERSION              4.5.7
 └── CHANGELOG.md
 ```
 

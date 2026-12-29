@@ -13,6 +13,27 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.7] — 2026-12-29
+
+**The cyrius pin moves to 6.8.6.** Nothing changes for a program that uses mabda: no source line did, and each of the two
+bundles differs from 4.5.6's in its version line only. The bundle still needs cyrius 6.7.19 or later.
+
+### Changed
+- The pin is cyrius 6.8.6 (from 6.8.0). `cyrius.lock` has 53 files (49 before): the standard library's own files bring in
+  `overflow`, `syscalls_riscv64_linux`, `thread_chan` and `utf16`. chitra 1.4.2 and samvada 1.1.2 stay.
+- **A Windows build with `-D MABDA_LOGIND` no longer names a function that does not exist there.** samvada calls
+  `sys_recvmsg`, which the standard library's Windows file lacked until cyrius 6.8.1. It answers -38 there, as
+  `sys_sendmsg` does. `cyrius distlib` warned of it for both bundles. This was the roadmap's "Blocked upstream" M10.
+
+### Tests
+- **CI and `make fmt-check` check the formatting of the bundles too.** The formatter refused `dist/mabda.cyr` for its size
+  until cyrius 6.7.19. A misformatted line planted in the bundle fails both now, and passed before.
+
+### Verified
+- **On x86_64 with cyrius 6.8.6**: 38 CPU suites, 18,304 assertions, as 4.5.6 on 6.8.0. Every step of CI passes there but
+  the one that installs SPIRV-Tools, which was not run. The example's link was not run either (no wgpu-native).
+- **Not run:** every GPU gate, and any machine but the x86_64 one.
+
 ## [4.5.6] — 2026-12-23
 
 **mabda's own state survives `alloc_reset()` and an `alloc_push` scope, and a context can be used inside a

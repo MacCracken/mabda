@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.6**. Module/assertion/bundle counts live in the
+> **v4.5.7**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -14,23 +14,19 @@ sections are pruned from this file when their arc closes (v2.x pruned 2026-04-21
 v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remaining filings and the
 BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07; v4.5.4, no drive-relative opens in
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
-arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23).
+arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23;
+v4.5.7, cyrius 6.8.6, 2026-12-29).
 
 Build and test commands, the release gate and the rules a change must meet are in
 [`CLAUDE.md`](../../CLAUDE.md).
 
 ## Start here
 
-Two items lost their blocker in December 2026, wait for no release and need no GPU to write:
+One item lost its blocker in December 2026, waits for no release and needs no GPU to write: **S7, the
+`trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to do it, since v5.1
+may take the indirection out.
 
-1. **Check the bundle's formatting in CI.** `cyrius fmt --check dist/mabda.cyr` used to refuse the
-   file for its size, so the fmt step in `ci.yml` and `make fmt-check` read the sources only. The
-   formatter takes files up to 64 MB since cyrius 6.7.19, and the bundle passes. Add it to both.
-   Done when a misformatted line planted in a copy of the bundle fails the step.
-2. **S7, the `trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to
-   do it, since v5.1 may take the indirection out.
-
-After them comes v5.0.
+After it comes v5.0.
 
 ## The Long Arc
 
@@ -55,13 +51,13 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.6  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.7  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
                         binding code leave the tree
-  blocked upstream ─▶  WebGPU / WASM, wgpu-native's fatal errors and fixes, a stdlib name on
-                        Windows — each lands in the first mabda release after its blocker clears
+  blocked upstream ─▶  WebGPU / WASM, wgpu-native's fatal errors and fixes — each lands in the
+                        first mabda release after its blocker clears
 ```
 
 Every item the roadmap carries is in one of these. Version numbers are the order of work,
@@ -228,11 +224,6 @@ across every supported vendor.
 ## Blocked upstream — each lands in the first mabda release after its blocker clears
 
 - **WebGPU / WASM target** — needs the Cyrius WASM backend in the compiler.
-- **M10: `sys_recvmsg` is undefined on x86_64-windows** (`cyrius distlib` warns for both bundles; still
-  so on cyrius 6.8.0 with samvada 1.1.2, its newest tag). samvada calls it, and mabda reaches it only
-  under `-D MABDA_LOGIND`. The missing name is the stdlib's: its Windows syscall file has
-  `sys_sendmsg` (-38) and no `sys_recvmsg`, which every other target has. Reported to cyrius on
-  2026-12-22.
 - **wgpu-native fatal errors** (4.5.3 audit #1010) — on the pinned v29.0.1.1 a device loss, or a
   validation error wgpu raises at submit, aborts the process: `handle_error_fatal` runs in
   `wgpuQueueSubmit`, `wgpuDevicePoll`, `wgpuBufferGetConstMappedRange`, `wgpuSurfaceConfigure`,
