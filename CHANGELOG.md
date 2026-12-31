@@ -13,6 +13,61 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.5.8] — 2026-12-30
+
+**A frame's passes can be timed on the card.** A render pass and a compute pass can write the GPU's clock as they begin
+and as they end, and a resolve that takes the context gives the ticks to `gpu_timestamps_read` (soorat's L42). On wgpu;
+the launcher stays as it is, 84 slots. Three public functions are new, none is removed or renamed, and no signature
+changes. The pin moves to cyrius 6.8.7; the bundle still needs cyrius 6.7.19 or later.
+
+### Added
+- **`gpu_pass_desc_timestamps(pd, ts, pair)`**: the render pass begun with the descriptor writes query 2 x pair of `ts`
+  (a `gpu_timestamps_new` record) as it begins and 2 x pair + 1 as it ends. `gpu_pass_desc_reset` takes it away. Refused,
+  with the reason recorded and the descriptor as it was: a null or released `ts`, a pair outside 0 .. max_passes - 1. The
+  descriptor stays at 576 bytes.
+- **`gpu_compute_pass_begin_timestamps(ctx, ts, pair)`**: the same for a compute pass. `ts` = 0 begins an untimed pass.
+- **`gpu_timestamps_resolve_ctx(ctx, ts)`**: resolves the whole record in a command buffer of its own and submits it.
+  **A pass that did not run since the last call reads 0, 0**: one left out of this frame, or one whose end returned an
+  error. WebGPU would give an earlier frame's ticks again.
+- On native AMD and NVIDIA a descriptor with timestamps begins its pass all the same, untimed, and the resolve is
+  `GPU_ERR_NOT_IMPLEMENTED`.
+- `docs/guides/usage.md` has a section, *Timing passes on the card*, and `deps/print_offsets.c` prints
+  `WGPUPassTimestampWrites`.
+
+### Changed
+- The pin is cyrius 6.8.7 (from 6.8.6); `cyrius.lock` has the same 53 files.
+- A context's render state on wgpu takes 72 bytes more (9,336), a `GpuTimestamps` a byte more for each pass it has room
+  for.
+- `gpu_timestamps_resolve`, which takes the caller's encoder, does what it did. Its comment now says what it always
+  needed: every query it is asked for must have been written by a submitted pass.
+
+### Fixed before it could be met
+- **wgpu-native v29 does not know which queries were written.** It copies them with Vulkan's WAIT flag, which Vulkan
+  forbids for a query that never was: RADV gives leftovers, and another driver may wait for ever. mabda notes a pair as
+  written once its pass was submitted, and resolves only those.
+- **A refused pass left its end stamp behind in wgpu-native v29.** The next pass that was not timed wrote it: on the
+  Cezanne the end of a pair already written moved by 119,702 and 230,168 ticks. With the timestamps released by then,
+  the write would go to a query set that no longer exists. mabda clears the stamp when a timed pass ends with
+  `GPU_ERR_VALIDATION`.
+
+### Tests
+- `tests/tcyr/buffer.tcyr`, `target_tier.tcyr` and `launcher.tcyr` hold the resolve (each run of written pairs, the zeros
+  between, every refusal), what the passes hand wgpu, and when a pair counts as written. Each of 53 defects planted in
+  the new code turns a row red.
+- **`make test-timestamps-e2e`** (`programs/timestamps_e2e.cyr`), in `make test-gpu`: the passes of a frame against each
+  other and the wall clock, passes left out, refused passes, 2,048 pairs, passes open at once, released timestamps, and
+  2,000 timed frames at 0 bytes of memory.
+
+### Verified
+- **On x86_64 with cyrius 6.8.7**: 38 CPU suites, 18,485 assertions (4.5.7: 18,304), every step of CI, with SPIRV-Tools
+  for the control-flow fixtures and wgpu-native for the example's link.
+- **`make test-gpu` on the Cezanne** (RADV, Mesa 26.3.3, wgpu-native v29.0.1.1; the programs built on another x86_64
+  machine): all 19 gates. In `test-timestamps-e2e` a pass with a 400-step loop a pixel takes 0.49 ms by the median, a
+  one-colour pass 0.015 ms and a compute pass 0.47 ms; their span is 1.0 ms of a 1.7 ms frame by the wall clock.
+- **`buffer.tcyr` and `target_tier.tcyr`** pass for aarch64 and riscv64 under qemu and for Windows under wine, and a program
+  with the new calls builds for macOS and AGNOS too.
+- **Not run:** the native AMD and NVIDIA gates, wgpu on any other GPU, and any CPU but x86_64.
+
 ## [4.5.7] — 2026-12-29
 
 **The cyrius pin moves to 6.8.6.** Nothing changes for a program that uses mabda: no source line did, and each of the two

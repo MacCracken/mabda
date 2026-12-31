@@ -1,6 +1,6 @@
 # Usage Guide
 
-> Written against mabda 4.5.7 / Cyrius 6.8.6. See
+> Written against mabda 4.5.8 / Cyrius 6.8.7. See
 > [`docs/stdlib-integration.md`](../stdlib-integration.md) for
 > consumer-project setup (manifest, deps, launcher build rule), and
 > [`render-graph.md`](render-graph.md) if you want to orchestrate
@@ -14,7 +14,7 @@ Pull mabda in as a dep in your `cyrius.cyml`:
 ```cyml
 [deps.mabda]
 git = "https://github.com/MacCracken/mabda.git"
-tag = "4.5.7"
+tag = "4.5.8"
 modules = ["dist/mabda.cyr"]
 ```
 
@@ -277,6 +277,57 @@ var fps = profiler_fps(prof);
 var worst = profiler_worst_frame_ms(prof);
 ```
 
+### Timing passes on the card
+
+Since 4.5.8, on wgpu, a render pass and a compute pass can write the GPU's clock as they
+begin and as they end. A `GpuTimestamps` record holds pairs of such stamps. Give each pass
+of a frame a pair of its own:
+
+```cyrius
+# once, with a wgpu context: room for 8 passes. Err on a device without TIMESTAMP_QUERY.
+var tag, ts = gpu_timestamps_new(gpu_ctx_device(ctx), gpu_ctx_queue(ctx), 8);
+if (is_err_result(tag) == 1) { ts = 0; }      # the frame below then runs untimed
+
+# per frame
+gpu_pass_desc_timestamps(pd, ts, 0);           # pair 0; until gpu_pass_desc_reset(pd)
+var pass = gpu_render_pass_begin_desc(ctx, pd);
+# ... draws ...
+gpu_render_pass_end(ctx, pass);
+var cp = gpu_compute_pass_begin_timestamps(ctx, ts, 1);   # pair 1
+# ... dispatches ...
+gpu_compute_pass_end(ctx, cp);
+
+if (ts != 0) {
+    gpu_timestamps_resolve_ctx(ctx, ts);       # in every frame, after the passes' ends
+    var ticks[128];                            # 8 pairs x 16 bytes
+    if (gpu_timestamps_read(ts, 16, &ticks, 128) == 0) {   # waits for the GPU
+        var period = f32_to_f64(gpu_timestamps_period_bits(ts));       # ns per tick
+        var ns = f64_mul(f64_from(load64(&ticks + 8) - load64(&ticks)), period);
+        profiler_record_pass(prof, "scene", 5, f64_div(ns, f64_from(1000000)));
+    }
+}
+```
+
+- **A pair of 0, 0 is a pass that did not run** since the last `gpu_timestamps_resolve_ctx`:
+  one left out of this frame, or one whose end returned an error. With a resolve in every
+  frame it is never an earlier frame's time.
+- **Take the median of some frames, not one reading.** wgpu-native v29 takes both stamps at
+  the end of the GPU's pipeline, so a pass that finds the GPU busy with other work can now
+  and then report next to nothing.
+- **The read waits for everything submitted so far**, also when the record is an older one,
+  so a frame that reads its times no longer overlaps the next one. Resolve in every frame,
+  and read only every so many.
+- **The record must outlive the passes and descriptors that name it.** It is an `alloc()`
+  block: see *Memory* below.
+- **`gpu_timestamps_resolve` is for passes a program encodes through wgpu itself**, and every
+  query it is asked for must have been written. `gpu_timestamps_resolve_ctx` knows only the
+  passes begun with the two calls above.
+- **The native AMD and NVIDIA backends have no timestamps: keep `ts` = 0 there.** Do not call
+  `gpu_timestamps_new` with a native context. It wants a `WGPUDevice`, and in a program that
+  has a wgpu launcher too, wgpu follows the native handle as a pointer and crashes.
+  `gpu_pass_desc_timestamps` refuses the `ts` of 0 (the pass begins untimed), and
+  `gpu_timestamps_resolve_ctx` is `GPU_ERR_NOT_IMPLEMENTED`.
+
 ## Debug Groups
 
 Debug groups and markers show up in GPU profilers (RenderDoc, RGP, PIX). On a
@@ -308,8 +359,8 @@ colours, the BC tables, the error record) is not on the program's heap (4.5.6). 
 program may call `alloc_reset()`, or run part of its work inside an `alloc_push`
 scope, and go on calling mabda. What a call handed the program is the program's:
 
-- **A context, a render graph, a `Color`, a cache and an Err's payload are `alloc()`
-  blocks.** `alloc_reset()` takes them, so release the context and what was made on it
+- **A context, a render graph, a `Color`, a cache, a `GpuTimestamps` and an Err's payload are
+  `alloc()` blocks.** `alloc_reset()` takes them, so release the context and what was made on it
   first, and make a new context after.
 - **A context, and a surface, made outside a scope can be used inside one.** What they
   make on the first call that needs it is theirs, not the scope's, so a frame loop may

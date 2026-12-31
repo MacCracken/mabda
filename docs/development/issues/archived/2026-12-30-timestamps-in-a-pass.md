@@ -1,6 +1,14 @@
-# Request: timestamps in a pass, so that a frame's passes can be timed on the card
+# Request: timestamps in a pass, so that a frame's passes can be timed on the card — RESOLVED
 
-**Status:** open.
+**Status:** ✅ **RESOLVED in mabda 4.5.8** (2026-12-30), without a new launcher slot. `gpu_pass_desc_timestamps(pd, ts,
+pair)` as asked; `gpu_compute_pass_begin_timestamps(ctx, ts, pair)` for a compute pass (`ts` = 0 begins an untimed one);
+`gpu_timestamps_resolve_ctx(ctx, ts)`, which takes no number of pairs: it covers the whole record, since a smaller number
+left the pairs past it showing an older frame. A descriptor with timestamps begins its pass on the native backends too,
+untimed. ⚠ One statement below does not hold on wgpu-native v29: "a query that no pass wrote resolves to 0". It does not
+know which queries were written, Vulkan forbids resolving one that was not, and a pass skipped in a later frame would give
+the earlier frame's ticks (in WebGPU too). mabda keeps track and gives 0, 0 for a pass that did not run. CPU:
+`tests/tcyr/buffer.tcyr`, `tests/tcyr/target_tier.tcyr`. Hardware: `make test-timestamps-e2e` on the Cezanne (CHANGELOG
+4.5.8, Verified). How to use it: `docs/guides/usage.md`, *Timing passes on the card*.
 **Filed:** 2026-12-30, from soorat 2.4.0 (`soorat/docs/development/soorat-port-plan.md` §10, ledger row L42).
 **Placement:** the @public pass descriptor (`gpu_pass_desc_*`, `src/gpu_target.cyr`) and its wgpu backend
 (`_backend_wgpu_render_pass_begin_desc` and `_wgpu_pass_open`, `src/backend_wgpu_target.cyr`); the @public

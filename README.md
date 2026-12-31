@@ -9,7 +9,7 @@ all AGNOS GPU consumers build upon.
 Written in [Cyrius](https://github.com/MacCracken/cyrius), the AGNOS
 systems language.
 
-Version: 4.5.7 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
+Version: 4.5.8 — **triple backend** (wgpu-native + native AMD + native NVIDIA)
 behind one stable public API. GA (3.0.0, 2026-06-02) added the pure-Cyrius
 **native AMD** path (amdgpu DRM / GFX9 / PM4); v3.1–v3.4 grew it — multi-queue,
 block-compressed + array/cube textures, an in-tree SPIR-V→GFX9 f64 compute
@@ -48,7 +48,8 @@ repairs native SPIR-V kernels that computed wrong values with no error (two `con
 AMD, a nested struct or a matrix in a buffer on both), loads supercompressed KTX2 on Windows and arm64
 macOS, and moves to cyrius 6.8.0. **v4.5.6** keeps what mabda holds between calls (record pools, lists, tables,
 the error record) out of the program's heap, and what a context keeps out of an `alloc_push` scope, so neither an
-`alloc_reset()` nor a frame's arena breaks the next call. **v4.5.7** moves to cyrius 6.8.6. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
+`alloc_reset()` nor a frame's arena breaks the next call. **v4.5.7** moves to cyrius 6.8.6. **v4.5.8** times a
+frame's render and compute passes on the card, and moves to cyrius 6.8.7. See [CHANGELOG.md](CHANGELOG.md) for the full release history and *Hardware support* below.
 
 ## Features
 
@@ -62,6 +63,7 @@ the error record) out of the program's heap, and what a context keeps out of an 
 - **Textures** — RGBA + block-compressed (BC1/3/4/5/7) + array/cubemap; creation, TextureCache, mip levels, GPU sampling, dimension validation; sRGB ids for RGBA8 / BGRA8 and the compressed formats, decoded on sampling on wgpu and native AMD (4.5.0); single-channel R8 / R16F textures and render targets on wgpu, and any texture's or target's size and format read back on every backend (4.5.2)
 - **Render graph** — DAG pass orchestration with multi-queue scheduling (native runs nodes on distinct HW rings); on native AMD the transients live in one allocation, and with aliasing on, disjoint-lifetime ones share bytes (4.5.0)
 - **Render targets and passes** — `gpu_render_target_create` in RGBA8 / sRGB / BGRA8 / RGBA16F / Depth32F with 4x MSAA, the `gpu_pass_desc_*` pass descriptor (up to 8 colour targets, depth with load / clear / store / read-only, resolve), texture views (a cube face or mip level as an attachment), texture copies, mip generation and render-target readback (wgpu; the native backends serve one RGBA8 target)
+- **Pass timing** (4.5.8) — a render or compute pass writes the GPU's clock as it begins and ends (`gpu_pass_desc_timestamps`, `gpu_compute_pass_begin_timestamps`), and `gpu_timestamps_resolve_ctx` + `gpu_timestamps_read` give the ticks (wgpu)
 - **Window surfaces** — a wgpu surface from a Wayland `wl_display` / `wl_surface`, its capabilities, BGRA8 formats, AUTO_VSYNC / AUTO_NO_VSYNC, frames as texture objects, resize; native KMS present on AMD and NVIDIA. Since 4.5.1 a window can have a surface of its own (`gpu_surface_wayland_new`, any number per context), configured with an alpha mode the surface lists, in RGB10A2 too
 - **Wayland test client** (4.5.1) — `dist/mabda-wlclient.cyr`, a support bundle beside the core (`[lib.wlclient]`): opens xdg_toplevel windows for a consumer's tests and examples, through the loaded libc's `dlopen`
 - **Texture encoding** — deterministic CPU encoders and decoders for BC7 (`mabda_bc7_encode` / `mabda_bc7_decode`, 4.5.0) and BC1 / BC3 / BC4 / BC5 (`mabda_bc1_encode` … `mabda_bc5_decode`, or `mabda_bc_encode(fmt, …)`, 4.5.2), checked against the GPU's own decode, with a quality bar per format
@@ -236,7 +238,7 @@ multi-backend rationale.
 
 ## Build
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.6+ and gcc
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.7+ and gcc
 (for the GPU integration test only — CPU tests and benchmarks need
 only `cyrius`).
 
@@ -304,7 +306,7 @@ mabda/
 │                        the soak and seat-closeout runners, fixture generators, version-bump.sh
 ├── cyrius.cyml          Package manifest (toolchain pin, [lib], [deps])
 ├── Makefile             Thin wrapper over `cyrius` CLI + GPU path
-├── VERSION              4.5.7
+├── VERSION              4.5.8
 └── CHANGELOG.md
 ```
 

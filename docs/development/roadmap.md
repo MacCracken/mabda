@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.7**. Module/assertion/bundle counts live in the
+> **v4.5.8**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -15,7 +15,7 @@ v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remainin
 BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07; v4.5.4, no drive-relative opens in
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
 arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23;
-v4.5.7, cyrius 6.8.6, 2026-12-29).
+v4.5.7, cyrius 6.8.6, 2026-12-29; v4.5.8, a frame's passes timed on the card, 2026-12-30).
 
 Build and test commands, the release gate and the rules a change must meet are in
 [`CLAUDE.md`](../../CLAUDE.md).
@@ -51,7 +51,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.7  ─▶  shipped — see CHANGELOG.md
+  v2.0.0 → v4.5.8  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -243,6 +243,10 @@ across every supported vendor.
   frame referenced. Each lands with a wgpu-native release built on wgpu 31 or later (#11044 is
   unreleased); mabda screens what it can until then (the source screens of 4.5.3, audit #1001 /
   #1002, for CVE-2026-124921). Blocked on that release; then bump the launcher's wgpu-native.
+  The same bump repairs what 4.5.8 met in pass timestamps: wgpu 30 tracks which queries were
+  written (wgpu #3993) and drops a refused pass's end stamp, so `_wgpu_drop_end_stamp` can go;
+  wgpu 31 takes the begin stamp at the top of the pipeline, so the guide's "take the median"
+  can be weighed again. The written bytes stay: they make a pass left out read 0.
 
 New work lands in the release it belongs to, or here with its blocker named. Before calling
 anything hardware-blocked, check the box (`lspci`): the dev box's GPU has been swapped between

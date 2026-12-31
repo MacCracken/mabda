@@ -1,6 +1,6 @@
 # Render Graph Guide
 
-> Written against mabda 4.5.7 / Cyrius 6.8.6. See
+> Written against mabda 4.5.8 / Cyrius 6.8.7. See
 > [`usage.md`](usage.md) and
 > [`../stdlib-integration.md`](../stdlib-integration.md) for the
 > consumer-project setup. This guide covers
