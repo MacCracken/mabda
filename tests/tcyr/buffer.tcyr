@@ -1341,7 +1341,7 @@ fn test_timestamps_count_clamps() {
 # ================================================================
 # 4.5.3 (audit #231) — gpu_timestamps_new when the heap is exhausted
 # ================================================================
-# The 56-byte record's alloc was not checked: with the heap exhausted the stores went
+# The record's alloc (56 bytes then) was not checked: with the heap exhausted the stores went
 # through address 0, after the query set and both buffers had been made. Before it, the
 # three descriptors were alloc'd unchecked too, so an exhausted heap faulted at the first
 # of them; they are on the stack now. ALLOC_MAX 8 refuses every allocation, as an
@@ -1363,7 +1363,8 @@ fn test_timestamps_new_alloc_failure() {
     assert_eq(_tsm_rel_buf_sum, 0x52 + 0x53, "each buffer once");
     assert_eq(_tsm_rel_buf, 0x52, "the resolve buffer last of the two");
     assert_eq(_tsm_rel_qs, 0x51, "the query set it made");
-    # With memory back: Ok, and the 56-byte record is the call's one allocation (each call
+    # With memory back: Ok, and the record, 56 bytes and a written byte for each of the 2 pairs
+    # (4.5.8; alloc rounds to 8), is the call's one allocation (each call
     # bump-allocated the three descriptors too, 128 bytes never freed). The descriptors
     # carry what the heap ones did.
     _tsm_reset();
@@ -1371,7 +1372,8 @@ fn test_timestamps_new_alloc_failure() {
     var t2, ts = gpu_timestamps_new(0xD0, 0xD1, 2);
     var grew = _mabda_used() - used;
     assert_eq(is_ok(t2), 1, "with memory back: Ok");
-    assert_eq(grew, 56, "one allocation, the 56-byte record");
+    assert_eq(grew, (GPU_TIMESTAMPS_OFF_WRITTEN + 2 + 7) & (0 - 8), "one allocation, the record");
+    assert_eq(load8(ts + 56) + load8(ts + 57), 0, "no pair written yet (4.5.8)");
     assert_eq(_tsm_qs_type, WGPU_QUERY_TYPE_TIMESTAMP, "query set: timestamp queries");
     assert_eq(_tsm_qs_count, 4, "query set: 2 passes, 4 queries");
     assert_eq(_tsm_qs_label_len, 14, "query set: labelled gpu_timestamps");
@@ -1548,6 +1550,233 @@ fn test_gpu_timestamps_resolve_map_clamp() {
     return 0;
 }
 
+# ================================================================
+# 4.5.8 (soorat's L42) — gpu_timestamps_resolve_ctx: the pairs passes wrote, and only those
+# ================================================================
+# The _tsm_* table with what the call needs beside it: an encoder (26), finish (29), submit
+# (35), the encoder's release (34), the recorded error (75) and the queue write (9). Each
+# resolve, copy and queue write is kept in order as one word a call in _tsr_ops:
+# kind x 10^12 + first x 10^8 + count x 10^3 (a resolve), or offset / 16 and size / 16.
+var _tsr_ops: i64[64];
+var _tsr_n = 0;
+var _tsr_finish_ret = 0xCB;
+var _tsr_enc_ret = 0xE7;
+var _tsr_submits = 0;
+var _tsr_enc_rel = 0;
+var _tsr_bad = 0;         # an argument that is not the one it has to be
+var _tsr_dirty = 0;       # nonzero bytes among the queued zeros
+fn _tsr_op(kind, first, count): i64 {
+    if (_tsr_n < 64) { store64(&_tsr_ops + _tsr_n * 8, kind * 1000000000000 + first * 100000000 + count * 1000); }
+    _tsr_n = _tsr_n + 1;
+    return 0;
+}
+fn _tsr_is(i, kind, first, count): bool {
+    return load64(&_tsr_ops + i * 8) == kind * 1000000000000 + first * 100000000 + count * 1000;
+}
+fn _tsr_encoder(device, label): i64 {
+    if (device != 0xD0) { _tsr_bad = _tsr_bad + 1; }
+    return _tsr_enc_ret;
+}
+fn _tsr_resolve(enc, qs, first, count, dst, doff): i64 {
+    if (enc != 0xE7 || qs != 0x51 || dst != 0x52 || doff != 0) { _tsr_bad = _tsr_bad + 1; }
+    return _tsr_op(1, first, count);
+}
+fn _tsr_copy(enc, src, soff, dst, doff, size): i64 {
+    if (enc != 0xE7 || src != 0x52 || soff != 0 || dst != 0x53) { _tsr_bad = _tsr_bad + 1; }
+    if ((doff & 15) != 0 || (size & 15) != 0) { _tsr_bad = _tsr_bad + 1; }
+    return _tsr_op(2, doff / 16, size / 16);
+}
+fn _tsr_write(queue, buf, off, data, size): i64 {
+    if (queue != 0xD1 || buf != 0x53) { _tsr_bad = _tsr_bad + 1; }
+    if ((off & 15) != 0 || (size & 15) != 0) { _tsr_bad = _tsr_bad + 1; }
+    for (var i = 0; i < size; i = i + 1) { if (load8(data + i) != 0) { _tsr_dirty = _tsr_dirty + 1; } }
+    return _tsr_op(3, off / 16, size / 16);
+}
+fn _tsr_finish(enc, label): i64 { return _tsr_finish_ret; }
+fn _tsr_submit(queue, cmd): i64 {
+    if (queue != 0xD1 || cmd != 0xCB) { _tsr_bad = _tsr_bad + 1; }
+    _tsr_submits = _tsr_submits + 1;
+    return 0;
+}
+fn _tsr_enc_release(enc): i64 { _tsr_enc_rel = _tsr_enc_rel + 1; return 0; }
+fn _tsr_take(buf, cap, cnt): i64 { if (cnt != 0) { store64(cnt, 0); } return 1; }
+
+# The table, and a wgpu context on device 0xD0 and queue 0xD1.
+fn _tsr_install(table, ctx, be): i64 {
+    _tsm_install(table);
+    store64(table + 9 * 8, &_tsr_write);
+    store64(table + 26 * 8, &_tsr_encoder);
+    store64(table + 28 * 8, &_tsr_copy);
+    store64(table + 29 * 8, &_tsr_finish);
+    store64(table + 34 * 8, &_tsr_enc_release);
+    store64(table + 35 * 8, &_tsr_submit);
+    store64(table + 42 * 8, &_tsr_resolve);
+    store64(table + 75 * 8, &_tsr_take);
+    memset(ctx, 0, GPU_CONTEXT_SIZE);
+    memset(be, 0, BACKEND_SIZE);
+    store64(ctx + 16, 0xD0);
+    store64(ctx + 24, 0xD1);
+    backend_set_kind(be, BACKEND_KIND_WGPU);
+    store64(ctx + 32, be);
+    _tsr_clear();
+    _tsr_finish_ret = 0xCB;
+    _tsr_enc_ret = 0xE7;
+    _tsr_bad = 0;
+    _tsr_dirty = 0;
+    return 0;
+}
+fn _tsr_clear(): i64 {
+    memset(&_tsr_ops, 0, 512);
+    _tsr_n = 0;
+    _tsr_submits = 0;
+    _tsr_enc_rel = 0;
+    return 0;
+}
+fn _tsr_wrote(ts, pair): i64 { store8(ts + GPU_TIMESTAMPS_OFF_WRITTEN + pair, 1); return 0; }
+fn _tsr_left(ts, pairs): i64 {
+    var n = 0;
+    for (var i = 0; i < pairs; i = i + 1) { n = n + load8(ts + GPU_TIMESTAMPS_OFF_WRITTEN + i); }
+    return n;
+}
+
+fn test_timestamps_resolve_ctx_runs() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _tsr_install(&table, &ctx, &be);
+    # On memory used before (a frame arena after its reset), so the marks are cleared, not found so.
+    var arena = arena_allocator(8192);
+    alloc_push(arena);
+    memset(alloc(4096), 1, 4096);
+    reset_via(arena);
+    var t, ts = gpu_timestamps_new(0xD0, 0xD1, 200);
+    alloc_pop();
+    assert_eq(is_ok(t), 1, "timestamps: 200 pairs on the mock table");
+    # Nothing written: no query is resolved (Vulkan forbids it), every pair gets zeros, 64 at a
+    # time, and the submit that carries them out happens all the same.
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), 0, "no pair written: 0");
+    assert_eq(_tsr_n, 4, "zeros, and nothing else");
+    assert_eq(_tsr_is(0, 3, 0, 64), true, "for pairs 0 .. 63");
+    assert_eq(_tsr_is(1, 3, 64, 64), true, "for 64 .. 127");
+    assert_eq(_tsr_is(2, 3, 128, 64), true, "for 128 .. 191");
+    assert_eq(_tsr_is(3, 3, 192, 8), true, "for 192 .. 199, the last");
+    assert_eq(_tsr_submits * 10 + _tsr_enc_rel, 11, "one submit, its encoder released");
+    # Every pair written: one resolve and one copy.
+    _tsr_clear();
+    for (var i = 0; i < 200; i = i + 1) { _tsr_wrote(ts, i); }
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), 0, "every pair written: 0");
+    assert_eq(_tsr_n, 2, "a resolve and a copy");
+    assert_eq(_tsr_is(0, 1, 0, 400), true, "queries 0 .. 399, to offset 0");
+    assert_eq(_tsr_is(1, 2, 0, 200), true, "copied to pairs 0 .. 199");
+    assert_eq(_tsr_left(ts, 200), 0, "each pair is given once");
+    # Runs that do not begin at a multiple of 32 queries, with gaps around them. Each run is
+    # copied out before the next is resolved over it.
+    _tsr_clear();
+    _tsr_wrote(ts, 1);
+    _tsr_wrote(ts, 2);
+    _tsr_wrote(ts, 5);
+    _tsr_wrote(ts, 199);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), 0, "pairs 1, 2, 5 and 199 written: 0");
+    assert_eq(_tsr_n, 12, "three resolves, three copies, zeros in six writes");
+    assert_eq(_tsr_is(0, 3, 0, 1), true, "zeros for pair 0");
+    assert_eq(_tsr_is(1, 1, 2, 4), true, "queries 2 .. 5");
+    assert_eq(_tsr_is(2, 2, 1, 2), true, "to pairs 1, 2");
+    assert_eq(_tsr_is(3, 3, 3, 2), true, "zeros for pairs 3, 4");
+    assert_eq(_tsr_is(4, 1, 10, 2), true, "queries 10, 11");
+    assert_eq(_tsr_is(5, 2, 5, 1), true, "to pair 5");
+    assert_eq(_tsr_is(6, 3, 6, 64), true, "zeros for 6 .. 69");
+    assert_eq(_tsr_is(9, 3, 198, 1), true, "up to pair 198");
+    assert_eq(_tsr_is(10, 1, 398, 2), true, "queries 398, 399, the last pair's");
+    assert_eq(_tsr_is(11, 2, 199, 1), true, "to pair 199");
+    assert_eq(_tsr_submits, 1, "in one submit");
+    assert_eq(_tsr_left(ts, 200), 0, "their marks cleared");
+    assert_eq(_tsr_dirty, 0, "every byte queued was 0");
+    assert_eq(_tsr_bad, 0, "every handle and offset the right one");
+    assert_eq(_tsm_wrong, 0, "no wrong slot");
+    gpu_timestamps_release(ts);
+    # The smallest record and the largest.
+    var t1, one = gpu_timestamps_new(0xD0, 0xD1, 1);
+    _tsr_clear();
+    _tsr_wrote(one, 0);
+    assert_eq(is_ok(t1) + gpu_timestamps_resolve_ctx(&ctx, one), 1, "one pair: 0");
+    assert_eq(_tsr_n, 2, "a resolve and a copy");
+    assert_eq(_tsr_is(0, 1, 0, 2), true, "its two queries");
+    gpu_timestamps_release(one);
+    var t2, all = gpu_timestamps_new(0xD0, 0xD1, GPU_TIMESTAMPS_MAX_PASSES);
+    assert_eq(_tsr_left(all, GPU_TIMESTAMPS_MAX_PASSES), 0, "2048 pairs: none written yet");
+    _tsr_clear();
+    _tsr_wrote(all, GPU_TIMESTAMPS_MAX_PASSES - 1);
+    assert_eq(is_ok(t2) + gpu_timestamps_resolve_ctx(&ctx, all), 1, "the last of 2048: 0");
+    assert_eq(_tsr_n, 34, "zeros in 32 writes, a resolve and a copy");
+    assert_eq(_tsr_is(32, 1, 4094, 2), true, "queries 4094, 4095");
+    assert_eq(_tsr_is(33, 2, 2047, 1), true, "to pair 2047");
+    gpu_timestamps_release(all);
+    _tsm_uninstall();
+    return 0;
+}
+
+# What it refuses, each with its reason, nothing encoded and every mark kept.
+fn test_timestamps_resolve_ctx_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    _tsr_install(&table, &ctx, &be);
+    var t, ts = gpu_timestamps_new(0xD0, 0xD1, 4);
+    assert_eq(is_ok(t), 1, "timestamps: created on the mock table");
+    _tsr_wrote(ts, 0);
+    _tsr_wrote(ts, 4);   # past the last pair, in the block's rounding: never touched
+    gpu_error_clear();
+    assert_eq(gpu_timestamps_resolve_ctx(0, ts), GPU_ERR_OTHER, "a null ctx");
+    assert_streq(gpu_last_error_message(), "gpu_timestamps_resolve_ctx: null ctx", "  named");
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, 0), GPU_ERR_OTHER, "null timestamps");
+    assert_streq(gpu_last_error_message(), "gpu_timestamps_resolve_ctx: no timestamps", "  named");
+    store64(&ctx + 32, 0);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_OTHER, "a ctx with no backend");
+    assert_streq(gpu_last_error_message(), "gpu_timestamps_resolve_ctx: ctx has no backend", "  named");
+    store64(&ctx + 32, &be);
+    backend_set_kind(&be, BACKEND_KIND_AMD);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, 0), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "native AMD, with the 0 its gpu_timestamps_new gave");
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_NOT_IMPLEMENTED, "native AMD");   #skip-lint
+    backend_set_kind(&be, BACKEND_KIND_NVIDIA);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_NOT_IMPLEMENTED, "native NVIDIA");   #skip-lint
+    assert_streq(gpu_last_error_message(), "gpu_timestamps_resolve_ctx: this backend writes no timestamps", "  named");
+    backend_set_kind(&be, BACKEND_KIND_WGPU);
+    store64(&ctx + 16, 0xDD);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_OTHER, "a ctx on another device");
+    assert_streq(gpu_last_error_message(),
+      "gpu_timestamps_resolve_ctx: not the device the timestamps were created on", "  named");
+    store64(&ctx + 16, 0xD0);
+    _tsm_range = &table;   # any address: only the mark matters here
+    assert_neq(gpu_timestamps_map(ts, 0, 2), 0, "mapped");
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_BUFFER, "while mapped");
+    assert_streq(gpu_last_error_message(),
+      "gpu_timestamps_resolve_ctx: the read buffer is still mapped; call gpu_timestamps_unmap first", "  named");
+    gpu_timestamps_unmap(ts);
+    _tsr_enc_ret = 0;
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_OTHER, "no encoder");
+    _tsr_enc_ret = 0xE7;
+    assert_eq(_tsr_n + _tsr_submits, 0, "nothing encoded or submitted by any of them");
+    assert_eq(gpu_timestamps_resolve(ts, 0xE7, 8), 0, "nor does a resolve in the caller's encoder clear");
+    assert_eq(_tsr_left(ts, 4), 1, "the pair's mark kept");
+    # A command buffer wgpu refused: the error comes back, and the pairs can be asked again.
+    _tsr_finish_ret = 0;
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_VALIDATION, "a refused command buffer");
+    assert_eq(_tsr_submits, 0, "not submitted");
+    assert_eq(_tsr_left(ts, 4), 1, "the mark kept");
+    _tsr_finish_ret = 0xCB;
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), 0, "asked again: 0");
+    assert_eq(_tsr_left(ts, 4), 0, "and given");
+    assert_eq(_tsr_left(ts, 5), 1, "the byte past the pairs left alone");
+    gpu_timestamps_release(ts);
+    assert_eq(gpu_timestamps_resolve_ctx(&ctx, ts), GPU_ERR_BUFFER, "released timestamps");
+    assert_streq(gpu_last_error_message(), "gpu_timestamps_resolve_ctx: the timestamps were released", "  named");
+    assert_eq(_tsr_bad, 0, "every handle and offset the right one");
+    assert_eq(_tsm_wrong, 0, "no wrong slot");
+    _tsm_uninstall();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
@@ -1582,5 +1811,7 @@ fn main() {
     test_v2_releases_null_safe();
     test_timestamps_null_released_and_no_table();
     test_gpu_timestamps_resolve_map_clamp();
+    test_timestamps_resolve_ctx_runs();
+    test_timestamps_resolve_ctx_refusals();
     return assert_summary();
 }

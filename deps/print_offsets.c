@@ -179,6 +179,12 @@ int main() {
     P(WGPUComputePassDescriptor, label);
     P(WGPUComputePassDescriptor, timestampWrites);
 
+    S(WGPUPassTimestampWrites);
+    P(WGPUPassTimestampWrites, nextInChain);
+    P(WGPUPassTimestampWrites, querySet);
+    P(WGPUPassTimestampWrites, beginningOfPassWriteIndex);
+    P(WGPUPassTimestampWrites, endOfPassWriteIndex);
+
     S(WGPUCommandBufferDescriptor);
     P(WGPUCommandBufferDescriptor, nextInChain);
     P(WGPUCommandBufferDescriptor, label);

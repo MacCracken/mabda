@@ -7,7 +7,24 @@
 # code 0x9 in WGPUFeatureName): mabda's launcher requests it since 4.5.3
 # whenever the adapter has it (gpu_timestamps_supported).
 #
-# GpuTimestamps struct layout (56 bytes):
+# Timing the passes of a frame (4.5.8). Pair k is queries 2k (begin) and 2k + 1 (end):
+#
+#   var tag, ts = gpu_timestamps_new(gpu_ctx_device(ctx), gpu_ctx_queue(ctx), 8);   # once
+#   ... per frame:
+#   gpu_pass_desc_timestamps(pd, ts, 0);                 # a render pass writes pair 0
+#   var cp = gpu_compute_pass_begin_timestamps(ctx, ts, 1);     # a compute pass pair 1
+#   ... each pass's gpu_render_pass_end / gpu_compute_pass_end, then
+#   gpu_timestamps_resolve_ctx(ctx, ts);
+#   gpu_timestamps_read(ts, 4, &ticks, 32);              # not in every frame: it waits
+#   # ns = (ticks[2k + 1] - ticks[2k]) x f32_to_f64(gpu_timestamps_period_bits(ts))
+#
+# Reading the ticks: 0, 0 is a pass that did not run. wgpu-native v29 takes both stamps at the
+# end of the pipeline, so a pass that finds the GPU busy with other work can now and then
+# report next to nothing (wgpu 31 repairs it): take the median of some frames, not one
+# reading. The read waits for everything submitted so far, whichever record it reads, which
+# costs the frame its overlap with the next one: resolve in every frame, read every so many.
+#
+# GpuTimestamps struct layout (GPU_TIMESTAMPS_OFF_WRITTEN = 56 bytes, then max_passes):
 #   +0:  query_set        (WGPUQuerySet handle, 8)
 #   +8:  resolve_buffer   (WGPUBuffer handle, 8)
 #   +16: read_buffer      (WGPUBuffer handle, 8)
@@ -19,6 +36,13 @@
 #        Before 4.5.3 the launcher answered 1.0f for any queue)
 #   +40: mapped           (i64: 1 while a gpu_timestamps_map mapping is live, else 0; 4.5.3)
 #   +48: device           (WGPUDevice the record was made on, 8; 4.5.3; 0 = unknown)
+#   +56: written          (a byte a pair, max_passes of them; 4.5.8: 1 once a pass that
+#        writes the pair was submitted, 0 again once gpu_timestamps_resolve_ctx gave it)
+#
+# Why the record keeps that (4.5.8): WebGPU gives 0 for a query that nothing ever wrote, but
+# wgpu-native v29 does not know which were (gfx-rs/wgpu#3993; wgpu 30 does). It copies them
+# with VK_QUERY_RESULT_WAIT_BIT, and Vulkan forbids that copy for a query never written: RADV
+# gives what its memory held, and another driver may wait for ever.
 
 # WGPUQueryType constants (webgpu.h)
 enum WGPUQueryType {
@@ -32,6 +56,9 @@ const WGPU_FEATURE_TIMESTAMP_QUERY = 9;
 # 4.5.3 (audit #227, #406): the largest max_passes gpu_timestamps_new accepts. A query set
 # holds at most 4096 queries (WebGPU; wgpu-types QUERY_SET_MAX_QUERIES), two per pass.
 const GPU_TIMESTAMPS_MAX_PASSES = 2048;
+
+# 4.5.8: the record's written bytes, one a pair (the struct's comment above).
+const GPU_TIMESTAMPS_OFF_WRITTEN = 56;
 
 # WGPUBufferUsage::QueryResolve (0x200) — must combine with COPY_SRC. Declared once, in
 # wgpu_types.cyr's WGPUBufferUsage enum (4.5.0: this file declared a second, same-value var).
@@ -133,7 +160,8 @@ fn gpu_timestamps_new(device, queue, max_passes): i64 {
     # 5. Build the wrapper struct, the call's one allocation. 4.5.3 (audit #231): when
     #    alloc fails (the heap is exhausted) the three objects are released and the Err is
     #    GPU_ERR_OUT_OF_MEMORY; the stores went through address 0.
-    var ts = alloc(56);
+    #    4.5.8: a byte a pair follows the 56 (the written bytes, zero here).
+    var ts = alloc(GPU_TIMESTAMPS_OFF_WRITTEN + max_passes);
     if (ts == 0) {
         wgpu_buffer_release(read_buffer);
         wgpu_buffer_release(resolve_buffer);
@@ -147,6 +175,7 @@ fn gpu_timestamps_new(device, queue, max_passes): i64 {
     store64(ts + 32, period_bits);
     store64(ts + 40, 0);
     store64(ts + 48, device);   # 4.5.3 (audit #1012): the map polls this device
+    memset(ts + GPU_TIMESTAMPS_OFF_WRITTEN, 0, max_passes);
     return gpu_ok(ts);
 }
 
@@ -172,8 +201,13 @@ fn gpu_timestamps_period_bits(ts): i64 { return _gpu_timestamps_field(ts, 32); }
 # Resolve + readback
 # ================================================================
 
-# Resolve queries into the resolve buffer and copy to the read buffer.
-# Call after all passes with timestamp writes are submitted.
+# Resolve queries into the resolve buffer and copy to the read buffer, in the caller's own
+# WGPUCommandEncoder, which the caller submits. Passes begun with mabda's calls have none to
+# give: gpu_timestamps_resolve_ctx below is theirs. Call after all passes with timestamp
+# writes are submitted.
+#
+# Every query of 0 .. query_count-1 must have been written by a submitted pass (the written
+# bytes above say why). This call cannot tell which were, and leaves the written bytes alone.
 #
 # query_count is the number of individual query slots to resolve (not pairs).
 # Returns 0, or GPU_ERR_BUFFER (reason recorded, nothing encoded) while the read buffer is
@@ -212,6 +246,92 @@ fn gpu_timestamps_resolve(ts, encoder, query_count): i64 {
     }
     wgpu_encoder_resolve_query_set(encoder, qs, 0, count, resolve, 0);
     wgpu_command_encoder_copy_buffer_to_buffer(encoder, resolve, 0, read, 0, count * 8);
+    return 0;
+}
+
+# 4.5.8 (soorat's L42): resolve every pair of `ts` in a command buffer of its own, submitted
+# here, for passes that gpu_pass_desc_timestamps or gpu_compute_pass_begin_timestamps timed.
+# gpu_timestamps_read (ts, 2 x pairs, ...) or _map then gives the ticks. Call it once a frame,
+# after the timed passes' ends; it replaces what the last one left to read.
+#
+# A pair gives the ticks of the last timed pass submitted since the previous call, and 0, 0
+# when there was none: a pass left out of this frame, one whose end returned an error, one
+# still open, or one that a program timed through wgpu itself (gpu_timestamps_resolve is for
+# those). WebGPU would give a pass left out an earlier frame's ticks again.
+#
+# Returns 0, or with the reason recorded and the pairs to be had by a later call:
+# GPU_ERR_OTHER (a null ctx or ts, a context without a backend, or on another device than
+# the timestamps), GPU_ERR_NOT_IMPLEMENTED (the native backends: they  #skip-lint
+# write no timestamps), GPU_ERR_BUFFER (released, or still mapped: gpu_timestamps_unmap
+# first), or the submit's own error.
+fn gpu_timestamps_resolve_ctx(ctx, ts): i64 {
+    if (ctx == 0) { return _gpu_timestamps_fail(GPU_ERR_OTHER, "gpu_timestamps_resolve_ctx: null ctx"); }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return _gpu_timestamps_fail(GPU_ERR_OTHER, "gpu_timestamps_resolve_ctx: ctx has no backend"); }
+    # Before `ts`: a native program has none (it is no WGPUDevice's), so it asks with 0.
+    if (backend_kind(b) != BACKEND_KIND_WGPU) {
+        return _gpu_timestamps_fail(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "gpu_timestamps_resolve_ctx: this backend writes no timestamps");
+    }
+    if (ts == 0) { return _gpu_timestamps_fail(GPU_ERR_OTHER, "gpu_timestamps_resolve_ctx: no timestamps"); }
+    var qs      = load64(ts + 0);
+    var resolve = load64(ts + 8);
+    var read    = load64(ts + 16);
+    if (qs == 0 || resolve == 0 || read == 0) {
+        return _gpu_timestamps_fail(GPU_ERR_BUFFER, "gpu_timestamps_resolve_ctx: the timestamps were released");
+    }
+    if (load64(ts + 48) != gpu_ctx_device(ctx)) {
+        return _gpu_timestamps_fail(GPU_ERR_OTHER,
+          "gpu_timestamps_resolve_ctx: not the device the timestamps were created on");
+    }
+    if (load64(ts + 40) != 0) {
+        return _gpu_timestamps_fail(GPU_ERR_BUFFER,
+          "gpu_timestamps_resolve_ctx: the read buffer is still mapped; call gpu_timestamps_unmap first");
+    }
+    var encoder = wgpu_device_create_command_encoder(gpu_ctx_device(ctx), 0);
+    if (encoder == 0) {
+        return _gpu_timestamps_fail(GPU_ERR_OTHER, "gpu_timestamps_resolve_ctx: no command encoder");
+    }
+    # Each run of written pairs is resolved to offset 0 (a resolve's destination must be a
+    # multiple of 256) and copied to its place before the next run is resolved over it. The
+    # others are zeroed by queue writes, which wgpu carries out with the submit below, before
+    # its command buffer, and not without one: so it is made with no pair written too.
+    var written = ts + GPU_TIMESTAMPS_OFF_WRITTEN;
+    var pairs = gpu_timestamps_max_passes(ts);
+    var at = 0;
+    while (at < pairs) {
+        var w = load8(written + at);
+        var end = at + 1;
+        while (end < pairs && load8(written + end) == w) { end = end + 1; }
+        if (w != 0) {
+            wgpu_encoder_resolve_query_set(encoder, qs, at * 2, (end - at) * 2, resolve, 0);
+            wgpu_command_encoder_copy_buffer_to_buffer(encoder, resolve, 0, read, at * 16, (end - at) * 16);
+        } else {
+            _gpu_timestamps_zero(gpu_ctx_queue(ctx), read, at, end);
+        }
+        at = end;
+    }
+    var rc = _wgpu_finish_submit(ctx, encoder);
+    if (rc != 0) { return rc; }
+    memset(written, 0, pairs);
+    return 0;
+}
+
+fn _gpu_timestamps_fail(code, msg): i64 {
+    _gpu_err_record(code, msg, 1);
+    return code;
+}
+
+# Queue zeros for pairs `from` .. `to`-1 of the read buffer, 16 bytes a pair.
+fn _gpu_timestamps_zero(queue, read, from, to): i64 {
+    var zeros[1024];
+    memset(&zeros, 0, 1024);
+    while (from < to) {
+        var n = to - from;
+        if (n > 64) { n = 64; }
+        wgpu_queue_write_buffer(queue, read, from * 16, &zeros, n * 16);
+        from = from + n;
+    }
     return 0;
 }
 

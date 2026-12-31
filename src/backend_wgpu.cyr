@@ -1065,12 +1065,13 @@ fn _backend_wgpu_device_wait_idle(ctx): i64 {
 # create / release slots, the render pass begin (a one-attachment descriptor) and
 # the descriptor pass live in src/backend_wgpu_target.cyr (4.3.1).
 #
-# Pass record (48 bytes) — opaque to slot caller:
+# Pass record (_WGPU_PASS_REC_SIZE, 56 bytes) — opaque to slot caller:
 #   +0:  encoder (WGPUCommandEncoder)
 #   +8:  pass    (WGPURenderPassEncoder)
 #   +16: kind    (_WGPU_KIND_RENDER while the pass is open, 4.5.3; the
 #        back-reference to the first attachment kept here before was never read)
 #   +24: bind_for_sample texture  +32: its sampler intent  +40: sample layer
+#   +48: the written byte of the timestamp pair the pass writes, or 0 (4.5.8)
 # A compute pass record (src/backend_wgpu_ctier.cyr) keeps its encoders at +0 / +8
 # too, and its kind (_WGPU_KIND_COMPUTE) at +16.
 #
@@ -1380,6 +1381,51 @@ fn _backend_wgpu_render_pass_draw(ctx, pass, pipe, vc, ic): i64 {
     return 0;
 }
 
+# 4.5.8: a pass whose end returned `rc` carried the timestamp pair whose written byte is at
+# `written` (0 = an untimed pass). It wrote the pair if it was submitted, and not otherwise.
+fn _wgpu_pass_written(ctx, rc, written): i64 {
+    if (written == 0) { return 0; }
+    if (rc == 0) {
+        store8(written, 1);
+    } elif (rc == GPU_ERR_VALIDATION) { _wgpu_drop_end_stamp(ctx); }
+    return 0;
+}
+
+# 4.5.8: wgpu-hal 29 on Vulkan pools a refused pass's command encoder with the pass's end
+# timestamp still to be written (repaired in wgpu 30), and the next pass on that encoder that
+# is not timed writes it: over a pair another pass has written since, or into a query set
+# that was released. The pool gives out the encoder it got last, so an empty compute pass
+# begun now has it; timed at its beginning only, on a query set of its own, it clears the
+# stamp. Nothing here touches the error record: it holds why the pass was refused.
+fn _wgpu_drop_end_stamp(ctx): i64 {
+    if (_wgpu_has_slot(81) == 0) { return 0; }
+    var device = gpu_ctx_device(ctx);
+    var qd[32];
+    _wgpu_query_set_descriptor_fill(&qd, 0, WGPU_QUERY_TYPE_TIMESTAMP, 1);
+    var qs = wgpu_device_create_query_set(device, &qd);
+    if (qs == 0) { return 0; }
+    var encoder = wgpu_device_create_command_encoder(device, 0);
+    if (encoder != 0) {
+        var tw[24];
+        memset(&tw, 0, 24);
+        store64(&tw + 8, qs);
+        store32(&tw + 20, 0xFFFFFFFF);   # endOfPassWriteIndex: WGPU_QUERY_SET_INDEX_UNDEFINED
+        var cpd[32];
+        memset(&cpd, 0, 32);
+        store64(&cpd + 24, &tw);
+        var pe = wgpu_command_encoder_begin_compute_pass(encoder, &cpd);
+        if (pe != 0) {
+            wgpu_compute_pass_end(pe);
+            wgpu_compute_pass_encoder_release(pe);
+        }
+        var cmd = wgpu_command_encoder_finish(encoder, 0);
+        if (cmd != 0) { wgpu_queue_submit_one(gpu_ctx_queue(ctx), cmd); }
+        wgpu_command_encoder_release(encoder);
+    }
+    wgpu_query_set_release(qs);
+    return 0;
+}
+
 # 4.5.3 audit: a record that is not a render pass's is refused (GPU_ERR_OTHER) and left
 # as it is: a compute pass's encoder went to the render-pass end and release.
 fn _backend_wgpu_render_pass_end(ctx, pass): i64 {
@@ -1399,6 +1445,9 @@ fn _backend_wgpu_render_pass_end(ctx, pass): i64 {
     var rc = 0;
     if (encoder != 0) { rc = _wgpu_finish_submit(ctx, encoder); }
     if (pass_enc != 0) { wgpu_render_pass_encoder_release(pass_enc); }
+    # 4.5.8: only now are the pass's two timestamps certain to be written: a pass that wgpu
+    # refused is never submitted. A record of the caller's own (no kind) has no +48.
+    if (kind == _WGPU_KIND_RENDER) { _wgpu_pass_written(ctx, rc, load64(pass + 48)); }
     store64(pass +  0, 0);
     store64(pass +  8, 0);
     store64(pass + 16, 0);

@@ -1,0 +1,455 @@
+# programs/timestamps_e2e.cyr — a frame's passes timed on the card, on real hardware (v4.5.8)
+#
+#   A — nine frames of a heavy render pass (a loop per pixel), a light one, a compute pass
+#       and a pair no pass writes. In every frame each pass's end is not before its beginning,
+#       the passes begin in the order they were submitted, their span lies within the wall
+#       clock's time for the frame, and the pair nobody wrote is 0, 0. By the median, the
+#       heavy pass takes at least four times the light one; in at least one frame the span is
+#       a twentieth of the wall clock's time or more. The medians go into a FrameProfiler.
+#   B — the next frame leaves two of those passes out: their pairs are 0, 0, not the first
+#       frame's ticks, and a resolve with no pass before it gives zeros only.
+#   C — a compute pass whose dispatch wgpu refuses ends GPU_ERR_VALIDATION: nothing was
+#       written, its pair is 0, 0 and the next pass on it is timed. An untimed pass after a
+#       refused one leaves the pair's stamps alone (wgpu-native v29 wrote one: 119,702 and
+#       230,168 ticks late on the Cezanne before _wgpu_drop_end_stamp).
+#   D — 2048 pairs, of which 0, 1, 33 and 2047 are written: each lands in its own place,
+#       every other pair is 0; a mapped record refuses the resolve.
+#   E — two passes open at once on one context, each with a pair of its own; a depth-only pass
+#       and one with no draw at all.
+#   F — released timestamps in a descriptor: the pass does not begin (GPU_ERR_BUFFER).
+#   G — 2000 timed frames: 0 bytes of memory, and every frame begins after the one before.
+#
+# A pass can report far too short a time when the GPU is busy with other work (src/
+# gpu_timestamps.cyr), so no single reading is held against another. ⚠ gpu_timestamps_resolve
+# (the caller's encoder) is used here only for a pair that was written: Vulkan forbids the
+# rest, and a driver may wait for ever.
+#
+# Linked with deps/wgpu_main.c via `make test-timestamps-e2e`. SKIPs on an adapter without
+# TIMESTAMP_QUERY.
+include "src/lib.cyr"
+
+var _e2e_passes = 0;
+
+fn _e2e_line(fd, tag, msg): i64 {
+    var line[512];
+    var tl = strlen(tag);
+    var ml = strlen(msg);
+    if (tl > 64) { tl = 64; }
+    if (tl + ml > 511) { ml = 511 - tl; }
+    memcpy(&line, tag, tl);
+    memcpy(&line + tl, msg, ml);
+    store8(&line + tl + ml, 10);
+    syscall(1, fd, &line, tl + ml + 1);
+    return 0;
+}
+fn _pass(msg): i64 { _e2e_line(1, "PASS: ", msg); _e2e_passes = _e2e_passes + 1; return 0; }
+fn _fail(msg): i64 {
+    _e2e_line(2, "FAIL: ", msg);
+    if (gpu_last_error() != 0) { _e2e_line(2, "      ", gpu_last_error_message()); }
+    return 1;
+}
+fn _info_int(label, v): i64 {
+    var nb[64];
+    memset(&nb, 0, 64);
+    fmt_int_buf(v, &nb);
+    _e2e_line(1, label, &nb);
+    return 0;
+}
+
+fn _e2e_summary(): i64 {
+    var nb[32];
+    memset(&nb, 0, 32);
+    store8(&nb, 10);
+    fmt_int_buf(_e2e_passes, &nb + 1);
+    _e2e_line(1, &nb, " passed, 0 failed");
+    return 0;
+}
+
+const _W = 256;
+const _H = 256;
+
+# A triangle over the whole target; its fragment stage runs `turns` steps a pixel.
+var _HEAVY_WGSL = "
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.5, 1.0);
+}
+@fragment fn fs_heavy(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    var v = p.x * 0.001;
+    for (var k = 0u; k < 400u; k = k + 1u) { v = fract(sin(v * 12.9898 + f32(k)) * 43758.5453); }
+    return vec4<f32>(v, v, v, 1.0);
+}
+@fragment fn fs_light() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }
+";
+
+var _STEP_WGSL = "
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@compute @workgroup_size(64) fn cs_step(@builtin(global_invocation_id) id: vec3<u32>) {
+    var v = a[id.x];
+    for (var k = 0u; k < 2000u; k = k + 1u) { v = v * 1664525u + 1013904223u; }
+    a[id.x] = v;
+}
+";
+
+var _heavy = 0;
+var _light = 0;
+var _cpipe = 0;
+var _cbg = 0;
+var _rt = 0;
+var _depth = 0;
+var _pd = 0;
+var _black = 0;
+var _ts = 0;
+var _ticks: i64[4096];
+
+fn _pipe_of(ctx, m, fs): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_full");
+    gpu_pipeline_desc_fragment(d, m, fs);
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    var p = gpu_render_pipeline_create_desc(ctx, d);
+    gpu_pipeline_desc_free(d);
+    return p;
+}
+
+fn _setup(ctx): i64 {
+    var m = gpu_shader_module_create(ctx, _HEAVY_WGSL, strlen(_HEAVY_WGSL));
+    if (m == 0) { return _fail("setup: the render module"); }
+    _heavy = _pipe_of(ctx, m, "fs_heavy");
+    _light = _pipe_of(ctx, m, "fs_light");
+    if (_heavy == 0 || _light == 0) { return _fail("setup: the render pipelines"); }
+    var cm = gpu_shader_module_create(ctx, _STEP_WGSL, strlen(_STEP_WGSL));
+    if (cm == 0) { return _fail("setup: the compute module"); }
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_storage(l, 0, GPU_STAGE_COMPUTE, 0, 0, 0);
+    var bgl = gpu_bind_group_layout_create(ctx, l);
+    var cd = gpu_compute_desc_new(cm, "cs_step");
+    gpu_compute_desc_bind_group_layout(cd, 0, bgl);
+    _cpipe = gpu_compute_pipeline_create_desc(ctx, cd);
+    var buf = gpu_buffer_create(ctx, 65536, 0x80 | 0x04 | 0x08);
+    var g = gpu_bind_group_new(bgl);
+    gpu_bg_buffer(g, 0, buf, 0, 65536);
+    _cbg = gpu_bind_group_create(ctx, g);
+    if (_cpipe == 0 || _cbg == 0) { return _fail("setup: the compute pipeline and its group"); }
+    _rt = gpu_render_target_create(ctx, _W, _H, MABDA_TEXFMT_RGBA8, 1);
+    _depth = gpu_render_target_create(ctx, _W, _H, MABDA_TEXFMT_DEPTH32F, 1);
+    if (_rt == 0 || _depth == 0) { return _fail("setup: the targets"); }
+    _pd = gpu_pass_desc_new();
+    _black = color_new(F64_0, F64_0, F64_0, F64_1);
+    return 0;
+}
+
+# One render pass on pair `pair` (pipe 0: no draw). 0, or the first error.
+fn _draw(ctx, ts, pair, pipe): i64 {
+    gpu_pass_desc_reset(_pd);
+    gpu_pass_desc_color(_pd, _rt, GPU_LOAD_CLEAR, _black);
+    var rc = gpu_pass_desc_timestamps(_pd, ts, pair);
+    if (rc != 0) { return rc; }
+    var p = gpu_render_pass_begin_desc(ctx, _pd);
+    if (p == 0) { return gpu_last_error(); }
+    if (pipe != 0) {
+        rc = gpu_render_pass_set_pipeline(ctx, p, pipe);
+        rc = rc + gpu_render_pass_draw_vertices(ctx, p, 3, 1, 0, 0);
+    }
+    return rc + gpu_render_pass_end(ctx, p);
+}
+
+fn _step(ctx, ts, pair, with_group): i64 {
+    var p = gpu_compute_pass_begin_timestamps(ctx, ts, pair);
+    if (p == 0) { return gpu_last_error(); }
+    var rc = gpu_compute_pass_set_pipeline(ctx, p, _cpipe);
+    if (with_group == 1) { rc = rc + gpu_compute_pass_set_bind_group(ctx, p, 0, _cbg, 0, 0); }
+    rc = rc + gpu_compute_pass_dispatch(ctx, p, 256, 1, 1);
+    if (rc != 0) { return rc; }
+    return gpu_compute_pass_end(ctx, p);
+}
+
+# Resolve `ts` and read all its pairs into _ticks, which is filled with a mark first.
+fn _collect(ctx, ts): i64 {
+    memset(&_ticks, 0x5A, 32768);
+    var rc = gpu_timestamps_resolve_ctx(ctx, ts);
+    if (rc != 0) { return rc; }
+    return gpu_timestamps_read(ts, gpu_timestamps_max_queries(ts), &_ticks, 32768);
+}
+
+fn _t0(pair): i64 { return load64(&_ticks + pair * 16); }
+fn _t1(pair): i64 { return load64(&_ticks + pair * 16 + 8); }
+fn _is_timed(pair): i64 { return if (_t0(pair) > 0 && _t1(pair) >= _t0(pair)) { 1 } else { 0 }; }
+fn _is_zero(pair): i64 { return if (_t0(pair) == 0 && _t1(pair) == 0) { 1 } else { 0 }; }
+
+# Ticks as f64 nanoseconds.
+fn _ns(ts, ticks): i64 { return f64_mul(f64_from(ticks), f32_to_f64(gpu_timestamps_period_bits(ts))); }
+
+const _FRAMES = 9;
+var _heavy_ns: i64[9];
+var _light_ns: i64[9];
+var _step_ns: i64[9];
+var _span_ns: i64[9];
+var _wall_ns: i64[9];
+
+# The median of `v`'s _FRAMES numbers, which it sorts.
+fn _median(v): i64 {
+    for (var i = 1; i < _FRAMES; i = i + 1) {
+        for (var j = i; j > 0; j = j - 1) {
+            var a = load64(v + j * 8 - 8);
+            var b = load64(v + j * 8);
+            if (a > b) {
+                store64(v + j * 8 - 8, b);
+                store64(v + j * 8, a);
+            }
+        }
+    }
+    return load64(v + (_FRAMES / 2) * 8);
+}
+
+fn _check_frame(ctx): i64 {
+    if (_draw(ctx, _ts, 0, _heavy) != 0) { return _fail("A: the warm-up frame"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("A: the warm-up frame's ticks"); }
+    var filled = 0;   # frames whose span is a twentieth of the wall clock's time or more
+    for (var f = 0; f < _FRAMES; f = f + 1) {
+        var wall = clock_now_ns();
+        if (_draw(ctx, _ts, 0, _heavy) != 0) { return _fail("A: the heavy pass"); }
+        if (_draw(ctx, _ts, 1, _light) != 0) { return _fail("A: the light pass"); }
+        if (_step(ctx, _ts, 2, 1) != 0) { return _fail("A: the compute pass"); }
+        if (_collect(ctx, _ts) != 0) { return _fail("A: resolve and read"); }
+        wall = clock_now_ns() - wall;
+        for (var i = 0; i < 3; i = i + 1) {
+            if (_is_timed(i) == 0) { return _fail("A: a timed pass has no ticks, or ends before it begins"); }
+            if (i > 0) {
+                if (_t0(i) < _t0(i - 1)) { return _fail("A: a later pass begins before an earlier one"); }
+            }
+        }
+        if (_is_zero(3) == 0) { return _fail("A: a pair no pass wrote is not 0, 0"); }
+        store64(&_heavy_ns + f * 8, f64_to(_ns(_ts, _t1(0) - _t0(0))));
+        store64(&_light_ns + f * 8, f64_to(_ns(_ts, _t1(1) - _t0(1))));
+        store64(&_step_ns + f * 8, f64_to(_ns(_ts, _t1(2) - _t0(2))));
+        store64(&_span_ns + f * 8, f64_to(_ns(_ts, _t1(2) - _t0(0))));
+        store64(&_wall_ns + f * 8, wall);
+        if (load64(&_span_ns + f * 8) * 20 >= wall) { filled = filled + 1; }
+        if (load64(&_span_ns + f * 8) > wall) { return _fail("A: the passes take longer than the wall clock saw"); }
+    }
+    _pass("A: a heavy, a light and a compute pass, nine frames: none ends before it begins, and they begin in order");
+    _pass("A: a pair that no pass ever wrote is 0, 0 in each of them");
+    var heavy = _median(&_heavy_ns);
+    var light = _median(&_light_ns);
+    var span = _median(&_span_ns);
+    var wall = _median(&_wall_ns);
+    _info_int("    heavy pass, median ns:   ", heavy);
+    _info_int("    light pass, median ns:   ", light);
+    _info_int("    compute pass, median ns: ", _median(&_step_ns));
+    _info_int("    their span, median ns:   ", span);
+    _info_int("    the frame by the wall clock, median ns: ", wall);
+    if (heavy < light * 4) { return _fail("A: the heavy pass is not four times the light one"); }
+    _pass("A: the pass with a 400-step loop a pixel takes at least four times the one-colour one");
+    if (filled == 0) { return _fail("A: in no frame do the passes take a twentieth of the wall clock's time"); }
+    _pass("A: the passes' span, in ns by the queue's period, lies within the wall clock's frame, a fair part of it");
+    var prof = profiler_new();
+    profiler_begin_frame(prof);
+    var million = f64_from(1000000);
+    profiler_record_pass(prof, "heavy", 5, f64_div(f64_from(heavy), million));
+    profiler_record_pass(prof, "light", 5, f64_div(f64_from(light), million));
+    profiler_end_frame(prof);
+    if (profiler_pass_count(prof) != 2) { return _fail("A: the profiler does not hold the two passes"); }
+    if (f64_gt(profiler_total_pass_time_ms(prof), F64_0) == 0) { return _fail("A: the profiler's total is 0"); }
+    _pass("A: the times go into a FrameProfiler (profiler_record_pass)");
+    return 0;
+}
+
+fn _check_skips(ctx): i64 {
+    if (_draw(ctx, _ts, 1, _light) != 0) { return _fail("B: the light pass"); }
+    if (_draw(ctx, _ts, 3, _light) != 0) { return _fail("B: the pass on the fourth pair"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("B: resolve and read"); }
+    if (_is_timed(1) == 0 || _is_timed(3) == 0) { return _fail("B: the passes that ran are not timed"); }
+    if (_is_zero(0) == 0 || _is_zero(2) == 0) { return _fail("B: a pass left out shows an earlier frame's ticks"); }
+    _pass("B: the passes left out of the second frame are 0, 0, not the first frame's ticks");
+    if (_collect(ctx, _ts) != 0) { return _fail("B: a resolve with no pass before it"); }
+    for (var i = 0; i < 4; i = i + 1) {
+        if (_is_zero(i) == 0) { return _fail("B: a resolve with no pass before it is not all zeros"); }
+    }
+    _pass("B: a resolve with no pass before it: 0 for every pair");
+    return 0;
+}
+
+fn _check_refused_pass(ctx): i64 {
+    if (_step(ctx, _ts, 0, 0) != GPU_ERR_VALIDATION) { return _fail("C: a dispatch without its group"); }
+    if (_draw(ctx, _ts, 1, _light) != 0) { return _fail("C: the pass after it"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("C: resolve and read"); }
+    if (_is_zero(0) == 0) { return _fail("C: a pass that was never submitted has ticks"); }
+    if (_is_timed(1) == 0) { return _fail("C: the pass after it has none"); }
+    if (_step(ctx, _ts, 0, 1) != 0) { return _fail("C: the next pass on the pair"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("C: its resolve and read"); }
+    if (_is_timed(0) == 0) { return _fail("C: the next pass on the pair is not timed"); }
+    _pass("C: a pass wgpu refused (GPU_ERR_VALIDATION) is 0, 0, and the next one on its pair is timed");
+    return 0;
+}
+
+# Pair 0's stamps by a resolve that takes the query set as it is, whatever mabda has noted.
+fn _raw_pair0(ctx): i64 {
+    var enc = wgpu_device_create_command_encoder(gpu_ctx_device(ctx), 0);
+    if (gpu_timestamps_resolve(_ts, enc, 2) != 0) { return 1; }
+    if (_wgpu_finish_submit(ctx, enc) != 0) { return 1; }
+    return gpu_timestamps_read(_ts, 2, &_ticks, 32768);
+}
+
+fn _check_stale_stamp(ctx): i64 {
+    for (var i = 0; i < 4; i = i + 1) {
+        if (_draw(ctx, _ts, 0, _light) != 0) { return _fail("C: a good pass on pair 0"); }
+        if (_raw_pair0(ctx) != 0) { return _fail("C: its stamps"); }
+        var begin = _t0(0);
+        var end = _t1(0);
+        if ((i & 1) == 0) {
+            if (_step(ctx, _ts, 0, 0) != GPU_ERR_VALIDATION) { return _fail("C: a refused compute pass"); }
+        } else {
+            gpu_pass_desc_reset(_pd);
+            gpu_pass_desc_color(_pd, _rt, GPU_LOAD_CLEAR, _black);
+            gpu_pass_desc_timestamps(_pd, _ts, 0);
+            var r = gpu_render_pass_begin_desc(ctx, _pd);
+            if (r == 0) { return _fail("C: a render pass to be refused"); }
+            gpu_render_pass_draw_vertices(ctx, r, 3, 1, 0, 0);   # with no pipeline set
+            if (gpu_render_pass_end(ctx, r) != GPU_ERR_VALIDATION) { return _fail("C: a refused render pass"); }
+        }
+        var p = gpu_compute_pass_begin(ctx);
+        gpu_compute_pass_set_pipeline(ctx, p, _cpipe);
+        gpu_compute_pass_set_bind_group(ctx, p, 0, _cbg, 0, 0);
+        gpu_compute_pass_dispatch(ctx, p, 4, 1, 1);
+        if (gpu_compute_pass_end(ctx, p) != 0) { return _fail("C: an untimed pass after the refused one"); }
+        if (_raw_pair0(ctx) != 0) { return _fail("C: the stamps after it"); }
+        if (_t0(0) != begin || _t1(0) != end) { return _fail("C: an untimed pass wrote a refused pass's stamp"); }
+    }
+    gpu_error_clear();
+    if (_collect(ctx, _ts) != 0) { return _fail("C: resolve and read after them"); }
+    _pass("C: an untimed pass after a refused timed one (compute, render) leaves the pair's stamps alone");
+    return 0;
+}
+
+fn _check_many(ctx): i64 {
+    var tag, ts = gpu_timestamps_new(gpu_ctx_device(ctx), gpu_ctx_queue(ctx), GPU_TIMESTAMPS_MAX_PASSES);
+    if (is_err_result(tag) == 1) { return _fail("D: 2048 pairs"); }
+    if (_draw(ctx, ts, 2047, _light) != 0) { return _fail("D: pair 2047"); }
+    if (_draw(ctx, ts, 33, _light) != 0) { return _fail("D: pair 33"); }
+    if (_draw(ctx, ts, 1, _light) != 0) { return _fail("D: pair 1"); }
+    if (_draw(ctx, ts, 0, _light) != 0) { return _fail("D: pair 0"); }
+    if (_collect(ctx, ts) != 0) { return _fail("D: resolve and read"); }
+    for (var i = 0; i < 2048; i = i + 1) {
+        if (i == 0 || i == 1 || i == 33 || i == 2047) {
+            if (_is_timed(i) == 0) { return _fail("D: a written pair has no ticks"); }
+        } elif (_is_zero(i) == 0) { return _fail("D: a pair nothing wrote is not 0, 0"); }
+    }
+    if (_t0(2047) > _t0(33) || _t0(33) > _t0(1) || _t0(1) > _t0(0)) {
+        return _fail("D: the pairs are not in the order their passes were submitted");
+    }
+    _pass("D: of 2048 pairs, the four written ones are each in their place, the other 2044 are 0");
+    if (gpu_timestamps_map(ts, 0, 4) == 0) { return _fail("D: map"); }
+    if (gpu_timestamps_resolve_ctx(ctx, ts) != GPU_ERR_BUFFER) { return _fail("D: a resolve while mapped"); }
+    gpu_timestamps_unmap(ts);
+    if (gpu_timestamps_resolve_ctx(ctx, ts) != 0) { return _fail("D: a resolve once unmapped"); }
+    _pass("D: a resolve while the read buffer is mapped is refused, and works once it is unmapped");
+    gpu_timestamps_release(ts);
+    return 0;
+}
+
+fn _check_kinds(ctx): i64 {
+    gpu_pass_desc_reset(_pd);
+    gpu_pass_desc_color(_pd, _rt, GPU_LOAD_CLEAR, _black);
+    gpu_pass_desc_timestamps(_pd, _ts, 0);
+    var a = gpu_render_pass_begin_desc(ctx, _pd);
+    gpu_pass_desc_timestamps(_pd, _ts, 1);
+    var b = gpu_render_pass_begin_desc(ctx, _pd);
+    if (a == 0 || b == 0) { return _fail("E: two open passes"); }
+    var ca = gpu_compute_pass_begin_timestamps(ctx, _ts, 2);
+    var cb = gpu_compute_pass_begin_timestamps(ctx, _ts, 3);
+    if (ca == 0 || cb == 0) { return _fail("E: two open compute passes"); }
+    var rc = gpu_compute_pass_end(ctx, cb);
+    rc = rc + gpu_render_pass_end(ctx, b);
+    rc = rc + gpu_render_pass_end(ctx, a);
+    rc = rc + gpu_compute_pass_end(ctx, ca);
+    if (rc != 0) { return _fail("E: their ends"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("E: resolve and read"); }
+    for (var i = 0; i < 4; i = i + 1) {
+        if (_is_timed(i) == 0) { return _fail("E: an open pass's pair has no ticks"); }
+    }
+    if (_t0(3) > _t0(1) || _t0(1) > _t0(0) || _t0(0) > _t0(2)) {
+        return _fail("E: the pairs are not in the order their passes ended");
+    }
+    _pass("E: two render and two compute passes open at once, none with any work: each has its own pair");
+    gpu_pass_desc_reset(_pd);
+    gpu_pass_desc_timestamps(_pd, _ts, 0);
+    gpu_pass_desc_depth(_pd, _depth, GPU_LOAD_CLEAR, F64_1);
+    var p = gpu_render_pass_begin_desc(ctx, _pd);
+    if (p == 0) { return _fail("E: a depth-only pass"); }
+    if (gpu_render_pass_end(ctx, p) != 0) { return _fail("E: its end"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("E: its resolve and read"); }
+    if (_is_timed(0) == 0) { return _fail("E: the depth-only pass is not timed"); }
+    _pass("E: a depth-only pass is timed");
+    return 0;
+}
+
+fn _check_released(ctx): i64 {
+    var tag, ts = gpu_timestamps_new(gpu_ctx_device(ctx), gpu_ctx_queue(ctx), 1);
+    if (is_err_result(tag) == 1) { return _fail("F: a second record"); }
+    gpu_pass_desc_reset(_pd);
+    gpu_pass_desc_color(_pd, _rt, GPU_LOAD_CLEAR, _black);
+    gpu_pass_desc_timestamps(_pd, ts, 0);
+    var open = gpu_render_pass_begin_desc(ctx, _pd);
+    if (open == 0) { return _fail("F: the pass before the release"); }
+    gpu_timestamps_release(ts);
+    gpu_error_clear();
+    if (gpu_render_pass_begin_desc(ctx, _pd) != 0) { return _fail("F: a pass with released timestamps began"); }
+    if (gpu_last_error() != GPU_ERR_BUFFER) { return _fail("F: the refusal is not GPU_ERR_BUFFER"); }
+    if (gpu_compute_pass_begin_timestamps(ctx, ts, 0) != 0) { return _fail("F: a compute pass with them began"); }
+    if (gpu_render_pass_end(ctx, open) != 0) { return _fail("F: a pass whose timestamps went while it was open"); }
+    gpu_error_clear();
+    _pass("F: released timestamps: a new pass is refused (GPU_ERR_BUFFER), one already open ends as ever");
+    return 0;
+}
+
+fn _check_heap(ctx): i64 {
+    if (_draw(ctx, _ts, 0, _light) != 0) { return _fail("G: warm-up"); }
+    if (_collect(ctx, _ts) != 0) { return _fail("G: warm-up read"); }
+    var last = _t0(0);
+    var before = _mabda_used();
+    for (var i = 0; i < 2000; i = i + 1) {
+        if (_draw(ctx, _ts, 0, _light) != 0) { return _fail("G: a frame"); }
+        if ((i & 1) == 1) { if (_step(ctx, _ts, 1, 1) != 0) { return _fail("G: a frame's compute pass"); } }
+        if (_collect(ctx, _ts) != 0) { return _fail("G: a frame's ticks"); }
+        if (_is_timed(0) == 0) { return _fail("G: a frame without ticks"); }
+        if (_t0(0) <= last) { return _fail("G: a frame begins no later than the one before"); }
+        if ((i & 1) == 1) {
+            if (_is_timed(1) == 0) { return _fail("G: a compute pass without ticks"); }
+        } elif (_is_zero(1) == 0) { return _fail("G: a frame without the compute pass has its ticks"); }
+        last = _t0(0);
+    }
+    if (_mabda_used() != before) { return _fail("G: 2000 timed frames took memory"); }
+    _pass("G: 2000 timed frames, each after the last, the compute pass in every second: 0 bytes of memory");
+    return 0;
+}
+
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    var res_tag, res = gpu_context_from_preinit(preinit_ptr);
+    if (is_err_result(res_tag) == 1) {
+        _e2e_line(2, "SKIP: ", "no GPU available");
+        return 0;
+    }
+    var ctx = res;
+    _pass("GPU context created");
+    if (gpu_timestamps_supported(gpu_ctx_device(ctx)) == 0) {
+        _e2e_line(1, "SKIP: ", "the device has no TIMESTAMP_QUERY");
+        return 0;
+    }
+    if (_setup(ctx) != 0) { return 1; }
+    var tag, ts = gpu_timestamps_new(gpu_ctx_device(ctx), gpu_ctx_queue(ctx), 4);
+    if (is_err_result(tag) == 1) { return _fail("gpu_timestamps_new"); }
+    _ts = ts;
+    if (_check_frame(ctx) != 0) { return 1; }
+    if (_check_skips(ctx) != 0) { return 1; }
+    if (_check_refused_pass(ctx) != 0) { return 1; }
+    if (_check_stale_stamp(ctx) != 0) { return 1; }
+    if (_check_many(ctx) != 0) { return 1; }
+    if (_check_kinds(ctx) != 0) { return 1; }
+    if (_check_released(ctx) != 0) { return 1; }
+    if (_check_heap(ctx) != 0) { return 1; }
+    gpu_timestamps_release(_ts);
+    _e2e_summary();
+    return 0;
+}

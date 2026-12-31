@@ -7,7 +7,7 @@
 # webgpu.h v29 offsets taken with offsetof. The mock wgpu table copies each
 # descriptor during the call (they live on the caller's stack). The native subset
 # fillers (src/backend_native_rtier.cyr) are checked at the end.
-# HW: programs/target_tier_e2e.cyr, compute_tier_e2e.cyr, surface_wayland_e2e.cyr.
+# HW: programs/target_tier_e2e.cyr, compute_tier_e2e.cyr, timestamps_e2e.cyr, surface_wayland_e2e.cyr.
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
@@ -24,6 +24,12 @@ var _mt_begin_args = 0;    # 40 B WgpuBeginPassArgs
 var _mt_atts = 0;          # 8 x 72 B colour attachments
 var _mt_datt = 0;          # 48 B depth attachment
 var _mt_has_datt = 0;
+var _mt_tw: i64[3];        # 24 B WGPUPassTimestampWrites of the last begin, render or compute (4.5.8)
+var _mt_has_tw = 0;
+var _mt_qs_n = 0;          # query sets made (slot 40), released (41), and compute passes begun
+var _mt_qs_rel = 0;
+var _mt_cbegin_n = 0;
+var _mt_submit_n = 0;
 var _mt_finish_ret = 0xCB;
 var _mt_tex_release = 0;
 var _mt_view_release = 0;
@@ -47,14 +53,29 @@ var _mt_bgl_get = 0;
 fn _mt_trap(a, b, c, d, e, f): i64 { _mt_wrong = _mt_wrong + 1; return 0; }
 fn _mt_noop1(a): i64 { return 0; }
 fn _mt_noop2(a, b): i64 { return 0; }
-fn _mt_encoder(device, label): i64 { return 0xEC; }
+fn _mt_encoder(device, label): i64 {
+    _mt_enc_live = _mt_enc_live + 1;
+    if (device != 0xD0) { _mt_wrong = _mt_wrong + 1; }
+    return 0xEC;
+}
+var _mt_enc_live = 0;      # command encoders made (slot 26) less those released (34)
+fn _mt_enc_rel(enc): i64 { _mt_enc_live = _mt_enc_live - 1; return 0; }
+var _mt_cpass_ended = 0;   # compute passes ended (slot 33)
+fn _mt_cpass_end(p): i64 { _mt_cpass_ended = _mt_cpass_ended + 1; return 0; }
 fn _mt_begin(enc, args): i64 {
     memcpy(_mt_begin_args, args, 40);
     var n = load64(args + 8);
     if (n > 0) { memcpy(_mt_atts, load64(args), n * 72); }
     _mt_has_datt = 0;
     if (load64(args + 16) != 0) { memcpy(_mt_datt, load64(args + 16), 48); _mt_has_datt = 1; }
+    _mt_keep_tw(load64(args + 24));
     return 0xBE;
+}
+fn _mt_keep_tw(tw): i64 {
+    memset(&_mt_tw, 0x5A, 24);
+    _mt_has_tw = 0;
+    if (tw != 0) { memcpy(&_mt_tw, tw, 24); _mt_has_tw = 1; }
+    return 0;
 }
 fn _mt_finish(enc, label): i64 { return _mt_finish_ret; }
 fn _mt_create_texture(device, desc): i64 {
@@ -117,7 +138,24 @@ fn _mt_create_layout(device, desc): i64 {
     }
     return 0x91;
 }
-fn _mt_begin_cpass(enc, desc): i64 { return 0xCE; }
+fn _mt_begin_cpass(enc, desc): i64 {
+    _mt_keep_tw(load64(desc + 24));
+    _mt_cbegin_n = _mt_cbegin_n + 1;
+    return 0xCE;
+}
+fn _mt_qs_create(device, desc): i64 {
+    _mt_qs_n = _mt_qs_n + 1;
+    if (device != 0xD0 || load32(desc + 24) != WGPU_QUERY_TYPE_TIMESTAMP || load32(desc + 28) != 1) {
+        _mt_wrong = _mt_wrong + 1;
+    }
+    return 0x5E;
+}
+fn _mt_qs_release(qs): i64 { if (qs == 0x5E) { _mt_qs_rel = _mt_qs_rel + 1; } return 0; }
+fn _mt_submit(queue, cmd): i64 {
+    _mt_submit_n = _mt_submit_n + 1;
+    if (queue != 0xD1) { _mt_wrong = _mt_wrong + 1; }
+    return 0;
+}
 fn _mt_cpass_rel(p): i64 { _mt_cpass_release = _mt_cpass_release + 1; return 0; }
 fn _mt_cdispatch(p, x, y, z): i64 { _mt_dispatch = _mt_dispatch + 1; return 0; }
 fn _mt_get_bgl(p, i): i64 { _mt_bgl_get = _mt_bgl_get + 1; return 0xB6; }
@@ -210,9 +248,11 @@ fn _mt_install(table): i64 {
     store64(table + 30 * 8, &_mt_noop2);
     store64(table + 31 * 8, &_mt_set_bg);
     store64(table + 32 * 8, &_mt_cdispatch);
-    store64(table + 33 * 8, &_mt_noop1);
-    store64(table + 34 * 8, &_mt_noop1);
-    store64(table + 35 * 8, &_mt_noop2);
+    store64(table + 33 * 8, &_mt_cpass_end);
+    store64(table + 34 * 8, &_mt_enc_rel);
+    store64(table + 35 * 8, &_mt_submit);
+    store64(table + 40 * 8, &_mt_qs_create);
+    store64(table + 41 * 8, &_mt_qs_release);
     store64(table + 45 * 8, &_mt_create_texture);
     store64(table + 46 * 8, &_mt_create_view);
     store64(table + 48 * 8, &_mt_write_tex);
@@ -329,7 +369,9 @@ fn test_constants() {
     assert(_WGPU_RS_CPASS + 32 + 16 <= _WGPU_RS_MODULES, "compute pass record + a pool trailer fit");
     assert_eq(_WGPU_RS_CPASS_ROOM, _WGPU_RS_CPASS + 32, "the trailer room follows the compute record");
     assert(_WGPU_RS_CPASS_ROOM + 16 <= _WGPU_RS_MODULES, "16 bytes of room before the next field");
-    assert(_WGPU_RS_PASS + 48 + 16 <= _WGPU_RS_COLOR_ATTS, "render pass record + a pool trailer fit");
+    assert(_WGPU_RS_SURF_LIVE + _WGPU_SURF_LIVE_N * 8 <= _WGPU_RS_PASS, "the render pass record after them (4.5.8)");
+    assert(_WGPU_RS_PASS + _WGPU_PASS_REC_SIZE + 16 <= _WGPU_RS_SIZE, "render pass record + a pool trailer fit");
+    assert_eq(_WGPU_PASS_REC_SIZE, 56, "render pass record 56 B (its timestamp pair's written byte at +48, 4.5.8)");
     assert_eq(_WGPU_PIPE_REC_SIZE, 24, "pipeline record 24 B (its kind at +16, 4.5.3)");
     assert(_WGPU_KIND_RENDER != _WGPU_KIND_COMPUTE, "two record kinds");
     assert_eq(_WGPU_DISPATCH_LINK, 8 + _WGPU_DISPATCH_CACHE_N * 24, "dispatch cache: the link follows the entries");
@@ -2550,6 +2592,290 @@ fn test_native_target_subset() {
     gpu_pass_desc_reset(pd);
     gpu_pass_desc_color(pd, 0x4E, GPU_LOAD_LOAD, 0);
     assert_eq(_backend_native_rtier_pass_begin_desc(&ctx, pd), 0, "LOAD refused natively (the path clears)");
+    # 4.5.8: a descriptor with timestamps begins its pass there all the same, untimed.
+    var ts[64];
+    _pt_record(&ts, 4);
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_color(pd, 0x4E, GPU_LOAD_CLEAR, c);
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 2), 0, "timestamps in the descriptor");
+    assert_eq(_backend_native_rtier_pass_begin_desc(&ctx, pd), 0x4F, "the native begin all the same");
+    assert_eq(_pt_marks(&ts, 4), 0, "no pair marked written");
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# 4.5.8 (soorat's L42): a pass's timestamps
+# ---------------------------------------------------------------------------
+# A GpuTimestamps by hand, as gpu_timestamps_new makes it: `pairs` (at most 8) on device 0xD0.
+fn _pt_record(ts, pairs): i64 {
+    memset(ts, 0, 64);
+    store64(ts, 0x51);
+    store64(ts + 8, 0x52);
+    store64(ts + 16, 0x53);
+    store64(ts + 24, pairs * 2);
+    store64(ts + 32, 0x3F800000);
+    store64(ts + 48, 0xD0);
+    return 0;
+}
+# The pairs marked written, one bit each.
+fn _pt_marks(ts, pairs): i64 {
+    var bits = 0;
+    for (var i = 0; i < pairs; i = i + 1) {
+        if (load8(ts + GPU_TIMESTAMPS_OFF_WRITTEN + i) != 0) { bits = bits | (1 << i); }
+    }
+    return bits;
+}
+
+fn test_pass_desc_timestamps() {
+    var ts[64];
+    var other[64];
+    _pt_record(&ts, 4);
+    _pt_record(&other, 1);
+    var pd = gpu_pass_desc_new();
+    gpu_error_clear();
+    assert_eq(gpu_pass_desc_timestamps(0, &ts, 0), GPU_ERR_OTHER, "a null descriptor");
+    assert_eq(gpu_pass_desc_timestamps(pd, 0, 0), GPU_ERR_OTHER, "null timestamps");
+    assert_streq(gpu_last_error_message(), "pass desc: null timestamps", "  named");
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 0 - 1), GPU_ERR_OTHER, "pair -1");
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 4), GPU_ERR_OTHER, "pair 4 of 4");
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 0x100000000), GPU_ERR_OTHER, "a pair past 32 bits");
+    assert_streq(gpu_last_error_message(), "pass desc: the timestamp pair is outside 0 .. max_passes - 1", "  named");
+    assert_eq(load64(pd + 56) + load64(pd + 40), 0, "a refusal leaves the descriptor as it was");
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 3), 0, "pair 3, the last");
+    assert_eq(load64(pd + 56), &ts, "the record");
+    assert_eq(load32(pd + 44), 3, "the pair");
+    assert_eq(gpu_pass_desc_timestamps(pd, &other, 1), GPU_ERR_OTHER, "a refused second call");
+    assert_eq(gpu_pass_desc_timestamps(pd, 0, 0), GPU_ERR_OTHER, "and one with null timestamps");
+    gpu_pass_desc_label(pd, 0x1122334455667788);
+    assert_eq(load64(pd + 56), &ts, "keep the first, and so does a label");
+    # The pair shares a word with the depth attachment's read-only flag: neither moves the other.
+    gpu_pass_desc_depth(pd, 0x400, GPU_LOAD_CLEAR, F64_1);
+    assert_eq(load32(pd + 44), 3, "a depth attachment added after it: the pair kept");
+    gpu_pass_desc_depth_read_only(pd, 1);
+    assert_eq(load32(pd + 44), 3, "read-only set: the pair kept");
+    assert_eq(load32(pd + 40), 1, "read-only is set");
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 2), 0, "another pair");
+    assert_eq(load32(pd + 40), 1, "read-only kept");
+    assert_eq(load64(pd + 48), 0x1122334455667788, "the label after the pair too");
+    gpu_pass_desc_depth_read_only(pd, 0);
+    assert_eq(load64(pd + 40), 2 << 32, "read-only cleared: the pair kept");
+    assert_eq(gpu_pass_desc_reset(pd), 0, "reset");
+    assert_eq(load64(pd + 56) + load64(pd + 40), 0, "takes the timestamps away");
+    store64(&ts, 0);
+    assert_eq(gpu_pass_desc_timestamps(pd, &ts, 0), GPU_ERR_OTHER, "released timestamps");
+    assert_streq(gpu_last_error_message(), "pass desc: the timestamps were released", "  named");
+    gpu_pass_desc_free(pd);
+    gpu_error_clear();
+    return 0;
+}
+
+# What the wgpu backend hands wgpu, and when a pair counts as written: at the end of a pass that
+# was submitted, never at its beginning (gpu_timestamps_resolve_ctx resolves marked pairs only).
+fn test_wgpu_pass_timestamps() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var t[80];
+    var ts[64];
+    _mt_install(&table);
+    _mt_ctx(&ctx, &be);
+    backend_set_slot(&be, BACKEND_SLOT_RENDER_PASS_END, &_backend_wgpu_render_pass_end);
+    _mt_tex(&t, MABDA_TEXFMT_RGBA8, 16, 16, 1, 1, 1, WGPU_TEX_KIND_TARGET, 0x17);
+    _pt_record(&ts, 5);
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, &t, GPU_LOAD_LOAD, 0);
+    var plain = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_nonnull(plain, "an untimed pass");
+    assert_eq(_mt_has_tw, 0, "timestampWrites NULL");
+    assert_eq(gpu_render_pass_end(&ctx, plain), 0, "its end");
+    assert_eq(_pt_marks(&ts, 5), 0, "marks nothing");
+    gpu_pass_desc_timestamps(pd, &ts, 3);
+    var p = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_nonnull(p, "a timed pass");
+    assert_eq(_mt_has_tw, 1, "WGPUPassTimestampWrites handed over");
+    assert_eq(load64(&_mt_tw), 0, "nextInChain NULL");
+    assert_eq(load64(&_mt_tw + 8), 0x51, "querySet +8");
+    assert_eq(load32(&_mt_tw + 16), 6, "beginningOfPassWriteIndex +16: 2 x pair");
+    assert_eq(load32(&_mt_tw + 20), 7, "endOfPassWriteIndex +20: 2 x pair + 1");
+    assert_eq(_pt_marks(&ts, 5), 0, "not written yet");
+    # The next pass, on another pair, opened before the first has ended (a pooled record).
+    gpu_pass_desc_timestamps(pd, &ts, 4);
+    var q = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_eq(_recpool_is_live(_wgpu_pass_pool, q), 1, "a second open pass: a pooled record");
+    assert_eq(gpu_render_pass_end(&ctx, q), 0, "the second pass ended");
+    assert_eq(_pt_marks(&ts, 5), 16, "pair 4 written");
+    assert_eq(gpu_render_pass_end(&ctx, p), 0, "the first pass ended");
+    assert_eq(_pt_marks(&ts, 5), 24, "pair 3 too, beside it");
+    # An ended pass ended again marks nothing.
+    memset(&ts + GPU_TIMESTAMPS_OFF_WRITTEN, 0, 8);
+    gpu_render_pass_end(&ctx, p);
+    assert_eq(_pt_marks(&ts, 5), 0, "a second end: nothing");
+    # The reused record of a timed pass serves an untimed one after it.
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_color(pd, &t, GPU_LOAD_LOAD, 0);
+    plain = gpu_render_pass_begin_desc(&ctx, pd);
+    gpu_render_pass_end(&ctx, plain);
+    assert_eq(_pt_marks(&ts, 5), 0, "an untimed pass on the same record: nothing");
+    # A pass wgpu refused was never submitted.
+    gpu_pass_desc_timestamps(pd, &ts, 1);
+    p = gpu_render_pass_begin_desc(&ctx, pd);
+    _mt_finish_ret = 0;
+    assert_eq(gpu_render_pass_end(&ctx, p), GPU_ERR_VALIDATION, "a refused pass");
+    assert_eq(_pt_marks(&ts, 5), 0, "its pair is not written");
+    _mt_finish_ret = 0xCB;
+    assert_eq(gpu_render_pass_end(&ctx, p), 0, "ended again: there is nothing left to end");
+    assert_eq(_pt_marks(&ts, 5), 0, "and its pair is still not written");
+    # A read-only depth attachment, with no colour one, stays read-only beside the last pair of
+    # the largest record (they share a word).
+    var big[2104];   # GPU_TIMESTAMPS_OFF_WRITTEN + GPU_TIMESTAMPS_MAX_PASSES
+    memset(&big, 0, 2104);
+    _pt_record(&big, GPU_TIMESTAMPS_MAX_PASSES);
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_timestamps(pd, &big, 2047);
+    var dt[80];
+    _mt_tex(&dt, MABDA_TEXFMT_DEPTH32F, 16, 16, 1, 1, 1, WGPU_TEX_KIND_TARGET, 0x17);
+    gpu_pass_desc_depth(pd, &dt, GPU_LOAD_CLEAR, F64_1);
+    gpu_pass_desc_depth_read_only(pd, 1);
+    p = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_nonnull(p, "a timed pass with a read-only depth attachment");
+    assert_eq(load32(_mt_datt + 28), 1, "depthReadOnly +28");
+    assert_eq(load32(_mt_datt + 16) + load32(_mt_datt + 20), 0, "no depth load or store op");
+    assert_eq(load32(&_mt_tw + 16), 4094, "and pair 2047");
+    assert_eq(gpu_render_pass_end(&ctx, p), 0, "its end");
+    assert_eq(load8(&big + GPU_TIMESTAMPS_OFF_WRITTEN + 2047), 1, "written");
+    memset(&ts + GPU_TIMESTAMPS_OFF_WRITTEN, 0, 8);
+    # The same for a compute pass, nested ones included.
+    var c = gpu_compute_pass_begin(&ctx);
+    assert_eq(_mt_has_tw, 0, "an untimed compute pass: timestampWrites NULL");
+    gpu_compute_pass_end(&ctx, c);
+    c = gpu_compute_pass_begin_timestamps(&ctx, &ts, 4);
+    assert_eq(_mt_has_tw, 1, "a timed compute pass");
+    assert_eq(load64(&_mt_tw + 8), 0x51, "its query set");
+    assert_eq(load32(&_mt_tw + 16) * 100 + load32(&_mt_tw + 20), 809, "queries 8 and 9");
+    var c2 = gpu_compute_pass_begin_timestamps(&ctx, &ts, 2);
+    assert_eq(_recpool_is_live(_wgpu_cpass_pool, c2), 1, "a second open compute pass: a pooled record");
+    assert_eq(_pt_marks(&ts, 5), 0, "neither written yet");
+    assert_eq(gpu_compute_pass_end(&ctx, c2), 0, "the second ended");
+    assert_eq(_pt_marks(&ts, 5), 4, "pair 2 written");
+    _mt_finish_ret = 0;
+    assert_eq(gpu_compute_pass_end(&ctx, c), GPU_ERR_VALIDATION, "the first refused");
+    assert_eq(_pt_marks(&ts, 5), 4, "pair 4 is not written");
+    _mt_finish_ret = 0xCB;
+    assert_eq(gpu_compute_pass_end(&ctx, c), 0, "ended again");
+    assert_eq(_pt_marks(&ts, 5), 4, "still not");
+    c = gpu_compute_pass_begin_timestamps(&ctx, 0, 77);
+    assert_nonnull(c, "null timestamps: an untimed compute pass");
+    assert_eq(_mt_has_tw, 0, "timestampWrites NULL");
+    assert_eq(gpu_compute_pass_end(&ctx, c), 0, "and its end");
+    gpu_pass_desc_free(pd);
+    assert_eq(_mt_wrong, 0, "no wrong slot");
+    _mt_uninstall();
+    return 0;
+}
+
+# wgpu-hal 29 keeps a refused pass's end stamp in the encoder it pools; an empty compute pass,
+# timed at its beginning only on a query set of its own, takes that encoder and clears it
+# (_wgpu_drop_end_stamp; programs/timestamps_e2e.cyr, leg C, shows the stamp on a card).
+fn _pt_refuse_finish_once(enc, label): i64 {
+    _mt_finish_ret = 0xCB;
+    store64(_fn_table + 29 * 8, &_mt_finish);
+    return 0;
+}
+fn test_wgpu_refused_pass_drops_end_stamp() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var t[80];
+    var ts[64];
+    _mt_install(&table);
+    _mt_ctx(&ctx, &be);
+    backend_set_slot(&be, BACKEND_SLOT_RENDER_PASS_END, &_backend_wgpu_render_pass_end);
+    _mt_tex(&t, MABDA_TEXFMT_RGBA8, 16, 16, 1, 1, 1, WGPU_TEX_KIND_TARGET, 0x17);
+    _pt_record(&ts, 2);
+    _mt_qs_n = 0;
+    _mt_qs_rel = 0;
+    _mt_cbegin_n = 0;
+    _mt_submit_n = 0;
+    _mt_enc_live = 0;
+    _mt_cpass_ended = 0;
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, &t, GPU_LOAD_LOAD, 0);
+    # An untimed pass that is refused, and a timed one that is not: neither needs it.
+    var p = gpu_render_pass_begin_desc(&ctx, pd);
+    store64(&table + 29 * 8, &_pt_refuse_finish_once);
+    assert_eq(gpu_render_pass_end(&ctx, p), GPU_ERR_VALIDATION, "an untimed pass refused");
+    gpu_pass_desc_timestamps(pd, &ts, 1);
+    p = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_eq(gpu_render_pass_end(&ctx, p), 0, "a timed pass");
+    assert_eq(_mt_qs_n * 10 + _mt_cbegin_n, 0, "no pass added for either");
+    assert_eq(_mt_submit_n, 1, "one submit");
+    p = gpu_render_pass_begin_desc(&ctx, pd);
+    store64(&table + 29 * 8, &_pt_refuse_finish_once);
+    _gpu_err_record(GPU_ERR_VALIDATION, "what wgpu said", 1);   # the mock's slot 75 says nothing
+    assert_eq(gpu_render_pass_end(&ctx, p), GPU_ERR_VALIDATION, "a timed render pass refused");
+    assert_streq(gpu_last_error_message(), "what wgpu said", "the error record is left alone");
+    assert_eq(_mt_qs_n * 100 + _mt_cbegin_n * 10 + _mt_qs_rel, 111, "a query set made and released, one compute pass");
+    assert_eq(load64(&_mt_tw + 8), 0x5E, "timed on that query set");
+    assert_eq(load32(&_mt_tw + 16), 0, "at its beginning");
+    assert_eq(load32(&_mt_tw + 20), 0xFFFFFFFF, "not at its end");
+    assert_eq(_mt_submit_n, 2, "submitted");
+    var c = gpu_compute_pass_begin_timestamps(&ctx, &ts, 0);
+    store64(&table + 29 * 8, &_pt_refuse_finish_once);
+    assert_eq(gpu_compute_pass_end(&ctx, c), GPU_ERR_VALIDATION, "a timed compute pass refused");
+    assert_eq(_mt_qs_n * 100 + _mt_cbegin_n * 10 + _mt_qs_rel, 232, "the same after it");
+    assert_eq(_mt_submit_n, 3, "submitted");
+    assert_eq(_mt_cpass_ended * 10 + _mt_cpass_release, 33, "each compute pass ended and released");
+    assert_eq(_mt_enc_live, 0, "every encoder released");
+    assert_eq(_pt_marks(&ts, 2), 2, "of the pairs only the good pass's is written");
+    gpu_pass_desc_free(pd);
+    assert_eq(_mt_wrong, 0, "no wrong slot");
+    _mt_uninstall();
+    return 0;
+}
+
+# Refused at the begin, before any encoder: wgpu-native panics on a null query set.
+fn test_wgpu_pass_timestamps_refused() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var be[1024];
+    var t[80];
+    var ts[64];
+    _mt_install(&table);
+    _mt_ctx(&ctx, &be);
+    _mt_tex(&t, MABDA_TEXFMT_RGBA8, 16, 16, 1, 1, 1, WGPU_TEX_KIND_TARGET, 0x17);
+    _pt_record(&ts, 2);
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, &t, GPU_LOAD_LOAD, 0);
+    gpu_pass_desc_timestamps(pd, &ts, 1);
+    store64(&table + 26 * 8, &_mt_trap);   # no encoder may be made
+    store64(&ts, 0);
+    assert_eq(gpu_render_pass_begin_desc(&ctx, pd), 0, "released since: the render pass does not begin");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER");
+    assert_streq(gpu_last_error_message(), "pass timestamps: they were released", "  named");
+    gpu_error_clear();
+    assert_eq(gpu_compute_pass_begin_timestamps(&ctx, &ts, 1), 0, "nor a compute pass");
+    assert_eq(gpu_last_error(), GPU_ERR_BUFFER, "GPU_ERR_BUFFER");
+    _pt_record(&ts, 2);
+    store64(&ts + 48, 0xDD);
+    assert_eq(gpu_render_pass_begin_desc(&ctx, pd), 0, "another device's");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "GPU_ERR_OTHER");
+    assert_streq(gpu_last_error_message(), "pass timestamps: not the device they were created on", "  named");
+    assert_eq(gpu_compute_pass_begin_timestamps(&ctx, &ts, 1), 0, "nor a compute pass");
+    _pt_record(&ts, 2);
+    assert_eq(gpu_compute_pass_begin_timestamps(&ctx, &ts, 2), 0, "pair 2 of 2");
+    assert_streq(gpu_last_error_message(), "pass timestamps: the pair is outside 0 .. max_passes - 1", "  named");
+    assert_eq(gpu_compute_pass_begin_timestamps(&ctx, &ts, 0 - 1), 0, "pair -1");
+    store32(pd + 44, 9);
+    assert_eq(gpu_render_pass_begin_desc(&ctx, pd), 0, "a descriptor whose pair was overwritten");
+    assert_eq(_mt_wrong, 0, "no encoder made, no wrong slot");
+    gpu_error_clear();
+    assert_eq(gpu_compute_pass_begin_timestamps(0, &ts, 0), 0, "a null ctx");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "recorded");
+    backend_set_slot(&be, BACKEND_SLOT_COMPUTE_PASS_BEGIN, 0);
+    assert_eq(gpu_compute_pass_begin_timestamps(&ctx, &ts, 0), 0, "a backend without compute passes");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "says so");   #skip-lint
+    gpu_pass_desc_free(pd);
+    _mt_uninstall();
     return 0;
 }
 
@@ -2939,7 +3265,7 @@ fn test_wgpu_nested_pass_records() {
     _mt_ctx(&ctx, &be);
     _mt_tex(&t, MABDA_TEXFMT_RGBA8, 16, 16, 1, 1, 1, WGPU_TEX_KIND_TARGET, 0x17);
     var pd = gpu_pass_desc_new();
-    gpu_pass_desc_color(pd, &t, GPU_LOAD_CLEAR, 0);
+    gpu_pass_desc_color(pd, &t, GPU_LOAD_LOAD, 0);
     var a = _backend_wgpu_render_pass_begin_desc(&ctx, pd);
     assert_nonnull(a, "first pass: the context's record");
     var rs = _wgpu_render_state(&ctx);
@@ -3776,21 +4102,23 @@ fn test_wgpu_stale_pass_record_not_pooled() {
     gpu_pass_desc_color(pd, &rt, GPU_LOAD_LOAD, 0);
     var r1 = _backend_wgpu_render_pass_begin_desc(&ctx, pd);
     var r2 = _backend_wgpu_render_pass_begin_desc(&ctx, pd);   # nested: the render pass pool exists
-    var live = load64(r2 + 48 + 8);   # the state word a taken record of that pool holds
+    var live = load64(r2 + _WGPU_PASS_REC_SIZE + 8);   # the state word a taken record of that pool holds
+    assert_neq(live, 0, "it is not 0");
     _backend_wgpu_render_pass_end(&ctx, r2);
     _backend_wgpu_render_pass_end(&ctx, r1);
     assert_nonnull(_wgpu_pass_pool, "the render pass pool");
     var c1 = _backend_wgpu_compute_pass_begin(&ctx);
     var c2 = _backend_wgpu_compute_pass_begin(&ctx);   # pooled: 32 B and its 16 B trailer
     var nx = _recpool_take(_wgpu_cpass_pool);
-    # The pool's next record holds LIVE where a 48-byte record's state word would be.
+    # The pool's next record holds LIVE where a render pass record's state word would be.
+    var at = _WGPU_PASS_REC_SIZE + 8 - 48;
     assert_eq(nx, c2 + 32 + 16, "the pool's next record right after it");
-    store64(nx + 8, live);
+    store64(nx + at, live);
     assert_eq(_backend_wgpu_compute_pass_end(&ctx, c2), 0, "the pooled compute pass ended");
     var q = _recpool_queued(_wgpu_pass_pool);
     assert_eq(_backend_wgpu_render_pass_end(&ctx, c2), 0, "ended again as a render pass: nothing to end");
     assert_eq(_recpool_queued(_wgpu_pass_pool), q, "not queued into the render pass pool");
-    assert_eq(load64(nx + 8), live, "the record past it untouched");
+    assert_eq(load64(nx + at), live, "the record past it untouched");
     assert_eq(_recpool_give(_wgpu_cpass_pool, nx), 1, "  and still the pool's");
     assert_eq(_backend_wgpu_compute_pass_end(&ctx, c1), 0, "the context's compute pass ended");
     gpu_pass_desc_free(pd);
@@ -4846,5 +5174,9 @@ fn main() {
     test_wgpu_layered_draw_layer_buffers();
     test_wgpu_render_slots_refuse_compute_pass();
     test_wgpu_ctx_release_twice();
+    test_pass_desc_timestamps();
+    test_wgpu_pass_timestamps();
+    test_wgpu_refused_pass_drops_end_stamp();
+    test_wgpu_pass_timestamps_refused();
     return assert_summary();
 }

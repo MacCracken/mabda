@@ -544,6 +544,10 @@ build/target_tier_e2e: build/target_tier_e2e.o deps/wgpu_main.o
 	$(GCC) deps/wgpu_main.o build/target_tier_e2e.o \
 		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
 
+build/timestamps_e2e: build/timestamps_e2e.o deps/wgpu_main.o
+	$(GCC) deps/wgpu_main.o build/timestamps_e2e.o \
+		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
+
 build/error_channel_e2e: build/error_channel_e2e.o deps/wgpu_main.o
 	$(GCC) deps/wgpu_main.o build/error_channel_e2e.o \
 		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
@@ -698,6 +702,14 @@ test-target-tier-e2e: build/target_tier_e2e
 .PHONY: test-compute-tier-e2e
 test-compute-tier-e2e: build/compute_tier_e2e
 	./build/compute_tier_e2e
+
+# v4.5.8 — render and compute passes timed on the card: the passes of a frame against each
+# other and the wall clock, passes left out, a pass wgpu refused, 2048 pairs, nested passes,
+# released timestamps, and 2000 timed frames at 0 bytes of memory. SKIPs without
+# TIMESTAMP_QUERY.
+.PHONY: test-timestamps-e2e
+test-timestamps-e2e: build/timestamps_e2e
+	./build/timestamps_e2e
 
 # v4.3.1 — the render tier's MB5 on hardware: a Wayland window (libwayland-client
 # through the loaded libc's dlopen, xdg-shell tables built in Cyrius), a WGPUSurface
@@ -1953,7 +1965,8 @@ NVIDIA_GATES = $(filter-out test-nvidia-all,$(shell grep -ohE '^test-nvidia[a-z0
 # nine come first. test-surface-wayland-e2e needs a compositor (GATES_OUTSIDE_ROLLUPS).
 WGPU_GATES = test-phase0 test-compute-e2e test-render-e2e test-render-graph-e2e \
              test-launcher-slots-e2e test-error-channel-e2e test-render-tier-e2e \
-             test-target-tier-e2e test-compute-tier-e2e test-spirv-e2e test-f64-compute-e2e \
+             test-target-tier-e2e test-compute-tier-e2e test-timestamps-e2e test-spirv-e2e \
+             test-f64-compute-e2e \
              test-compressed-texture-e2e test-wgpu-transfer-copy-e2e test-wgpu-texture-sample-e2e \
              test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-layer-select-e2e \
              test-wgpu-cube-sample-e2e

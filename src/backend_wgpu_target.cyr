@@ -123,10 +123,38 @@ fn _wgpu_att_unfit(t, want_depth): i64 {
     return 0;
 }
 
+# 4.5.8: the timestamps of a pass, render or compute. Fills `tw` (WGPUPassTimestampWrites,
+# 24 B, offsetof: nextInChain +0, querySet +8, beginningOfPassWriteIndex +16 u32,
+# endOfPassWriteIndex +20 u32) for pair `pair` of `ts` and returns the address of the pair's
+# written byte (src/gpu_timestamps.cyr), which the pass record keeps for the pass's end; or 0
+# with the reason recorded. `ts` was checked when it was put in a descriptor and may have been
+# released since: wgpu-native panics on a null query set, a process abort. wgpu reports the
+# other two only when the pass is finished, and the whole pass is lost.
+fn _wgpu_pass_timestamps(ctx, ts, pair, tw): i64 {
+    if (gpu_timestamps_query_set(ts) == 0) {
+        _wgpu_target_fail(GPU_ERR_BUFFER, "pass timestamps: they were released");
+        return 0;
+    }
+    if (pair < 0 || pair >= gpu_timestamps_max_passes(ts)) {
+        _wgpu_target_fail(GPU_ERR_OTHER, "pass timestamps: the pair is outside 0 .. max_passes - 1");
+        return 0;
+    }
+    if (load64(ts + 48) != gpu_ctx_device(ctx)) {
+        _wgpu_target_fail(GPU_ERR_OTHER, "pass timestamps: not the device they were created on");
+        return 0;
+    }
+    memset(tw, 0, 24);
+    store64(tw + 8, gpu_timestamps_query_set(ts));
+    store32(tw + 16, pair * 2);
+    store32(tw + 20, pair * 2 + 1);
+    return ts + GPU_TIMESTAMPS_OFF_WRITTEN + pair;
+}
+
 # Open the pass: encoder, begin (the launcher's begin shim, slot 58), and the
-# pass record (48 B: encoder +0, pass encoder +8, _WGPU_KIND_RENDER +16 (4.5.3:
-# the calls of the other pass kind refuse it; the back-reference kept there before
-# was never read), the bind_for_sample texture +24 / sampler +32 / layer +40). The
+# pass record (_WGPU_PASS_REC_SIZE, 56 B: encoder +0, pass encoder +8, _WGPU_KIND_RENDER
+# +16 (4.5.3: the calls of the other pass kind refuse it; the back-reference kept there
+# before was never read), the bind_for_sample texture +24 / sampler +32 / layer +40, and
+# +48 the written byte of the pair the pass times, 0 = none (4.5.8)). The
 # per-context record is reused; while a pass begun earlier on the context is still
 # open (its encoder is set) a fresh record is taken, so two open passes never share
 # one.
@@ -134,11 +162,12 @@ fn _wgpu_att_unfit(t, want_depth): i64 {
 # src/backend_wgpu.cyr) and goes back at the pass's end
 # (_backend_wgpu_render_pass_end); it stayed allocated, 48 bytes a nested pass.
 fn _wgpu_pass_rec_new(): i64 {
-    if (_wgpu_pass_pool == 0) { _wgpu_pass_pool = _recpool_new(48); }
+    if (_wgpu_pass_pool == 0) { _wgpu_pass_pool = _recpool_new(_WGPU_PASS_REC_SIZE); }
     return _recpool_take(_wgpu_pass_pool);
 }
 
-fn _wgpu_pass_open(ctx, atts, n, datt, label): i64 {
+# `tw` / `written`: _wgpu_pass_timestamps' record and answer, 0 and 0 for an untimed pass.
+fn _wgpu_pass_open(ctx, atts, n, datt, label, tw, written): i64 {
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
     var encoder = wgpu_device_create_command_encoder(gpu_ctx_device(ctx), 0);
@@ -150,6 +179,7 @@ fn _wgpu_pass_open(ctx, atts, n, datt, label): i64 {
     store64(args, atts);
     store64(args + 8, n);
     store64(args + 16, datt);
+    store64(args + 24, tw);
     store64(args + 32, label);
     var pass = wgpu_command_encoder_begin_render_pass(encoder, args);
     if (pass == 0) {
@@ -166,11 +196,12 @@ fn _wgpu_pass_open(ctx, atts, n, datt, label): i64 {
             return 0;
         }
     }
-    memset(p, 0, 48);
+    memset(p, 0, _WGPU_PASS_REC_SIZE);
     store64(p +  0, encoder);
     store64(p +  8, pass);
     store64(p + 16, _WGPU_KIND_RENDER);   # 4.5.3
     store64(p + 40, 0 - 1);   # sample layer: none
+    store64(p + 48, written);
     return p;
 }
 
@@ -301,7 +332,7 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
         datt = rs + _WGPU_RS_DEPTH_ATT;
         memset(datt, 0, 48);
         store64(datt + 8, load64(dt + 8));
-        if (load64(pd + 40) == 1) {
+        if (load32(pd + 40) == 1) {
             store32(datt + 28, 1);     # depthReadOnly: load / store stay Undefined
         } else {
             store32(datt + 16, load64(pd + 16));
@@ -309,7 +340,15 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
             store32(datt + 24, f64_to_f32(load64(pd + 32)));
         }
     }
-    return _wgpu_pass_open(ctx, atts, n, datt, load64(pd + 48));
+    var tw[24];
+    var twp = 0;
+    var written = 0;
+    if (load64(pd + 56) != 0) {
+        written = _wgpu_pass_timestamps(ctx, load64(pd + 56), load32(pd + 44), &tw);
+        if (written == 0) { return 0; }
+        twp = &tw;
+    }
+    return _wgpu_pass_open(ctx, atts, n, datt, load64(pd + 48), twp, written);
 }
 
 # The 3.0 slot (gpu_render_pass_begin): one colour target, cleared to
