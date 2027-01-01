@@ -3944,6 +3944,174 @@ fn test_wgpu_stencil_passes() {
     return 0;
 }
 
+# Views of the depth or the stencil alone, for both formats: the aspect, and the aspect's own format, which WebGPU wants
+# with it. Then who takes such a view, and who wants both aspects.
+fn _ds_views(fmt, depth_format) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    wf_feature(3, 1);
+    var rt = gpu_render_target_create(&ctx, 16, 8, fmt, 1);
+    var depth = gpu_texture_view_depth_only(&ctx, rt);
+    assert_nonnull(depth, "a view of the depth alone");
+    assert_eq(load32(&_wf_vdesc + 48), 3, "  DepthOnly");
+    assert_eq(load32(&_wf_vdesc + 24), depth_format, "  in the depth's own format");
+    assert_eq(load32(&_wf_vdesc + 28), WGPU_TEXTURE_VIEW_DIMENSION_2D, "  a 2D view");
+    assert_eq(gpu_texture_format(&ctx, depth), fmt, "  it says the texture's format");
+    var marks = gpu_texture_view_create_aspect(&ctx, rt, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1);
+    assert_nonnull(marks, "a view of the stencil alone");
+    assert_eq(load32(&_wf_vdesc + 48), 2, "  StencilOnly");
+    assert_eq(load32(&_wf_vdesc + 24), 0x2C, "  as Stencil8");
+    var both = gpu_texture_view_create(&ctx, rt, GPU_VIEW_2D, 0, 1, 0, 1);
+    assert_eq(load32(&_wf_vdesc + 48), 1, "gpu_texture_view_create: every aspect, as ever");
+    assert_eq(load32(&_wf_vdesc + 24), mabda_texfmt_to_wgpu(fmt), "  in the texture's format");
+    # Views of views, and the cascades of an array.
+    var again = gpu_texture_view_create(&ctx, depth, GPU_VIEW_2D, 0, 1, 0, 1);
+    assert_eq(load32(&_wf_vdesc + 48), 3, "a view of the depth's view: the depth");
+    assert_eq(load32(&_wf_vdesc + 24), depth_format, "  in its format");
+    var cascades = gpu_texture_create_2d_array(&ctx, 16, 8, fmt, 4);
+    var c = gpu_texture_view_create_aspect(&ctx, cascades, GPU_ASPECT_DEPTH_ONLY, GPU_VIEW_2D_ARRAY, 0, 1, 1, 3);
+    assert_eq(_mt_llz(&ctx, c), 1003001, "the depths of 3 cascades");
+    assert_eq(load32(&_wf_vdesc + 40) * 10 + load32(&_wf_vdesc + 44), 13, "  from layer 1");
+    gpu_error_clear();
+    var t = GPU_ERR_TEXTURE;
+    assert_eq(gpu_texture_view_depth_only(&ctx, marks), 0, "a depth from the stencil's view");
+    _mt_refused(gpu_last_error(), t, "texture view: the view it is made from shows the other aspect", "  refused");
+    assert_eq(gpu_texture_view_create_aspect(&ctx, rt, 0, GPU_VIEW_2D, 0, 1, 0, 1), 0, "aspect 0");
+    _mt_refused(gpu_last_error(), t, "texture view: aspect must be GPU_ASPECT_ALL, _STENCIL_ONLY or _DEPTH_ONLY",
+      "  refused");
+    assert_eq(gpu_texture_view_create_aspect(&ctx, rt, 4, GPU_VIEW_2D, 0, 1, 0, 1), 0, "aspect 4");
+    _mt_refused(gpu_last_error(), t, "texture view: aspect must be GPU_ASPECT_ALL, _STENCIL_ONLY or _DEPTH_ONLY",
+      "  refused");
+    # Bound: a view of one aspect, not both together.
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+    gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_UINT, GPU_VIEW_2D, 0);
+    var layout = gpu_bind_group_layout_create(&ctx, l);
+    var g = gpu_bind_group_new(layout);
+    gpu_bg_texture(g, 0, depth);
+    gpu_bg_texture(g, 1, marks);
+    assert_nonnull(gpu_bind_group_create(&ctx, g), "the depth and the stencil bound beside each other");
+    var one = "a texture with depth and stencil is bound through a view of one (gpu_texture_view_depth_only)";
+    var bad = gpu_bind_group_new(layout);
+    gpu_bg_texture(bad, 0, rt);
+    gpu_bg_texture(bad, 1, marks);
+    var groups = _wf_ngroup;
+    assert_eq(gpu_bind_group_create(&ctx, bad), 0, "the whole target bound");
+    _mt_refused(gpu_last_error(), t, one, "  refused");
+    gpu_bind_group_free(bad);
+    bad = gpu_bind_group_new(layout);
+    gpu_bg_texture(bad, 0, both);
+    gpu_bg_texture(bad, 1, marks);
+    assert_eq(gpu_bind_group_create(&ctx, bad), 0, "a view of both bound");
+    _mt_refused(gpu_last_error(), t, one, "  refused");
+    assert_eq(_wf_ngroup, groups, "  neither reached wgpu");
+    # The older bind looks at the draw.
+    var color = gpu_render_target_create(&ctx, 16, 8, MABDA_TEXFMT_RGBA8, 1);
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, color, GPU_LOAD_LOAD, 0);
+    var d = gpu_pipeline_desc_new(0x11, "vs_main");
+    gpu_pipeline_desc_fragment(d, 0x22, "fs_main");
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    var pipe = gpu_render_pipeline_create_desc(&ctx, d);
+    var p = gpu_render_pass_begin_desc(&ctx, pd);
+    var smp = gpu_sampler_create(&ctx, GPU_SAMPLER_FILTER_POINT, GPU_SAMPLER_ADDR_CLAMP);
+    gpu_render_pass_bind_texture(&ctx, p, rt, smp);
+    var draws = wf_draws();
+    _mt_refused(gpu_render_pass_draw(&ctx, p, pipe, 3, 1), t, one, "the whole target through the older bind: the draw");
+    assert_eq(wf_draws(), draws, "  which did not happen");
+    gpu_render_pass_bind_texture(&ctx, p, depth, smp);
+    assert_eq(gpu_render_pass_draw(&ctx, p, pipe, 3, 1), 0, "  its depth view: drawn");
+    gpu_render_pass_end(&ctx, p);
+    # Attached: both aspects, not a view of one.
+    gpu_pass_desc_reset(pd);
+    gpu_pass_desc_depth(pd, depth, GPU_LOAD_LOAD, F64_0);
+    assert_eq(gpu_render_pass_begin_desc(&ctx, pd), 0, "the depth's view attached");
+    _mt_refused(gpu_last_error(), t, "render pass: depth and stencil are attached together, not a view of one of them",
+      "  refused");
+    gpu_pass_desc_depth(pd, both, GPU_LOAD_LOAD, F64_0);
+    assert_eq(_ds_begin(&ctx, pd), 1100000001, "a view of both attached");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_wgpu_aspect_views() {
+    _ds_views(MABDA_TEXFMT_DEPTH24PLUS_STENCIL8, 0x2E);
+    _ds_views(MABDA_TEXFMT_DEPTH32F_STENCIL8, 0x30);
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    # DEPTH32F has one aspect: its depth view is one of it, and is attached and bound as the target itself.
+    var rt = gpu_render_target_create(&ctx, 16, 8, MABDA_TEXFMT_DEPTH32F, 1);
+    var v = gpu_texture_view_depth_only(&ctx, rt);
+    assert_nonnull(v, "DEPTH32F: a view of its depth");
+    assert_eq(load32(&_wf_vdesc + 24), 0x30, "  in Depth32Float");
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_depth(pd, v, GPU_LOAD_LOAD, F64_0);
+    assert_eq(_ds_begin(&ctx, pd), 1100000000, "  attached");
+    var t = GPU_ERR_TEXTURE;
+    gpu_error_clear();
+    assert_eq(gpu_texture_view_create_aspect(&ctx, rt, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1), 0,
+      "its stencil");
+    _mt_refused(gpu_last_error(), t, "texture view: the format has no stencil", "  refused");
+    var color = gpu_render_target_create(&ctx, 16, 8, MABDA_TEXFMT_RGBA8, 1);
+    assert_eq(gpu_texture_view_depth_only(&ctx, color), 0, "the depth of a colour target");
+    _mt_refused(gpu_last_error(), t, "texture view: the format has no depth", "  refused");
+    var vol = gpu_texture_create_3d(&ctx, 8, 8, 8, MABDA_TEXFMT_R8, 1);
+    assert_eq(gpu_texture_view_depth_only(&ctx, vol), 0, "the depth values of a 3D texture, which has slices");
+    _mt_refused(gpu_last_error(), t, "texture view: a 3D texture is seen as GPU_VIEW_3D only", "  refused");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    var nctx[216];
+    memset(&nctx, 0, GPU_CONTEXT_SIZE);
+    store64(&nctx + 32, backend_native_new());
+    assert_eq(gpu_texture_view_depth_only(&nctx, 0x10), 0, "native AMD");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "  has no views");   #skip-lint
+    gpu_error_clear();
+    return 0;
+}
+
+# What comes back: 32-bit depths as they are, a stencil through its view as one byte a texel, and no 24-bit depths.
+fn test_wgpu_depth_stencil_reads() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    wf_feature(3, 1);
+    _rm_seed = 24;
+    var got[512];
+    var d32 = gpu_render_target_create(&ctx, 7, 5, MABDA_TEXFMT_DEPTH32F_STENCIL8, 1);
+    rm_noise(wf_level(d32, 0), 140);
+    rm_noise(wf_stencil(d32, 0), 35);
+    assert_eq(gpu_render_target_read(&ctx, d32, &got, 140), 0, "32-bit depths with a stencil: 4 bytes a texel");
+    assert_eq(memeq(&got, wf_level(d32, 0), 140), 1, "  the depths");
+    var dv = gpu_texture_view_depth_only(&ctx, d32);
+    memset(&got, 0, 512);
+    assert_eq(gpu_texture_read(&ctx, dv, &got, 140), 0, "  through the depth's view too");
+    assert_eq(memeq(&got, wf_level(d32, 0), 140), 1, "  the same");
+    var sv = gpu_texture_view_create_aspect(&ctx, d32, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1);
+    assert_eq(gpu_texture_read(&ctx, sv, &got, 35), 0, "  its stencil: 1 byte a texel");
+    assert_eq(memeq(&got, wf_stencil(d32, 0), 35), 1, "  the stencil");
+    var size = "texture read: n must be the level's width x height x bytes per texel";
+    _mt_refused(gpu_texture_read(&ctx, sv, &got, 140), GPU_ERR_BUFFER, size, "  4 bytes a texel of it");
+    var d24 = gpu_render_target_create(&ctx, 7, 5, MABDA_TEXFMT_DEPTH24PLUS_STENCIL8, 1);
+    rm_noise(wf_stencil(d24, 0), 35);
+    var no = "texture read: WebGPU gives no 24-bit depths back";
+    _mt_refused(gpu_render_target_read(&ctx, d24, &got, 140), GPU_ERR_TEXTURE, no, "24-bit depths");
+    dv = gpu_texture_view_depth_only(&ctx, d24);
+    _mt_refused(gpu_texture_read(&ctx, dv, &got, 140), GPU_ERR_TEXTURE, no, "  through their view");
+    sv = gpu_texture_view_create_aspect(&ctx, d24, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1);
+    assert_eq(gpu_texture_read(&ctx, sv, &got, 35), 0, "  but their stencil");
+    assert_eq(memeq(&got, wf_stencil(d24, 0), 35), 1, "  is there");
+    var ms = gpu_render_target_create(&ctx, 7, 5, MABDA_TEXFMT_DEPTH24PLUS_STENCIL8, 4);
+    sv = gpu_texture_view_create_aspect(&ctx, ms, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1);
+    _mt_refused(gpu_texture_read(&ctx, sv, &got, 35), GPU_ERR_TEXTURE,
+      "texture read: a multisampled depth target cannot be read back", "4 samples");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
 # R8 and R16F targets: their WGPUTextureFormat, a render attachment's usage, and a
 # readback whose staging size is rounded to mapAsync's 4 bytes.
 fn test_wgpu_single_channel_targets() {
@@ -6015,6 +6183,8 @@ fn main() {
     test_wgpu_depth_stencil_formats();
     test_pass_desc_stencil();
     test_wgpu_stencil_passes();
+    test_wgpu_aspect_views();
+    test_wgpu_depth_stencil_reads();
     test_wgpu_records_pooled();
     test_wgpu_nested_pass_records();
     test_wgpu_surface_records_pooled();
