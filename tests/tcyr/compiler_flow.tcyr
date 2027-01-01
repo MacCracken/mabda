@@ -1,0 +1,124 @@
+# Mabda test suite — control flow in the native SPIR-V compilers: the order the blocks are lowered in, the lanes
+# that leave a region, the regions themselves.
+#
+# make check-spirv-sim runs every kernel named here; these rows look at the order, the MIR and the GFX9 records.
+
+include "tests/tcyr/compiler_common.cyr"
+include "tests/tcyr/spirv_cf_kernels.cyr"
+
+fn _fl_index(name): i64 {
+    for (var k = 0; k < CFK_COUNT; k = k + 1) { if (streq(cfk_name(k), name) == 1) { return k; } }
+    return 0 - 1;
+}
+
+# Compile corpus kernel `name` for one card (SPIRV_TARGET_*) into `isa` (16384 B): the code's length or the
+# NEGATIVE error.
+fn _fl_compile(name, target, isa): i64 {
+    var spv[8192];
+    var n = cfk_build(_fl_index(name), &spv);
+    return _fl_compile_words(&spv, n, target, isa);
+}
+fn _fl_compile_words(spv, n, target, isa): i64 {
+    var desc[72];
+    if (target == SPIRV_TARGET_SM75) {
+        var rs = sm75_compile_spirv(spv, n, isa, 16384, &desc);
+        return if (rs < 0) { rs } else { load64(&desc + SM75_DESC_LEN) };
+    }
+    var rc = _native_compile_spirv_isa(spv, n, isa, 16384, &desc);
+    return if (rc < 0) { rc } else { load64(&desc + DESC_ISA_LEN) };
+}
+
+# The word offset of the n-th (from 0) instruction `op` of the module, or -1.
+fn _fl_find(spv, len, op, n): i64 {
+    var off = SPIRV_HEADER_WORDS;
+    while (off < len / 4) {
+        if (spirv_op(spirv_word(spv, off)) == op) {
+            if (n == 0) { return off; }
+            n = n - 1;
+        }
+        off = off + spirv_op_wordcount(spirv_word(spv, off));
+    }
+    return 0 - 1;
+}
+
+# The order _spirv_block_order gives kernel `name`, as a number: one decimal digit for each block, its place in
+# the stream (1 the entry block). 0: the stream is in order.
+fn _fl_order(name): i64 {
+    var spv[8192];
+    var n = cfk_build(_fl_index(name), &spv);
+    _spirv_build_label_table(&spv, n);
+    var ord[8192];
+    var first = _fl_find(&spv, n, SPIRV_OP_LABEL, 0);
+    var nb = _spirv_block_order(&spv, first, _fl_find(&spv, n, SPIRV_OP_FUNCTION_END, 0), &ord);
+    var r = 0;
+    for (var i = 0; i < nb; i = i + 1) {
+        var place = 0;
+        while (_fl_find(&spv, n, SPIRV_OP_LABEL, place) != _spirv_label_lookup(&spv, load64(&ord + i * 8))) {
+            place = place + 1;
+        }
+        r = r * 10 + place + 1;
+    }
+    _lower_lab_ptr = 0;
+    return r;
+}
+
+fn test_block_order() {
+    assert_eq(_fl_order("if_else_div"), 0, "an if / else as glslang writes it is in order");
+    assert_eq(_fl_order("if_nest8"), 0, "so are eight nested ifs");
+    assert_eq(_fl_order("loop_break"), 0, "and a loop with a break");
+    assert_eq(_fl_order("if_merge_first"), 1342, "a merge block ahead of its arms goes behind them");
+    assert_eq(_fl_order("loop_exit_in_middle"), 12354, "a loop's merge block goes behind its continue target");
+    var isa = alloc(16384);
+    assert_eq(_fl_compile("loop_exit_in_middle", SPIRV_TARGET_GFX9, isa) > 0, 1, "such a loop compiles for GFX9");
+    assert_eq(_fl_compile("loop_exit_in_middle", SPIRV_TARGET_SM75, isa) > 0, 1, "and for SM75");
+    return 0;
+}
+
+# Every path of a block that ends badly: the scan stops at the block's end whatever is missing.
+fn test_block_end() {
+    var b[96];
+    var t[40];
+    memset(&b, 0, 96);
+    store32(&b + 0, (2 << 16) | SPIRV_OP_LABEL);              store32(&b + 4, 5);
+    store32(&b + 8, (4 << 16) | SPIRV_OP_LOOP_MERGE);         store32(&b + 12, 6);  store32(&b + 16, 7);
+    store32(&b + 24, (4 << 16) | SPIRV_OP_BRANCH_CONDITIONAL); store32(&b + 28, 9);
+    store32(&b + 32, 6);  store32(&b + 36, 8);
+    store32(&b + 40, (2 << 16) | SPIRV_OP_LABEL);             store32(&b + 44, 8);
+    store32(&b + 48, (1 << 16) | SPIRV_OP_RETURN);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "a loop header ends behind its branch");
+    assert_eq(load64(&t), 6, "  its merge block");
+    assert_eq(load64(&t + 8), 7, "  its continue target");
+    assert_eq(load64(&t + 16), 2, "  two targets");
+    assert_eq(load64(&t + 24) * 100 + load64(&t + 32), 608, "  6 and 8");
+    assert_eq(_spirv_block_end(&b, 24, 10, &t), 13, "a block that returns ends there");
+    assert_eq(load64(&t + 16), 0, "  with no target");
+    store32(&b + 24, (4 << 16) | SPIRV_OP_LINE);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "a block without a terminator ends at the next label");
+    assert_eq(_spirv_block_end(&b, 10, 0, &t), 10, "  or at the function's end");
+    store32(&b + 40, (1 << 16) | SPIRV_OP_FUNCTION_END);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "  or at OpFunctionEnd");
+    return 0;
+}
+
+# A back-edge to a block without an OpLoopMerge is refused on GFX9, which would take any block that is jumped
+# back to for a loop's header. loop_lcg with its OpLoopMerge made an OpLine.
+fn test_back_edge_needs_loop_merge() {
+    var spv[8192];
+    var isa = alloc(16384);
+    var n = cfk_build(_fl_index("loop_div"), &spv);
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_GFX9, isa) > 0, 1, "loop_div compiles");
+    var lm = _fl_find(&spv, n, SPIRV_OP_LOOP_MERGE, 0);
+    store32(&spv + lm * 4, (4 << 16) | SPIRV_OP_LINE);
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_GFX9, isa), 0 - LOWER_ERR_CONTROL_FLOW,
+      "without its OpLoopMerge it does not");
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_SM75, isa) > 0, 1, "SM75's threads need no header: as before");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_block_order();
+    test_block_end();
+    test_back_edge_needs_loop_merge();
+    return assert_summary();
+}

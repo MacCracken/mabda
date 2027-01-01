@@ -67,6 +67,7 @@ const SPIRV_OP_FUNORD_LESSTHANEQUAL  = 189;
 const SPIRV_OP_FUNORD_GREATERTHANEQUAL = 191;
 const SPIRV_OP_SELECT         = 169;   # F.7f.8 — cond ? x : y (v_bfi_b32 blend)
 const SPIRV_OP_RETURN         = 253;
+const SPIRV_OP_UNREACHABLE    = 255;
 const SPIRV_OP_CONSTANT_TRUE  = 41;   # a bool constant (4.6.0)
 const SPIRV_OP_CONSTANT_FALSE = 42;
 const SPIRV_OP_LOGICAL_EQUAL     = 164;   # the operations on bools (4.6.0)
@@ -1628,7 +1629,10 @@ var _lower_byte_len = 0;
 # 4.5.6: the table is kept memory (_mabda_keep, src/kept.cyr). It was an alloc() block, so a
 # compile after the program's alloc_reset(), or after the reset of the alloc_push scope the first one
 # ran in, wrote up to 8 KiB of label offsets over the program's data.
-var _lower_lab = 0;       # MIR_MAX_CAP_IDS i64: label <id> -> word offset of its OpLabel, or -1
+# 4.6.0: an entry also carries what the lowering has seen of its block, above the offset's 32 bits.
+var _lower_lab = 0;       # MIR_MAX_CAP_IDS i64: label <id> -> word offset of its OpLabel | LAB_*, or -1
+const LAB_LOWERED = 0x10000000000;     # the block's OpLabel has been lowered
+const LAB_LOOP    = 0x20000000000;     # the block has an OpLoopMerge: it is a loop's header
 var _lower_lab_resets = 0;   # _mabda_kept_lost's mark for it
 var _lower_lab_ptr = 0;   # the module the table describes (0: no table)
 var _lower_lab_len = 0;   # its byte length
@@ -1677,7 +1681,22 @@ fn _spirv_label_lookup(ptr, label_id): i64 {
     if (ptr != _lower_lab_ptr) { return 0 - 2; }
     if (label_id <= 0) { return 0 - 1; }
     if (label_id >= _lower_lab_n) { return 0 - 1; }
-    return load64(_lower_lab + label_id * 8);
+    var at = load64(_lower_lab + label_id * 8);
+    if (at < 0) { return 0 - 1; }
+    return at & 0xFFFFFFFF;
+}
+
+# Note `mark` (LAB_*) for block `label_id` of the module at `ptr`; nothing without a table entry.
+fn _spirv_label_mark(ptr, label_id, mark): i64 {
+    if (_spirv_label_lookup(ptr, label_id) < 0) { return 0; }
+    store64(_lower_lab + label_id * 8, load64(_lower_lab + label_id * 8) | mark);
+    return 0;
+}
+
+# Has block `label_id` the mark? False without a table entry.
+fn _spirv_label_has(ptr, label_id, mark): bool {
+    if (_spirv_label_lookup(ptr, label_id) < 0) { return false; }
+    return (load64(_lower_lab + label_id * 8) & mark) != 0;
 }
 
 fn _spirv_find_label(ptr, byte_len, label_id): i64 {
@@ -1895,6 +1914,21 @@ fn _spirv_label_before(ptr, off, l): i64 {
     return 1;
 }
 
+# Is a branch at word `off` to block `l` a back-edge: was that block lowered already? 4.6.0: the blocks
+# may be lowered in another order than the stream has (_spirv_block_order), so the place in the stream
+# does not say so; the label table's mark does. Without a table the stream's order is the one used.
+# Returns 1, 0, or -LOWER_ERR_CONTROL_FLOW on GFX9 for a block without an OpLoopMerge: its selector would
+# take a merge block that stands ahead of its arms for a loop, and the code would run for ever.
+# Structured SPIR-V has no such branch once the blocks are in order.
+fn _spirv_back_edge(ptr, off, l): i64 {
+    if (_spirv_label_lookup(ptr, l) == 0 - 2) { return _spirv_label_before(ptr, off, l); }
+    if (_spirv_label_has(ptr, l, LAB_LOWERED) == false) { return 0; }
+    if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
+        if (_spirv_label_has(ptr, l, LAB_LOOP) == false) { return 0 - LOWER_ERR_CONTROL_FLOW; }
+    }
+    return 1;
+}
+
 # OpBranchConditional %cond %true %false (v4.4.0: with its phi copies). The copies a target's
 # OpPhi needs on THIS edge were never emitted before 4.4.0 — only OpBranch emitted them — so a
 # phi fed by a conditional edge kept a stale value: a do-while counter whose latch is a
@@ -1920,13 +1954,15 @@ fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
     # COND_BRANCH into s_branch, selected them after it: they never ran, and the loop's phi never
     # advanced. Lowering it here covers both back ends.
     if (tb == tc) {
+        var be = _spirv_back_edge(ptr, off, tb);
+        if (be < 0) { return be; }
         var pe = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tb, m, types);
         if (pe < 0) { return pe; }
         return mir_emit(m, MIR_OP_BRANCH, 0, MIR_T_VOID, tb, 0, 0, MIR_FLAG_A_IMM);
     }
     # From here on tb != tc (4.5.3, #327: the two `tc != tb` tests below this were always true).
-    var bb = _spirv_label_before(ptr, off, tb);
-    var bc = _spirv_label_before(ptr, off, tc);
+    var bb = _spirv_back_edge(ptr, off, tb);  if (bb < 0) { return bb; }
+    var bc = _spirv_back_edge(ptr, off, tc);  if (bc < 0) { return bc; }
     if (bb == 0) {
         var pb = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tb, m, types);
         if (pb < 0) { return pb; }
@@ -2050,7 +2086,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     # the regalloc now extends live intervals across a back-edge and allocates each
     # value once (gfx9_regalloc.cyr), and phi copies are placed on the incoming
     # EDGES (_spirv_emit_phi_moves above) rather than where OpPhi is written.
-    if (op == SPIRV_OP_LOOP_MERGE) { return 0; }
+    if (op == SPIRV_OP_LOOP_MERGE) { return _spirv_label_mark(ptr, _lower_cur_label, LAB_LOOP); }
     # OpPhi itself emits NOTHING here. Its value is seeded so later uses resolve;
     # the actual copies were emitted on each predecessor's branch.
     if (op == SPIRV_OP_PHI) {
@@ -2076,6 +2112,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var lr = _spirv_check_label(ptr, spirv_word(ptr, off + 1));  if (lr < 0) { return lr; }
         _lower_cur_label = spirv_word(ptr, off + 1);
+        _spirv_label_mark(ptr, _lower_cur_label, LAB_LOWERED);
         if (mir_n_instrs(m) == 0) { return 0; }
         return mir_emit(m, MIR_OP_LABEL, 0, MIR_T_VOID, spirv_word(ptr, off + 1), 0, 0, MIR_FLAG_A_IMM);
     }
@@ -2087,6 +2124,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 2) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var tgt = spirv_word(ptr, off + 1);
         var tr = _spirv_check_label(ptr, tgt);  if (tr < 0) { return tr; }
+        var bk = _spirv_back_edge(ptr, off, tgt);  if (bk < 0) { return bk; }
         var pm = _spirv_emit_phi_moves(ptr, _lower_byte_len, _lower_cur_label, tgt, m, types);
         if (pm < 0) { return pm; }
         return mir_emit(m, MIR_OP_BRANCH, 0, MIR_T_VOID, tgt, 0, 0, MIR_FLAG_A_IMM);
@@ -2380,34 +2418,177 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     return 0 - MIR_ERR_UNSUPPORTED_OP;
 }
 
-# Walk to the entry function's OpFunction (result <id> == entry_id), then lower
-# its body up to OpFunctionEnd. Globals/types/decorations (before OpFunction) are
-# never re-seen here — the seed pass owns them.
-fn _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry_id, lsz): i64 {
-    var total = byte_len / 4;
-    var off = SPIRV_HEADER_WORDS;
-    var in_body = 0;
+# ---- the order the blocks are lowered in (4.6.0) ---------------------------------------------
+# GFX9's selector masks lanes by regions: an if's blocks must lie together ahead of its merge block, a
+# loop's ahead of its own. SPIR-V asks for less: a block need only follow its dominators. ⛔ glslang's
+# `while (true) { if (c) break; ... }` comes out of spirv-opt with the loop's merge block, and its OpReturn,
+# in the middle of the loop, and was refused; a merge block ahead of its arms made the if look like a loop.
+# So the blocks are put in order: the reverse of a depth-first post-order that visits a construct's merge
+# block first, then a loop's continue target, then the arms. Each construct's blocks then lie together, the
+# continue target behind the body and the merge block behind everything.
+# Where the stream is in such an order already (all that glslang writes for an if or a for), it is used
+# as it is, blocks that nothing reaches included, and the code of such a kernel is what it was.
+
+# What ends the block whose OpLabel stands at word `off`: t[0] its merge block, t[1] its continue target (0
+# without an OpLoopMerge), t[2] how many targets its branch has, t[3] and t[4] the targets. Returns the word
+# after the block. A block with no terminator ends at the next OpLabel, at OpFunctionEnd or at `end`, so
+# reading every block reads the function once.
+fn _spirv_block_end(ptr, end, off, t): i64 {
+    memset(t, 0, 40);
+    var at = off;
+    while (at < end) {
+        var w0 = spirv_word(ptr, at);
+        var wc = spirv_op_wordcount(w0);
+        var op = spirv_op(w0);
+        if (wc == 0) { return end; }
+        if (op == SPIRV_OP_FUNCTION_END) { return at; }
+        if (op == SPIRV_OP_LABEL && at > off) { return at; }
+        if (op == SPIRV_OP_LOOP_MERGE && wc >= 3) {
+            store64(t, spirv_word(ptr, at + 1));
+            store64(t + 8, spirv_word(ptr, at + 2));
+        }
+        if (op == SPIRV_OP_SELECTION_MERGE && wc >= 2) { store64(t, spirv_word(ptr, at + 1)); }
+        at = at + wc;
+        if (op == SPIRV_OP_BRANCH) {
+            if (wc >= 2) {
+                store64(t + 16, 1);
+                store64(t + 24, spirv_word(ptr, at - wc + 1));
+            }
+            return at;
+        }
+        if (op == SPIRV_OP_BRANCH_CONDITIONAL) {
+            if (wc >= 4) {
+                store64(t + 16, 2);
+                store64(t + 24, spirv_word(ptr, at - wc + 2));
+                store64(t + 32, spirv_word(ptr, at - wc + 3));
+            }
+            return at;
+        }
+        if (op == SPIRV_OP_RETURN || op == SPIRV_OP_UNREACHABLE) { return at; }
+    }
+    return end;
+}
+
+# The q-th block to visit from a block that ends as `t` says: its merge block, its continue target, then its
+# arms, the one the stream writes last first (so it stays last). 0 for none.
+fn _spirv_block_next(ptr, t, q): i64 {
+    if (q < 2) { return load64(t + q * 8); }
+    if (load64(t + 16) < 2) { return if (q == 2) { load64(t + 24) } else { 0 }; }
+    var a = load64(t + 24);
+    var b = load64(t + 32);
+    var a_last = _spirv_label_lookup(ptr, a) > _spirv_label_lookup(ptr, b);
+    if (q == 2) { return if (a_last) { a } else { b }; }
+    return if (a_last) { b } else { a };
+}
+
+# Write to ord[] (MIR_MAX_CAP_IDS i64) the blocks of the function in words `first` .. `end` - 1 that its
+# entry block, the OpLabel at `first`, reaches, in structured order. Returns their number, or 0 when the
+# stream has them in such an order already (or there is no label table to ask).
+fn _spirv_block_order(ptr, first, end, ord): i64 {
+    if (_lower_lab_ptr != ptr) { return 0; }
+    var seen[1024];     # a byte per label <id>
+    var stk[8192];      # the path down from the entry block: label | the next q to visit << 32
+    memset(&seen, 0, 1024);
+    var t[40];
+    var sp = 0;
+    var np = 0;
+    var entry = spirv_word(ptr, first + 1);
+    if (_spirv_label_lookup(ptr, entry) != first) { return 0; }      # a label <id> used twice
+    store64(&stk, entry);
+    store8(&seen + entry, 1);
+    while (sp >= 0) {
+        var l = load64(&stk + sp * 8) & 0xFFFFFFFF;
+        var q = load64(&stk + sp * 8) >> 32;
+        _spirv_block_end(ptr, end, _spirv_label_lookup(ptr, l), &t);
+        var down = 0;
+        while (q < 4 && down == 0) {
+            var c = _spirv_block_next(ptr, &t, q);
+            q = q + 1;
+            var at = _spirv_label_lookup(ptr, c);
+            # only blocks of this function; a branch to another one's label stays unresolved
+            if (at >= first && at < end) { if (load8(&seen + c) == 0) { down = c; } }
+        }
+        store64(&stk + sp * 8, l | (q << 32));
+        if (down != 0) {
+            sp = sp + 1;
+            store64(&stk + sp * 8, down);
+            store8(&seen + down, 1);
+        } else {
+            store64(ord + np * 8, l);
+            np = np + 1;
+            sp = sp - 1;
+        }
+    }
+    for (var i = 0; i < np / 2; i = i + 1) {
+        var x = load64(ord + i * 8);
+        store64(ord + i * 8, load64(ord + (np - 1 - i) * 8));
+        store64(ord + (np - 1 - i) * 8, x);
+    }
+    var before = 0;
+    for (var h = 0; h < np; h = h + 1) {
+        var here = _spirv_label_lookup(ptr, load64(ord + h * 8));
+        if (here < before) { return np; }
+        before = here;
+    }
+    return 0;
+}
+
+# Lower every instruction in words `off` .. `end` - 1. Returns 0 or a NEGATIVE error.
+fn _spirv_lower_words(ptr, off, end, types, consts, deco, m, lsz): i64 {
+    while (off < end) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        var r = _spirv_lower_one_instr(ptr, off, wc, spirv_op(w0), types, consts, deco, m, lsz);
+        if (r < 0) { return r; }
+        off = off + wc;
+    }
+    return 0;
+}
+
+# The word offset of the first instruction `op` at or after word `off`, or -1. `id` is its result <id>
+# (word 2), or 0 for any.
+fn _spirv_find_op(ptr, total, off, op, id): i64 {
     while (off < total) {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
-        var op = spirv_op(w0);
-        if (in_body == 0) {
-            if (op == SPIRV_OP_FUNCTION) {
-                if (wc >= 3) {
-                    if (spirv_word(ptr, off + 2) == entry_id) { in_body = 1; }
-                }
-            }
-        } else {
-            if (op == SPIRV_OP_FUNCTION_END) { return 0; }
-            var r = _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz);
-            if (r < 0) { return r; }
+        if (wc == 0) { return 0 - 1; }
+        if (spirv_op(w0) == op) {
+            if (id == 0) { return off; }
+            if (wc >= 3) { if (spirv_word(ptr, off + 2) == id) { return off; } }
         }
         off = off + wc;
     }
-    # Reached end-of-stream without an OpFunctionEnd return: the entry function's
-    # OpFunction was never matched (in_body stayed 0) or its body was truncated.
-    # Fail loud rather than silently producing an empty body. N.2b-1 review.
-    return 0 - LOWER_ERR_NO_ENTRY;
+    return 0 - 1;
+}
+
+# Lower the entry function's body, from its OpFunction (result <id> == entry_id) to its OpFunctionEnd:
+# the entry block's label first, then the blocks in structured order. Globals/types/decorations (before
+# OpFunction) are never re-seen here — the seed pass owns them.
+fn _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry_id, lsz): i64 {
+    var total = byte_len / 4;
+    # No OpFunction of that <id>, or its body cut off: fail loud rather than silently producing an empty
+    # body. N.2b-1 review.
+    var fo = _spirv_find_op(ptr, total, SPIRV_HEADER_WORDS, SPIRV_OP_FUNCTION, entry_id);
+    if (fo < 0) { return 0 - LOWER_ERR_NO_ENTRY; }
+    fo = fo + spirv_op_wordcount(spirv_word(ptr, fo));
+    var end = _spirv_find_op(ptr, total, fo, SPIRV_OP_FUNCTION_END, 0);
+    if (end < 0) { return 0 - LOWER_ERR_NO_ENTRY; }
+    var first = _spirv_find_op(ptr, end, fo, SPIRV_OP_LABEL, 0);
+    if (first < 0) { return _spirv_lower_words(ptr, fo, end, types, consts, deco, m, lsz); }
+    var body = first + spirv_op_wordcount(spirv_word(ptr, first));
+    var r = _spirv_lower_words(ptr, fo, body, types, consts, deco, m, lsz);      # checks the label too
+    if (r < 0) { return r; }
+    var ord[8192];      # MIR_MAX_CAP_IDS labels
+    var n = _spirv_block_order(ptr, first, end, &ord);
+    if (n == 0) { return _spirv_lower_words(ptr, body, end, types, consts, deco, m, lsz); }
+    var t[40];
+    for (var k = 0; k < n; k = k + 1) {
+        var at = _spirv_label_lookup(ptr, load64(&ord + k * 8));
+        var past = _spirv_block_end(ptr, end, at, &t);
+        r = _spirv_lower_words(ptr, if (k == 0) { body } else { at }, past, types, consts, deco, m, lsz);
+        if (r < 0) { return r; }
+    }
+    return 0;
 }
 
 # An array type's ArrayStride must match the std430 stride the access-chain assumes (computed

@@ -13,7 +13,7 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   p_return          ... or returns
   p_inverted        an if whose TRUE target is the merge block
   p_shared_merge    a loop header that is the merge block before it
-  reorder           the blocks in another order that SPIR-V allows
+  p_reorder         the blocks in another order that SPIR-V allows
 
 Each invocation owns SLOTS words of the output buffers, so invocations never meet.
 """
@@ -33,7 +33,7 @@ def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
              depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_bool=0, p_escape=0,
-             p_return=0, p_inverted=0, p_shared_merge=0, reorder=False)
+             p_return=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
 
@@ -84,7 +84,7 @@ class Kernel:
         if shape["vec"]:
             self.store(4, self.ins("IAdd", U32, self.gx, m.const(U32, 64)), self.r.choice(self.pool["vec"]))
         self.cur.term = ("ret",)
-        if shape["reorder"]:
+        if self.chance(shape["p_reorder"]):
             self.reorder()
         self.words = self.emit()
 
