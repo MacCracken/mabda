@@ -11,10 +11,13 @@
 #   C. BC7, tiled: 300 x 260 texels in 2 layers, so a part can cross the 64 KB blocks. A whole layer goes
 #      through the copy engine. A part is either refused with its reason and changes nothing, or it is
 #      right: the layers are read back whole with the detiling copy that native_sdma_tiled_roundtrip proves.
-#      The program says which of the two it met.
+#      The program says which of the two it met (_NATIVE_TILED_REGIONS in src/backend_native.cyr decides).
+#   D. The same parts by _native_texture_tiled_part_copy, the copy of a part that gpu_texture_write_rect
+#      does not use while that constant is 0. Green here, on the Cezanne, is what the constant waits for.
+#      Exit code 11: the copy engine puts a part elsewhere, and the constant has to stay 0.
 #
 # Exit codes: 0 pass; 1 ctx; 2 shaders; 3 create; 4 write; 5 target, sampler or pipeline; 6 bind;
-#   7 draw (a hang?); 8 a texel differs; 9 read; 10 an unexpected answer.
+#   7 draw (a hang?); 8 a texel differs; 9 read; 10 an unexpected answer; 11 see D.
 include "src/lib.cyr"
 
 fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
@@ -175,22 +178,29 @@ fn _tiled_parts(ctx): i64 {
     if (_tiled_same(ctx, tex, model, back, n) != 1) { return _fail(8, "C: the whole layers"); }
     print_cstr("PASS: C: both layers of a tiled BC7 array written as one box\n");
     var taken = 0;
-    for (var p = 0; p < 12; p = p + 1) {
+    for (var p = 0; p < 24; p = p + 1) {
         # blocks: a part across the corner of four 64 KB blocks (64 x 64 BC7 blocks each), then others
         var x = 60;
         var y = 60;
         var w = 9;
         var h = 5;
         var z = p & 1;
-        if (p == 1) { x = 0; y = 0; w = 1; h = 1; }
-        if (p == 2) { x = 74; y = 64; w = 1; h = 1; }
-        if (p == 3) { x = 0; y = 63; w = 75; h = 2; }
-        if (p > 3) { x = _below(COLS); y = _below(ROWS); w = 1 + _below(COLS - x); h = 1 + _below(ROWS - y); }
+        var q = p % 12;
+        if (q == 1) { x = 0; y = 0; w = 1; h = 1; }
+        if (q == 2) { x = 74; y = 64; w = 1; h = 1; }
+        if (q == 3) { x = 0; y = 63; w = 75; h = 2; }
+        if (q > 3) { x = _below(COLS); y = _below(ROWS); w = 1 + _below(COLS - x); h = 1 + _below(ROWS - y); }
         for (var i2 = 0; i2 < w * h * 16; i2 = i2 + 4) { store32(src + i2, _noise() * 48271 & 0xFFFFFFFF); }
         gpu_error_clear();
-        var rc = gpu_texture_write_rect(ctx, tex, z, 0, x * 4, y * 4, w * 4, h * 4, src, w * h * 16);
+        var rc = 0;
+        if (p < 12) {
+            rc = gpu_texture_write_rect(ctx, tex, z, 0, x * 4, y * 4, w * 4, h * 4, src, w * h * 16);
+            if (rc == 0) { taken = taken + 1; }
+        } else {
+            rc = _native_texture_tiled_part_copy(ctx, tex, src, w * h * 16, 0, z, x, y, w, h);
+            if (rc != 0) { return _fail(11, "D: the copy of a part"); }
+        }
         if (rc == 0) {
-            taken = taken + 1;
             for (var r = 0; r < h; r = r + 1) {
                 memcpy(model + z * n + ((y + r) * COLS + x) * 16, src + r * w * 16, w * 16);
             }
@@ -200,13 +210,25 @@ fn _tiled_parts(ctx): i64 {
             }
             if (gpu_last_error() != rc) { return _fail(10, "C: a part is refused without a reason"); }
         }
-        if (_tiled_same(ctx, tex, model, back, n) != 1) { return _fail(8, "C: a part, or what is beside it"); }
+        if (_tiled_same(ctx, tex, model, back, n) != 1) {
+            if (p < 12) { return _fail(8, "C: a part, or what is beside it"); }
+            return _fail(11, "D: a part lands elsewhere, or touches what is beside it");
+        }
+        if (p >= 12) {
+            # and the same part out of the surface
+            memset(back, 0, w * h * 16);
+            if (_native_texture_tiled_part_copy(ctx, tex, back, w * h * 16, 1, z, x, y, w, h) != 0) {
+                return _fail(11, "D: reading a part");
+            }
+            if (memeq(back, src, w * h * 16) == 0) { return _fail(11, "D: a part reads back as another one"); }
+        }
     }
     if (taken == 12) { print_cstr("PASS: C: 12 parts of tiled layers, also across 64 KB blocks\n"); }
     if (taken == 0) {
         print_cstr("PASS: C: parts of a tiled layer are refused with their reason, and change nothing\n");
     }
     if (taken != 0 && taken != 12) { return _fail(10, "C: some parts are taken and some refused"); }
+    print_cstr("PASS: D: 12 parts by the copy engine with a corner: _NATIVE_TILED_REGIONS may become 1\n");
     gpu_texture_release(ctx, tex);
     return 0;
 }
