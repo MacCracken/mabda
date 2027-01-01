@@ -135,13 +135,14 @@ fn gpu_render_target_read(ctx, rt, dst, n): i64 {
 # ================================================================
 # GPU_PASS_DESC_SIZE (576) bytes, built on the CPU and reusable across frames:
 #   +0:  colour attachment count     +8:  depth target (0 = none)
-#   +16: depth load op               +24: depth store op
+#   +16: depth load op (u32)         +24: depth store op (u32)
+#   +20: stencil load op (u16, 0 = nothing was said of the stencil)   +22: stencil read-only (u16, 0 / 1)
+#   +28: stencil store op (u16)      +30: stencil clear value (u16, 0 .. 255)
 #   +32: depth clear value (f64)     +40: depth read-only (u32, 0 / 1)
 #   +44: timestamp pair (u32)        +48: label (cstr or 0)
 #   +56: GpuTimestamps the pass writes its pair of (0 = none; 4.5.8, reserved before)
-# 4.6.0 hands out the upper halves of the load and the store op, 0 in every descriptor so far, to
-# the stencil (_GPU_PASS_OFF_STENCIL_*, a u16 each; a load of 0 = nothing said of it). Who writes
-# one narrows its word to the u32 below it, in the readers too.
+# The stencil's four came in 4.6.0, into the upper halves of the two words of the depth ops, which
+# every older descriptor has at 0: nothing said.
 #   +64: 8 x colour attachment, GPU_PASS_COLOR_SIZE (64) bytes each:
 #        +0 target   +8 load op   +16 store op   +24 resolve target (0 = the
 #        target's own, for a multisampled target)   +32 clear r, g, b, a (f64)
@@ -283,11 +284,13 @@ fn gpu_pass_desc_color_resolve(pd, index, target): i64 {
     return 0;
 }
 
-# The depth attachment: `target` is a MABDA_TEXFMT_DEPTH32F target (or a view of
+# The depth attachment: `target` is a target of a depth format (or a view of
 # a depth texture). GPU_LOAD_CLEAR clears to `clear_depth` (an f64 in [0, 1];
 # 1.0 for a GPU_COMPARE_LESS test); GPU_LOAD_LOAD keeps it. Stored by default.
 # A NaN `clear_depth` is refused with either op (4.5.3: it passed both range
 # checks, f64_lt / f64_gt being 0 on a NaN, and wgpu dropped the frame).
+# It begins the attachment anew: what was said of its read-only and of its stencil is gone. A stencil
+# of which nothing is said (gpu_pass_desc_stencil) is read-only in the pass (4.6.0).
 fn gpu_pass_desc_depth(pd, target, load_op, clear_depth): i64 {
     if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
     if (target == 0) { return _gpu_pass_fail("pass desc: null depth target"); }
@@ -298,7 +301,7 @@ fn gpu_pass_desc_depth(pd, target, load_op, clear_depth): i64 {
     if (f64_lt(clear_depth, F64_0) == 1) { return _gpu_pass_fail("pass desc: clear depth below 0"); }
     if (f64_gt(clear_depth, F64_1) == 1) { return _gpu_pass_fail("pass desc: clear depth above 1"); }
     store64(pd + 8, target);
-    store64(pd + 16, load_op);
+    store64(pd + 16, load_op);           # 8 bytes each: the stencil's halves go to 0
     store64(pd + 24, GPU_STORE_STORE);
     store64(pd + 32, clear_depth);
     store32(pd + 40, 0);
@@ -311,7 +314,55 @@ fn gpu_pass_desc_depth_store(pd, store_op): i64 {
     if (_gpu_pass_store_ok(store_op) == 0) {
         return _gpu_pass_fail("pass desc: store op must be GPU_STORE_STORE or GPU_STORE_DISCARD");
     }
-    store64(pd + 24, store_op);
+    store32(pd + 24, store_op);   # 4.6.0: 4 bytes, the stencil's store op is beside it
+    return 0;
+}
+
+# 4.6.0 — what the pass does with the stencil of its depth attachment, whose format must have one
+# (mabda_texfmt_has_stencil). Call it after gpu_pass_desc_depth. GPU_LOAD_CLEAR sets every texel's stencil
+# to `clear_value` (0 .. 255) first; GPU_LOAD_LOAD keeps what an earlier pass left (`clear_value` is not used).
+# Stored by default. A pass that says nothing of the stencil leaves it read-only: pipelines can
+# compare with it, and one that would change it is refused when the pass ends. # @public
+fn gpu_pass_desc_stencil(pd, load_op, clear_value): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load64(pd + 8) == 0) { return _gpu_pass_fail("pass desc: no depth attachment"); }
+    if (_gpu_pass_load_ok(load_op) == 0) {
+        return _gpu_pass_fail("pass desc: load op must be GPU_LOAD_LOAD or GPU_LOAD_CLEAR");
+    }
+    if (clear_value < 0 || clear_value > 255) {
+        return _gpu_pass_fail("pass desc: a stencil clear value is 0 .. 255");
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_LOAD, load_op);
+    store16(pd + _GPU_PASS_OFF_STENCIL_READ_ONLY, 0);
+    store16(pd + _GPU_PASS_OFF_STENCIL_STORE, GPU_STORE_STORE);
+    store16(pd + _GPU_PASS_OFF_STENCIL_CLEAR, clear_value);
+    return 0;
+}
+
+# GPU_STORE_STORE (the default) or GPU_STORE_DISCARD for the stencil, after gpu_pass_desc_stencil:
+# nobody asks for the marks once the pass is over. # @public
+fn gpu_pass_desc_stencil_store(pd, store_op): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load16(pd + _GPU_PASS_OFF_STENCIL_LOAD) == 0) {
+        return _gpu_pass_fail("pass desc: nothing said of the stencil (gpu_pass_desc_stencil first)");
+    }
+    if (_gpu_pass_store_ok(store_op) == 0) {
+        return _gpu_pass_fail("pass desc: store op must be GPU_STORE_STORE or GPU_STORE_DISCARD");
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_STORE, store_op);
+    return 0;
+}
+
+# 1: pipelines compare with the stencil, and nothing changes it (it is neither loaded, cleared nor
+# stored). That is also what a pass does that says nothing of it. To sample the attachment's depth in the
+# pass, the depth and the stencil must both be read-only: the pinned wgpu counts them as one texture. # @public
+fn gpu_pass_desc_stencil_read_only(pd, read_only): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load64(pd + 8) == 0) { return _gpu_pass_fail("pass desc: no depth attachment"); }
+    if (read_only != 0) {
+        if (read_only != 1) { return _gpu_pass_fail("pass desc: read-only is 0 or 1"); }
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_READ_ONLY, read_only);
     return 0;
 }
 
