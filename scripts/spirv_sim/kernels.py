@@ -241,7 +241,11 @@ class Kernel:
         args = [self.value(t) for _ in range({"FAbs": 1, "Floor": 1, "Sqrt": 1, "FClamp": 1, "Fma": 3}.get(name, 2))]
         if name == "FClamp":
             args += [self.m.const(t, bit(r.choice([0.0, -1.0, -3.5]))), self.m.const(t, bit(r.choice([1.0, 255.0, 9.5])))]
-        self.pool[t].append(self.ins(name, t, *args))
+        v = self.ins(name, t, *args)
+        if t == F64 and name in ("FMin", "FMax", "FClamp"):
+            # GLSL leaves open which zero the smaller of +0.0 and -0.0 is; adding +0.0 makes it one
+            v = self.ins("FAdd", t, v, self.m.const(F64, 0))
+        self.pool[t].append(v)
 
     def double_conversion(self):
         r, const = self.r, self.m.const

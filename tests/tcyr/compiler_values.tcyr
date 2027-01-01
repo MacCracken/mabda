@@ -134,10 +134,144 @@ fn test_bool_constants_seed() {
     return 0;
 }
 
+# ---- bools as masks ----
+# Lower the op at word 5 of a module made of `w` words (id_bound 32) into `m`. %2 = u32, %4 = bool,
+# %5 and %6 per-lane u32 values, %7 = %5 < %6 (a flag), %8 a mask, %9 true, %10 false. Block label 31.
+fn _lv_one(buf, wc, op, m, mem): i64 {
+    store32(buf + 0, 0x07230203);
+    store32(buf + 12, 32);
+    store32(buf + 20, (wc << 16) | op);
+    var types = mem + 8000;
+    memset(types, 0, 1024);
+    _spirv_set_type(types, 2, SPIRV_TYK_INT, 32, 0, 32);
+    _spirv_set_type(types, 4, SPIRV_TYK_BOOL, 0, 0, 32);
+    mir_mod_init(m, mem, 4000, mem + 4000, 2048, mem + 6400, 256, mem + 6800, 32, 32);
+    _mir_set_val(m, 5, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(m, 6, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(m, 8, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0 - 1, 0);
+    mir_set_const(m, 9, MIR_T_BOOL, MIR_BOOL_TRUE);
+    mir_set_const(m, 10, MIR_T_BOOL, 0);
+    mir_emit(m, MIR_OP_ICMP_ULT, 7, MIR_T_U32, 5, 6, 0, 0);
+    _lower_true = 0;
+    _lower_false = 0;
+    _lower_cur_label = 31;
+    var lsz[24];
+    memset(&lsz, 0, 24);
+    return _spirv_lower_one_instr(buf, 5, wc, op, types, 0, 0, m, &lsz);
+}
+
+# %20 = <op> %4 a b
+fn _lv_bool_op(op, a, b, m, mem): i64 {
+    var buf[64];
+    store32(&buf + 24, 4); store32(&buf + 28, 20); store32(&buf + 32, a); store32(&buf + 36, b);
+    return _lv_one(&buf, if (op == SPIRV_OP_LOGICAL_NOT) { 4 } else { 5 }, op, m, mem);
+}
+
+fn test_logical_ops() {
+    var m[80];
+    var mem = alloc(16384);
+    # NOT of a flag is the opposite compare of the same operands; nothing is made a mask
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 7, 0, &m, mem) >= 0, 1, "OpLogicalNot of a compare lowers");
+    assert_eq(mir_n_instrs(&m), 2, "  to one instruction");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_ICMP_UGE, "  the opposite compare");
+    assert_eq(mir_instr_a(&m, 1), 5, "  of a");
+    assert_eq(mir_instr_b(&m, 1), 6, "  and b");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 8, 0, &m, mem) >= 0, 1, "of a mask");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_XOR, "  it flips every bit");
+    assert_eq(mir_val_type(&m, 20), MIR_T_BOOL, "  and is a mask");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 9, 0, &m, mem), 0, "of true");
+    assert_eq(mir_val_kind(&m, 20), MIR_VK_CONST, "  it is a constant");
+    assert_eq(mir_val_payload(&m, 20), 0, "  false");
+    # AND of a flag and a mask: the flag is made one (an ISELECT of true and false), then AND
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 7, 8, &m, mem) >= 0, 1, "OpLogicalAnd of a flag and a mask");
+    assert_eq(mir_n_instrs(&m), 3, "  to two instructions");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_ISELECT, "  the flag's mask");
+    assert_eq(mir_instr_a(&m, 1), 7, "  of the compare");
+    assert_eq(mir_val_payload(&m, mir_instr_b(&m, 1)), MIR_BOOL_TRUE, "  -1 where it is true");
+    assert_eq(mir_val_payload(&m, mir_instr_c(&m, 1)), 0, "  0 where it is not");
+    assert_eq(mir_instr_op(&m, 2), MIR_OP_AND, "  and the AND");
+    # a flag used twice in one block has one mask
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_OR, 7, 7, &m, mem) >= 0, 1, "OpLogicalOr of a flag with itself");
+    assert_eq(_lk_count(&m, MIR_OP_ISELECT), 1, "  makes one mask");
+    _lower_cur_label = 30;
+    assert_eq(_spirv_bool_mask(&m, 7) >= 32, 1, "asked for in another block");
+    assert_eq(_lk_count(&m, MIR_OP_ISELECT), 2, "  it is made again there");
+    # EQUAL is NOT of NOT_EQUAL
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT_EQUAL, 7, 8, &m, mem) >= 0, 1, "OpLogicalNotEqual");
+    assert_eq(_lk_count(&m, MIR_OP_XOR), 1, "  is an XOR");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_EQUAL, 7, 8, &m, mem) >= 0, 1, "OpLogicalEqual");
+    assert_eq(_lk_count(&m, MIR_OP_XOR), 2, "  is the same, turned round");
+    # constants: every pair of them, every operation
+    var wrong = 0;
+    for (var op = SPIRV_OP_LOGICAL_EQUAL; op <= SPIRV_OP_LOGICAL_AND; op = op + 1) {
+        for (var q = 0; q < 4; q = q + 1) {
+            var a = q & 1;
+            var b = q >> 1;
+            var want = if (a == b) { 1 } else { 0 };
+            if (op == SPIRV_OP_LOGICAL_NOT_EQUAL) { want = 1 - want; }
+            if (op == SPIRV_OP_LOGICAL_OR) { want = a | b; }
+            if (op == SPIRV_OP_LOGICAL_AND) { want = a & b; }
+            _lv_bool_op(op, 10 - a, 10 - b, &m, mem);
+            if (mir_val_kind(&m, 20) != MIR_VK_CONST) { wrong = wrong + 1; }
+            if (mir_val_payload(&m, 20) != want * MIR_BOOL_TRUE) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "over true and false each folds to its answer");
+    # what is no bool
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 5, 8, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "an integer is no bool");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 8, 0, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "<id> 0 neither");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 32, 0, &m, mem), 0 - MIR_ERR_ID_OOR, "nor one past id_bound");
+    var buf[64];
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 7); store32(&buf + 36, 8);
+    assert_eq(_lv_one(&buf, 5, SPIRV_OP_LOGICAL_AND, &m, mem), 0 - MIR_ERR_UNSUPPORTED_TYPE, "a u32 result is refused");
+    assert_eq(_lv_one(&buf, 4, SPIRV_OP_LOGICAL_AND, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "and a cut instruction");
+    return 0;
+}
+
+# The opposite of each compare answers the opposite, for every pair of the values of test_icmp_fold.
+fn test_icmp_opposite() {
+    var wrong = 0;
+    for (var op = MIR_OP_ICMP_EQ; op <= MIR_OP_ICMP_SGE; op = op + 1) {
+        if (mir_op_is_icmp(op) == false) { continue; }
+        var opp = _spirv_icmp_opposite(op);
+        if (_spirv_icmp_opposite(opp) != op) { wrong = wrong + 1; }
+        for (var q = 0; q < 9; q = q + 1) {
+            var x = if (q % 3 == 0) { 0 } else { if (q % 3 == 1) { 5 } else { 0xFFFFFFFB } };
+            var y = if (q / 3 == 0) { 0 } else { if (q / 3 == 1) { 5 } else { 0xFFFFFFFB } };
+            if (_spirv_icmp_fold(op, x, y) == _spirv_icmp_fold(opp, x, y)) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "ten compares, each turned round and back");
+    return 0;
+}
+
+# A bool phi's copies: on a back-edge they stand behind the COND_BRANCH, where only moves may, so the mask
+# must be made ahead of it. On GFX9 a flag's mask is one v_cndmask_b32_e64 of two inline constants.
+fn test_bool_phi_masks() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    assert_eq(_lk_lower("phi_bool_back_edge", SPIRV_TARGET_GFX9, &m, mem), 0, "phi_bool_back_edge lowers");
+    var cb = 0;
+    while (cb < mir_n_instrs(&m) && mir_instr_op(&m, cb) != MIR_OP_COND_BRANCH) { cb = cb + 1; }
+    var nmv = (mir_instr_flags(&m, cb) >> MIR_CB_MOVES_SHIFT) & 0xFF;
+    assert_eq(nmv, 2, "two copies behind the back-edge's branch");
+    assert_eq(mir_instr_op(&m, cb + 1), MIR_OP_VMOV, "  a move");
+    assert_eq(mir_instr_op(&m, cb + 2), MIR_OP_VMOV, "  and a move");
+    var from = mir_instr_a(&m, cb + 2);
+    assert_eq(mir_val_type(&m, from), MIR_T_BOOL, "the bool one copies a mask");
+    assert_eq(mir_val_def(&m, from) < cb, 1, "  made ahead of the branch");
+    assert_eq(mir_instr_op(&m, mir_val_def(&m, from)), MIR_OP_ISELECT, "  out of the compare");
+    assert_eq(mir_val_unif(&m, from), MIR_DIVERGENT, "  and per-lane, whatever the compare is");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     test_icmp_fold();
     test_const_compare_lowers_to_nothing();
     test_bool_constants_seed();
+    test_logical_ops();
+    test_icmp_opposite();
+    test_bool_phi_masks();
     return assert_summary();
 }

@@ -261,7 +261,8 @@ def build():
     for idx, (name, g, _, (kind, val)) in enumerate(kernels):
         w = words[name]
         plen = len(prefix[g])
-        o.append(f"# [{idx}] {name} — {kind}: {val}")
+        says = f"# [{idx}] {name} — {kind}: {val}"
+        o.append(says if len(says) <= 116 else says[:113] + "...")
         o.append(f"fn _cfk_{name}(b): i64 {{")
         o.append(f"    {head_fn(g)}(b);")
         o.append(f"    store32(b + 12, {w[3]});   # id_bound")
