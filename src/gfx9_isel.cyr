@@ -950,6 +950,11 @@ fn _gisel_select(m, out, k, cap, dst, mask, tv, fv, flags): i64 {
 #                                            s_cbranch_execz EXIT
 #                 ...  s_branch HEADER
 #       EXIT:     s_mov_b64 exec, s[p]        (every lane that entered, whenever it left)
+#                 A header that is jumped to from elsewhere too, or is another region's merge (4.6.0), has its
+#                 label ahead of the save, behind the restores of what ends there, and the back-edge takes a
+#                 second label behind the save.
+#   inverted if   the FALSE block comes next, or the TRUE target is the merge: the if of the opposite
+#                 condition, s_andn1_saveexec_b64 (4.6.0)
 #
 # Lanes may also leave from the inside of a region (4.6.0): a break or a `continue` in an if, however deep.
 # The pair of an open if or else holds no lane that is active: in the THEN part the lanes that did not take
@@ -985,7 +990,7 @@ const _CF_IF = 1;    # in the THEN part of a divergent if
 const _CF_ELSE = 2;    # in the ELSE part
 const _CF_LOOP = 3;    # inside a loop with a divergent exit
 const _CF_PARK = 4;    # lanes wait in the pair for the end label (4.6.0)
-const _CF_REC  = 64;   # [kind, pair, end_label, aux_label, lo, hi, kopen, leave]; inside = lo < pos < hi
+const _CF_REC  = 72;   # [kind, pair, end_label, aux_label, lo, hi, kopen, leave, back]; inside = lo < pos < hi
 const _CF_STAY = 99;   # `leave`: no lane has left the region for one further out than its neighbour
 const _CF_AGAIN = 999983;   # not an error: `needs` has grown, select again
 
@@ -1004,9 +1009,19 @@ fn _cf_left_for(stk, d, r): i64 {
     if (r < _cf_leave_of(stk, d)) { store64(stk + d * _CF_REC + 56, r); }
     return 0;
 }
-fn _cf_open(stk, d): i64 {
+# Region d is new: nobody has left it. `back` is the label behind a loop's EXEC save, 0 for the other kinds.
+fn _cf_open(stk, d, back): i64 {
     store64(stk + d * _CF_REC + 56, _CF_STAY);
+    store64(stk + d * _CF_REC + 64, back);
     return 0;
+}
+# The label that a branch to t takes where it stands: t, but for the back-edge of an open loop the label behind
+# that loop's EXEC save.
+fn _cf_out(stk, depth, t): i64 {
+    for (var d = depth - 1; d >= 0; d = d - 1) {
+        if (_cf_kind(stk, d) == _CF_LOOP && _cf_aux(stk, d) == t) { return load64(stk + d * _CF_REC + 64); }
+    }
+    return t;
 }
 fn _cf_set(stk, d, kind, pair, endl, aux, lo, hi, kopen): i64 {
     var r = stk + d * _CF_REC;
@@ -1109,7 +1124,7 @@ fn _cf_open_parks(out, k, cap, stk, depth, lpos, needs, cap_ids, at, dslot): i64
         var pp = GISEL_CF_TOP_PAIR - 2 * depth;
         _gisel_emit(out, k, GISEL_S_PARK_INIT, 0, pp, 0, 0, MIR_FLAG_A_IMM);
         _cf_set(stk, depth, _CF_PARK, pp, best, 0, at, lim, k);
-        _cf_open(stk, depth);
+        _cf_open(stk, depth, 0);
         depth = depth + 1;
         k = k + 1;
     }
@@ -1380,6 +1395,7 @@ fn _cf_regions_entered(m, i, t, lpos, lend, lexit, ldiv, cap_ids): i64 {
         if (op == MIR_OP_COND_BRANCH) {
             var b = mir_instr_b(m, x);
             var c = mir_instr_c(m, x);
+            if (_cf_pos(lpos, cap_ids, c) == x + 1) { b = c; c = mir_instr_b(m, x); }     # an inverted if
             var cp = _cf_pos(lpos, cap_ids, c);
             if (b != c && cp > x && mir_val_unif(m, mir_instr_a(m, x)) == MIR_DIVERGENT) {
                 if (_cf_is_loop_exit(lpos, lend, lexit, ldiv, cap_ids, x, b, c) == false) {
@@ -1456,7 +1472,7 @@ fn _gisel_run(m, out, out_len, needs): i64 {
     for (var fh = 1; fh < cap_ids; fh = fh + 1) {
         if ((load64(needs + fh * 8) & 1) != 0) { store64(&ldiv + fh * 8, 1); }
     }
-    var stk[512];      # GISEL_CF_MAX_DEPTH (8) * _CF_REC (64)
+    var stk[576];      # GISEL_CF_MAX_DEPTH (8) * _CF_REC (72)
     var dsl[8];        # the depth after _cf_open_parks
     var sops[16];      # a SALU op's a / b after _gisel_salu_srcs (#1018), a FLAT access's offset / data
     var depth = 0;
@@ -1478,26 +1494,7 @@ fn _gisel_run(m, out, out_len, needs): i64 {
         if (op == MIR_OP_COND_BRANCH) { if (b == c) { op = MIR_OP_BRANCH; a = b; } }
 
         if (op == MIR_OP_LABEL) {
-            # Entering a loop with a divergent exit: save EXEC first. The back-edge targets the
-            # LABEL, after the save, so the save runs once per entry.
-            if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, a, i - 1) == 1) {
-                if (depth >= GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
-                var ex = load64(&lexit + a * 8);
-                if (ex <= 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-                if (_cf_pos(&lpos, cap_ids, ex) <= load64(&lend + a * 8)) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-                if (k + 2 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
-                var lp = GISEL_CF_TOP_PAIR - 2 * depth;
-                _gisel_emit(out, k, GISEL_S_LOOP_SAVE, 0, lp, 0, 0, MIR_FLAG_A_IMM);
-                _gisel_emit(out, k + 1, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
-                _cf_set(&stk, depth, _CF_LOOP, lp, ex, a, i - 1, load64(&lend + a * 8) + 1, k);
-                _cf_open(&stk, depth);
-                # behind the LABEL, so that each turn of the loop starts with an empty PARK
-                k = _cf_open_parks(out, k + 2, cap, &stk, depth + 1, &lpos, needs, cap_ids, i, &dsl);
-                if (k < 0) { return k; }
-                depth = load64(&dsl);
-                i = i + 1;
-                continue;
-            }
+            var closed = 0;    # 1 when a region ended here, and with it the label was emitted
             if (depth > 0) {
                 if (a == _cf_end(&stk, depth - 1)) {
                     # One label can end several regions (a then-block that branches to an
@@ -1557,11 +1554,10 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                         if (a == _cf_end(&stk, cd)) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
                         cd = cd + 1;
                     }
-                    i = i + 1;
-                    continue;
+                    closed = 1;
                 }
                 # Any OTHER open region's boundary arriving now means the regions do not nest.
-                var od = 0;
+                var od = if (closed == 1) { depth } else { 0 };
                 while (od < depth) {
                     if (a == _cf_end(&stk, od)) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
                     if (_cf_kind(&stk, od) == _CF_IF) {
@@ -1570,9 +1566,42 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                     od = od + 1;
                 }
             }
-            _gisel_emit(out, k, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
-            k = k + 1;
-            if (i > 0) {       # position 0's were opened ahead of the program
+            if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, a, i - 1) == 1) {
+                if (k + 3 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+                # Entering a loop with a divergent exit: save EXEC first. The back-edge goes to a label after the
+                # save, so the save runs once per entry. That is the header's own label when the block before
+                # falls into it and nobody else comes.
+                if (depth >= GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
+                var ex = load64(&lexit + a * 8);
+                if (ex <= 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                if (_cf_pos(&lpos, cap_ids, ex) <= load64(&lend + a * 8)) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                var jumped = closed;
+                for (var rb = 0; rb < k; rb = rb + 1) { if (_cf_branch_target(out, rb) == a) { jumped = 1; } }
+                var back = a;
+                if (jumped == 1) {
+                    if (closed == 0) {
+                        _gisel_emit(out, k, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
+                        k = k + 1;
+                    }
+                    back = mir_alloc_synth_id(m);
+                    if (back < 0) { return back; }
+                }
+                var lp = GISEL_CF_TOP_PAIR - 2 * depth;
+                _gisel_emit(out, k, GISEL_S_LOOP_SAVE, 0, lp, 0, 0, MIR_FLAG_A_IMM);
+                _gisel_emit(out, k + 1, GISEL_LABEL, 0, back, 0, 0, MIR_FLAG_A_IMM);
+                _cf_set(&stk, depth, _CF_LOOP, lp, ex, a, i - 1, load64(&lend + a * 8) + 1, k);
+                _cf_open(&stk, depth, back);
+                depth = depth + 1;
+                k = k + 2;
+            } else {
+                if (closed == 0) {       # k < cap: tested at the top
+                    _gisel_emit(out, k, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
+                    k = k + 1;
+                }
+            }
+            # Behind a loop's LABEL, so that each turn starts with an empty PARK. Position 0's were opened ahead of
+            # the program.
+            if (i > 0) {
                 k = _cf_open_parks(out, k, cap, &stk, depth, &lpos, needs, cap_ids, i, &dsl);
                 if (k < 0) { return k; }
                 depth = load64(&dsl);
@@ -1582,11 +1611,9 @@ fn _gisel_run(m, out, out_len, needs): i64 {
         }
 
         if (op == MIR_OP_BRANCH) {
-            # The entry into a divergent loop must fall through into its EXEC save.
+            # The entry into a divergent loop falls through into its EXEC save.
             if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, a, i) == 1) {
-                if (_cf_is_label(m, n, i + 1, a) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-                i = i + 1;
-                continue;
+                if (_cf_is_label(m, n, i + 1, a) == 1) { i = i + 1; continue; }
             }
             if (depth > 0) {
                 var bd = depth - 1;
@@ -1614,19 +1641,13 @@ fn _gisel_run(m, out, out_len, needs): i64 {
             var en = _cf_regions_entered(m, i, a, &lpos, &lend, &lexit, &ldiv, cap_ids);
             k = _cf_enter_saves(out, k, cap, depth, en);
             if (k < 0) { return k; }
-            _gisel_emit(out, k, GISEL_S_BRANCH, 0, a, 0, 0, MIR_FLAG_A_IMM);
+            _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_out(&stk, depth, a), 0, 0, MIR_FLAG_A_IMM);
             k = k + 1;
             i = i + 1;
             continue;
         }
 
         if (op == MIR_OP_COND_BRANCH) {
-            if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, b, i) == 1) {
-                if (_cf_is_label(m, n, i + 1, b) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-            }
-            if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, c, i) == 1) {
-                return 0 - GISEL_ERR_UNSTRUCTURED_CF;   # jumps past the loop's EXEC save
-            }
             # May the branch go to each target and stay in the innermost region? If not, lanes leave it.
             var okb = _cf_target_ok(&stk, depth, &lpos, cap_ids, b);
             var okc = _cf_target_ok(&stk, depth, &lpos, cap_ids, c);
@@ -1684,7 +1705,7 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                         if (k < 0) { return k; }
                     } else {
                         if (_cf_is_label(m, n, i + 1, rest) == 0) {
-                            _gisel_emit(out, k, GISEL_S_BRANCH, 0, rest, 0, 0, MIR_FLAG_A_IMM);
+                            _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_out(&stk, depth, rest), 0, 0, MIR_FLAG_A_IMM);
                             k = k + 1;
                         }
                     }
@@ -1694,17 +1715,18 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                 var other = b;
                 if (mv_t == c) {
                     if (nmv > 0) {
-                        _gisel_emit(out, k, GISEL_S_CBRANCH_SCC1, 0, 0, 0, b, MIR_FLAG_C_IMM);
+                        _gisel_emit(out, k, GISEL_S_CBRANCH_SCC1, 0, 0, 0, _cf_out(&stk, depth, b), MIR_FLAG_C_IMM);
                         other = c;
                     }
                 }
-                if (other == b) { _gisel_emit(out, k, GISEL_S_CBRANCH, 0, 0, 0, c, MIR_FLAG_C_IMM); }
+                var fto = _cf_out(&stk, depth, c);
+                if (other == b) { _gisel_emit(out, k, GISEL_S_CBRANCH, 0, 0, 0, fto, MIR_FLAG_C_IMM); }
                 k = k + 1;
                 k = _gisel_edge_moves(m, out, k, cap, i, nmv);
                 if (k < 0) { return k; }
                 if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
                 if (_cf_is_label(m, n, i + 1 + nmv, other) == 0) {
-                    _gisel_emit(out, k, GISEL_S_BRANCH, 0, other, 0, 0, MIR_FLAG_A_IMM);
+                    _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_out(&stk, depth, other), 0, 0, MIR_FLAG_A_IMM);
                     k = k + 1;
                 }
                 i = i + 1 + nmv;
@@ -1737,7 +1759,7 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                 if (k < 0) { return k; }
                 if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
                 if (_cf_is_label(m, n, i + 1 + nmv, stay) == 0) {
-                    _gisel_emit(out, k, GISEL_S_BRANCH, 0, stay, 0, 0, MIR_FLAG_A_IMM);
+                    _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_out(&stk, depth, stay), 0, 0, MIR_FLAG_A_IMM);
                     k = k + 1;
                 }
                 i = i + 1 + nmv;
@@ -1780,15 +1802,23 @@ fn _gisel_run(m, out, out_len, needs): i64 {
                     _gisel_emit(out, k, GISEL_S_CBRANCH_EXECZ, 0, 0, 0, _cf_end(&stk, depth - 1), MIR_FLAG_C_IMM);
                     k = k + 1;
                     if (_cf_is_label(m, n, i + 1, on) == 0) {
-                        _gisel_emit(out, k, GISEL_S_BRANCH, 0, on, 0, 0, MIR_FLAG_A_IMM);
+                        _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_out(&stk, depth, on), 0, 0, MIR_FLAG_A_IMM);
                         k = k + 1;
                     }
                 }
                 i = i + 1;
                 continue;
             }
-            # A divergent if: the THEN block must come next, the FALSE target after it.
-            if (_cf_is_label(m, n, i + 1, b) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+            # A divergent if: the THEN block comes next, the FALSE target after it. Where the FALSE block comes
+            # next (4.6.0), it is the THEN block of the opposite condition.
+            var inv = 0;
+            if (_cf_is_label(m, n, i + 1, b) == 0) {
+                if (_cf_is_label(m, n, i + 1, c) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                var was = b;
+                b = c;
+                c = was;
+                inv = 1;
+            }
             var cpos = _cf_pos(&lpos, cap_ids, c);
             if (cpos < 0) { return 0 - GISEL_ERR_UNCLOSED_SELECTION; }   # its merge never arrives
             if (cpos <= i + 1) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
@@ -1813,11 +1843,12 @@ fn _gisel_run(m, out, out_len, needs): i64 {
             if (k < 0) { return k; }
             if (k + 3 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
             var ip = GISEL_CF_TOP_PAIR - 2 * depth;
-            _gisel_emit(out, k, GISEL_S_SAVEEXEC, 0, ip, 0, 0, MIR_FLAG_A_IMM);
+            var into = if (inv == 1) { GISEL_S_SAVEEXEC_N } else { GISEL_S_SAVEEXEC };
+            _gisel_emit(out, k, into, 0, ip, 0, 0, MIR_FLAG_A_IMM);
             _gisel_emit(out, k + 1, GISEL_S_EXEC_XOR_SAVE, 0, ip, 0, 0, MIR_FLAG_A_IMM);
             _gisel_emit(out, k + 2, GISEL_S_CBRANCH_EXECZ, 0, 0, 0, c, MIR_FLAG_C_IMM);
             _cf_set(&stk, depth, _CF_IF, ip, c, mg, i, cpos, k);
-            _cf_open(&stk, depth);
+            _cf_open(&stk, depth, 0);
             depth = depth + 1;
             k = k + 3;
             i = i + 1;

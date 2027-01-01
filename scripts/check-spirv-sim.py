@@ -49,10 +49,10 @@ TARGETS = ("gfx9", "sm75")
 SEEDS = (0, 600)          # the random kernels `make check-spirv-sim` runs
 CHUNK = 50                # kernels compiled and disassembled at once
 # What the random kernels may hold so far, and the codes a compiler may refuse one with.
-SHAPES = {"p_bool": .35, "p_reorder": .3, "p_escape": .4}
+SHAPES = {"p_bool": .35, "p_reorder": .3, "p_escape": .4, "p_inverted": .3, "p_shared_merge": .35}
 REFUSED = {
     "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
-             "CMP_ERR_TABLE", "GISEL_ERR_UNSTRUCTURED_CF"),      # an if whose FALSE block comes first
+             "CMP_ERR_TABLE"),
     "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE",
              "SM75_ERR_BAD_OPERAND"),      # an f64(u32)
 }
