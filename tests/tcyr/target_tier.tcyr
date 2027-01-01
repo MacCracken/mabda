@@ -1147,6 +1147,109 @@ fn test_wgpu_read_refusals_record() {
     return 0;
 }
 
+# 4.6.0: so does every refusal of a write, with the code it had. Most were bare too, so the message was an
+# older error's. None of them reaches wgpu.
+fn test_wgpu_write_refusals_record() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var src[1024];
+    memset(&src, 7, 1024);
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_2d_rgba8_mipped(&ctx, 8, 8, 2);
+    var a = gpu_texture_create_2d_array(&ctx, 8, 8, MABDA_TEXFMT_BC1, 3);
+    _gpu_err_record(GPU_ERR_SHADER, "an older error", 1);
+    _mt_refused(gpu_texture_write(0, t, &src, 256), GPU_ERR_OTHER, "texture write: null ctx", "null ctx");
+    _mt_refused(gpu_texture_write_level(0, t, 0, &src, 256), GPU_ERR_OTHER, "texture write: null ctx", "  a level");
+    _mt_refused(gpu_texture_write_layer_level(0, a, 0, 0, &src, 32), GPU_ERR_OTHER, "texture write: null ctx", " too");
+    _mt_refused(gpu_texture_write(&ctx, 0, &src, 256), GPU_ERR_OTHER, "texture write: null texture", "null texture");
+    _mt_refused(gpu_texture_write(&ctx, t, 0, 256), GPU_ERR_BUFFER, "texture write: null source", "null source");
+    _mt_refused(gpu_texture_write(&ctx, t, &src, 0), GPU_ERR_BUFFER, "texture write: n must be positive", "n = 0");
+    var tight = "texture write: n is not the level's tight size";
+    _mt_refused(gpu_texture_write(&ctx, t, &src, 255), GPU_ERR_BUFFER, tight, "a byte short");
+    _mt_refused(gpu_texture_write_level(&ctx, t, 1, &src, 256), GPU_ERR_BUFFER, tight, "level 0's size for level 1");
+    _mt_refused(gpu_texture_write_level(&ctx, t, 0 - 1, &src, 256), GPU_ERR_TEXTURE,
+      "texture write: a negative level", "level -1");
+    _mt_refused(gpu_texture_write_level(&ctx, t, 2, &src, 16), GPU_ERR_TEXTURE,
+      "texture write: the level is past the texture's mip levels", "level 2 of 2");
+    _mt_refused(gpu_texture_write_layer_level(&ctx, a, 0 - 1, 0, &src, 32), GPU_ERR_TEXTURE,
+      "texture write: a negative layer", "layer -1");
+    _mt_refused(gpu_texture_write_layer_level(&ctx, a, 0, 0 - 1, &src, 32), GPU_ERR_TEXTURE,
+      "texture write: a negative level", "  level -1");
+    _mt_refused(gpu_texture_write_layer_level(&ctx, a, 3, 0, &src, 32), GPU_ERR_TEXTURE,
+      "texture write: the layer is outside the texture's layers", "layer 3 of 3");
+    _mt_refused(_wgpu_tex_write_sub(&ctx, a, 0 - 1, 0, &src, 32), GPU_ERR_TEXTURE,
+      "texture write: the layer is outside the texture's layers", "layer -1, past the public check");
+    var d = gpu_texture_create_2d(&ctx, 8, 8, MABDA_TEXFMT_DEPTH32F);
+    _mt_refused(gpu_texture_write(&ctx, d, &src, 256), GPU_ERR_TEXTURE,
+      "texture write: depth is written by rendering (WebGPU has no depth32float upload)", "a depth texture");
+    var fr[80];
+    _mt_tex(&fr, MABDA_TEXFMT_RGBA8, 8, 8, 1, 1, 1, WGPU_TEX_KIND_SURFACE, 0x10);
+    _mt_refused(gpu_texture_write(&ctx, &fr, &src, 256), GPU_ERR_TEXTURE,
+      "texture write: this texture is not a copy destination (a surface frame?)", "a surface frame");
+    _mt_tex(&fr, MABDA_TEXFMT_RGBA8, 8, 8, 1, 1, 1, WGPU_TEX_KIND_SURFACE, 0x12);
+    store64(&fr, 0);
+    _mt_refused(gpu_texture_write(&ctx, &fr, &src, 256), GPU_ERR_TEXTURE,
+      "texture write: no texture (a surface frame already presented?)", "a frame already presented");
+    gpu_texture_release(&ctx, t);
+    _mt_refused(gpu_texture_write(&ctx, t, &src, 256), GPU_ERR_TEXTURE, "texture write: the texture was released",
+      "a released texture");
+    assert_eq(wf_writes(), 0, "no refusal reached wgpu");
+    assert_eq(wf_bad(), 0, "  which had nothing to say");
+    # A backend without the slots.
+    var be = gpu_ctx_backend(&ctx);
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    backend_set_slot(be, BACKEND_SLOT_TEXTURE_WRITE, 0);
+    backend_set_slot(be, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, 0);
+    backend_set_slot(be, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, 0);
+    _mt_refused(gpu_texture_write(&ctx, a, &src, 32), ni,
+      "texture write: this backend has no texture write", "no write");
+    _mt_refused(gpu_texture_write_level(&ctx, a, 0, &src, 32), ni,
+      "texture write: this backend writes no single levels", "no level write");
+    _mt_refused(gpu_texture_write_layer_level(&ctx, a, 0, 0, &src, 32), ni,
+      "texture write: this backend writes no single layers", "no layer write");
+    store64(&ctx + 32, 0);
+    _mt_refused(gpu_texture_write(&ctx, a, &src, 32), GPU_ERR_OTHER, "texture write: the context has no backend",
+      "no backend");
+    wf_uninstall();
+    return 0;
+}
+
+# What the whole-level writes store, in the fake's memory: a chain and an array, each level and layer its own bytes.
+fn test_wgpu_write_levels_stored() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var src[2048];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_2d_fmt_mipped(&ctx, 20, 12, MABDA_TEXFMT_BC7, 0);
+    assert_eq(gpu_texture_levels(&ctx, t), 5, "20 x 12 in BC7: 5 levels");
+    for (var l = 0; l < 5; l = l + 1) {
+        memset(&src, l + 1, 2048);
+        var n = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, mip_level_dim(20, l), mip_level_dim(12, l));
+        assert_eq(gpu_texture_write_level(&ctx, t, l, &src, n), 0, "a level");
+    }
+    var ok = 1;
+    for (var l = 0; l < 5; l = l + 1) {
+        for (var i = 0; i < wf_level_bytes(t, l); i = i + 1) { if (load8(wf_level(t, l) + i) != l + 1) { ok = 0; } }
+    }
+    assert_eq(ok, 1, "  every byte in its level, the cut blocks too");
+    var a = gpu_texture_create_2d_array(&ctx, 5, 3, MABDA_TEXFMT_RGBA16F, 4);
+    var v = gpu_texture_view_create(&ctx, a, GPU_VIEW_2D_ARRAY, 0, 1, 2, 2);
+    for (var i = 0; i < 2; i = i + 1) {
+        memset(&src, 0x50 + i, 2048);
+        assert_eq(gpu_texture_write_layer_level(&ctx, v, i, 0, &src, 120), 0, "a layer through a view");
+    }
+    ok = 1;
+    for (var z = 0; z < 4; z = z + 1) {
+        var want = 0;
+        if (z >= 2) { want = 0x50 + z - 2; }
+        for (var i = 0; i < 120; i = i + 1) { if (load8(wf_slice(a, 0, z) + i) != want) { ok = 0; } }
+    }
+    assert_eq(ok, 1, "  in layers 2 and 3, the others as they were");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
 fn test_wgpu_buffer_read_window() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
     var ctx[216];
@@ -5261,6 +5364,8 @@ fn main() {
     test_wgpu_copies();
     test_wgpu_write_read_sub();
     test_wgpu_read_refusals_record();
+    test_wgpu_write_refusals_record();
+    test_wgpu_write_levels_stored();
     test_wgpu_buffer_read_window();
     test_wgpu_mip_refusals();
     test_compute_desc_builder();
