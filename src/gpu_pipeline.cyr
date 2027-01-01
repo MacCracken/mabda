@@ -42,7 +42,7 @@
 #   +120 depth bias (i32)    +128 bias slope scale (f32 bits) +136 bias clamp (f32 bits)
 #   +144 sample count        +152 alpha to coverage (0/1)
 #   +160 strip index format (GPU_INDEX_*, 0 = none)
-#   +168 handed out to the stencil in 4.6.0 (_GPU_PIPE_OFF_STENCIL_*), 0 in every descriptor so far:
+#   +168 the stencil (4.6.0, reserved before; 8 zero bytes = no stencil state):
 #        +168 u16 front: compare, fail << 4, depth fail << 8, pass << 12   +170 u16 back, the same
 #        +172 u8 read mask  +173 u8 write mask  +174 u8 1 = set  +175 u8 0
 #   +176 vertex buffers: GPU_PIPE_MAX_VERTEX_BUFFERS x GPU_PIPE_VB_SIZE (408):
@@ -399,9 +399,11 @@ fn gpu_pipeline_desc_bind_group_layout(d, group, bgl): i64 {
     return 0;
 }
 
-# Depth state: a depth format (MABDA_TEXFMT_DEPTH32F), whether the pass writes
+# Depth state: a depth format (MABDA_TEXFMT_DEPTH32F, or one with a stencil: 4.6.0), which is the one of
+# the pass's depth attachment; whether the pipeline writes
 # depth, and the GPU_COMPARE_* test (soorat: LESS for meshes, LESS_EQUAL for
-# lines and the shadow pass).
+# lines and the shadow pass). A pipeline that wants the stencil and no depth test takes write 0 and
+# GPU_COMPARE_ALWAYS.
 fn gpu_pipeline_desc_depth(d, format, write_enabled, compare): i64 {
     if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
     if (mabda_texfmt_is_depth(format) == 0) {
@@ -418,9 +420,95 @@ fn gpu_pipeline_desc_depth(d, format, write_enabled, compare): i64 {
     return 0;
 }
 
+# ---- the stencil (4.6.0) ----
+# A texel's stencil is a number 0 .. 255 beside its depth. A draw compares the pass's number (0 when a pass
+# begins, gpu_render_pass_set_stencil_reference) with it, and changes it by one of three operations:
+# the compare failed, the depth test failed, or both passed. One face's state in 16 bits, as the
+# descriptor keeps it; 0 when a compare or an operation is none.
+fn _gpu_pipe_stencil_face(compare, fail_op, depth_fail_op, pass_op): i64 {
+    if (compare < GPU_COMPARE_NEVER || compare > GPU_COMPARE_ALWAYS) { return 0; }
+    if (fail_op < GPU_STENCIL_KEEP || fail_op > GPU_STENCIL_DECREMENT_WRAP) { return 0; }
+    if (depth_fail_op < GPU_STENCIL_KEEP || depth_fail_op > GPU_STENCIL_DECREMENT_WRAP) { return 0; }
+    if (pass_op < GPU_STENCIL_KEEP || pass_op > GPU_STENCIL_DECREMENT_WRAP) { return 0; }
+    return compare | (fail_op << 4) | (depth_fail_op << 8) | (pass_op << 12);
+}
+
+# The stencil state of both faces, after gpu_pipeline_desc_depth with a format that has a stencil. `compare`
+# (GPU_COMPARE_*) asks for "the pass's number <compare> the texel's stencil": GPU_COMPARE_NOT_EQUAL with the
+# number 0 draws where something marked the texel. The three GPU_STENCIL_* say what becomes of the stencil when the
+# compare fails, when the depth test fails, and when both pass. All 8 bits are compared and written until
+# gpu_pipeline_desc_stencil_masks says otherwise. A pipeline without this call compares nothing and
+# changes nothing. # @public
+fn gpu_pipeline_desc_stencil(d, compare, fail_op, depth_fail_op, pass_op): i64 {
+    if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
+    if (load64(d + 88) == 0) {
+        return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: stencil state without depth state");
+    }
+    if (mabda_texfmt_has_stencil(load64(d + 96)) == 0) {
+        return _gpu_pipe_fail(GPU_ERR_FORMAT_UNSUPPORTED, "pipeline desc: the depth format has no stencil");
+    }
+    var f = _gpu_pipe_stencil_face(compare, fail_op, depth_fail_op, pass_op);
+    if (f == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: bad stencil compare or operation"); }
+    store16(d + _GPU_PIPE_OFF_STENCIL_FRONT, f);
+    store16(d + _GPU_PIPE_OFF_STENCIL_BACK, f);
+    if (load8(d + _GPU_PIPE_OFF_STENCIL_SET) == 0) {
+        store8(d + _GPU_PIPE_OFF_STENCIL_READ, 0xFF);
+        store8(d + _GPU_PIPE_OFF_STENCIL_WRITE, 0xFF);
+        store8(d + _GPU_PIPE_OFF_STENCIL_SET, 1);
+    }
+    return 0;
+}
+
+# Another state for back faces, after gpu_pipeline_desc_stencil, which sets both. The pipeline must not
+# cull them (gpu_pipeline_desc_primitive). # @public
+fn gpu_pipeline_desc_stencil_back(d, compare, fail_op, depth_fail_op, pass_op): i64 {
+    if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
+    if (load8(d + _GPU_PIPE_OFF_STENCIL_SET) == 0) { return _gpu_pipe_no_stencil(); }
+    var f = _gpu_pipe_stencil_face(compare, fail_op, depth_fail_op, pass_op);
+    if (f == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: bad stencil compare or operation"); }
+    store16(d + _GPU_PIPE_OFF_STENCIL_BACK, f);
+    return 0;
+}
+
+# The bits that are compared (`read_mask`, on both numbers) and the bits that an operation may change
+# (`write_mask`), 0 .. 255 each, for both faces; after gpu_pipeline_desc_stencil. Two kinds of marks can
+# share the stencil so. # @public
+fn gpu_pipeline_desc_stencil_masks(d, read_mask, write_mask): i64 {
+    if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
+    if (load8(d + _GPU_PIPE_OFF_STENCIL_SET) == 0) { return _gpu_pipe_no_stencil(); }
+    if (read_mask < 0 || read_mask > 255 || write_mask < 0 || write_mask > 255) {
+        return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: a stencil mask is 0 .. 255");
+    }
+    store8(d + _GPU_PIPE_OFF_STENCIL_READ, read_mask);
+    store8(d + _GPU_PIPE_OFF_STENCIL_WRITE, write_mask);
+    return 0;
+}
+fn _gpu_pipe_no_stencil(): i64 {
+    return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: no stencil state (gpu_pipeline_desc_stencil first)");
+}
+
+# Why the descriptor's stencil state cannot be used, or 0: a record written by hand, or a depth format
+# without a stencil set after it. The validate and the wgpu create both ask, as for the counts.
+fn _gpu_pipe_stencil_unfit(d): i64 {
+    if (load64(d + _GPU_PIPE_OFF_STENCIL_FRONT) == 0) { return 0; }
+    var bad = 0;
+    if (load8(d + _GPU_PIPE_OFF_STENCIL_SET) != 1 || load8(d + 175) != 0) { bad = 1; }
+    for (var i = 0; i < 2; i = i + 1) {
+        var f = load16(d + _GPU_PIPE_OFF_STENCIL_FRONT + i * 2);
+        if (_gpu_pipe_stencil_face(f & 15, (f >> 4) & 15, (f >> 8) & 15, (f >> 12) & 15) == 0) { bad = 1; }
+    }
+    if (bad == 1) { return "pipeline desc: corrupt stencil state"; }
+    if (load64(d + 88) == 0) { return "pipeline desc: stencil state without depth state"; }
+    if (mabda_texfmt_has_stencil(load64(d + 96)) == 0) {
+        return "pipeline desc: stencil state, and the depth format has no stencil";
+    }
+    return 0;
+}
+
 # Depth bias: a constant (integer, in the depth format's units) plus a slope
 # scale and a clamp, both f64 (mabda's internal precision; stored as f32, the
-# GPU's). Needs gpu_pipeline_desc_depth first.
+# GPU's). Needs gpu_pipeline_desc_depth first. The units of a 24-bit format are not those of a
+# 32-bit one, and a driver without 24 bits gives 32: the same constant shifts differently there.
 fn gpu_pipeline_desc_depth_bias(d, constant, slope_scale, clamp): i64 {
     if (d == 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, "pipeline desc: null"); }
     if (load64(d + 88) == 0) {
@@ -495,6 +583,8 @@ fn gpu_pipeline_desc_validate(d): i64 {
             }
         }
     }
+    why = _gpu_pipe_stencil_unfit(d);   # 4.6.0
+    if (why != 0) { return _gpu_pipe_fail(GPU_ERR_PIPELINE, why); }
     var gc = load64(d + 80);
     for (var g = 0; g < gc; g = g + 1) {
         if (load64(d + GPU_PIPE_OFF_GROUPS + g * 8) == 0) {

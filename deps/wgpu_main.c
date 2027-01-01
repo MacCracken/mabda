@@ -210,6 +210,11 @@ long wgpu_shim_request_device(WGPUAdapter adapter, long* result_ptr) {
         feats[nfeat++] = (WGPUFeatureName)WGPUNativeFeature_ShaderF64;
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery))
         feats[nfeat++] = WGPUFeatureName_TimestampQuery;
+    // 4.6.0: Depth32FloatStencil8, so MABDA_TEXFMT_DEPTH32F_STENCIL8 (32-bit depths with a stencil)
+    // can be made. A launcher without this line still has the 24-bit format, which needs no feature;
+    // gpu_ctx_supports_depth_format tells a program which ones it has.
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8))
+        feats[nfeat++] = WGPUFeatureName_Depth32FloatStencil8;
     // v4.1.0 / wgpu-native v29.0.1.1: WGPUNativeFeature_SpirvShaderPassthrough is
     // GONE from wgpu.h. It was not renamed — its old slot 0x00030017 is left
     // UNASSIGNED (ClearTexture, commented out at 0x00030016 in v29.0.0.0, is now
