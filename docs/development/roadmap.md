@@ -303,6 +303,9 @@ at these names):
   mip_count, 4.3.1); a mipped array needs a mip count on `gpu_texture_create_2d_array`, native
   AMD a mipped cube create and layered writes past level 0, and the loader a per-level span
   pre-pass (KTX2 is level-outer, DDS face-outer).
+- **3D textures**: there are none, and a 2D array of slices stands in. Asked for by kiran on
+  2026-12-31, for soorat's volumes and clouds
+  ([request](issues/2026-12-31-no-3d-textures.md)).
 - **wgpu block-compressed readback**: `gpu_texture_read` of a BC / ETC2 / ASTC texture on wgpu
   returns `GPU_ERR_NOT_IMPLEMENTED`; `_wgpu_tex_read_sub` needs a block-row un-pad (audit
   2026-06-15 T#1). The wgpu path leaves the tree at v5.1.
