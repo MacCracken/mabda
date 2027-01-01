@@ -487,8 +487,14 @@ fn test_chain_records() {
 
 # What a chain refuses: kernels of the corpus with one word of the n-th (from 0) instruction `op` changed, `value`
 # the new word or minus the place of the word to copy. Both compilers must say the same; returns what.
-const LV_CONST = 0x100000000;
+const LV_CONST  = 0x100000000;
+const LV_RESULT = 0x200000000;      # + an opcode: the result <id> of the last such instruction ahead of it
 fn _lv_patched(name, op, n, word, value): i64 {
+    var g = _lv_gfx9(name, op, n, word, value);
+    return if (g == _lv_sm75) { g } else { 0 - 1 };
+}
+var _lv_sm75 = 0;        # what the SM75 compiler said
+fn _lv_gfx9(name, op, n, word, value): i64 {
     var spv[8192];
     var k = 0;
     while (streq(cfk_name(k), name) == 0) { k = k + 1; }
@@ -499,6 +505,13 @@ fn _lv_patched(name, op, n, word, value): i64 {
         off = off + spirv_op_wordcount(spirv_word(&spv, off));
     }
     if (value < 0) { value = spirv_word(&spv, off + 0 - value); }        # -w: the word at w
+    if (value >= LV_RESULT) {
+        var last = 0;
+        for (var b = SPIRV_HEADER_WORDS; b < off; b = b + spirv_op_wordcount(spirv_word(&spv, b))) {
+            if (spirv_op(spirv_word(&spv, b)) == value - LV_RESULT) { last = spirv_word(&spv, b + 2); }
+        }
+        value = last;
+    }
     if (value >= LV_CONST) {                                             # LV_CONST + k: the <id> of constant k
         var c = SPIRV_HEADER_WORDS;
         while (spirv_op(spirv_word(&spv, c)) != SPIRV_OP_CONSTANT || spirv_word(&spv, c + 3) != value - LV_CONST) {
@@ -510,8 +523,7 @@ fn _lv_patched(name, op, n, word, value): i64 {
     var isa[16384];
     var desc[72];
     var g = _native_compile_spirv_isa(&spv, len, &isa, 16384, &desc);
-    var s = sm75_compile_spirv(&spv, len, &isa, 16384, &desc);
-    if (g != s) { return 0 - 1; }
+    _lv_sm75 = sm75_compile_spirv(&spv, len, &isa, 16384, &desc);
     return g;
 }
 
@@ -745,6 +757,65 @@ fn test_variable_refusals() {
     return 0;
 }
 
+# ---- Workgroup memory and barriers ----
+# The k-th (from 0) pointer record of a Workgroup variable itself: no chain made it.
+fn _lv_group_var(m, k): i64 {
+    for (var i = 0; i < mir_n_ptrs(m); i = i + 1) {
+        if (mir_ptr_binding(m, i) != MIR_PTR_WG || mir_ptr_word(m, i) != 0) { continue; }
+        if (k == 0) { return i; }
+        k = k - 1;
+    }
+    return 0 - 1;
+}
+
+fn test_group_memory_layout() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    # 128 structs of five words, 128 uints, one uint
+    assert_eq(_lk_lower("wg_two_vars", SPIRV_TARGET_GFX9, &m, mem), 0, "wg_two_vars lowers");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 0)), 0, "the structs come first");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 1)), 2560, "the uints behind 128 * 20 bytes");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 2)), 3072, "the single one last");
+    assert_eq(spirv_lower_group_bytes(), 3076, "3,076 bytes in all");
+    assert_eq(spirv_lower_group_stops(), 1, "and the group stops");
+    assert_eq(_lk_count(&m, MIR_OP_BARRIER), 1, "  once");
+    assert_eq(_lk_lower("wg_f64", SPIRV_TARGET_GFX9, &m, mem), 0, "wg_f64 lowers");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 1)), 8, "doubles behind one uint start at 8");
+    assert_eq(spirv_lower_group_bytes(), 584, "  72 of them end at 584");
+    assert_eq(_lk_lower("unused_wg", SPIRV_TARGET_GFX9, &m, mem), 0, "unused_wg lowers");
+    assert_eq(spirv_lower_group_bytes() * 10 + spirv_lower_group_stops(), 0, "one that nothing uses takes nothing");
+    return 0;
+}
+
+# RSRC2's LDS_SIZE (bits 15-23): 512 bytes to one.
+fn test_group_memory_grant() {
+    var spv[8192];
+    var isa[16384];
+    var desc[72];
+    var k = 0;
+    while (streq(cfk_name(k), "wg_two_vars") == 0) { k = k + 1; }
+    assert_eq(_native_compile_spirv_isa(&spv, cfk_build(k, &spv), &isa, 16384, &desc), 0, "wg_two_vars compiles");
+    assert_eq((load64(&desc + DESC_RSRC2) >> 15) & 0x1FF, 7, "3,076 bytes are seven times 512");
+    assert_eq(_native_compile_spirv_isa(&spv, cfk_build(0, &spv), &isa, 16384, &desc), 0, "a kernel without any");
+    assert_eq(load64(&desc + DESC_RSRC2) >> 15, 0, "  asks for none");
+    return 0;
+}
+
+fn test_barrier_refusals() {
+    var bad = 0 - MIR_ERR_UNSUPPORTED_OP;
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 2), 0, "execution scope Workgroup");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 3), bad, "  Subgroup is refused");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 1), bad, "  and Device");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 2, LV_CONST + 1), 0, "memory scope Device is fine");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 3, LV_CONST + 0), 0, "and no memory semantics");
+    # 32,768 bytes are the limit: the array of 8,192 uints alone fits, one more uint does not
+    assert_eq(_lv_gfx9("refuse_wg_too_large", SPIRV_OP_STORE, 1, 2, 0 - 2), 0 - LOWER_ERR_WORKGROUP_MEM,
+      "32,772 bytes");
+    assert_eq(_lv_gfx9("refuse_wg_too_large", SPIRV_OP_STORE, 1, 1, LV_RESULT + SPIRV_OP_ACCESS_CHAIN), 0,
+      "32,768, the second variable not used any more");
+    return 0;
+}
+
 # The two forms that stay refused have a code and a reason of their own.
 fn test_named_refusals() {
     assert_eq(_lv_patched("refuse_push_constant", SPIRV_OP_LOAD, 0, 2, 0 - 2), 0 - LOWER_ERR_PUSH_CONSTANT,
@@ -855,6 +926,9 @@ fn main(): i64 {
     test_chain_records();
     test_chain_refusals();
     test_chain_length();
+    test_group_memory_layout();
+    test_group_memory_grant();
+    test_barrier_refusals();
     test_register_variables();
     test_variable_refusals();
     test_leaf_list();

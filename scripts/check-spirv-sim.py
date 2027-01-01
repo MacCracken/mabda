@@ -11,6 +11,7 @@ every word of memory with the right answer:
             program by SPIR-V's rules, for two workgroups of eight invocations. A refusal is right only
             with a code of REFUSED below, and only few may be refused.
   glsl      random GLSL (spirv_sim/glsl.py) as glslang writes it and after spirv-opt -O, the same way
+  group     random GLSL with Workgroup memory and barriers, groups of 8 to 192 invocations
 
 The simulators also fail a program for what a card forgives now and then: a load read before it has
 arrived, a register nobody wrote, an empty EXEC (see the head of gfx9.py and sm75.py). They know what we
@@ -24,10 +25,11 @@ needs it is reported SKIPPED with the tool's name; with --require-tools (CI) it 
 USAGE
     scripts/check-spirv-sim.py                the whole check (make check-spirv-sim)
     scripts/check-spirv-sim.py --self-test    break four programs and see that each is caught
-    scripts/check-spirv-sim.py --only corpus|random|glsl  --seeds LO:HI  --jobs N  --batch FILE
+    scripts/check-spirv-sim.py --only corpus|random|glsl|group  --seeds LO:HI  --jobs N  --batch FILE
 """
 import argparse
 import collections
+import functools
 import importlib.util
 import multiprocessing
 import os
@@ -48,7 +50,7 @@ import sm75  # noqa: E402
 from spv import Hazard, Mem, set_flush  # noqa: E402
 
 TARGETS = ("gfx9", "sm75")
-SEEDS = {"random": (0, 600), "glsl": (0, 300)}          # what `make check-spirv-sim` runs
+SEEDS = {"random": (0, 600), "glsl": (0, 300), "group": (0, 200)}          # what `make check-spirv-sim` runs
 CHUNK = 50                # kernels compiled and disassembled at once
 VALIDATE = 10             # every so many of them goes through spirv-val, so the generator writes real SPIR-V
 # What the random kernels may hold so far, and the codes a compiler may refuse one with.
@@ -142,14 +144,6 @@ def fixtures():
 A_WORDS = 1024            # of each buffer, as the card gates seed them
 
 
-def local_size(words):
-    """The three words of OpExecutionMode LocalSize."""
-    at = 5
-    while words[at] & 0xFFFF != 16 or words[at + 2] != 17:
-        at += words[at] >> 16
-    return tuple(words[at + 3:at + 6])
-
-
 def corpus_memory(untouched):
     mem = Mem()
     for i in range(A_WORDS):
@@ -187,7 +181,8 @@ def check_corpus(batch, targets, pool):
             elif rc != 0:
                 bad.append("%s on %s: refused with %s" % (name, target, names.get(-rc, rc)))
             else:
-                jobs.append((target, one[target], local_size(words[name]), fx.lanes(value), fx.D))
+                size = fx.size_of(words[name])
+                jobs.append((target, one[target], size, fx.lanes(value, size), fx.D))
                 who.append("%s on %s" % (name, target))
     for name, wrong in zip(who, pool.imap(run_corpus_kernel, jobs)):
         if wrong:
@@ -197,21 +192,28 @@ def check_corpus(batch, targets, pool):
 
 
 # ---- random kernels ---------------------------------------------------------------------------
-def run_random(target, compiled, program, memory, seed, lanes):
+def run_random(target, compiled, seed, memory, reference, size):
     """'' when two groups of a random program leave in memory what its reference leaves, else what is wrong."""
     set_flush(target == "gfx9")
     for group in (0, 3):
         mem, want = memory(seed), memory(seed)
-        for lane in range(lanes):
-            program.reference(want, group * lanes + lane, group, lane)
+        reference(want, group)
         try:
-            execute(target, compiled, mem, (lanes, 1, 1), (group, 0, 0), seed)
+            execute(target, compiled, mem, size, (group, 0, 0), seed)
             wrong = differences(want, mem)
         except Hazard as e:
             wrong = str(e)
         if wrong:
             return "group %d: %s" % (group, wrong)
     return ""
+
+
+def each_lane(program, lanes):
+    """The reference of a program whose invocations do not meet: one after another."""
+    def run(mem, group):
+        for lane in range(lanes):
+            program.reference(mem, group * lanes + lane, group, lane)
+    return run
 
 
 def run_random_chunk(job):
@@ -231,7 +233,7 @@ def run_random_chunk(job):
                 counts[(target, -one[target].rc)] += 1
                 continue
             counts[(target, 0)] += 1
-            wrong = run_random(target, one[target], kernel, kernels.memory, seed, kernels.LANES)
+            wrong = run_random(target, one[target], seed, kernels.memory, each_lane(kernel, kernels.LANES), (kernels.LANES, 1, 1))
             if wrong:
                 bad.append("seed %d on %s, %s" % (seed, target, wrong))
     counts["made"] = hi - lo
@@ -256,10 +258,20 @@ def glslang(source):
 
 
 def run_glsl_chunk(job):
+    return run_glsl(job, glsl.Program, "GLSL", lambda p: (glsl.memory, each_lane(p, glsl.LANES), (glsl.LANES, 1, 1)))
+
+
+def run_group_chunk(job):
+    return run_glsl(job, glsl.GroupProgram, "group",
+                    lambda p: (functools.partial(glsl.memory, lanes=p.n), p.reference, p.size))
+
+
+def run_glsl(job, make, kind, how):
+    """Random GLSL programs make(seed); how(program) gives their memory, reference and group size."""
     batch, targets, lo, hi = job
     counts, bad, made = collections.Counter(), [], []
     for seed in range(lo, hi):
-        program = glsl.Program(seed)
+        program = make(seed)
         for what, w in glslang(program.source).items():
             if w[3] > MAX_IDS:
                 counts["ids"] += 1
@@ -269,9 +281,9 @@ def run_glsl_chunk(job):
         for target in targets:
             counts[(target, -one[target].rc)] += 1
             if one[target].rc == 0:
-                wrong = run_random(target, one[target], program, glsl.memory, seed, glsl.LANES)
+                wrong = run_random(target, one[target], seed, *how(program))
                 if wrong:
-                    bad.append("GLSL seed %d (%s) on %s, %s" % (seed, what, target, wrong))
+                    bad.append("%s seed %d (%s) on %s, %s" % (kind, seed, what, target, wrong))
     counts["made"] = len(made)
     return counts, bad
 
@@ -302,12 +314,12 @@ def self_test(batch):
     """Each of these breaks a right program in the way a compiler fault would, and must be caught."""
     fx = fixtures()
     found, words, _ = fx.collect()
-    want = {name: fx.lanes(meta[1]) for name, _, _, meta in found if meta[0] == "want"}
+    want = {name: fx.lanes(meta[1], fx.size_of(words[name])) for name, _, _, meta in found if meta[0] == "want"}
 
-    def broken_gfx9(name, pattern):
-        """Kernel `name` with the first instruction that matches `pattern` made an s_nop."""
+    def broken_gfx9(name, pattern, which=0):
+        """Kernel `name` with the first (or a later) instruction that matches `pattern` made an s_nop."""
         c = compile_all(batch, [words[name]])[0]["gfx9"]
-        at = next(pc for pc, (text, _) in sorted(c.program.items()) if re.match(pattern, text))
+        at = [pc for pc, (text, _) in sorted(c.program.items()) if re.match(pattern, text)][which]
         c.program[at] = ("s_nop 0", c.program[at][1])
         return "gfx9", c
 
@@ -328,13 +340,18 @@ def self_test(batch):
              ("sm75: another answer expected", "if_div", wrong_answer, 40)]
     if shutil.which("llvm-mc"):
         tests += [("gfx9: an EXEC restore taken out", "if_nest_shared", lambda n: broken_gfx9(n, r"s_or_b64 exec, exec"), None),
-                  ("gfx9: a wait taken out", "if_div", lambda n: broken_gfx9(n, r"s_waitcnt"), None)]
+                  ("gfx9: a wait taken out", "if_div", lambda n: broken_gfx9(n, r"s_waitcnt"), None),
+                  ("gfx9: a barrier taken out", "wg_reverse", lambda n: broken_gfx9(n, r"s_barrier"), None),
+                  ("gfx9: the loop's second barrier taken out", "wg_barrier_in_loop",
+                   lambda n: broken_gfx9(n, r"s_barrier", 1), None),
+                  ("gfx9: the wait before a barrier taken out", "wg_reverse",
+                   lambda n: broken_gfx9(n, r"s_waitcnt vmcnt\(0\) lgkmcnt\(0\)"), None)]
     failed = 0
     for what, name, breaks, lane in tests:
         lanes = list(want[name])
         target = "gfx9" if what.startswith("gfx9") else "sm75"
         whole = compile_all(batch, [words[name]])[0][target]
-        size = local_size(words[name])
+        size = fx.size_of(words[name])
         right = run_corpus_kernel((target, whole, size, lanes, fx.D))
         if lane is not None:
             lanes[lane] ^= 1
@@ -349,7 +366,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--require-tools", action="store_true")
-    ap.add_argument("--only", choices=("corpus", "random", "glsl"))
+    ap.add_argument("--only", choices=("corpus", "random", "glsl", "group"))
     ap.add_argument("--seeds")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--batch", default=os.path.join(ROOT, "build", "spirv_batch"))
@@ -377,10 +394,10 @@ def main():
         if args.only in (None, "corpus") and assembler:
             b, n = check_corpus(args.batch, targets, pool)
             bad, ran = bad + b, ran + n
-        for what, run in (("random", run_random_chunk), ("glsl", run_glsl_chunk)):
-            if args.only in (None, what) and (what != "glsl" or compiler):
+        for what, run in (("random", run_random_chunk), ("glsl", run_glsl_chunk), ("group", run_group_chunk)):
+            if args.only in (None, what) and (what == "random" or compiler):
                 seeds = tuple(int(x) for x in args.seeds.split(":")) if args.seeds else SEEDS[what]
-                b, n = check_random(args.batch, targets, pool, seeds, what, run)
+                b, n = check_random(args.batch, [t for t in targets if what != "group" or t == "gfx9"], pool, seeds, what, run)
                 bad, ran = bad + b, ran + n
     for line in bad[:20]:
         print("FAIL " + line)

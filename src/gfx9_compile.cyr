@@ -286,7 +286,7 @@ fn _emit_vop1(m, isel, i, alloc, isvgpr, buf, pos, opc): i64 {
 # VGPR (4.5.3, audit #353 / #1019).
 fn _cmp_mov_to_scratch(m, alloc, isvgpr, buf, pos, scr, field, is_imm): i64 {
     var sv = load64(scr + CMP_SCRATCH_VGPR);
-    if (sv >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_NO_VGPR_OPERAND; }
+    if (sv >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
     var ms = _cmp_resolve(m, alloc, isvgpr, field, is_imm);
     if (ms < 0) { return ms; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, sv, ms));
@@ -467,14 +467,14 @@ fn _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, opc, scr): i64 {
     # a backstop. The scratch is recorded as used, so the RSRC1 grant covers it.
     if (src0 == GFX9_SRC_LITERAL) {
         if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-        if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_VOP3_LITERAL; }
+        if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
         p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
         p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_a(isel, i), fl & MIR_FLAG_A_IMM));
         src0 = gfx9_vgpr(scratch_vgpr);
         store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
     } else {
         if (src1 == GFX9_SRC_LITERAL) {
-            if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_VOP3_LITERAL; }
+            if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
             p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
             p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_b(isel, i), fl & MIR_FLAG_B_IMM));
             src1 = gfx9_vgpr(scratch_vgpr);
@@ -791,38 +791,69 @@ fn _emit_flat_load(m, isel, i, alloc, abi, isvgpr, buf, pos, load_opc): i64 {
     return gfx9_emit32(buf, p, gfx9_enc_flat_hi(vdst, saddr, 0, vaddr));
 }
 
+# ⚠ The scratch is the first VGPR that regalloc left free. When it left none, the program is one register too large,
+# and that is the reason the emitters give (RA_ERR_VGPR_OVERFLOW; until 4.6.0 each named its own operand).
+#
+# The VGPR with a store's value (c) into out[0]. Store data must be a VGPR; a constant value is first
+# materialized into the scratch VGPR with v_mov_b32 (inline or trailing-literal source). One dword: a 64-bit
+# store of a constant would read the scratch's neighbour as its high half, so it fails loud (lowering
+# materializes an f64 constant into a pair first, _spirv_f64_arg). `scr` is the materialization-scratch record
+# (CMP_SCRATCH_*). Returns the new position.
+fn _emit_store_data(m, isel, i, alloc, isvgpr, buf, pos, scr, wide, out): i64 {
+    var cfield = gisel_c(isel, i);
+    var c_imm = gisel_flags(isel, i) & MIR_FLAG_C_IMM;
+    if (_cmp_store_value_is_const(m, cfield, gisel_flags(isel, i)) != 1) {
+        var data = _cmp_vgpr_operand(m, alloc, isvgpr, cfield);
+        if (data < 0) { return data; }
+        store64(out, data);
+        return pos;
+    }
+    var scratch_vgpr = load64(scr + CMP_SCRATCH_VGPR);
+    if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
+    var v = _cmp_resolve(m, alloc, isvgpr, cfield, c_imm);
+    if (v < 0) { return v; }
+    if (wide == 1) { return 0 - CMP_ERR_FLAT_NONVGPR; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, v));
+    if (v == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, cfield, c_imm)); }
+    store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
+    store64(out, scratch_vgpr);
+    return p;
+}
+
 # FLAT global store (SADDR form): a = offset vreg, c = value vreg, binding in
-# flags bits 8+. saddr = binding base pair, data = value VGPR, vaddr = offset. `scr` is the
-# materialization-scratch record (CMP_SCRATCH_*).
+# flags bits 8+. saddr = binding base pair, data = value VGPR, vaddr = offset.
 fn _emit_flat_store(m, isel, i, alloc, abi, isvgpr, buf, pos, scr, store_opc): i64 {
     var saddr = _cmp_flat_saddr(abi, isel, i);
     if (saddr < 0) { return saddr; }
     var vaddr = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
     if (vaddr < 0) { return vaddr; }
-    var cfield = gisel_c(isel, i);
-    var fl = gisel_flags(isel, i);
-    var p = pos;
-    var data = 0;
-    # FLAT store data must be a VGPR; a constant value is first materialized into the
-    # scratch VGPR with v_mov_b32 (inline or trailing-literal source). One dword: a DWORDX2
-    # store of a constant would read the scratch's neighbour as its high half, so it fails
-    # loud (lowering materializes an f64 constant into a pair first, _spirv_f64_arg).
-    if (_cmp_store_value_is_const(m, cfield, fl) == 1) {
-        var scratch_vgpr = load64(scr + CMP_SCRATCH_VGPR);
-        if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - CMP_ERR_FLAT_NONVGPR; }
-        var v = _cmp_resolve(m, alloc, isvgpr, cfield, fl & MIR_FLAG_C_IMM);
-        if (v < 0) { return v; }
-        if (store_opc != GFX9_FLAT_GLOBAL_STORE_DWORD) { return 0 - CMP_ERR_FLAT_NONVGPR; }
-        p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, v));
-        if (v == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, cfield, fl & MIR_FLAG_C_IMM)); }
-        data = scratch_vgpr;
-        store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
-    } else {
-        data = _cmp_vgpr_operand(m, alloc, isvgpr, cfield);
-        if (data < 0) { return data; }
-    }
+    var data[8];
+    var wide = if (store_opc != GFX9_FLAT_GLOBAL_STORE_DWORD) { 1 } else { 0 };
+    var p = _emit_store_data(m, isel, i, alloc, isvgpr, buf, pos, scr, wide, &data);
+    if (p < 0) { return p; }
     p = gfx9_emit32(buf, p, gfx9_enc_flat_lo(store_opc, GFX9_FLAT_SEG_GLOBAL, 0, 0, 0));
-    return gfx9_emit32(buf, p, gfx9_enc_flat_hi(0, saddr, data, vaddr));
+    return gfx9_emit32(buf, p, gfx9_enc_flat_hi(0, saddr, load64(&data), vaddr));
+}
+
+# A load or store of Workgroup memory (4.6.0): a = offset vreg, the immediate offset in flags bits 8+, dst / c =
+# the register that is loaded or stored.
+fn _emit_ds(m, isel, i, alloc, isvgpr, buf, pos, scr, opc): i64 {
+    var offset = gisel_flags(isel, i) >> 8;
+    if (offset > 0xFFFF) { return 0 - CMP_ERR_FLAT_CONST_OFFSET; }
+    var vaddr = _cmp_vgpr_operand(m, alloc, isvgpr, gisel_a(isel, i));
+    if (vaddr < 0) { return vaddr; }
+    if (opc == GFX9_DS_READ_B32 || opc == GFX9_DS_READ_B64) {
+        var vdst = _cmp_dst_reg(m, alloc, isel, i);
+        if (vdst < 0) { return vdst; }
+        var q = gfx9_emit32(buf, pos, gfx9_enc_ds_lo(opc, offset));
+        return gfx9_emit32(buf, q, gfx9_enc_ds_hi(vdst, 0, vaddr));
+    }
+    var data[8];
+    var wide = if (opc == GFX9_DS_WRITE_B64) { 1 } else { 0 };
+    var p = _emit_store_data(m, isel, i, alloc, isvgpr, buf, pos, scr, wide, &data);
+    if (p < 0) { return p; }
+    p = gfx9_emit32(buf, p, gfx9_enc_ds_lo(opc, offset));
+    return gfx9_emit32(buf, p, gfx9_enc_ds_hi(0, load64(&data), vaddr));
 }
 
 # GISEL_EXTRACT of a builtin component → the builtin's ABI register, moved into the
@@ -1019,6 +1050,11 @@ fn _cmp_emit_one(m, isel, i, alloc, abi, isvgpr, buf, pos, scr): i64 {
     }
     # v3.2 F.7d — f64: DWORDX2 global load/store + the V_*_F64 ALU (VOP3, reusing the scalar
     # emitters — regalloc gave the EVEN low reg of each pair, which the encoders name directly).
+    if (op == GISEL_DS_LOAD) { return _emit_ds(m, isel, i, alloc, isvgpr, buf, pos, scr, GFX9_DS_READ_B32); }
+    if (op == GISEL_DS_LOAD_DWORDX2) { return _emit_ds(m, isel, i, alloc, isvgpr, buf, pos, scr, GFX9_DS_READ_B64); }
+    if (op == GISEL_DS_STORE) { return _emit_ds(m, isel, i, alloc, isvgpr, buf, pos, scr, GFX9_DS_WRITE_B32); }
+    if (op == GISEL_DS_STORE_DWORDX2) { return _emit_ds(m, isel, i, alloc, isvgpr, buf, pos, scr, GFX9_DS_WRITE_B64); }
+    if (op == GISEL_S_BARRIER) { return gfx9_emit32(buf, pos, gfx9_enc_sopp(GFX9_SOPP_S_BARRIER, 0)); }
     if (op == GISEL_GLOBAL_LOAD_DWORDX2) {
         return _emit_flat_load(m, isel, i, alloc, abi, isvgpr, buf, pos, GFX9_FLAT_GLOBAL_LOAD_DWORDX2);
     }
@@ -1420,6 +1456,7 @@ fn gfx9_compile(ctx, spirv, n, isa, isa_len, desc): i64 {
     var tidig = if (lidc > 0) { lidc - 1 } else { 0 };
     var r2 = gfx9_rsrc2(gfx9_abi_user_sgpr(abi), gfx9_abi_tgid_x(abi), gfx9_abi_tgid_y(abi),
       gfx9_abi_tgid_z(abi), tidig, 1);
+    r2 = r2 | (((spirv_lower_group_bytes() + GFX9_LDS_GRANULE - 1) / GFX9_LDS_GRANULE) << 15);
     store64(desc + DESC_ISA_LEN, ep);
     store64(desc + DESC_RSRC1, r1);
     store64(desc + DESC_RSRC2, r2);

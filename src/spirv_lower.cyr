@@ -280,6 +280,7 @@ fn _spirv_seed_variable(types, deco, m, out_bi, ptr, off, vid, sclass): i64 {
     if (buffer == 1) {
         if (spirv_deco_set(deco, vid) > 0) { return 0 - LOWER_ERR_DESCRIPTOR_SET; }
     }
+    if (sclass == SPIRV_SC_WORKGROUP) { return _spirv_seed_group_variable(ptr, off, types, m, vid); }
     if (sclass == SPIRV_SC_STORAGE_BUFFER) { return mir_set_bufvar(m, vid, spirv_deco_binding(deco, vid)); }
     if (sclass == SPIRV_SC_UNIFORM) { return mir_set_bufvar(m, vid, spirv_deco_binding(deco, vid)); }
     # No mabda call sets a push constant on any back end, so a chain into the block is refused by name
@@ -868,6 +869,8 @@ fn _spirv_lower_vec_store(m, elem, count, off_id, pidx, value): i64 {
             if (ea < 0) { return ea; }
         }
         var cv = mir_vec_comp(m, value, i);
+        if (mir_type_base(elem) == MIR_T_BOOL) { cv = _spirv_bool_mask(m, cv); }
+        if (cv < 0) { return cv; }
         cv = _spirv_f64_arg(m, cv);  if (cv < 0) { return cv; }   # f64-const component → VGPR pair (F.7f.9)
         var e = mir_emit(m, MIR_OP_STORE, 0, MIR_T_VOID, coff, pidx, cv, MIR_FLAG_B_IMM);
         if (e < 0) { return e; }
@@ -909,11 +912,12 @@ fn _spirv_lower_load(ptr, off, wc, types, consts, m): i64 {
             return _spirv_agg_memory(ptr, off, types, m, pidx, spirv_word(ptr, off + 2), 0);
         }
         var ecount = mir_type_count(elem);
+        var where = _spirv_pointer_offset(m, pidx);
+        if (where < 0) { return where; }
         if (ecount > 1) {
-            return _spirv_lower_vec_load(m, spirv_word(ptr, off + 2), elem, ecount, mir_ptr_off_id(m, pidx), pidx);
+            return _spirv_lower_vec_load(m, spirv_word(ptr, off + 2), elem, ecount, where, pidx);
         }
-        var e = mir_emit(m, MIR_OP_LOAD, spirv_word(ptr, off + 2), elem,
-          mir_ptr_off_id(m, pidx), pidx, 0, MIR_FLAG_B_IMM);
+        var e = mir_emit(m, MIR_OP_LOAD, spirv_word(ptr, off + 2), elem, where, pidx, 0, MIR_FLAG_B_IMM);
         if (e < 0) { return e; }
         return 0;
     }
@@ -938,9 +942,13 @@ fn _spirv_lower_store(ptr, off, wc, types, m): i64 {
     var elem = mir_ptr_elem_type(m, pidx);
     if (elem == MIR_T_UNSUPPORTED) { return _spirv_agg_memory(ptr, off, types, m, pidx, 0, value); }
     var ecount = mir_type_count(elem);
-    if (ecount > 1) { return _spirv_lower_vec_store(m, elem, ecount, mir_ptr_off_id(m, pidx), pidx, value); }
+    var where = _spirv_pointer_offset(m, pidx);
+    if (where < 0) { return where; }
+    if (ecount > 1) { return _spirv_lower_vec_store(m, elem, ecount, where, pidx, value); }
+    if (elem == MIR_T_BOOL) { value = _spirv_bool_mask(m, value); }      # 4.6.0: in Workgroup memory, a word
+    if (value < 0) { return value; }
     value = _spirv_f64_arg(m, value);  if (value < 0) { return value; }   # f64-const store value → VGPR pair (F.7f.9)
-    var e = mir_emit(m, MIR_OP_STORE, 0, MIR_T_VOID, mir_ptr_off_id(m, pidx), pidx, value, MIR_FLAG_B_IMM);
+    var e = mir_emit(m, MIR_OP_STORE, 0, MIR_T_VOID, where, pidx, value, MIR_FLAG_B_IMM);
     if (e < 0) { return e; }
     return 0;
 }
@@ -1126,6 +1134,7 @@ fn _spirv_chain_indices(ptr, off, m, idb, idx, base): i64 {
         store64(base, b);
         if (mir_val_kind(m, b) != MIR_VK_PTR) { return n; }
         var at = mir_ptr_word(m, mir_val_payload(m, b));       # always ahead of `off`, so this ends
+        if (at == 0 && mir_ptr_binding(m, mir_val_payload(m, b)) == MIR_PTR_WG) { return n; }    # a Workgroup variable
         if (at <= 0 || at >= off) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
         off = at;
     }
@@ -1217,16 +1226,23 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     if (mir_val_kind(m, base) == MIR_VK_REGVAR) {
         return _spirv_variable_chain(ptr, off, types, consts, m, rid, rty, base, &idx, n);
     }
-    if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return bad; }
+    var how = LEAF_BUFFER;
     var binding = mir_val_payload(m, base);
-    if (binding == LOWER_PUSH_BLOCK) { return 0 - LOWER_ERR_PUSH_CONSTANT; }
-    if (binding < 0) { return bad; }       # no Binding decoration
-    if (binding >= MIR_PTR_CLASSES) { return bad; }
+    if (mir_val_kind(m, base) == MIR_VK_PTR) {        # _spirv_chain_indices stops at no other pointer
+        how = LEAF_GROUP;
+        binding = MIR_PTR_WG;
+    } else {
+        if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return bad; }
+        if (binding == LOWER_PUSH_BLOCK) { return 0 - LOWER_ERR_PUSH_CONSTANT; }
+        if (binding < 0) { return bad; }       # no Binding decoration
+        if (binding >= MIR_PTR_CLASSES) { return bad; }
+    }
     if (spirv_type_kind(types, rty) != SPIRV_TYK_POINTER) { return bad; }
     var t = _spirv_var_pointee(ptr, off, types, base, idb);
     var k = 0;
     # An array of blocks (`bufs[0].b`): element 0 is the variable's own binding. Another one is another binding.
-    if (spirv_type_kind(types, t) == SPIRV_TYK_ARRAY || spirv_type_kind(types, t) == SPIRV_TYK_RUNTIME_ARRAY) {
+    var tk = spirv_type_kind(types, t);
+    if (how == LEAF_BUFFER && (tk == SPIRV_TYK_ARRAY || tk == SPIRV_TYK_RUNTIME_ARRAY)) {
         if (n == 0) { return bad; }
         if (spirv_const_type(consts, load64(&idx)) == 0) { return 0 - LOWER_ERR_BUFFER_ARRAY; }
         if (spirv_const_value(consts, load64(&idx)) != 0) { return 0 - LOWER_ERR_BUFFER_ARRAY; }
@@ -1234,9 +1250,10 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
         if (t >= idb) { return 0 - MIR_ERR_ID_OOR; }
         k = 1;
     }
-    if (spirv_type_kind(types, t) != SPIRV_TYK_STRUCT) { return bad; }
+    if (how == LEAF_BUFFER && spirv_type_kind(types, t) != SPIRV_TYK_STRUCT) { return bad; }
     var walk[24];        # _WALK_BYTES
     memset(&walk, 0, _WALK_BYTES);
+    if (how == LEAF_GROUP) { _spirv_walk_bytes(&walk, mir_ptr_const_off(m, mir_val_payload(m, base))); }
     var layout = 0;      # the matrix layout of the member the walk is inside (_spirv_matrix_layout)
     var apart = 0;       # bytes between two components of the vector reached, 0 when they lie together
     while (k < n) {
@@ -1251,17 +1268,17 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
             if (spirv_const_type(consts, ix) == 0) { return bad; }
             var mem = spirv_const_value(consts, ix);
             if (mem >= spirv_type_p0(types, t)) { return bad; }
-            var at = _spirv_member_offset(ptr, off, t, mem);
+            var at = _spirv_member_at(ptr, off, types, t, mem, how);
             if (at < 0) { return at; }
             r = _spirv_walk_bytes(&walk, at);
-            layout = _spirv_matrix_layout(ptr, off, t, mem);
+            if (how == LEAF_BUFFER) { layout = _spirv_matrix_layout(ptr, off, t, mem); }
             if (mem == 0) { t = spirv_type_p1(types, t); } else {       # the table has member 0's type
                 var sw = _spirv_type_word(ptr, off, t);
                 if (sw < 0) { return bad; }
                 t = spirv_word(ptr, sw + 2 + mem);
             }
         } else { if (kind == SPIRV_TYK_ARRAY || kind == SPIRV_TYK_RUNTIME_ARRAY) {
-                var step = _spirv_array_step(ptr, off, types, t, idb);
+                var step = _spirv_element_step(ptr, off, types, t, how);
                 if (step < 0) { return step; }
                 r = _spirv_walk_index(types, consts, m, &walk, ix, step, idb);
                 t = spirv_type_p0(types, t);
@@ -1281,12 +1298,14 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
                     if (kind != SPIRV_TYK_NONE) { return bad; }
                     var mw = _spirv_type_word(ptr, off, t);
                     if (mw < 0) { return bad; }
-                    if (spirv_op(spirv_word(ptr, mw)) != SPIRV_OP_TYPE_MATRIX || layout == 0) { return bad; }
+                    if (spirv_op(spirv_word(ptr, mw)) != SPIRV_OP_TYPE_MATRIX) { return bad; }
+                    if (how == LEAF_BUFFER && layout == 0) { return bad; }
                     if (spirv_op_wordcount(spirv_word(ptr, mw)) < 4) { return bad; }
                     t = spirv_word(ptr, mw + 2);
                     var ct = _mir_lower_type(types, t, idb);
                     if (ct == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
                     var mstride = layout & 0x7FFFFFFF;
+                    if (how == LEAF_GROUP) { mstride = mir_type_count(ct) * _spirv_comp_bytes(ct); }
                     apart = if ((layout & _LAYOUT_ROW_MAJOR) != 0) { mstride } else { 0 };
                     var colstep = if (apart != 0) { _spirv_comp_bytes(ct) } else { mstride };
                     r = _spirv_walk_index(types, consts, m, &walk, ix, colstep, idb);
@@ -1325,7 +1344,8 @@ const SPIRV_OP_COPY_LOGICAL = 400;    # the same value under another type of the
 const LOWER_LEAF_MAX  = 64;
 const LOWER_DEPTH_MAX = 16;           # types inside types
 const LEAF_TYPES  = 0;                # how _spirv_leaf_list counts bytes: not at all,
-const LEAF_BUFFER = 1;                # or by the module's Offset, ArrayStride and MatrixStride
+const LEAF_BUFFER = 1;                # by the module's Offset, ArrayStride and MatrixStride, or
+const LEAF_GROUP  = 2;                # as Workgroup memory is laid out (_spirv_group_layout)
 
 var _lower_consts = 0;                # the constants table of the module being lowered
 
@@ -1364,7 +1384,7 @@ fn _spirv_leaf_list(ptr, lim, types, t, how, layout, at, out, n, depth): i64 {
         if (len < 1) { return bad; }
         if (len > LOWER_LEAF_MAX) { return 0 - LOWER_ERR_VAR_SIZE; }
         var step = 0;
-        if (how == LEAF_BUFFER) { step = _spirv_array_step(ptr, lim, types, t, idb); }
+        if (how != LEAF_TYPES) { step = _spirv_element_step(ptr, lim, types, t, how); }
         if (step < 0) { return step; }
         for (var e = 0; e < len; e = e + 1) {
             n = _spirv_leaf_list(ptr, lim, types, spirv_type_p0(types, t), how, layout, at + e * step, out, n,
@@ -1381,11 +1401,9 @@ fn _spirv_leaf_list(ptr, lim, types, t, how, layout, at, out, n, depth): i64 {
         if (members < 1) { return bad; }
         for (var k = 0; k < members; k = k + 1) {
             var o = 0;
-            if (how == LEAF_BUFFER) {
-                o = _spirv_member_offset(ptr, lim, t, k);
-                if (o < 0) { return o; }
-                layout = _spirv_matrix_layout(ptr, lim, t, k);
-            }
+            if (how != LEAF_TYPES) { o = _spirv_member_at(ptr, lim, types, t, k, how); }
+            if (o < 0) { return o; }
+            if (how == LEAF_BUFFER) { layout = _spirv_matrix_layout(ptr, lim, t, k); }
             n = _spirv_leaf_list(ptr, lim, types, spirv_word(ptr, w + 2 + k), how, layout, at + o, out, n, depth + 1);
             if (n < 0) { return n; }
         }
@@ -1396,6 +1414,7 @@ fn _spirv_leaf_list(ptr, lim, types, t, how, layout, at, out, n, depth): i64 {
     var cols = spirv_word(ptr, w + 3);
     if (ct == MIR_T_UNSUPPORTED || cols < 1 || cols > 4) { return bad; }
     if (how == LEAF_BUFFER && layout == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    if (how == LEAF_GROUP) { layout = mir_type_count(ct) * _spirv_comp_bytes(ct); }       # columns without gaps
     var col = layout & 0x7FFFFFFF;                 # bytes from one column to the next,
     var row = _spirv_comp_bytes(ct);               # and from one row to the next
     if ((layout & _LAYOUT_ROW_MAJOR) != 0) { row = col; col = _spirv_comp_bytes(ct); }
@@ -1655,33 +1674,44 @@ fn _spirv_lower_insert(ptr, off, wc, types, m): i64 {
     return _spirv_set_leaves(ptr, types, m, spirv_word(ptr, off + 2), t, &lv, n);
 }
 
-# Load a whole struct, array or matrix out of a buffer into `rid`, or with rid 0 store `value` there: one
-# memory operation for each scalar, at the byte offset that the module gives it.
+# Load a whole struct, array or matrix out of memory into `rid`, or with rid 0 store `value` there: one
+# memory operation for each scalar, at the byte offset that the module, or mabda, gives it.
 fn _spirv_agg_memory(ptr, off, types, m, pidx, rid, value): i64 {
     var at = mir_ptr_word(m, pidx);
-    if (at <= 0 || at >= off) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    var pt = spirv_word(ptr, at + 1);          # the chain's own result type, checked where it was lowered
-    var t = spirv_type_p1(types, pt);
+    var how = if (mir_ptr_binding(m, pidx) == MIR_PTR_WG) { LEAF_GROUP } else { LEAF_BUFFER };
+    var t = mir_ptr_extra(m, pidx);            # a Workgroup variable itself has its type here
+    var layout = 0;
+    if (at > 0 || how == LEAF_BUFFER) {
+        if (at <= 0 || at >= off) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        t = spirv_type_p1(types, spirv_word(ptr, at + 1));     # the chain's result type, checked when it was lowered
+        layout = mir_ptr_extra(m, pidx);
+    }
     var ls[512];         # LOWER_LEAF_MAX i64
     var lv[512];
-    var n = _spirv_leaf_list(ptr, off, types, t, LEAF_BUFFER, mir_ptr_extra(m, pidx), 0, &ls, 0, 0);
+    var n = _spirv_leaf_list(ptr, off, types, t, how, layout, 0, &ls, 0, 0);
     if (n < 0) { return n; }
+    var where = _spirv_pointer_offset(m, pidx);
+    if (where < 0) { return where; }
     var first = 0;
     if (rid != 0) { first = _spirv_new_ids(m, n); } else { first = _spirv_read_leaves(m, value, &ls, n, &lv); }
     if (first < 0) { return first; }
     for (var i = 0; i < n; i = i + 1) {
         var ty = load64(&ls + i * 8) & 0xFFFFFFFF;
         var by = load64(&ls + i * 8) >> 32;
-        if (ty == MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }       # a bool has no bytes in a buffer
+        # a bool has no bytes in a buffer
+        if (ty == MIR_T_BOOL && how == LEAF_BUFFER) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
         # aligned to its own size: SM75 faults otherwise. The chain left the low bits of what it added.
         var low = by | mir_ptr_comp_step(m, pidx);
         if ((low & (_spirv_comp_bytes(ty) - 1)) != 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-        var addr = mir_ptr_off_id(m, pidx);
+        var addr = where;
         if (by != 0) { addr = _udiv_op(m, MIR_OP_IADD, MIR_T_U32, addr, by, 0, MIR_FLAG_B_IMM); }
         if (addr < 0) { return addr; }
         var e = 0;
         if (rid != 0) { e = mir_emit(m, MIR_OP_LOAD, first + i, ty, addr, pidx, 0, MIR_FLAG_B_IMM); } else {
-            var v = _spirv_f64_arg(m, load64(&lv + i * 8));
+            var v = load64(&lv + i * 8);
+            if (ty == MIR_T_BOOL) { v = _spirv_bool_mask(m, v); }
+            if (v < 0) { return v; }
+            v = _spirv_f64_arg(m, v);
             if (v < 0) { return v; }
             e = mir_emit(m, MIR_OP_STORE, 0, MIR_T_VOID, addr, pidx, v, MIR_FLAG_B_IMM);
         }
@@ -1689,6 +1719,144 @@ fn _spirv_agg_memory(ptr, off, types, m, pidx, rid, value): i64 {
     }
     if (rid == 0) { return 0; }
     return _spirv_set_run(m, rid, t, MIR_T_UNSUPPORTED, first, n);
+}
+
+# ---- Workgroup memory and barriers (4.6.0) ----------------------------------------------------
+# A Workgroup variable stands in memory that the invocations of one group share: LDS on GFX9, "shared" on SM75.
+# Its <id> is a pointer record of class MIR_PTR_WG whose constant offset is its first byte, and a chain into it
+# adds to that. SPIR-V gives these variables no Offset and no stride, so the layout is mabda's own: the variables
+# the entry function uses one after another, every scalar at its own size (a bool is a word, 0 or -1), an array's
+# elements and a struct's members without gaps, but that a double stands at a multiple of 8.
+const SPIRV_SC_WORKGROUP = 4;
+const SPIRV_OP_CONTROL_BARRIER = 224;
+const SPIRV_OP_MEMORY_BARRIER  = 225;
+const SPIRV_SCOPE_WORKGROUP = 2;
+const LOWER_GROUP_BYTES_MAX = 32768;      # what both cards give one dispatch, and Vulkan asks for at most
+var _lower_group_bytes = 0;               # of the module being lowered; the back ends ask for them
+var _lower_group_stops = 0;               # 1: it has an OpControlBarrier
+
+# What the module lowered last needs: bytes of Workgroup memory, and 1 when it stops its group at a barrier.
+fn spirv_lower_group_bytes(): i64 { return _lower_group_bytes; }
+fn spirv_lower_group_stops(): i64 { return _lower_group_stops; }
+
+# The bytes of a value of type `t` in Workgroup memory | its alignment << 32, or a NEGATIVE error. Every scalar it
+# walks adds to the sum that is checked, so this ends.
+fn _spirv_group_layout(ptr, lim, types, t, depth): i64 {
+    var idb = spirv_hdr_id_bound(ptr);
+    _lower_scan_work = _lower_scan_work + 1;
+    if (t <= 0 || t >= idb || depth > LOWER_DEPTH_MAX || _lower_scan_work > LOWER_SCAN_WORK_MAX) {
+        return 0 - MIR_ERR_UNSUPPORTED_TYPE;
+    }
+    var mt = _mir_lower_type(types, t, idb);
+    var cb = _spirv_comp_bytes(mt);
+    if (mt != MIR_T_UNSUPPORTED) { return (mir_type_count(mt) * cb) | (cb << 32); }
+    var kind = spirv_type_kind(types, t);
+    var w = _spirv_type_word(ptr, lim, t);
+    if (w < 0) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var w0 = spirv_word(ptr, w);
+    if (kind == SPIRV_TYK_STRUCT) {
+        var bytes = 0;
+        var align = 4;
+        for (var k = 2; k < spirv_op_wordcount(w0); k = k + 1) {
+            var l = _spirv_group_layout(ptr, lim, types, spirv_word(ptr, w + k), depth + 1);
+            if (l < 0) { return l; }
+            if ((l >> 32) > align) { align = l >> 32; }
+            bytes = _spirv_round_up(bytes, l >> 32) + (l & 0xFFFFFFFF);
+            if (bytes > LOWER_GROUP_BYTES_MAX) { return 0 - LOWER_ERR_WORKGROUP_MEM; }
+        }
+        if (bytes == 0) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }       # an empty struct
+        return _spirv_round_up(bytes, align) | (align << 32);
+    }
+    if (spirv_op_wordcount(w0) < 4) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var many = spirv_word(ptr, w + 3);
+    if (kind == SPIRV_TYK_ARRAY) {
+        if (_lower_consts == 0 || many >= idb) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        if (spirv_const_type(_lower_consts, many) == 0) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        many = spirv_const_value(_lower_consts, many);
+    } else { if (spirv_op(w0) != SPIRV_OP_TYPE_MATRIX) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; } }
+    var one = _spirv_group_layout(ptr, lim, types, spirv_word(ptr, w + 2), depth + 1);
+    if (one < 0) { return one; }
+    if (many < 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (many > LOWER_GROUP_BYTES_MAX / (one & 0xFFFFFFFF)) { return 0 - LOWER_ERR_WORKGROUP_MEM; }
+    return (many * (one & 0xFFFFFFFF)) | ((one >> 32) << 32);
+}
+fn _spirv_round_up(n, to): i64 { return (n + to - 1) & (0 - to); }
+
+# The byte of member `mem` of struct `t` there, or a NEGATIVE error.
+fn _spirv_group_member(ptr, lim, types, t, mem): i64 {
+    var w = _spirv_type_word(ptr, lim, t);
+    if (w < 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    var at = 0;
+    for (var k = 0; k <= mem; k = k + 1) {
+        var l = _spirv_group_layout(ptr, lim, types, spirv_word(ptr, w + 2 + k), 0);
+        if (l < 0) { return l; }
+        at = _spirv_round_up(at, l >> 32);
+        if (k < mem) { at = at + (l & 0xFFFFFFFF); }
+    }
+    return at;
+}
+
+# The byte of member `mem` of struct `t`, and the bytes from one element of array `t` to the next, by `how`
+# (LEAF_BUFFER: what the module says, LEAF_GROUP: the layout above).
+fn _spirv_member_at(ptr, lim, types, t, mem, how): i64 {
+    if (how == LEAF_GROUP) { return _spirv_group_member(ptr, lim, types, t, mem); }
+    return _spirv_member_offset(ptr, lim, t, mem);
+}
+fn _spirv_element_step(ptr, lim, types, t, how): i64 {
+    if (how != LEAF_GROUP) { return _spirv_array_step(ptr, lim, types, t, spirv_hdr_id_bound(ptr)); }
+    var l = _spirv_group_layout(ptr, lim, types, spirv_type_p0(types, t), 0);
+    return if (l < 0) { l } else { l & 0xFFFFFFFF };
+}
+
+# A Workgroup variable, from the seed pass: its bytes are handed out here. One that the entry function does not
+# use takes none. An initializer is refused: nothing in a dispatch writes these bytes before the kernel runs.
+fn _spirv_seed_group_variable(ptr, off, types, m, vid): i64 {
+    if (_spirv_is_pointer_used(ptr, vid) == false) { return 0; }
+    if (spirv_op_wordcount(spirv_word(ptr, off)) > 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var idb = spirv_hdr_id_bound(ptr);
+    var pt = spirv_word(ptr, off + 1);
+    if (pt == 0 || pt >= idb) { return 0 - MIR_ERR_ID_OOR; }
+    if (spirv_type_kind(types, pt) != SPIRV_TYK_POINTER) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var t = spirv_type_p1(types, pt);
+    var l = _spirv_group_layout(ptr, off, types, t, 0);
+    if (l < 0) { return l; }
+    var at = _spirv_round_up(_lower_group_bytes, l >> 32);
+    _lower_group_bytes = at + (l & 0xFFFFFFFF);
+    if (_lower_group_bytes > LOWER_GROUP_BYTES_MAX) { return 0 - LOWER_ERR_WORKGROUP_MEM; }
+    var pr = mir_add_ptr(m, vid, MIR_PTR_WG, _mir_lower_type(types, t, idb), 0, at, t);
+    if (pr < 0) { return pr; }
+    return 0;
+}
+
+# The byte offset of pointer record `pidx` as a value. A Workgroup variable itself has only a number.
+fn _spirv_pointer_offset(m, pidx): i64 {
+    if (mir_ptr_off_id(m, pidx) != 0) { return mir_ptr_off_id(m, pidx); }
+    return _udiv_op(m, MIR_OP_VMOV, MIR_T_U32, mir_ptr_const_off(m, pidx), 0, 0, MIR_FLAG_A_IMM);
+}
+
+# OpControlBarrier %execution %memory %semantics, and OpMemoryBarrier %memory %semantics. The group is the only set
+# of invocations that either card stops, so another execution scope is refused. The memory scope says for whom the
+# writes must be visible; with no atomics to tell another group so, that is this group always. Which memory the
+# semantics name goes along: bit 1 buffers and images, bit 2 Workgroup memory; bit 0 is the stop itself.
+fn _spirv_lower_barrier(ptr, off, wc, op, consts, m): i64 {
+    var stop = op == SPIRV_OP_CONTROL_BARRIER;
+    if (wc != if (stop) { 4 } else { 3 }) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var what = 0;
+    if (stop) {
+        var who = _spirv_operand(ptr, m, spirv_word(ptr, off + 1));
+        if (who < 0) { return who; }
+        if (spirv_const_type(consts, who) == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        if (spirv_const_value(consts, who) != SPIRV_SCOPE_WORKGROUP) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        what = 1;
+        _lower_group_stops = 1;
+    }
+    var sid = _spirv_operand(ptr, m, spirv_word(ptr, off + wc - 1));
+    if (sid < 0) { return sid; }
+    if (spirv_const_type(consts, sid) == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var sem = spirv_const_value(consts, sid);
+    if ((sem & 0xE40) != 0) { what = what | 2; }      # UniformMemory, CrossWorkgroup, AtomicCounter, Image
+    if ((sem & 0x100) != 0) { what = what | 4; }      # WorkgroupMemory
+    return mir_emit(m, MIR_OP_BARRIER, 0, MIR_T_VOID, what, 0, 0, MIR_FLAG_A_IMM);
 }
 
 # ---- Private and Function variables (4.6.0) ---------------------------------------------------
@@ -3477,6 +3645,9 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     if (op == SPIRV_OP_ACCESS_CHAIN || op == SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN) {
         return _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m);
     }
+    if (op == SPIRV_OP_CONTROL_BARRIER || op == SPIRV_OP_MEMORY_BARRIER) {
+        return _spirv_lower_barrier(ptr, off, wc, op, consts, m);
+    }
     if (op == SPIRV_OP_VARIABLE) {
         if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         if (spirv_word(ptr, off + 3) != SPIRV_SC_FUNCTION) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
@@ -3654,7 +3825,6 @@ fn _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry_id, lsz): i64 
     var body = first + spirv_op_wordcount(spirv_word(ptr, first));
     var r = _spirv_lower_words(ptr, fo, body, types, consts, deco, m, lsz);      # checks the label too
     if (r < 0) { return r; }
-    _spirv_mark_pointers(ptr, body, end);
     r = _spirv_declare_private(ptr, types, m, body);      # behind the label, ahead of all it does (4.6.0)
     if (r < 0) { return r; }
     var ord[8192];      # MIR_MAX_CAP_IDS labels
@@ -3988,6 +4158,11 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     _lower_false = 0;
     _lower_phi_work = 0;
     _lower_scan_work = 0;
+    _lower_group_bytes = 0;
+    _lower_group_stops = 0;
+    # Which variables the entry function uses: the seed pass gives bytes and registers to no other.
+    var fo = _spirv_find_op(ptr, byte_len / 4, SPIRV_HEADER_WORDS, SPIRV_OP_FUNCTION, entry);
+    if (fo >= 0) { _spirv_mark_pointers(ptr, fo, _spirv_find_op(ptr, byte_len / 4, fo, SPIRV_OP_FUNCTION_END, 0)); }
     # ⚠ The return was discarded before 4.4.0, which was safe only while it could not
     # fail. It can now (a short out_bi), and continuing would read an unset table.
     var rb = _spirv_resolve_builtins(ptr, byte_len, spirv_hdr_id_bound(ptr), out_bi, out_bi_len);

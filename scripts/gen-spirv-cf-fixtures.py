@@ -188,6 +188,14 @@ def f64_hi(x):
     return struct.unpack("<2I", struct.pack("<d", x))[1]
 
 
+def ring(i, n, turns):
+    """What lane i of n has after `turns` rounds of a[i] += a[(i + round) % n]."""
+    a = list(range(n))
+    for r in range(1, turns + 1):
+        a = [a[k] + a[(k + r) % n] for k in range(n)]
+    return a[i]
+
+
 def lcg(x, steps):
     """`steps` of x = x * 5 + 7 mod 2^32 (loop_lcg's chain)."""
     for _ in range(steps):
@@ -346,13 +354,22 @@ def collect():
     return kernels, words, nv
 
 
-def lanes(val):
-    """The `want` expression's value for each lane."""
+def lanes(val, size=(64, 1, 1)):
+    """What o[0 .. 127] must hold: the `want` expression for each lane of a 64-lane group, and nothing behind it;
+    for each lane of another group, at most 128."""
+    many = min(size[0] * size[1] * size[2], 2 * LANES)
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested, un_ops, f64_hi))
-    return [eval(val, names, {"i": i}) & 0xFFFFFFFF
-            for i in range(LANES)]
+                                                 ret_nested, un_ops, f64_hi, ring))
+    return [eval(val, names, {"i": i}) & 0xFFFFFFFF if i < many else D for i in range(2 * LANES)]
+
+
+def size_of(words):
+    """The three words of a module's OpExecutionMode LocalSize."""
+    at = 5
+    while words[at] & 0xFFFF != 16 or words[at + 2] != 17:
+        at += words[at] >> 16
+    return tuple(words[at + 3:at + 6])
 
 
 def head_fn(group):
@@ -382,11 +399,12 @@ def build():
     o.append("#")
     o.append("# The v4.4.0 control-flow kernels. cfk_build(k, buf) writes kernel k's SPIR-V into buf")
     o.append(f"# (>= {max(len(words[n]) for n in names) * 4} bytes) and returns its byte length;")
-    o.append("# cfk_want(k, out) fills out[64] (u32) with the lane values a run must produce, or")
+    o.append("# cfk_want(k, out) fills out[CFK_WANT_WORDS] (u32) with what a run must leave in o[], or")
     o.append("# cfk_refuse(k) is the NEGATED error the compile must return (0 = must compile).")
     o.append("")
     o.append(f"var CFK_COUNT = {len(names)};")
     o.append(f"var CFK_MAX_BYTES = {max(len(words[n]) for n in names) * 4};")
+    o.append(f"var CFK_WANT_WORDS = {2 * LANES};")
     o.append("")
     o.append("fn _cfk_w4(b, i, n, w0, w1, w2, w3): i64 {")
     o.append("    store32(b + i * 4, w0);")
@@ -440,11 +458,14 @@ def build():
     o.append("")
     def want_fn(fname, pick):
         o.append(f"fn {fname}(k, out): i64 {{")
+        o.append("    for (var i = 0; i < CFK_WANT_WORDS; i = i + 1) { store32(out + i * 4, 0x%X); }" % D)
         for idx, (name, _, _, meta) in enumerate(kernels):
             kind, val = pick(name, meta)
             if kind != "want":
                 continue
-            vals = lanes(val)
+            vals = lanes(val, size_of(words[name]))
+            while vals and vals[-1] == D:
+                vals.pop()
             o.append(f"    if (k == {idx}) {{")
             o.extend(["    " + line for line in w4_lines("out", vals, 0)])
             o.append("        return 1;")

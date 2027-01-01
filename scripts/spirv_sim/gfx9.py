@@ -8,6 +8,8 @@ as another instruction. Beside the values it checks what an emulator usually for
   - two scalar operands in one vector instruction (the constant bus);
   - a vector instruction while no lane is active (v_readfirstlane would read garbage);
   - the end of the program, or a barrier, with a store that has not landed;
+  - workgroup memory past what RSRC2 grants, or read before anything wrote it;
+  - a wave that ends while another one of its group waits at a barrier;
   - the wait states of v_div_fmas after a VCC write and between two s_setreg of MODE;
   - a division macro whose quotient is not the correctly rounded one;
   - a program counter off the program, and a program that does not end.
@@ -20,7 +22,7 @@ import random
 import re
 import subprocess
 
-from spv import (M32, M64, Hazard, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor, fl, fma, fma32,
+from spv import (M32, M64, Hazard, Mem, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor, fl, fma, fma32,
                  fmax, fmin, flushes, fsqrt, ldexp, mul, op32, op64, s32, set_flush, sub, toi)
 
 WAVE = 64            # lanes of one wave
@@ -118,11 +120,13 @@ def parts(text):
 class Wave:
     """Up to 64 lanes of one workgroup. `run` is a generator: it yields at every s_barrier."""
 
-    def __init__(self, program, desc, mem, lanes, wgid, local_size, seed):
-        """program: disassemble's table; desc: (rsrc1, rsrc2, user SGPRs); lanes: local indices."""
+    def __init__(self, program, desc, mem, lds, lanes, wgid, local_size, seed):
+        """program: disassemble's table; desc: (rsrc1, rsrc2, user SGPRs); lds: the group's memory;
+        lanes: local indices."""
         r = random.Random(seed)
         rsrc1, rsrc2, user = desc
-        self.program, self.mem, self.n = program, mem, len(lanes)
+        self.program, self.mem, self.lds, self.n = program, mem, lds, len(lanes)
+        self.lds_granted = ((rsrc2 >> 15) & 511) * 512
         self.v_granted = ((rsrc1 & 63) + 1) * 4
         self.s_granted = min(102, (((rsrc1 >> 6) & 15) + 1) * 8)
         # every register starts with garbage, and counts as unwritten until something writes it
@@ -144,9 +148,10 @@ class Wave:
         self.exec = (1 << self.n) - 1
         self.vcc, self.scc = r.getrandbits(self.n), r.getrandbits(1)
         self.denorm = 0              # MODE's f32 denormal field: 0 flushes, as RSRC1's FLOAT_MODE says
-        self.vm_issued = 0           # VMEM operations so far; loads and stores count alike, in order
-        self.vm_loads = {}           # register -> number of the load that will write it
-        self.vm_store = 0            # number of the youngest store that may not have landed
+        # By counter (vmcnt: buffers, lgkmcnt: workgroup memory): the operations so far, loads and stores
+        # alike, which land in order; register -> number of the load that will write it; number of the
+        # youngest store that may not have landed.
+        self.issued, self.loads, self.store = [{k: make() for k in ("vm", "lgkm")} for make in (int, dict, int)]
         self.cycle, self.vcc_cycle, self.setreg_cycle = 0, -99, -99
         self.waits = 0
 
@@ -225,7 +230,7 @@ class Wave:
         if first + count > self.v_granted:
             raise Hazard("VGPR past the grant: " + t)
         for q in range(first, first + count):
-            if q in self.vm_loads:
+            if q in self.loads["vm"] or q in self.loads["lgkm"]:
                 raise Hazard("a load into %s is still in flight" % t)
 
     def vwrite(self, t, on, values, n=1):
@@ -254,11 +259,11 @@ class Wave:
             self.cycle += 1
             op, args = parts(text)
             if op == "s_endpgm":
-                if self.vm_store:
+                if any(self.store.values()):
                     raise Hazard("the program ends with a store in flight")
                 return
             if op == "s_barrier":
-                if self.vm_store:
+                if any(self.store.values()):
                     raise Hazard("a barrier with a store in flight")
                 yield
             elif op.startswith(("s_branch", "s_cbranch")):
@@ -267,11 +272,13 @@ class Wave:
                 self.salu(op, args)
             elif op.startswith("global_"):
                 self.memory(op, args, text)
+            elif op.startswith("ds_"):
+                self.shared_memory(op, args, text)
             else:
                 self.valu(op[:-4] if op.endswith(("_e32", "_e64")) else op, args, text)
 
     def branch(self, op, args, pc):
-        if self.vm_loads:
+        if any(self.loads.values()):
             raise Hazard("a load in flight across a branch")
         jump = int(args[0], 0)
         target = pc + 4 * (jump - 65536 if jump >= 32768 else jump)
@@ -322,15 +329,20 @@ class Wave:
             raise Hazard("unknown scalar instruction " + op)
 
     def waitcnt(self, text):
-        """vmcnt(n): at most the n youngest VMEM operations may still be in flight."""
+        """vmcnt(n), lgkmcnt(n): at most the n youngest operations of that kind may still be in flight."""
         self.waits += 1
-        m = re.search(r"vmcnt\((\d+)\)", text)
-        if m is None and text != "0":
+        counts = {k: int(n) for k, n in re.findall(r"\b(vm|lgkm)cnt\((\d+)\)", text)}
+        if text == "0":
+            counts = {"vm": 0, "lgkm": 0}
+        if not counts:
             raise Hazard("s_waitcnt of something else: " + text)
-        landed = self.vm_issued - (int(m.group(1)) if m else 0)
-        self.vm_loads = {reg: seq for reg, seq in self.vm_loads.items() if seq > landed}
-        if self.vm_store <= landed:
-            self.vm_store = 0
+        for kind, n in counts.items():
+            self.landed(kind, self.issued[kind] - n)
+
+    def landed(self, kind, number):
+        self.loads[kind] = {reg: seq for reg, seq in self.loads[kind].items() if seq > number}
+        if self.store[kind] <= number:
+            self.store[kind] = 0
 
     def lanes(self, text):
         on = [lane for lane in range(self.n) if self.exec >> lane & 1]
@@ -354,16 +366,38 @@ class Wave:
             if a % (4 * n):
                 raise Hazard("misaligned address")
             where.append((a >> VA_SHIFT, a & ((1 << VA_SHIFT) - 1)))
-        self.vm_issued += 1
-        if load:
-            self.vwrite(args[0], on, [self.mem.rd(*w, n) for w in where], n)
-            _, first, count = register(args[0])
+        self.access("vm", self.mem, where, on, n, args[0] if load else None, args[1])
+
+    def shared_memory(self, op, args, text):
+        """ds_read / ds_write of workgroup memory: address = the VGPR + the offset field."""
+        on = self.lanes(text)
+        if op not in ("ds_read_b32", "ds_read_b64", "ds_write_b32", "ds_write_b64"):
+            raise Hazard("unknown workgroup memory instruction " + op)
+        imm = re.search(r" offset:(\d+)", args[-1])
+        imm = int(imm.group(1)) if imm else 0
+        args = [x.split()[0] for x in args]
+        load, n = op.startswith("ds_read"), 2 if op.endswith("64") else 1
+        where = []
+        for x in self.vread(args[1 if load else 0], on):
+            a = imm + x
+            if a % (4 * n):
+                raise Hazard("misaligned address")
+            if a + 4 * n > self.lds_granted:
+                raise Hazard("workgroup memory byte %d past the %d granted" % (a, self.lds_granted))
+            where.append(("group", a))
+        self.access("lgkm", self.lds, where, on, n, args[0] if load else None, args[1])
+
+    def access(self, kind, mem, where, on, n, into, data):
+        self.issued[kind] += 1
+        if into:
+            self.vwrite(into, on, [mem.rd(*w, n) for w in where], n)
+            _, first, count = register(into)
             for q in range(first, first + count):
-                self.vm_loads[q] = self.vm_issued
+                self.loads[kind][q] = self.issued[kind]
         else:
-            for w, x in zip(where, self.vread(args[1], on, n)):
-                self.mem.wr(*w, x, n)
-            self.vm_store = self.vm_issued
+            for w, x in zip(where, self.vread(data, on, n)):
+                mem.wr(*w, x, n)
+            self.store[kind] = self.issued[kind]
 
     def constant_bus(self, op, args, text):
         """A vector instruction reads at most one SGPR (or VCC) or one literal."""
@@ -479,11 +513,14 @@ def run_group(program, desc, mem, local_size, wgid, seed=0):
     every stretch, so a read that a barrier should have held back meets memory nobody wrote yet."""
     count = local_size[0] * local_size[1] * local_size[2]
     set_flush(True)
-    waves = [Wave(program, desc, mem, list(range(a, min(a + WAVE, count))), wgid, local_size, seed + a)
+    lds = Mem()
+    waves = [Wave(program, desc, mem, lds, list(range(a, min(a + WAVE, count))), wgid, local_size, seed + a)
              for a in range(0, count, WAVE)]
     alive, r = [w.run() for w in waves], random.Random(seed)
     while alive:
         r.shuffle(alive)
-        # a generator that returns has ended its wave; the barrier waits for the others only
-        alive = [w for w in alive if next(w, "end") is None]
+        ends = [next(w, "end") for w in alive]          # a generator that returns has ended its wave
+        if "end" in ends and None in ends:
+            raise Hazard("a wave ends while another one of its group waits at a barrier")
+        alive = [w for w, end in zip(alive, ends) if end is None]
     return sum(w.waits for w in waves)

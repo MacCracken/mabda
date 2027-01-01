@@ -9,6 +9,7 @@ A kernel has uint variables v0 .. v3 and some of: a uvec3 w, an array q[4], a st
 and b1, a constant table tab[6] and a global g. Everything is 32-bit arithmetic, so there is one right answer. Each invocation
 reads WORDS words of a[] and writes WORDS words of o[]; an early return leaves o[] as it was.
 """
+import math
 import random
 
 from spv import M32, Mem
@@ -281,10 +282,228 @@ def clone(p):
     return [p[0], p[1][:], p[2][:]]
 
 
-def memory(seed):
-    """What the buffers hold before a run, for 32 invocations."""
+# ---- kernels whose invocations talk to each other ---------------------------------------------
+GROUP_HEAD = """#version 450
+layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;
+layout(std430, binding = 0) coherent buffer O { uint o[]; };
+layout(std430, binding = 1) buffer A { uint a[]; };
+%svoid main() {
+  uint i = gl_LocalInvocationIndex, first = gl_WorkGroupID.x * %du, at = (first + i) * 8u;
+  uint v0 = a[at], v1 = a[at + 1u], v2 = i;
+"""
+SIZES = ((8, 1, 1), (64, 1, 1), (65, 1, 1), (100, 1, 1), (128, 1, 1), (4, 8, 5), (2, 3, 32), (130, 1, 1))
+SHARED = {
+    "s": "shared uint s[%d];\n",
+    "t": "struct T { uint n; bool f; uvec2 c; uint d[2]; };\nshared T t[%d];\n",
+    "b": "shared bool b[%d];\n",
+    "one": "shared uint one;\n",
+}
+
+
+class GroupProgram:
+    """Workgroup memory and barriers. In turns, every invocation writes places that are its own this time (i * M + C
+    modulo the group's size, M prime to it), the group stops, and every invocation reads whatever place its own
+    numbers say; and the same through o[]. Turns stand in loops and in ifs whose condition is the same for the
+    whole group, which the compiler cannot know. `barrier` is in the text only between turns."""
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        r = self.r
+        self.size = r.choice(SIZES)
+        self.n = self.size[0] * self.size[1] * self.size[2]
+        self.has = [k for k in SHARED if r.random() < .5] or ["s"]
+        self.loops = 0
+        text, self.steps = self.turns(r.randrange(1, 4), 0)
+        # every place is written before anything reads it
+        start, self.start = self.write(all_of=True)
+        names = "".join(SHARED[k] % self.n if "%" in SHARED[k] else SHARED[k] for k in self.has)
+        self.source = "%s  %s barrier();\n  %s\n  o[at] = v0; o[at + 1u] = v1; o[at + 2u] = v2;\n}\n" % (
+            GROUP_HEAD % (*self.size, names, self.n), start, text)
+
+    def number(self, depth=0):
+        r, q = self.r, self.r.random()
+        if depth > 1 or q < .5:
+            k = r.randrange(3)
+            return "v%d" % k, lambda e: e["v"][k]
+        if q < .6:
+            c = r.choice(NUMBERS)
+            return "%du" % c, lambda e: c
+        o = r.choice(list(ARITHMETIC))
+        a, fa = self.number(depth + 1)
+        b, fb = self.number(depth + 1)
+        return "(%s %s %s)" % (a, o, b), lambda e: ARITHMETIC[o](fa(e), fb(e)) & M32
+
+    def own_place(self):
+        """A place of each invocation's own: text, function."""
+        m = self.r.choice([m for m in (1, 1, 3, 7, 11, self.n - 1) if math.gcd(m, self.n) == 1])
+        c, turn = self.r.randrange(self.n), self.loops and self.r.random() < .5
+        text = "(i * %du + %du%s) %% %du" % (m, c, " + r%d" % self.loops if turn else "", self.n)
+        depth = self.loops
+        return text, lambda e: (e["i"] * m + c + (e["r"][depth] if turn else 0)) % self.n
+
+    def write(self, all_of=False):
+        """What one turn writes: text, a function of (an invocation's variables, the group's memory)."""
+        r, texts, runs = self.r, [], []
+        for what in self.has if all_of else r.sample(self.has, r.randrange(1, len(self.has) + 1)):
+            at, place = self.own_place()
+            x, fx = self.number()
+            y, fy = self.number()
+            bare = all_of or r.random() < .6
+            guard = "" if bare else "if ((%s & 1u) != 0u) " % y
+
+            def put(e, g, what=what, place=place, fx=fx, fy=fy, bare=bare, part=r.randrange(4), lane=r.randrange(self.n)):
+                if what == "one":
+                    if e["i"] == lane:
+                        g["one"] = fx(e)
+                    return
+                if not bare and not fy(e) & 1:
+                    return
+                k, v = place(e), fx(e)
+                if what == "s":
+                    g["s"][k] = v
+                elif what == "b":
+                    g["b"][k] = v > 5
+                elif all_of:
+                    g["t"][k] = [v, v > 7, [e["i"], v], [3, v ^ 9]]
+                elif part == 0:
+                    g["t"][k][0] = v
+                elif part == 1:
+                    g["t"][k][1] = v > 9
+                elif part == 2:
+                    g["t"][k][2] = [v, 1]
+                else:
+                    g["t"][k][3][e["v"][2] & 1] = v
+            part, lane = put.__defaults__[-2:]
+            if what == "one":
+                texts.append("if (i == %du) one = %s;" % (lane, x))
+            elif what == "s":
+                texts.append("%ss[%s] = %s;" % (guard, at, x))
+            elif what == "b":
+                texts.append("%sb[%s] = %s > 5u;" % (guard, at, x))
+            elif all_of:
+                texts.append("{ uint h = %s; t[%s] = T(h, h > 7u, uvec2(i, h), uint[2](3u, h ^ 9u)); }" % (x, at))
+            else:
+                texts.append(guard + ["t[%s].n = %s;", "t[%s].f = %s > 9u;", "t[%s].c = uvec2(%s, 1u);",
+                                      "t[%s].d[v2 & 1u] = %s;"][part] % (at, x))
+            runs.append(put)
+
+        def go(e, g):
+            for run in runs:
+                run(e, g)
+        return " ".join(texts), go
+
+    def read(self):
+        """Take a few numbers out of the group's memory, from any place."""
+        r, texts, runs = self.r, [], []
+        for _ in range(r.randrange(1, 3)):
+            what, into, (x, fx) = r.choice(self.has), r.randrange(3), self.number(1)
+            part = r.randrange(4)
+            o = r.choice(["+", "^", "-"])
+            here = "(%s) %% %du" % (x, self.n)
+            text = {"s": "s[%s]" % here, "b": "(b[%s] ? 3u : 8u)" % here, "one": "one",
+                    "t": ["t[%s].n", "(t[%s].f ? 5u : 6u)", "t[%s].c.y", "t[%s].d[v0 & 1u]"][part] % here}[what]
+
+            def get(e, g, what=what, into=into, fx=fx, part=part, o=o):
+                k, v = fx(e) % self.n, e["v"]
+                if what == "one":
+                    got = g["one"]
+                elif what == "s":
+                    got = g["s"][k]
+                elif what == "b":
+                    got = 3 if g["b"][k] else 8
+                else:
+                    t = g["t"][k]
+                    got = [t[0], 5 if t[1] else 6, t[2][1], t[3][v[0] & 1]][part]
+                v[into] = ARITHMETIC[o](v[into], got) & M32
+            texts.append("v%d = v%d %s %s;" % (into, into, o, text))
+            runs.append(get)
+
+        def go(e, g):
+            for run in runs:
+                run(e, g)
+        return " ".join(texts), go
+
+    def through_buffer(self):
+        """Each writes its own word of o[], all stop, each reads another's."""
+        x, fx = self.number()
+        y, fy = self.number(1)
+        k = self.r.randrange(3)
+        text = ("o[at + 7u] = %s; memoryBarrierBuffer(); barrier(); v%d ^= o[(first + (%s) %% %du) * 8u + 7u]; "
+                "memoryBarrierBuffer(); barrier();" % (x, k, y, self.n))
+
+        def put(e, g):
+            g["o"][e["i"]] = fx(e)
+
+        def get(e, g):
+            e["v"][k] ^= g["o"][fy(e) % self.n]
+        return text, [("each", put), ("each", get)]
+
+    def turns(self, n, depth):
+        """Returns text and steps: ("each", f) for every invocation, ("loop", turns, steps), ("if", f, steps)."""
+        r, texts, steps = self.r, [], []
+        for _ in range(n):
+            q = r.random()
+            if q < .25 and depth < 2:
+                self.loops += 1
+                name, many = self.loops, r.randrange(1, 4)
+                body, inner = self.turns(r.randrange(1, 3), depth + 1)
+                self.loops -= 1
+                varies = r.random() < .4
+                limit = "gl_WorkGroupID.x %% 2u + %du" % many if varies else "%du" % many
+                texts.append("for (uint r%d = 0u; r%d < %s; r%d++) { %s }" % (name, name, limit, name, body))
+                steps.append(("loop", lambda wx, many=many, varies=varies: wx % 2 + many if varies else many, name, inner))
+            elif q < .4 and depth < 2:
+                body, inner = self.turns(1, depth + 1)
+                k, here = r.randrange(self.n), "s" in self.has and r.random() < .6
+                # no one may write s[] again before all have read it
+                texts.append(("{ bool c = (s[%du] & 1u) == 0u; barrier(); if (c) { %s } }" % (k, body)) if here
+                             else "if (gl_WorkGroupID.x == 0u) { %s }" % body)
+                steps.append(("if", lambda g, wx, k=k, here=here: not g["s"][k] & 1 if here else wx == 0, inner))
+            elif q < .5:
+                text, inner = self.through_buffer()
+                texts.append(text)
+                steps += inner
+            else:
+                a, fa = self.write()
+                b, fb = self.read()
+                texts.append("%s barrier(); %s barrier();" % (a, b))
+                steps += [("each", fa), ("each", fb)]
+        return " ".join(texts), steps
+
+    def reference(self, mem, wx):
+        """Run group wx over `mem`, every step by every invocation before the next."""
+        lanes = []
+        for i in range(self.n):
+            at = WORDS * (wx * self.n + i)
+            lanes.append(dict(i=i, v=[mem.rd(1, 4 * at), mem.rd(1, 4 * at + 4), i], r={}))
+        g = dict(s=[0] * self.n, b=[False] * self.n, t=[None] * self.n, one=0, o={})
+
+        def run(steps):
+            for step in steps:
+                if step[0] == "each":
+                    for e in lanes:
+                        step[1](e, g)
+                elif step[0] == "if":
+                    if step[1](g, wx):
+                        run(step[2])
+                else:
+                    for turn in range(step[1](wx)):
+                        for e in lanes:
+                            e["r"][step[2]] = turn
+                        run(step[3])
+        run([("each", self.start)] + self.steps)
+        for e in lanes:
+            at = WORDS * (wx * self.n + e["i"])
+            for k in range(3):
+                mem.wr(0, 4 * (at + k), e["v"][k])
+            if e["i"] in g["o"]:
+                mem.wr(0, 4 * (at + 7), g["o"][e["i"]])
+
+
+def memory(seed, lanes=LANES):
+    """What the buffers hold before a run, for four groups."""
     r, mem = random.Random(seed * 11 + 3), Mem()
-    for i in range(32 * WORDS):
+    for i in range(4 * lanes * WORDS):
         mem.wr(0, 4 * i, UNTOUCHED)
         mem.wr(1, 4 * i, r.choice([0, 1, 2, 3, 5, M32, r.getrandbits(32), r.getrandbits(4)]))
     return mem

@@ -347,7 +347,7 @@ class Mem:
     def rd(self, binding, off, n=1):
         """n 1 or 2 words, as one int."""
         if (binding, off) not in self.d:
-            raise Hazard("read of unset memory, binding %d byte %d" % (binding, off))
+            raise Hazard("read of unset memory, binding %s byte %d" % (binding, off))
         x = self.d[(binding, off)]
         return x if n == 1 else x | self.d[(binding, off + 4)] << 32
 
