@@ -1227,6 +1227,11 @@ fn test_spirv_lower_vec_binop_fold() {
     return 0;
 }
 
+# The constant part of the access instruction `i`'s address (4.6.0: bits 8 and up of its flags).
+fn _lw_near(m, i): i64 { return mir_instr_flags(m, i) >> 8; }
+# The constant part of pointer value `id`'s address.
+fn _lw_at(m, id): i64 { return mir_ptr_const_off(m, mir_val_payload(m, id)); }
+
 # N.10c — vector OpLoad/OpStore scalarize to N consecutive 4-byte accesses (off_id + j*4).
 # Tested via the helpers directly: a vec4 element PTR (off_id 5) loads into 4 components, then
 # a vec4 value stores back; non-vector / mismatched-count stores fail loud.
@@ -1238,54 +1243,98 @@ fn test_spirv_lower_vec_load_store() {
     var blocks[64];
     mir_mod_init(&m, &vals, 2560, &instrs, 1024, &ptrs, 256, &blocks, 32, 40);
     mir_set_const(&m, 5, MIR_T_U32, 64);   # stand-in off_id (a non-vector value id)
-    var pr = mir_add_ptr(&m, 10, 0, MIR_T_F32 | (4 << 8), 5, 0, 1);   # PTR: elem vec4<f32>, off_id 5
+    var pr = mir_add_ptr(&m, 10, 0, MIR_T_F32 | (4 << 8), 5, 0, 0);   # PTR: elem vec4<f32>, off_id 5
     assert_eq(pr, 0, "ptr added");
     assert_eq(mir_type_count(mir_ptr_elem_type(&m, 0)), 4, "elem is vec4");
-    # vec4 load -> 4 LOADs (off 5, then IADD off+4/+8/+12) interleaved = 7 instrs
-    assert_eq(_spirv_lower_vec_load(&m, 11, mir_ptr_elem_type(&m, 0), 4, 5, 0), 0, "vec load ok");
+    # vec4 load -> 4 LOADs at off 5, whose constant parts are 0, 4, 8 and 12 (4.6.0: no additions)
+    assert_eq(_spirv_lower_vec_load(&m, 11, mir_ptr_elem_type(&m, 0), 4, 0), 0, "vec load ok");
     assert_eq(mir_is_vector(&m, 11), 1, "load result is a vector");
     assert_eq(mir_type_count(mir_val_type(&m, 11)), 4, "load result vec4");
-    assert_eq(mir_n_instrs(&m), 7, "vec4 load = 4 LOAD + 3 IADD");
-    assert_eq(mir_instr_op(&m, 0), MIR_OP_LOAD, "comp0 LOAD");
-    assert_eq(mir_instr_a(&m, 0), 5, "comp0 offset = off_id (no add)");
-    assert_eq(mir_instr_op(&m, 1), MIR_OP_IADD, "comp1 offset IADD");
-    assert_eq(mir_instr_a(&m, 1), 5, "IADD base = off_id");
-    assert_eq(mir_instr_b(&m, 1), 4, "IADD +4");
-    assert_eq(mir_instr_op(&m, 2), MIR_OP_LOAD, "comp1 LOAD");
-    assert_eq(mir_instr_b(&m, 5), 12, "comp3 offset +12");
-    assert_eq(mir_instr_op(&m, 6), MIR_OP_LOAD, "comp3 LOAD");
-    assert_eq(mir_vec_comp(&m, 11, 0), mir_instr_result(&m, 0), "vec comp0 = LOAD0 result");
-    assert_eq(mir_vec_comp(&m, 11, 3), mir_instr_result(&m, 6), "vec comp3 = LOAD3 result");
-    # vec4 store of a vector value -> 4 STOREs (+ 3 IADD)
+    assert_eq(mir_n_instrs(&m), 4, "vec4 load = 4 LOAD");
+    for (var c = 0; c < 4; c = c + 1) {
+        assert_eq(mir_instr_op(&m, c), MIR_OP_LOAD, "a LOAD for each component");
+        assert_eq(mir_instr_a(&m, c), 5, "  at off_id");
+        assert_eq(_lw_near(&m, c), c * 4, "  4 bytes on each time");
+        assert_eq(mir_vec_comp(&m, 11, c), mir_instr_result(&m, c), "  and its result the component");
+    }
+    # vec4 store of a vector value -> 4 STOREs
     mir_set_const(&m, 13, MIR_T_F32, 0); mir_set_const(&m, 14, MIR_T_F32, 0);
     mir_set_const(&m, 15, MIR_T_F32, 0); mir_set_const(&m, 16, MIR_T_F32, 0);
     mir_set_vector(&m, 12, MIR_T_F32 | (4 << 8), 13 | (14 << 16) | (15 << 32) | (16 << 48));
     var n0 = mir_n_instrs(&m);
-    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 5, 0, 12), 0, "vec store ok");
-    assert_eq(mir_n_instrs(&m), n0 + 7, "vec4 store = 4 STORE + 3 IADD");
+    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 0, 12), 0, "vec store ok");
+    assert_eq(mir_n_instrs(&m), n0 + 4, "vec4 store = 4 STORE");
     assert_eq(mir_instr_op(&m, n0 + 0), MIR_OP_STORE, "store0");
     assert_eq(mir_instr_c(&m, n0 + 0), 13, "store0 value = comp0");
-    assert_eq(mir_instr_op(&m, n0 + 6), MIR_OP_STORE, "store3");
-    assert_eq(mir_instr_c(&m, n0 + 6), 16, "store3 value = comp3");
+    assert_eq(mir_instr_op(&m, n0 + 3), MIR_OP_STORE, "store3");
+    assert_eq(mir_instr_c(&m, n0 + 3), 16, "store3 value = comp3");
+    assert_eq(_lw_near(&m, n0 + 3), 12, "  at +12");
     # storing a scalar, or a mismatched-count vector, to a vec4 ptr fails loud
-    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 5, 0, 13) < 0, 1, "scalar->vec store fails");
+    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 0, 13) < 0, 1, "scalar->vec store fails");
     mir_set_vector(&m, 17, MIR_T_F32 | (2 << 8), 13 | (14 << 16));
-    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 5, 0, 17) < 0, 1, "count mismatch store fails");
-    # vec2 load -> 2 LOAD + 1 IADD = 3 instrs; vec3 load -> 3 LOAD + 2 IADD = 5 instrs
+    assert_eq(_spirv_lower_vec_store(&m, MIR_T_F32 | (4 << 8), 4, 0, 17) < 0, 1, "count mismatch store fails");
     var n2 = mir_n_instrs(&m);
-    assert_eq(_spirv_lower_vec_load(&m, 18, MIR_T_F32 | (2 << 8), 2, 5, 0), 0, "vec2 load ok");
-    assert_eq(mir_n_instrs(&m), n2 + 3, "vec2 load = 2 LOAD + 1 IADD");
+    assert_eq(_spirv_lower_vec_load(&m, 18, MIR_T_F32 | (2 << 8), 2, 0), 0, "vec2 load ok");
+    assert_eq(mir_n_instrs(&m), n2 + 2, "vec2 load = 2 LOAD");
     assert_eq(mir_type_count(mir_val_type(&m, 18)), 2, "vec2 load result");
     var n3 = mir_n_instrs(&m);
-    assert_eq(_spirv_lower_vec_load(&m, 19, MIR_T_F32 | (3 << 8), 3, 5, 0), 0, "vec3 load ok");
-    assert_eq(mir_n_instrs(&m), n3 + 5, "vec3 load = 3 LOAD + 2 IADD");
+    assert_eq(_spirv_lower_vec_load(&m, 19, MIR_T_F32 | (3 << 8), 3, 0), 0, "vec3 load ok");
+    assert_eq(mir_n_instrs(&m), n3 + 3, "vec3 load = 3 LOAD");
     assert_eq(mir_type_count(mir_val_type(&m, 19)), 3, "vec3 load result");
-    assert_eq(mir_instr_b(&m, n3 + 3), 8, "vec3 comp2 offset +8");   # last IADD before the 3rd LOAD
+    assert_eq(_lw_near(&m, n3 + 2), 8, "vec3 comp2 offset +8");
+    return 0;
+}
+
+# 4.6.0 — what an access holds of its address and what goes into its register (_spirv_address): 4,095 on GFX9 for a
+# buffer, 65,535 for Workgroup memory, 2^23 - 1 on SM75, where a number alone needs no register at all.
+fn test_spirv_address_split() {
+    var m[80];
+    var vals[2560];
+    var instrs[1024];
+    var ptrs[256];
+    var blocks[64];
+    mir_mod_init(&m, &vals, 2560, &instrs, 1024, &ptrs, 256, &blocks, 32, 40);
+    mir_set_const(&m, 5, MIR_T_U32, 64);                       # stand-in for a value
+    mir_add_ptr(&m, 10, 0, MIR_T_U32, 5, 4088, 0);             # 0: a value and 4,088
+    mir_add_ptr(&m, 11, 0, MIR_T_U32, 0, 8192, 0);             # 1: a number alone
+    mir_add_ptr(&m, 12, MIR_PTR_WG, MIR_T_U32, 5, 4096, 0);    # 2: Workgroup memory
+    var ad[16];
+    _lower_far = 0;
+    spirv_lower_set_target(SPIRV_TARGET_GFX9);
+    assert_eq(_spirv_address(&m, 0, 4, &ad), 0, "4,092 behind a value");
+    assert_eq(load64(&ad), 5, "  the value's register");
+    assert_eq(load64(&ad + 8), MIR_FLAG_B_IMM | (4092 << 8), "  and 4,092 in the access");
+    assert_eq(_spirv_address(&m, 0, 8, &ad), 0, "4,096 is one too many");
+    assert_eq(mir_instr_op(&m, 0), MIR_OP_IADD, "  4,096 is added to the register");
+    assert_eq(mir_instr_b(&m, 0), 4096, "  ");
+    assert_eq(load64(&ad + 8), MIR_FLAG_B_IMM, "  nothing is left for the access");
+    var far = load64(&ad);
+    assert_eq(_spirv_address(&m, 0, 12, &ad), 0, "the next word");
+    assert_eq(load64(&ad), far, "  takes the same register");
+    assert_eq(load64(&ad + 8), MIR_FLAG_B_IMM | (4 << 8), "  4 bytes on");
+    assert_eq(mir_n_instrs(&m), 1, "  one addition in all");
+    _lower_cur_label = _lower_cur_label + 1;
+    _spirv_address(&m, 0, 12, &ad);
+    assert_eq(mir_n_instrs(&m), 2, "another block makes its own: that one may not have been run");
+    assert_eq(_spirv_address(&m, 1, 20, &ad), 0, "a number alone, 8,212");
+    assert_eq(mir_instr_op(&m, 2), MIR_OP_VMOV, "  needs a register on GFX9");
+    assert_eq(mir_instr_a(&m, 2), 8192, "  with what the access cannot hold");
+    assert_eq(load64(&ad + 8) >> 8, 20, "  and 20 in the access");
+    _spirv_address(&m, 2, 61436, &ad);
+    assert_eq(load64(&ad + 8) >> 8, 65532, "Workgroup memory holds 16 bits");
+    spirv_lower_set_target(SPIRV_TARGET_SM75);
+    _spirv_address(&m, 1, 20, &ad);
+    assert_eq(load64(&ad), 8212, "SM75: the number");
+    assert_eq(load64(&ad + 8), MIR_FLAG_A_IMM | MIR_FLAG_B_IMM, "  is the address");
+    _spirv_address(&m, 0, 0x7FF000, &ad);
+    assert_eq(load64(&ad + 8) >> 8, 0x7FFFF8, "23 bits beside a register");
+    spirv_lower_set_target(SPIRV_TARGET_GFX9);
+    assert_eq(_spirv_address(&m, 1, 0x7FFFFFFF, &ad), 0 - MIR_ERR_OVERFLOW, "past 2^31 is refused");
     return 0;
 }
 
 # N.10c — vector OpAccessChain uses the std430 element stride (vec2 -> 8, vec4 -> 16); a
-# constant index VMOV-materializes index*stride.
+# constant index is a number in the pointer's record, for the access to hold (4.6.0).
 fn test_spirv_lower_vec_access_chain() {
     var buf[64];
     memset(&buf, 0, 64);
@@ -1325,8 +1374,8 @@ fn test_spirv_lower_vec_access_chain() {
     assert_eq(_spirv_lower_one_instr(&buf, 9, 6, 65, &types, &consts, &deco, &m, &lsz), 0, "vec access-chain ok");
     assert_eq(mir_val_kind(&m, 40), MIR_VK_PTR, "%40 is a PTR");
     assert_eq(mir_type_count(mir_ptr_elem_type(&m, mir_val_payload(&m, 40))), 4, "ptr elem vec4");
-    assert_eq(mir_instr_op(&m, 0), MIR_OP_VMOV, "const index -> VMOV offset");
-    assert_eq(mir_instr_a(&m, 0), 16, "offset = index 1 * std430 vec4 stride 16");
+    assert_eq(mir_n_instrs(&m), 0, "const index -> no instruction");
+    assert_eq(_lw_at(&m, 40), 16, "offset = index 1 * std430 vec4 stride 16");
     # dynamic index (non-const) -> IMUL(index, stride=16). %22 is a non-const value.
     mir_set_builtin(&m, 22, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);
     store32(&buf + 40, 8); store32(&buf + 44, 41); store32(&buf + 48, 30);
@@ -1345,8 +1394,8 @@ fn test_spirv_lower_vec_access_chain() {
     store32(&buf + 52, 20); store32(&buf + 56, 21);   # const index 1
     var nv2 = mir_n_instrs(&m);
     assert_eq(_spirv_lower_one_instr(&buf, 9, 6, 65, &types, &consts, &deco, &m, &lsz), 0, "vec2 access-chain ok");
-    assert_eq(mir_instr_op(&m, nv2), MIR_OP_VMOV, "vec2 const index -> VMOV");
-    assert_eq(mir_instr_a(&m, nv2), 8, "offset = index 1 * std430 vec2 stride 8");
+    assert_eq(mir_n_instrs(&m), nv2, "vec2 const index -> no instruction");
+    assert_eq(_lw_at(&m, 42), 8, "offset = index 1 * std430 vec2 stride 8");
     return 0;
 }
 
@@ -1665,13 +1714,13 @@ fn test_spirv_lower_access_chain_variants() {
     var instrs[1024];
     var ptrs[128];
     var blocks[32];
-    # constant array index -> the byte offset is VMOV-materialized into a VGPR (N.10b: the
-    # FLAT emitter needs a VGPR per-lane offset), so the ptr has an offset value and const_off 0.
+    # constant array index -> the byte offset is a number in the record, and the access puts it into a
+    # register and its own field (4.6.0; N.10b had put it into a VGPR at the chain).
     var n = _spv_build_saxpy(&buf);
     store32(&buf + 468, 16);   # first access chain array index %19 -> %16 (const 0)
     assert_eq(_spv_saxpy_lower(&buf, n, &m, &vals, &instrs, &ptrs, &blocks), 0, "const-index lower ok");
-    assert_eq(mir_ptr_off_id(&m, 0) != 0, 1, "const index -> VGPR-materialized offset");
-    assert_eq(mir_ptr_const_off(&m, 0), 0, "const_off folded into the VGPR (0)");
+    assert_eq(mir_ptr_off_id(&m, 0), 0, "const index -> no value");
+    assert_eq(mir_ptr_const_off(&m, 0), 0, "const_off 0");
     # integer const array index whose byte offset overflows i32 -> MIR_ERR_OVERFLOW.
     # Repoint %15 to the uint type so it is an integer const of value 0x40000000.
     _spv_build_saxpy(&buf);
@@ -2842,11 +2891,11 @@ fn test_spirv_lower_chain_member0() {
     mir_set_builtin(&m, 41, MIR_T_U32, MIR_BI_LOCAL_INVOC_ID);       # a dynamic index
     # the nested struct: the member's Offset, not index * 4
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "s.c lowers");
-    assert_eq(mir_instr_op(&m, 0), MIR_OP_VMOV, "  a constant offset");
-    assert_eq(mir_instr_a(&m, 0), 20, "  member 2's Offset 20 (was 2 * 4)");
+    assert_eq(mir_ptr_off_id(&m, mir_val_payload(&m, 40)), 0, "  a constant offset");
+    assert_eq(_lw_at(&m, 40), 20, "  member 2's Offset 20 (was 2 * 4)");
     store32(&buf + (at + 5) * 4, 21);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "s.b lowers");
-    assert_eq(mir_instr_a(&m, 1), 8, "  member 1's Offset 8 (was 1 * 4)");
+    assert_eq(_lw_at(&m, 40), 8, "  member 1's Offset 8 (was 1 * 4)");
     store32(&buf + (at + 5) * 4, 23);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), bad, "no member 3: refused");
     store32(&buf + (at + 5) * 4, 41);
@@ -2863,15 +2912,15 @@ fn test_spirv_lower_chain_member0() {
     store32(&buf + (at + 1) * 4, 8);
     var n0 = mir_n_instrs(&m);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "a column lowers");
-    assert_eq(mir_instr_a(&m, n0), 64, "  column 2 * MatrixStride 32 (was 2 * a vec2's 8)");
+    assert_eq(_lw_at(&m, 40), 64, "  column 2 * MatrixStride 32 (was 2 * a vec2's 8)");
     store32(&buf + (at + 5) * 4, 41);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "a dynamic column too");
-    assert_eq(mir_instr_op(&m, n0 + 1), MIR_OP_IMUL, "  index * step");
-    assert_eq(mir_instr_b(&m, n0 + 1), 32, "  by MatrixStride");
+    assert_eq(mir_instr_op(&m, n0), MIR_OP_IMUL, "  index * step");
+    assert_eq(mir_instr_b(&m, n0), 32, "  by MatrixStride");
     store32(&buf + (mdc + 3) * 4, 4);                                # RowMajor
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0,
       "a RowMajor column lowers (4.6.0)");
-    assert_eq(mir_instr_b(&m, n0 + 2), 4, "  one component further for each column");
+    assert_eq(mir_instr_b(&m, n0 + 1), 4, "  one component further for each column");
     assert_eq(mir_ptr_comp_step(&m, mir_val_payload(&m, 40)), 32, "  its own components MatrixStride apart");
     store32(&buf + (mdc + 3) * 4, SPIRV_DECO_COL_MAJOR);
     store32(&buf + (mdm + 3) * 4, SPIRV_DECO_OFFSET);
@@ -2887,7 +2936,7 @@ fn test_spirv_lower_chain_member0() {
         store32(&buf + (at + 1) * 4, 9); store32(&buf + (at + 5) * 4, 22);
         n0 = mir_n_instrs(&m);
         assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "bufs[0].c lowers");
-        assert_eq(mir_instr_a(&m, n0), 20, "  member 2's Offset 20 (was 2 * 4)");
+        assert_eq(_lw_at(&m, 40), 20, "  member 2's Offset 20 (was 2 * 4)");
         store32(&buf + (at + 4) * 4, 21);
         assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz),
           0 - LOWER_ERR_BUFFER_ARRAY, "bufs[1].c is another binding: refused");
@@ -2907,7 +2956,7 @@ fn test_spirv_lower_chain_member0() {
     store32(&buf + blk * 4, 6);
     n0 = mir_n_instrs(&m);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "v.y lowers");
-    assert_eq(mir_instr_a(&m, n0), 4, "  component 1 at byte 4");
+    assert_eq(_lw_at(&m, 40), 4, "  component 1 at byte 4");
     store32(&buf + (at + 5) * 4, 22);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), bad,
       "a vec2 has no component 2");
@@ -3501,6 +3550,7 @@ fn main(): i64 {
     test_spirv_lower_vec_binop();
     test_spirv_lower_vec_binop_fold();
     test_spirv_lower_vec_load_store();
+    test_spirv_address_split();
     test_spirv_lower_vec_access_chain();
     test_spirv_lower_constant_composite();
     test_spirv_array_stride();

@@ -137,6 +137,7 @@ def differences(want, got, n=3):
 
 
 # ---- the corpus -------------------------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
 def fixtures():
     spec = importlib.util.spec_from_file_location("fixtures", os.path.join(ROOT, "scripts", "gen-spirv-cf-fixtures.py"))
     module = importlib.util.module_from_spec(spec)
@@ -144,12 +145,9 @@ def fixtures():
     return module
 
 
-A_WORDS = 1024            # of each buffer, as the card gates seed them
-
-
 def corpus_memory(untouched):
     mem = Mem()
-    for i in range(A_WORDS):
+    for i in range(fixtures().SEED_WORDS):
         mem.wr(0, 4 * i, i)
         mem.wr(1, 4 * i, untouched)
     return mem

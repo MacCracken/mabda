@@ -47,6 +47,7 @@ SRC = os.path.join(ROOT, "tests", "spirv", "control_flow")
 OUT = os.path.join(ROOT, "tests", "tcyr", "spirv_cf_kernels.cyr")
 D = 0xDEADBEEF
 LANES = 64
+SEED_WORDS = 2048           # of a[] and of o[], in both card programs and the simulation
 
 
 def nest_body(depth):
@@ -405,6 +406,7 @@ def build():
     o.append(f"var CFK_COUNT = {len(names)};")
     o.append(f"var CFK_MAX_BYTES = {max(len(words[n]) for n in names) * 4};")
     o.append(f"var CFK_WANT_WORDS = {2 * LANES};")
+    o.append(f"var CFK_SEED_WORDS = {SEED_WORDS};")
     o.append("")
     o.append("fn _cfk_w4(b, i, n, w0, w1, w2, w3): i64 {")
     o.append("    store32(b + i * 4, w0);")
