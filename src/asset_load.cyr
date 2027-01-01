@@ -85,7 +85,7 @@ fn gpu_ctx_supports_format(ctx, fmt): i64 {
 # ----------------------------------------------------------------
 # gpu_ktx2_info and gpu_dds_info read it from the file's header, without a context and without touching
 # the levels. Their `out` is GPU_TEXFILE_INFO_SIZE bytes, nine i64:
-const GPU_TEXFILE_WIDTH    = 0;    # 1 .. 8192
+const GPU_TEXFILE_WIDTH    = 0;    # 1 .. 8192; of a 3D texture 1 .. 2048, as its height and depth
 const GPU_TEXFILE_HEIGHT   = 8;    # 1 .. 8192
 const GPU_TEXFILE_FORMAT   = 16;   # a MABDA_TEXFMT_* id
 const GPU_TEXFILE_LEVELS   = 24;   # the levels that are in the file: 1 .. the whole chain of its size
@@ -93,7 +93,7 @@ const GPU_TEXFILE_LAYERS   = 32;   # 1 .. 256; 1 for a file that is no array
 const GPU_TEXFILE_FACES    = 40;   # 6 for a cube, else 1
 const GPU_TEXFILE_PACKED   = 48;   # KTX2_SC_NONE, _ZSTD or _ZLIB: whether a load needs a decoder. A DDS never does
 const GPU_TEXFILE_GENERATE = 56;   # 1: a KTX2 that holds one level and asks for the others to be made
-const GPU_TEXFILE_DEPTH    = 64;   # the slices of a 3D texture, and 0 for every other file
+const GPU_TEXFILE_DEPTH    = 64;   # the slices of a 3D texture (1 .. 2048), and 0 for every other file
 const GPU_TEXFILE_INFO_SIZE = 72;
 
 # 4.6.0: a refusal of a call that returns its code: the reason goes to the error channel.
@@ -135,6 +135,9 @@ fn _asset_into_unfit(ctx, tex, layer, fi, layers_out): i64 {
     if (load64(fi + GPU_TEXFILE_LAYERS) * load64(fi + GPU_TEXFILE_FACES) > 1) {
         return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file has layers or faces of its own");
     }
+    if (load64(fi + GPU_TEXFILE_DEPTH) != 0) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file holds a 3D texture, which is no layer");
+    }
     if (load64(&ti + _TEX_INFO_DEPTH) != 0) {
         return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the texture is a 3D one (gpu_texture_write_box)");
     }
@@ -160,6 +163,27 @@ fn _asset_into_unfit(ctx, tex, layer, fi, layers_out): i64 {
         return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file has another number of levels");
     }
     return 0;
+}
+
+# 4.6.0: the bytes of one level: all slices of a 3D texture (`depth` of them at level 0, half as many at each
+# further one), or one image (`depth` 0). 0 for a size that mabda_texfmt_data_size does not take. At most
+# 2048 x 2048 x 2048 texels of 8 bytes, 2^36: no product here can wrap.
+fn _asset_level_bytes(fmt, width, height, depth, level): i64 {
+    var n = mabda_texfmt_data_size(fmt, mip_level_dim(width, level), mip_level_dim(height, level));
+    if (depth == 0) { return n; }
+    return n * mip_level_dim(depth, level);
+}
+
+# Are the sides of a 3D texture 1 .. 2048 each?
+fn _asset_3d_sides_ok(width, height, depth): bool {
+    if (depth < 1 || depth > MABDA_MAX_TEXTURE_DIM_3D) { return false; }
+    return validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_3D) == 0;
+}
+
+# The levels of the whole chain, which is that of three sides for a 3D texture.
+fn _asset_chain(width, height, depth): i64 {
+    if (depth == 0) { return mip_level_count(width, height); }
+    return mip_level_count_3d(width, height, depth);
 }
 
 # The backend's write that reaches every level of one layer, as a slot of its table: a layer of several,
@@ -406,12 +430,15 @@ fn _asset_create_2d(ctx, width, height, fmt, levels): i64 {
 # and write_layer_level. gpu_ctx_supports_format answers for the format only, and RGBA8
 # answers 1 on every context, so on NVIDIA, which fills none of these, an RGBA8 KTX2 / DDS
 # passed the gate, had its levels checked (and its budget), then failed at create as
-# GPU_ERR_TEXTURE. Both loaders now refuse it before that, as GPU_ERR_FORMAT_UNSUPPORTED.
-fn _asset_backend_can_load(ctx, levels, layers, faces): bool {
+# GPU_ERR_TEXTURE. Both loaders now refuse it before that, as GPU_ERR_FORMAT_UNSUPPORTED. 4.6.0: `depth`
+# is not 0 for a 3D texture, whose create only wgpu has.
+fn _asset_backend_can_load(ctx, levels, layers, faces, depth): bool {
     var b = gpu_ctx_backend(ctx);
     var create = BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE;
     var write = BACKEND_SLOT_TEXTURE_WRITE_LEVEL;
-    if (layers * faces > 1) {
+    if (depth != 0) {
+        create = BACKEND_SLOT_TEXTURE_CREATE_3D;
+    } elif (layers * faces > 1) {
         create = BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY;
         if (faces == 6) { create = BACKEND_SLOT_TEXTURE_CREATE_CUBE; }
         write = BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL;
@@ -563,7 +590,7 @@ fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     }
     # 4.5.3 (audit): and the backend must have the create / write this file's shape takes
     # (NVIDIA has none of them, whatever the format), before the levels are checked.
-    if (_asset_backend_can_load(ctx, mipc, layers, faces) == 0) {
+    if (_asset_backend_can_load(ctx, mipc, layers, faces, 0) == 0) {
         var nwhy = "DDS: this backend has no create for this texture (sampleable, mipped, array or cube)";
         return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, nwhy);
     }
@@ -611,8 +638,9 @@ fn gpu_texture_load_dds(ctx, bytes, len): i64 {
 }
 
 # ----------------------------------------------------------------
-# KTX2 (AL.4) - 2D textures (mipped or not), and single-level arrays and cubes
-# (v3.4 AA.6b), stored or Zstandard / ZLIB supercompressed (4.5.0).
+# KTX2 (AL.4) - 2D textures (mipped or not), single-level arrays and cubes
+# (v3.4 AA.6b), and 3D textures (mipped or not, 4.6.0), stored or Zstandard / ZLIB
+# supercompressed (4.5.0).
 # ----------------------------------------------------------------
 # Layout: 12-byte identifier, then the header (vkFormat@12, typeSize@16,
 # pixelWidth@20, pixelHeight@24, pixelDepth@28, layerCount@32, faceCount@36,
@@ -712,12 +740,36 @@ fn _ktx2_lc0_compressed(bytes): bool {
     return mabda_texfmt_is_compressed(fmt);
 }
 
+# 4.6.0: the slices of the 3D texture that a KTX2 file holds (_ktx2_header_ok passed), or 0 when it holds
+# none. A pixelDepth of 0 or 1 is a 2D texture, as it always was here.
+fn _ktx2_depth(bytes): i64 {
+    var depth = load32(bytes + 28) & 0xFFFFFFFF;
+    if (depth > 1) { return depth; }
+    return 0;
+}
+
+# 4.6.0: why mabda makes no 3D texture of a KTX2 file that holds one, or 0: gpu_texture_create_3d takes
+# neither layers nor faces, and no compressed format.
+fn _ktx2_3d_why(bytes): i64 {
+    if (load32(bytes + 32) > 1 || load32(bytes + 36) != 1) {
+        return "KTX2: a 3D texture with layers or faces, which mabda does not load";
+    }
+    var fmt = mabda_texfmt_from_vk_format(load32(bytes + 12));
+    if (fmt >= 0) {
+        if (mabda_texfmt_is_color_target(fmt) == 0) {
+            return "KTX2: a 3D texture in a compressed format, which mabda does not load (wgpu has none)";
+        }
+    }
+    return 0;
+}
+
 # Parse a KTX2 header into `out` (64 bytes): +0 MABDA_TEXFMT_*, +8 width, +16 height, +24 levels,
 # +32 layers, +40 faces, +48 sRGB, +56 supercompressionScheme (4.5.0). Returns 0 on success, or
 # GPU_ERR_CONTAINER_PARSE (bad identifier / truncated / 1D / levelCount 0 with a block-compressed
 # format / a cube whose faces are not square) or GPU_ERR_FORMAT_UNSUPPORTED (BasisLZ or an
-# undefined supercompression, a cube array, a mipped array / cube, a volume (3D), or an unmapped
-# vkFormat). +24 is the levels the file holds: 1 for levelCount 0, which also asks the loader to
+# undefined supercompression, a cube array, a mipped array / cube, a 3D texture with layers, faces or a
+# compressed format, or an unmapped vkFormat). A 3D texture's depth is not in `out`: _ktx2_depth has it
+# (4.6.0). +24 is the levels the file holds: 1 for levelCount 0, which also asks the loader to
 # generate the others (the header's +40 keeps the 0; gpu_texture_load_ktx2_result reads it).
 fn _ktx2_parse(bytes, len, out): i64 {
     if (_ktx2_header_ok(bytes, len) == 0) { return GPU_ERR_CONTAINER_PARSE; }
@@ -727,9 +779,10 @@ fn _ktx2_parse(bytes, len, out): i64 {
     # 4.5.3 (audit finding 1040): it was accepted, as one level. Checked here, before the other
     # CONTAINER_PARSE refusals, so _ktx2_parse_why can name it.
     if (_ktx2_lc0_compressed(bytes) == 1) { return GPU_ERR_CONTAINER_PARSE; }
-    # 4.5.3 (audit): pixelDepth past 1 is a volume (3D) texture, which mabda has no texture
-    # for. It was refused already (no level is then the 2D size), as a parse error.
-    if ((load32(bytes + 28) & 0xFFFFFFFF) > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+    # 4.6.0: a pixelDepth past 1 is a 3D texture. Until then mabda had none, and refused each.
+    if (_ktx2_depth(bytes) != 0) {
+        if (_ktx2_3d_why(bytes) != 0) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+    }
 
     # supercompressionScheme: none, Zstandard or ZLIB (4.5.0). BasisLZ and anything else is
     # refused; whether 2 / 3 can be decoded in this build is the loader's check.
@@ -787,7 +840,11 @@ fn _ktx2_parse(bytes, len, out): i64 {
 # refusal, so a header that has it was refused for it.
 fn _ktx2_parse_why(bytes, len, code): i64 {
     if (code == GPU_ERR_FORMAT_UNSUPPORTED) {
-        return "KTX2: a format, supercompression or layout mabda does not load (a volume, a cube array)";
+        if (_ktx2_depth(bytes) != 0) {
+            var vwhy = _ktx2_3d_why(bytes);
+            if (vwhy != 0) { return vwhy; }
+        }
+        return "KTX2: a format, supercompression or layout mabda does not load (a cube array, a mipped array)";
     }
     if (_ktx2_header_ok(bytes, len) == 1) {
         if (load32(bytes + 24) == 0) { return "KTX2: a 1D texture (pixelHeight 0), which mabda does not load"; }
@@ -921,8 +978,9 @@ fn _ktx2_data_why(code): i64 {
 # 4.5.0 audit — every level-index entry is checked, and a supercompressed file's decoded size
 # is held to the budget, BEFORE the texture is created. Until then a 104-byte header made a
 # full-size GPU allocation before its first bad entry was found. Returns 0 or a GPU_ERR_*,
-# whose reason it records on the error channel (4.5.3 audit, as it did for the budget).
-fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i64 {
+# whose reason it records on the error channel (4.5.3 audit, as it did for the budget). `total` is
+# layers x faces, and `depth` the slices of a 3D texture or 0 (4.6.0).
+fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, depth, levels, total): i64 {
     var decoded = 0;
     var span_why = "KTX2: a level is not in the file at its format's size (truncated or a bad entry)";
     # The parse refused a non-positive side and an unmapped format, so data_size is 0 only
@@ -931,6 +989,11 @@ fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i6
     if (per_image <= 0) {
         _gpu_err_record(GPU_ERR_CONTAINER_PARSE, _ktx2_side_why(), 1);
         return GPU_ERR_CONTAINER_PARSE;
+    }
+    if (depth != 0) {
+        if (_asset_3d_sides_ok(width, height, depth) == 0) {
+            return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_side3d_why());
+        }
     }
     if (total > 1) {
         var lvl = per_image * total;   # per_image <= 512 MiB and total <= 6 * the layer limit
@@ -942,13 +1005,13 @@ fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i6
         }
         decoded = lvl;
     } else {
-        if (levels > mip_level_count(width, height)) {
+        if (levels > _asset_chain(width, height, depth)) {
             _gpu_err_record(GPU_ERR_CONTAINER_PARSE, _ktx2_chain_why(), 1);
             return GPU_ERR_CONTAINER_PARSE;
         }
         for (var level = 0; level < levels; level = level + 1) {
             var idx = _KTX2_LEVELIDX_OFF + level * _KTX2_LEVELIDX_SZ;
-            var expected = mabda_texfmt_data_size(fmt, mip_level_dim(width, level), mip_level_dim(height, level));
+            var expected = _asset_level_bytes(fmt, width, height, depth, level);
             var r1 = _ktx2_level_span(bytes, len, idx, scheme, expected,
               _KTX2_LEVELIDX_OFF + levels * _KTX2_LEVELIDX_SZ);
             if (r1 != 0) {
@@ -971,17 +1034,19 @@ fn _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total): i6
 # The refusals of a KTX2 file by its header that both the info and the load make (4.6.0 for the info).
 fn _ktx2_side_why(): i64 { return "KTX2: a side is past 8192"; }
 fn _ktx2_chain_why(): i64 { return "KTX2: more levels than the natural mip chain"; }
+fn _ktx2_side3d_why(): i64 { return "KTX2: a side of a 3D texture is past 2048"; }
 
 # 4.6.0 — what a KTX2 file holds, from its header: size, format, levels, layers, faces and packing, at
-# `out` (GPU_TEXFILE_INFO_SIZE bytes, the GPU_TEXFILE_* fields). No context and no GPU, and nothing
-# is allocated. So a program can create a texture of that size, or look for the one that the file
-# belongs into (gpu_texture_load_ktx2_into), before it loads. It refuses what a load refuses from
-# the header alone, with the same code and reason: GPU_ERR_CONTAINER_PARSE for a damaged header, a
-# side past 8192 or more levels than the chain has, GPU_ERR_FORMAT_UNSUPPORTED for a format or a
-# layout that mabda does not load. A null `out` is GPU_ERR_OTHER. After a refusal `out` is all 0.
-# What it can't say: whether the levels are all there. They are not looked at, so a file that was
-# cut short passes here and is refused by the load. A missing decoder is no refusal either. Returns
-# 0 or the code, its reason recorded. # @public
+# `out` (GPU_TEXFILE_INFO_SIZE bytes, the GPU_TEXFILE_* fields). No context and no GPU, and nothing is
+# allocated. So a program can create a texture of that size, or look for the one that the file belongs
+# into (gpu_texture_load_ktx2_into), before it loads. It refuses what a load refuses from the header
+# alone, with the same code and reason: GPU_ERR_CONTAINER_PARSE for a damaged header, a side past 8192
+# (past 2048 of a 3D texture) or more levels than the chain has, GPU_ERR_FORMAT_UNSUPPORTED for a format
+# or a layout that mabda does not load. A null `out` is GPU_ERR_OTHER. After a refusal `out` is all 0.
+# What it can't say: whether the levels are all there. They are not looked at, so a file that was cut
+# short passes here and is refused by the load. A missing decoder is no refusal either. Returns 0 or the
+# code, its reason recorded.
+# @public
 fn gpu_ktx2_info(bytes, len, out): i64 {
     if (out == 0) { return _asset_refuse(GPU_ERR_OTHER, "KTX2 info: no place for the answer (out is 0)"); }
     memset(out, 0, GPU_TEXFILE_INFO_SIZE);
@@ -994,7 +1059,13 @@ fn gpu_ktx2_info(bytes, len, out): i64 {
     if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
         return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_side_why());
     }
-    if (levels > mip_level_count(w, h)) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_chain_why()); }
+    var depth = _ktx2_depth(bytes);
+    if (depth != 0) {
+        if (_asset_3d_sides_ok(w, h, depth) == 0) {
+            return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_side3d_why());
+        }
+    }
+    if (levels > _asset_chain(w, h, depth)) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_chain_why()); }
     store64(out + GPU_TEXFILE_WIDTH, w);
     store64(out + GPU_TEXFILE_HEIGHT, h);
     store64(out + GPU_TEXFILE_FORMAT, load64(&p));
@@ -1002,6 +1073,7 @@ fn gpu_ktx2_info(bytes, len, out): i64 {
     store64(out + GPU_TEXFILE_LAYERS, load64(&p + 32));
     store64(out + GPU_TEXFILE_FACES, load64(&p + 40));
     store64(out + GPU_TEXFILE_PACKED, load64(&p + 56));
+    store64(out + GPU_TEXFILE_DEPTH, depth);
     if (load32(bytes + 40) == 0) { store64(out + GPU_TEXFILE_GENERATE, 1); }
     return 0;
 }
@@ -1104,14 +1176,23 @@ fn _ktx2_load_layered(ctx, bytes, len, fmt, width, height, layers, faces, scheme
 # T#, which a texture bind refuses (open work, docs/development/roadmap.md, "native sampleable
 # mip chains"), and its generate takes RGBA8 / BGRA8 only; wgpu's blit has no pipeline for R8,
 # R16F or RGB10A2. There, and for a 1 x 1 image (it has no other level), the file loads its
-# one level, sampleable, as with levelCount 1. Until 4.5.3 that was so on every backend.
-fn _ktx2_generates_chain(ctx, fmt, width, height): bool {
-    if (mip_level_count(width, height) < 2) { return false; }
+# one level, sampleable, as with levelCount 1. Until 4.5.3 that was so on every backend. 4.6.0: a 3D
+# texture's levels are made for every format it can have (_wgpu_blit3d_index).
+fn _ktx2_generates_chain(ctx, fmt, width, height, depth): bool {
+    if (_asset_chain(width, height, depth) < 2) { return false; }
     var b = gpu_ctx_backend(ctx);
     if (b == 0) { return false; }
     if (backend_kind(b) != BACKEND_KIND_WGPU) { return false; }
-    if (_wgpu_blit_index(fmt) < 0) { return false; }
-    if (backend_get_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED) == 0) { return false; }
+    var create = BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED;
+    var blit = 0;
+    if (depth == 0) {
+        blit = _wgpu_blit_index(fmt);
+    } else {
+        blit = _wgpu_blit3d_index(fmt);
+        create = BACKEND_SLOT_TEXTURE_CREATE_3D;
+    }
+    if (blit < 0) { return false; }
+    if (backend_get_slot(b, create) == 0) { return false; }
     if (backend_get_slot(b, BACKEND_SLOT_TEXTURE_GENERATE_MIPMAPS) == 0) { return false; }
     return true;
 }
@@ -1125,14 +1206,16 @@ fn _ktx2_generates_chain(ctx, fmt, width, height): bool {
 # GPU_ERR_FORMAT_UNSUPPORTED). A BC1_RGB (vkFormat 131 / 132) level is checked as it is
 # written: a texel that reads differently as BC1 refuses the file (see _ktx2_bc1_rgb).
 # Arrays/cubes (multi-image) route to _ktx2_load_layered (single-level); a 2D texture
-# is created by _asset_create_2d and filled here.
+# is created by _asset_create_2d and filled here. 4.6.0: a pixelDepth past 1 makes a 3D texture
+# (gpu_texture_create_3d) with the file's levels, each written with all its slices: on wgpu, in the
+# uncompressed formats, up to 2048 a side. gpu_texture_depth tells the program what it got.
 # On native AMD a 2D file with a mip chain (2+ levels) loads as LINEAR storage with
 # no T#: written and read back, but refused by gpu_render_pass_bind_texture until
 # native has a sampleable mip chain (open work, docs/development/roadmap.md, "native
 # sampleable mip chains"). A single-level file (2D, array or cube) loads sampleable.
 # levelCount 0 (4.5.3): the file holds one level and asks for the others to be generated.
-# On wgpu a 2D RGBA8 / BGRA8 / sRGB / RGBA16F one loads as its full chain, level 0
-# written and the rest generated (a generate failure is Err, the chain released);
+# On wgpu a 2D RGBA8 / BGRA8 / sRGB / RGBA16F one, and every 3D one (4.6.0), loads as its full
+# chain, level 0 written and the rest generated (a generate failure is Err, the chain released);
 # anywhere else it loads as its one level (_ktx2_generates_chain). With a block-
 # compressed format it is refused (GPU_ERR_CONTAINER_PARSE): KTX2 forbids it.
 fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
@@ -1151,26 +1234,27 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     var levels = load64(&out + 24);
     var layers = load64(&out + 32);
     var faces  = load64(&out + 40);
+    var depth  = _ktx2_depth(bytes);
     if (gpu_ctx_supports_format(ctx, fmt) == 0) {
         var why = "KTX2: a format this backend cannot sample (gpu_ctx_supports_format)";
         return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, why);
     }
     # 4.5.3 (audit): and the backend must have the create / write this file's shape takes
     # (NVIDIA has none of them, whatever the format), before the levels and the budget.
-    if (_asset_backend_can_load(ctx, levels, layers, faces) == 0) {
-        var nwhy = "KTX2: this backend has no create for this texture (sampleable, mipped, array or cube)";
+    if (_asset_backend_can_load(ctx, levels, layers, faces, depth) == 0) {
+        var nwhy = "KTX2: this backend has no create for this texture (sampleable, mipped, array, cube or 3D)";
         return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, nwhy);
     }
     # v3.4 AA.6b — array / cube: single-level (parse enforced levels==1), one
     # level's blen covers all `total` images (KTX2 is mip-outer, image-inner).
     var total = layers * faces;
-    var cr = _ktx2_check_levels(bytes, len, scheme, fmt, width, height, levels, total);
+    var cr = _ktx2_check_levels(bytes, len, scheme, fmt, width, height, depth, levels, total);
     if (cr != 0) { return gpu_err_result(cr); }   # its reason is recorded (the budget's too)
     if (total > 1) {
         return _ktx2_load_layered(ctx, bytes, len, fmt, width, height, layers, faces, scheme);
     }
     # _ktx2_check_levels refused this already; kept as defense.
-    if (levels > mip_level_count(width, height)) {
+    if (levels > _asset_chain(width, height, depth)) {
         return _asset_fail(GPU_ERR_CONTAINER_PARSE, _ktx2_chain_why());
     }
     # 4.5.3 (audit finding 1040): levelCount 0 (the parse's `levels` is then 1, the level the
@@ -1178,10 +1262,12 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     # generated after it, where _ktx2_generates_chain says this context does that.
     var gen = 0;
     if (load32(bytes + 40) == 0) {
-        if (_ktx2_generates_chain(ctx, fmt, width, height) == 1) { gen = 1; }
+        if (_ktx2_generates_chain(ctx, fmt, width, height, depth) == 1) { gen = 1; }
     }
     var tex = 0;
-    if (gen == 1) {
+    if (depth != 0) {
+        tex = gpu_texture_create_3d(ctx, width, height, depth, fmt, if (gen == 1) { 0 } else { levels });
+    } elif (gen == 1) {
         tex = gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, 0);   # 0: the full chain
     } else {
         tex = _asset_create_2d(ctx, width, height, fmt, levels);
@@ -1192,7 +1278,7 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     var mapped[8];
     while (level < levels) {
         var idx = _KTX2_LEVELIDX_OFF + level * _KTX2_LEVELIDX_SZ;
-        var expected = mabda_texfmt_data_size(fmt, mip_level_dim(width, level), mip_level_dim(height, level));
+        var expected = _asset_level_bytes(fmt, width, height, depth, level);
         # SECURITY: byteOffset is an untrusted i64; _ktx2_level_data checks every span without
         # computing boff + blen (a boff near i64_max wrapped that sum negative and passed: the
         # 2026-06-19 CRITICAL), and decodes a supercompressed level (4.5.0).
@@ -1264,7 +1350,7 @@ fn gpu_texture_load_ktx2_into(ctx, tex, layer, bytes, len): i64 {
     var levels = load64(&fi + GPU_TEXFILE_LEVELS);
     var slot = _asset_into_slot(ctx, layers, levels);
     if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
-    rc = _ktx2_check_levels(bytes, len, scheme, fmt, w, h, levels, 1);
+    rc = _ktx2_check_levels(bytes, len, scheme, fmt, w, h, 0, levels, 1);
     if (rc != 0) { return rc; }
     # Each level's bytes: where the file has them, or a mapping of its own. 8192 texels have 14 levels,
     # and gpu_ktx2_info refuses more; a 15th would be written past these.
