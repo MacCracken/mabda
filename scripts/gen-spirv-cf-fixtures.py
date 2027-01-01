@@ -15,7 +15,7 @@ body's first lines say what it must do:
 and may override either for the NVIDIA (SM75) compiler, where the hardware differs:
     ; nv-want: <python expression over lane i>
     ; nv-refuse: <mabda error constant>
-(e.g. an OpReturn inside a divergent loop is refused on AMD and legal on NVIDIA).
+(e.g. nine nested divergent ifs are refused on AMD and legal on NVIDIA).
 A body that needs a type, a constant, a variable or a decoration the head does not have brings it:
     ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
@@ -161,6 +161,17 @@ def cont_else(i):
             s += 48
         s += 1000
     return s
+
+
+def ret_nested(i):
+    s = 0
+    for j in range(4):
+        for k in range(i & 7):
+            s += 1
+            if j + k == i & 9:
+                return s
+        s += 16
+    return s + 1000
 
 
 def lcg(x, steps):
@@ -311,7 +322,8 @@ def collect():
 def lanes(val):
     """The `want` expression's value for each lane."""
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range}
-    names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else))
+    names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
+                                                 ret_nested))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
 
@@ -416,7 +428,7 @@ def build():
     want_fn("cfk_want", lambda name, meta: meta)
     o.append("")
     o.append("# The NVIDIA (SM75) expectations: the shared ones, except where a body says `; nv-want:` /")
-    o.append("# `; nv-refuse:` (an OpReturn in a divergent region and deep nesting are legal there).")
+    o.append("# `; nv-refuse:` (deep nesting is legal there).")
     o.append("fn cfk_nv_refuse(k): i64 {")
     for idx, (name, _, _, (kind, val)) in enumerate(kernels):
         ov = nv.get(name)

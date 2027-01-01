@@ -9,7 +9,8 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   f64, vec, vn      an f64 buffer; a vecN buffer and N
   p_if, p_loop, p_store, p_div
   p_bool            bool phis, OpLogical*, compares of constants, bool constants
-  p_escape          an if whose last block leaves the loop, or goes on to its next turn
+  p_escape          an if whose last block leaves the loop or the switch, or goes on to the loop's next turn
+  p_switch          an OpSwitch with a default alone around a few blocks, as a function with early returns
   p_return          ... or returns
   p_inverted        an if whose TRUE target is the merge block
   p_shared_merge    a loop header that is the merge block before it
@@ -33,22 +34,22 @@ def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
              depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_bool=0, p_escape=0,
-             p_return=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
+             p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
 
 
 class Block:
     """ins: (name, result id, type, operands); term: ('br', label, loop merge or None),
-    ('cbr', condition, true, false, merge or None) or ('ret',)."""
+    ('cbr', condition, true, false, merge or None), ('switch', default, merge) or ('ret',)."""
 
     def __init__(self, label):
         self.label, self.ins, self.term, self.preds = label, [], None, None
 
 
 class Kernel:
-    def __init__(self, seed, shape):
-        self.r, self.shape, self.m = random.Random(seed), shape, Mod()
+    def __init__(self, seed, shape, one_int=False):
+        self.r, self.shape, self.m = random.Random(seed), shape, Mod(one_int)
         m = self.m
         self.gid, self.wid, self.lid = m.builtin(28), m.builtin(26), m.builtin(27)
         self.vec_type = ("vec", F32, shape["vn"])
@@ -61,7 +62,7 @@ class Kernel:
             self.buffers[m.buf(4, self.vec_type)] = 4
             self.elem[4] = self.vec_type
         self.var_of = {b: i for i, b in self.buffers.items()}
-        self.loops, self.blocks, self.cur = [], [], None
+        self.around, self.blocks, self.cur = [], [], None       # the loops and switches the block lies in
         self.stored, self.budget = 0, shape["ops"]
         self.new_block()
         v3 = ("vec", U32, 3)
@@ -318,12 +319,38 @@ class Kernel:
             if self.budget <= 0:
                 return
             q = self.r.random()
-            if depth > 0 and q < self.shape["p_if"]:
+            if depth > 0 and self.chance(self.shape["p_switch"]):
+                self.make_switch(depth - 1)
+            elif depth > 0 and q < self.shape["p_if"]:
                 self.make_if(depth - 1)
             elif depth > 0 and q < self.shape["p_if"] + self.shape["p_loop"]:
                 self.make_loop(depth - 1)
             else:
                 self.operation()
+
+    def ways_out(self):
+        """Where an if's last block may jump from here: [(edges into it, label, values mark)]. The innermost
+        switch's merge block, and the innermost loop's merge block and continue target."""
+        out = []
+        for c in reversed(self.around):
+            if c["latch"] is not None:
+                return out + [(c["exits"], c["merge"], c["mark"]), (c["continues"], c["latch"], c["mark"])]
+            if not out:
+                out.append((c["exits"], c["merge"], c["mark"]))
+        return out
+
+    def make_switch(self, depth):
+        body, merge, mark = self.m.id(), self.m.id(), self.mark()
+        self.cur.term = ("switch", body, merge)
+        self.new_block(body, [self.cur.label])
+        self.around.append(dict(mark=mark, exits=[], merge=merge, latch=None))
+        self.sequence(depth, self.r.randrange(1, 4))
+        edges = self.around.pop()["exits"]
+        edges.append((self.cur.label, self.since(mark)))
+        self.cur.term = ("br", merge, None)
+        self.cut(mark)
+        self.new_block(merge, [e[0] for e in edges])
+        self.phis(edges)
 
     def make_if(self, depth):
         r, c, has_else = self.r, self.condition(), self.chance(.5)
@@ -335,10 +362,9 @@ class Kernel:
         self.new_block(then, [head])
         self.sequence(depth, r.randrange(1, 4))
         last, leaves = self.cur.label, True
-        if self.loops and self.chance(self.shape["p_escape"]):
-            loop = self.loops[-1]
-            out, where = (loop["exits"], loop["merge"]) if self.chance(.5) else (loop["continues"], loop["latch"])
-            out.append((last, self.since(loop["mark"])))
+        if self.around and self.chance(self.shape["p_escape"]):
+            out, where, since = r.choice(self.ways_out())
+            out.append((last, self.since(since)))
             self.cur.term = ("br", where, None)
         elif self.chance(self.shape["p_return"]):
             self.cur.term = ("ret",)
@@ -401,7 +427,7 @@ class Kernel:
         else:
             self.cur.term = ("br", body, ("loop", merge, latch))
         self.new_block(body, [head])
-        self.loops.append(dict(mark=mark, exits=exits, continues=continues, merge=merge, latch=latch))
+        self.around.append(dict(mark=mark, exits=exits, continues=continues, merge=merge, latch=latch))
         self.sequence(depth, r.randrange(1, 4))
         if self.chance(.3):
             c, on = self.condition(), m.id()
@@ -415,7 +441,7 @@ class Kernel:
             self.new_block(on)
             self.sequence(depth, r.randrange(1, 3))
         last = self.since(mark)
-        self.loops.pop()
+        self.around.pop()
         if continues:
             self.cut(mark)
         continues.append((self.cur.label, last))
@@ -444,7 +470,8 @@ class Kernel:
 
     def reorder(self):
         """Another order of the blocks. SPIR-V asks only that a block come after its dominators."""
-        after = {b.label: [b.term[1]] if b.term[0] == "br" else list(b.term[2:4]) if b.term[0] == "cbr" else [] for b in self.blocks}
+        after = {b.label: [b.term[1]] if b.term[0] in ("br", "switch") else list(b.term[2:4]) if b.term[0] == "cbr" else []
+                 for b in self.blocks}
         labels = [b.label for b in self.blocks]
         before = {x: [p for p in labels if x in after[p]] for x in labels}
         dom = {x: set(labels) for x in labels}
@@ -483,6 +510,9 @@ class Kernel:
                 else:
                     w += words(OPC[name], ti, i, *a)
             t = b.term
+            if t[0] == "switch":
+                w += words(247, t[2], 0) + words(251, m.const(U32, 0), t[1])
+                continue
             merge = t[2] if t[0] == "br" else t[4] if t[0] == "cbr" else None
             if merge:
                 w += words(247, merge[1], 0) if merge[0] == "if" else words(246, merge[1], merge[2], 0)
@@ -522,7 +552,7 @@ class Kernel:
             t, came_from = b.term, b.label
             if t[0] == "ret":
                 return
-            b = by_label[t[1] if t[0] == "br" else t[2] if env[t[1]] else t[3]]
+            b = by_label[t[1] if t[0] in ("br", "switch") else t[2] if env[t[1]] else t[3]]
 
     def fetch(self, mem, binding, index):
         t = self.elem[binding]

@@ -48,8 +48,10 @@ from spv import Hazard, Mem, set_flush  # noqa: E402
 TARGETS = ("gfx9", "sm75")
 SEEDS = (0, 600)          # the random kernels `make check-spirv-sim` runs
 CHUNK = 50                # kernels compiled and disassembled at once
+VALIDATE = 10             # every so many of them goes through spirv-val, so the generator writes real SPIR-V
 # What the random kernels may hold so far, and the codes a compiler may refuse one with.
-SHAPES = {"p_bool": .35, "p_reorder": .3, "p_escape": .4, "p_inverted": .3, "p_shared_merge": .35}
+SHAPES = {"p_bool": .35, "p_reorder": .3, "p_escape": .4, "p_inverted": .3, "p_shared_merge": .35, "p_return": .12,
+          "p_switch": .1}
 REFUSED = {
     "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
              "CMP_ERR_TABLE"),
@@ -190,6 +192,12 @@ def run_random_chunk(job):
     batch, targets, lo, hi = job
     made = [kernels.Kernel(seed, kernels.shapes(seed, **SHAPES)) for seed in range(lo, hi)]
     counts, bad = collections.Counter(), []
+    for seed in range(lo, hi, VALIDATE) if shutil.which("spirv-val") else ():
+        w = kernels.Kernel(seed, kernels.shapes(seed, **SHAPES), one_int=True).words
+        said = subprocess.run(["spirv-val", "--target-env", "vulkan1.1", "-"], input=struct.pack("<%dI" % len(w), *w),
+                              capture_output=True)
+        if said.returncode != 0:
+            bad.append("seed %d is not valid SPIR-V: %s" % (seed, said.stderr.decode().strip()[:120]))
     for seed, kernel, one in zip(range(lo, hi), made, compile_all(batch, [k.words for k in made])):
         for target in targets:
             if one[target].rc != 0:

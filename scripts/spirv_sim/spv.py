@@ -239,7 +239,10 @@ class Mod:
     given to `build`. Types are names ('u32', 'f64', 'bool') or tuples: ('vec', 'f32', 3),
     ('ptr', storage class, type), ('rta', element), ('st', member...), ('fn',)."""
 
-    def __init__(self):
+    def __init__(self, one_int=False):
+        """one_int: i32 is u32. The compilers do not care, and the generator mixes the two freely, which
+        SPIR-V's own rules for types do not allow; a module made this way passes spirv-val."""
+        self.one_int = one_int
         self.bound = 1
         self.types, self.deco = [], []
         self.type_id, self.const_id, self.const_val = {}, {}, {}
@@ -252,6 +255,8 @@ class Mod:
         return self.bound - 1
 
     def ty(self, t):
+        if t == "i32" and self.one_int:
+            t = "u32"
         if t in self.type_id:
             return self.type_id[t]
         part = []
@@ -279,6 +284,8 @@ class Mod:
         return i
 
     def const(self, t, v):
+        if t == "i32" and self.one_int:
+            t = "u32"
         if (t, v) in self.const_id:
             return self.const_id[(t, v)]
         ti, i = self.ty(t), self.id()
