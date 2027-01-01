@@ -11,6 +11,7 @@
 include "src/lib.cyr"
 include "lib/assert.cyr"
 include "tests/tcyr/wgpu_fake.cyr"
+include "tests/tcyr/region_model.cyr"
 
 # ---------------------------------------------------------------------------
 # mock wgpu
@@ -1327,6 +1328,205 @@ fn test_wgpu_array_mipped() {
     assert_eq(gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_BC7, 3, 0), 0, "BC7 without BC");
     assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  its code");
     assert_eq(wf_textures(), n, "  nothing made");
+    wf_uninstall();
+    return 0;
+}
+
+# One region of `tex` written and every byte of the fake's texture compared with the model. `tex` may be a view that
+# begins at level `bl` and layer `bz` of `whole`; `mem` holds the model of every level, one after the other.
+var _rw_wrong = 0;
+var _rw_refused = 0;
+fn _rw_model_level(whole, mem, level): i64 {
+    var at = mem;
+    for (var l = 0; l < level; l = l + 1) { at = at + wf_level_bytes(whole, l); }
+    return at;
+}
+fn _rw_one(ctx, tex, whole, mem, bl, bz, fmt, level, x, y, z, w, h, d, src): i64 {
+    var n = rm_size(fmt, w, h, d);
+    rm_noise(src, n);
+    if (gpu_texture_write_box(ctx, tex, level, x, y, z, w, h, d, src, n) != 0) {
+        _rw_refused = _rw_refused + 1;
+        return 0;
+    }
+    var tw = mip_level_dim(gpu_texture_width(ctx, whole), bl + level);
+    var pitch = rm_blocks(tw, rm_bw(fmt)) * rm_bytes(fmt);
+    rm_put(_rw_model_level(whole, mem, bl + level), pitch, wf_slice_bytes(whole, bl + level), fmt, x, y, z + bz, w, h,
+      d, src);
+    return 0;
+}
+fn _rw_same(whole, mem): i64 {
+    var all = 0;
+    for (var l = 0; l < load64(wf_tex(whole) + 48); l = l + 1) { all = all + wf_level_bytes(whole, l); }
+    return memeq(wf_level(whole, 0), mem, all);
+}
+
+# The issue's "done when" on wgpu, in `fmt`: a part in the middle, one at each edge and a whole level, then `rounds`
+# random ones in every level and layer, all texels compared after each.
+fn _rw_format(fmt, lw, lh, rounds) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    _rw_refused = 0;
+    _rw_wrong = 0;
+    var t = gpu_texture_create_2d_array_mipped(&ctx, lw, lh, fmt, 3, 0);
+    assert_nonnull(t, "an array of 3 layers with all levels");
+    var src = alloc(lw * lh * 8 * 3);
+    var mem = alloc(lw * lh * 8 * 6);
+    memset(mem, 0, lw * lh * 8 * 6);
+    var bw = rm_bw(fmt);
+    var bh = rm_bh(fmt);
+    var mx = lw / bw / 2 * bw;
+    var my = lh / bh / 2 * bh;
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, 0, 0, 0, lw, lh, 3, src);
+    assert_eq(_rw_same(t, mem), 1, "a whole level, all layers");
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, mx, my, 1, bw, bh, 1, src);
+    assert_eq(_rw_same(t, mem), 1, "a block in the middle of layer 1");
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, 0, my, 1, bw, bh, 1, src);
+    assert_eq(_rw_same(t, mem), 1, "at the left edge");
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, lw - bw, my, 1, bw, bh, 1, src);
+    assert_eq(_rw_same(t, mem), 1, "at the right edge");
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, mx, 0, 1, bw, bh, 1, src);
+    assert_eq(_rw_same(t, mem), 1, "at the top edge");
+    _rw_one(&ctx, t, t, mem, 0, 0, fmt, 0, mx, lh - bh, 1, bw, bh, 1, src);
+    assert_eq(_rw_same(t, mem), 1, "at the bottom edge");
+    var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_2D_ARRAY, 1, 2, 1, 2);
+    var r: i64[6];
+    for (var i = 0; i < rounds; i = i + 1) {
+        var level = rm_rand(gpu_texture_levels(&ctx, t));
+        rm_pick(&r, fmt, mip_level_dim(lw, level), mip_level_dim(lh, level), 3);
+        _rw_one(&ctx, t, t, mem, 0, 0, fmt, level, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+          load64(&r + 32), load64(&r + 40), src);
+        if (_rw_same(t, mem) == 0) { _rw_wrong = _rw_wrong + 1; }
+        # And one through a view of levels 1 and 2, layers 1 and 2.
+        level = rm_rand(2);
+        rm_pick(&r, fmt, mip_level_dim(lw, level + 1), mip_level_dim(lh, level + 1), 2);
+        _rw_one(&ctx, v, t, mem, 1, 1, fmt, level, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+          load64(&r + 32), load64(&r + 40), src);
+        if (_rw_same(t, mem) == 0) { _rw_wrong = _rw_wrong + 1; }
+    }
+    assert_eq(_rw_refused, 0, "every region taken");
+    assert_eq(_rw_wrong, 0, "after each random one: the region, and every other texel as it was");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_wgpu_write_regions() {
+    _rm_seed = 689;
+    _rw_format(MABDA_TEXFMT_RGBA8, 13, 9, 150);
+    _rw_format(MABDA_TEXFMT_R8, 21, 6, 150);
+    _rw_format(MABDA_TEXFMT_RGBA16F, 9, 10, 150);
+    _rw_format(MABDA_TEXFMT_BC1, 20, 12, 150);
+    _rw_format(MABDA_TEXFMT_BC7, 28, 20, 150);
+    _rw_format(MABDA_TEXFMT_ASTC_6X6, 30, 18, 150);
+    return 0;
+}
+
+# gpu_texture_write_rect is the box of one layer: the same words reach wgpu, and the array slices of a cube count as
+# faces. Several layers go in one call, or in calls of at most 256 MiB.
+fn test_wgpu_write_rect_calls() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var src[256];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_cube(&ctx, 16, MABDA_TEXFMT_RGBA8, 0);
+    assert_eq(gpu_texture_write_rect(&ctx, t, 4, 1, 5, 2, 3, 4, &src, 48), 0,
+      "3 x 4 texels at (5, 2) of face 4, level 1");
+    assert_eq(wf_write_of(0, 0), 1, "  level");
+    assert_eq(wf_write_of(0, 1), 5, "  x");
+    assert_eq(wf_write_of(0, 2), 2, "  y");
+    assert_eq(wf_write_of(0, 3), 4, "  the face");
+    assert_eq(wf_write_of(0, 4), 3, "  w");
+    assert_eq(wf_write_of(0, 5), 4, "  h");
+    assert_eq(wf_write_of(0, 6), 1, "  one layer");
+    assert_eq(wf_write_of(0, 7), &src, "  from the caller's bytes");
+    assert_eq(wf_write_of(0, 8), 48, "  all of them");
+    assert_eq(gpu_texture_write_box(&ctx, t, 2, 0, 0, 1, 4, 1, 5, &src, 80), 0, "a row of 5 faces");
+    assert_eq(wf_writes(), 2, "  in one call");
+    assert_eq(wf_write_of(1, 6), 5, "  of 5 layers");
+    # 4096 x 4096 RGBA8 is 64 MiB a layer: 10 layers go as 4 + 4 + 2. No byte of the source is read here.
+    var big = gpu_texture_create_2d_array(&ctx, 4096, 4096, MABDA_TEXFMT_RGBA8, 12);
+    wf_count_from_0();
+    assert_eq(gpu_texture_write_box(&ctx, big, 0, 0, 0, 1, 4096, 4096, 10, 0x10000, 671088640), 0, "640 MiB");
+    assert_eq(wf_writes(), 3, "  in three calls");
+    assert_eq(wf_write_of(0, 3) * 100 + wf_write_of(0, 6), 104, "  layers 1 to 4");
+    assert_eq(wf_write_of(1, 3) * 100 + wf_write_of(1, 6), 504, "  layers 5 to 8");
+    assert_eq(wf_write_of(2, 3) * 100 + wf_write_of(2, 6), 902, "  layers 9 and 10");
+    assert_eq(wf_write_of(2, 7), 0x10000 + 8 * 67108864, "  from behind the first eight");
+    assert_eq(wf_write_of(0, 8), 268435456, "  256 MiB at the most");
+    # One layer larger than that is still one call, as it was.
+    var wide = gpu_texture_create_2d(&ctx, 8192, 8192, MABDA_TEXFMT_RGBA16F);
+    wf_count_from_0();
+    assert_eq(gpu_texture_write(&ctx, wide, 0x10000, 536870912), 0, "a layer of 512 MiB");
+    assert_eq(wf_writes(), 1, "  in one call");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# The one table of codes for the new calls (each with its reason), on wgpu. None of them reaches wgpu.
+fn test_wgpu_write_region_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var src[256];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_2d_rgba8_mipped(&ctx, 8, 8, 2);
+    var a = gpu_texture_create_2d_array(&ctx, 52, 52, MABDA_TEXFMT_BC7, 3);
+    var outside = "texture write: the region leaves the level";
+    var blocks = "texture write: a corner or a side of the region is not on whole blocks";
+    var level = "texture write: the level is outside the texture's mip levels";
+    _mt_refused(gpu_texture_write_rect(0, t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_OTHER, "texture write: null ctx",
+      "ctx");
+    _mt_refused(gpu_texture_write_rect(&ctx, 0, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_OTHER,
+      "texture write: null texture", "null texture");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 1, 1, 0, 4), GPU_ERR_BUFFER,
+      "texture write: null source", "null source");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 2, 2, &src, 15), GPU_ERR_BUFFER,
+      "texture write: n is not the region's tight size", "a byte short");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 2, 2, &src, 256), GPU_ERR_BUFFER,
+      "texture write: n is not the region's tight size", "the whole level's size");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 7, 0, 2, 1, &src, 8), GPU_ERR_TEXTURE, outside, "past x");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 7, 1, 2, &src, 8), GPU_ERR_TEXTURE, outside, "past y");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 1, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, outside, "layer 1 of 1");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 1, 4, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, outside,
+      "x = 4 of level 1");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0 - 1, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, outside, "x = -1");
+    _mt_refused(gpu_texture_write_box(&ctx, a, 0, 0, 0, 2, 4, 4, 2, &src, 32), GPU_ERR_TEXTURE, outside,
+      "past the layers");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 0, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: a side of the region is not positive", "w = 0");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 2, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, level, "level 2 of 2");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0 - 1, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, level, "level -1");
+    _mt_refused(gpu_texture_write_rect(&ctx, a, 0, 0, 2, 0, 4, 4, &src, 16), GPU_ERR_TEXTURE, blocks, "BC7 at x = 2");
+    _mt_refused(gpu_texture_write_rect(&ctx, a, 0, 0, 0, 0, 4, 6, &src, 32), GPU_ERR_TEXTURE, blocks, "BC7, h = 6");
+    var big = 0x7FFFFFFFFFFFFFFF;
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 4, 0, big, 1, &src, 4), GPU_ERR_TEXTURE, outside, "w = 2^63 - 1");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, big, big, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, level,
+      "a level so large");
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0 - big - 1, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, outside,
+      "-2^63");
+    var d = gpu_render_target_create(&ctx, 8, 8, MABDA_TEXFMT_DEPTH32F, 1);
+    _mt_refused(gpu_texture_write_rect(&ctx, d, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: depth is written by rendering", "a depth target");
+    var fr[80];
+    _mt_tex(&fr, MABDA_TEXFMT_RGBA8, 8, 8, 1, 1, 1, WGPU_TEX_KIND_SURFACE, 0x10);
+    _mt_refused(gpu_texture_write_rect(&ctx, &fr, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: this texture is not a copy destination (a surface frame?)", "a surface frame");
+    store64(&fr, 0);
+    var gone = "texture write: the texture was released (or is a surface frame already shown)";
+    _mt_refused(gpu_texture_write_rect(&ctx, &fr, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, gone,
+      "a frame once shown");
+    gpu_texture_release(&ctx, t);
+    _mt_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE, gone,
+      "a released texture");
+    backend_set_slot(gpu_ctx_backend(&ctx), BACKEND_SLOT_TEXTURE_WRITE_REGION, 0);
+    _mt_refused(gpu_texture_write_rect(&ctx, a, 0, 0, 0, 0, 4, 4, &src, 16), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "texture write: this backend writes no regions", "a backend without the slot");
+    store64(&ctx + 32, 0);
+    _mt_refused(gpu_texture_write_rect(&ctx, a, 0, 0, 0, 0, 4, 4, &src, 16), GPU_ERR_OTHER,
+      "texture write: the context has no backend", "no backend");
+    assert_eq(wf_writes(), 0, "no refusal reached wgpu");
+    assert_eq(wf_bad(), 0, "  which had nothing to say");
     wf_uninstall();
     return 0;
 }
@@ -5448,6 +5648,9 @@ fn main() {
     test_wgpu_write_refusals_record();
     test_wgpu_write_levels_stored();
     test_wgpu_array_mipped();
+    test_wgpu_write_regions();
+    test_wgpu_write_rect_calls();
+    test_wgpu_write_region_refusals();
     test_wgpu_buffer_read_window();
     test_wgpu_mip_refusals();
     test_compute_desc_builder();

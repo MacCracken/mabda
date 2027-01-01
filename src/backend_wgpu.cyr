@@ -810,8 +810,9 @@ fn _wgpu_tex_write_unfit(ctx, tex, level, src, n): i64 {
     return 0;
 }
 
-# The tail of every write: hand wgpu a region that was checked, `w` x `h` texels at (x, y) of layer `z`
-# of `level`, from tight rows at `src`. Level and layer count from a view's first ones.
+# The tail of every write: hand wgpu a region that was checked, `w` x `h` texels at (x, y) of `d` layers
+# from `z` on of `level`, from tight rows at `src`, one layer after the other. Level and layer count
+# from a view's first ones.
 # Block-aware: RGBA8, the render formats and the compressed formats share it (bytesPerRow /
 # rowsPerImage from the block geometry). WebGPU's writeTexture has no 256-byte row alignment
 # rule, so rows are tight.
@@ -824,7 +825,11 @@ fn _wgpu_tex_write_unfit(ctx, tex, level, src, n): i64 {
 # error record, so a DDS / KTX2 chain loaded with those levels zero. Uncompressed
 # blocks are 1 x 1: their extent is unchanged. A record with no texture (a surface
 # frame once presented) is refused before wgpu, which would dereference the NULL.
-fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, src): i64 {
+#
+# 4.6.0: several layers go in one call, as many as 256 MiB hold (_BACKEND_WGPU_READ_CAP): wgpu copies
+# each call's bytes into a buffer of its own, and the pinned wgpu counts the offsets of unpadded
+# rows in 32 bits, so past 4 GiB it would take them from the wrong place. One layer is one call.
+fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, d, src): i64 {
     if (load64(tex) == 0) {
         return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: no texture (a surface frame already presented?)");
     }
@@ -834,6 +839,7 @@ fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, src): i64 {
     var cols = mabda_texfmt_blocks_for_dim(w, bw);
     var rows = mabda_texfmt_blocks_for_dim(h, bh);
     var bpr = cols * mabda_texfmt_block_bytes(fmt);
+    if (bpr * rows == 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the texture's format is invalid"); }
     # WGPUTexelCopyTextureInfo (32 B): texture +0, mipLevel +8, origin +12
     # (x, y, z = the array layer), aspect +24. WGPUTexelCopyBufferLayout (16 B):
     # offset +0, bytesPerRow +8, rowsPerImage +12. WGPUExtent3D (12 B).
@@ -843,7 +849,6 @@ fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, src): i64 {
     store32(&info + 8, _wgpu_tex_base_mip(tex) + level);
     store32(&info + 12, x);
     store32(&info + 16, y);
-    store32(&info + 20, _wgpu_tex_base_layer(tex) + z);
     store32(&info + 24, WGPU_TEXTURE_ASPECT_ALL);
     var lay[16];
     store64(&lay, 0);
@@ -852,9 +857,28 @@ fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, src): i64 {
     var ext[16];
     store32(&ext, cols * bw);
     store32(&ext + 4, rows * bh);
-    store32(&ext + 8, 1);
-    wgpu_queue_write_texture(gpu_ctx_queue(ctx), &info, src, bpr * rows, &lay, &ext);
+    var step = _BACKEND_WGPU_READ_CAP / (((bpr + 255) & (0 - 256)) * rows);   # wgpu pads the rows it keeps
+    if (step < 1) { step = 1; }
+    for (var at = 0; at < d; at = at + step) {
+        var k = d - at;
+        if (k > step) { k = step; }
+        store32(&info + 20, _wgpu_tex_base_layer(tex) + z + at);
+        store32(&ext + 8, k);
+        wgpu_queue_write_texture(gpu_ctx_queue(ctx), &info, src + at * bpr * rows, k * bpr * rows, &lay, &ext);
+    }
     return 0;
+}
+
+# 4.6.0, BACKEND_SLOT_TEXTURE_WRITE_REGION: `rq` (_TEX_RQ_*) is a region that
+# _gpu_texture_write_region (src/texture.cyr) has checked against the texture.
+fn _backend_wgpu_texture_write_region(ctx, rq): i64 {
+    var tex = load64(rq + _TEX_RQ_TEX);
+    var level = load64(rq + _TEX_RQ_LEVEL);
+    var src = load64(rq + _TEX_RQ_SRC);
+    var rc = _wgpu_tex_write_unfit(ctx, tex, level, src, load64(rq + _TEX_RQ_N));
+    if (rc != 0) { return rc; }
+    return _wgpu_tex_write_tail(ctx, tex, level, load64(rq + _TEX_RQ_X), load64(rq + _TEX_RQ_Y), load64(rq + _TEX_RQ_Z),
+      load64(rq + _TEX_RQ_W), load64(rq + _TEX_RQ_H), load64(rq + _TEX_RQ_D), src);
 }
 
 # Upload `n` bytes, the tight size of all of (layer, level) of `tex`, relative to a view's first
@@ -872,7 +896,7 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     if (n != size) {
         return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture write: n is not the level's tight size");
     }
-    return _wgpu_tex_write_tail(ctx, tex, level, 0, 0, layer, w, h, src);
+    return _wgpu_tex_write_tail(ctx, tex, level, 0, 0, layer, w, h, 1, src);
 }
 
 fn _backend_wgpu_texture_write(ctx, tex, src, n): i64 {
@@ -1922,6 +1946,8 @@ fn backend_wgpu_new(): i64 {
       &_backend_wgpu_texture_create_2d_array);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY_MIPPED,
       &_backend_wgpu_texture_create_2d_array_mipped);   # 4.6.0
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION,
+      &_backend_wgpu_texture_write_region);   # 4.6.0
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_CUBE,
       &_backend_wgpu_texture_create_cube);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL,
