@@ -19,12 +19,14 @@ believe about the hardware: they find wrong code, not a wrong belief. That is wh
 (make test-native-spirv-control-flow-e2e, make test-nvidia-spirv-compute-e2e) are for, and a wrong loop
 can hang a GPU, so this check comes first.
 
-GFX9 needs llvm-mc (LLVM), the corpus spirv-as and spirv-val, the GLSL glslangValidator and spirv-opt. Where one is missing, what
-needs it is reported SKIPPED with the tool's name; with --require-tools (CI) it fails.
+GFX9 needs llvm-mc (LLVM), the corpus spirv-as and spirv-val, the GLSL glslangValidator and spirv-opt.
+Where one is missing, what needs it is reported SKIPPED with the tool's name; with --require-tools (CI) it fails.
 
 USAGE
     scripts/check-spirv-sim.py                the whole check (make check-spirv-sim)
-    scripts/check-spirv-sim.py --self-test    break four programs and see that each is caught
+    scripts/check-spirv-sim.py --write DIR    the corpus' programs as files, DIR/<kernel>.sass and .gfx9: what
+                                              scripts/disasm-sass.sh DIR/*.sass reads on a machine with nvdisasm
+    scripts/check-spirv-sim.py --self-test    break a few programs and see that each is caught
     scripts/check-spirv-sim.py --only corpus|random|glsl|group  --seeds LO:HI  --jobs N  --batch FILE
 """
 import argparse
@@ -122,7 +124,8 @@ def execute(target, compiled, mem, local_size, wgid, seed):
         rsrc1, rsrc2, user, _ = compiled.four
         gfx9.run_group(compiled.program, (rsrc1, rsrc2, user), mem, local_size, wgid, seed)
     else:
-        sm75.run_group(compiled.code, compiled.four[0], mem, local_size, wgid, seed)
+        regs, _, shared, bars = compiled.four
+        sm75.run_group(compiled.code, (regs, shared, bars), mem, local_size, wgid, seed)
 
 
 def differences(want, got, n=3):
@@ -332,12 +335,21 @@ def self_test(batch):
         c.code = b"".join(w.to_bytes(16, "little") for w in code)
         return "sm75", c
 
+    def without_bar(name):
+        """Kernel `name` with every BAR made a MEMBAR, which waits for nobody."""
+        c = compile_all(batch, [words[name]])[0]["sm75"]
+        code = [int.from_bytes(c.code[i:i + 16], "little") for i in range(0, len(c.code), 16)]
+        c.code = b"".join((w & ~4095 | 0x992 if w & 4095 == 0xB1D else w).to_bytes(16, "little") for w in code)
+        return "sm75", c
+
     def wrong_answer(name):
         c = compile_all(batch, [words[name]])[0]["sm75"]
         return "sm75", c
 
     tests = [("sm75: a wait taken out", "if_div", lambda n: broken_sm75(n), None),
-             ("sm75: another answer expected", "if_div", wrong_answer, 40)]
+             ("sm75: another answer expected", "if_div", wrong_answer, 40),
+             ("sm75: the barriers taken out", "wg_reverse", without_bar, None),
+             ("sm75: a loop's barriers taken out", "wg_barrier_in_loop", without_bar, None)]
     if shutil.which("llvm-mc"):
         tests += [("gfx9: an EXEC restore taken out", "if_nest_shared", lambda n: broken_gfx9(n, r"s_or_b64 exec, exec"), None),
                   ("gfx9: a wait taken out", "if_div", lambda n: broken_gfx9(n, r"s_waitcnt"), None),
@@ -365,6 +377,7 @@ def self_test(batch):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--write", metavar="DIR")
     ap.add_argument("--require-tools", action="store_true")
     ap.add_argument("--only", choices=("corpus", "random", "glsl", "group"))
     ap.add_argument("--seeds")
@@ -386,6 +399,14 @@ def main():
     compiler = "glslangValidator" not in missing and "spirv-opt" not in missing
     if not compiler:
         print("check-spirv-sim: the GLSL SKIPPED (glslangValidator / spirv-opt not on PATH; install glslang, SPIRV-Tools)")
+    if args.write:
+        found, words, _ = fixtures().collect()
+        for (name, *_), one in zip(found, compile_all(args.batch, [words[name] for name, *_ in found])):
+            for target, suffix in (("sm75", "sass"), ("gfx9", "gfx9")):
+                if one[target].rc == 0:
+                    with open(os.path.join(args.write, "%s.%s" % (name, suffix)), "wb") as f:
+                        f.write(one[target].code)
+        return 0
     if args.self_test:
         return self_test(args.batch) if assembler else 0
 
@@ -397,7 +418,7 @@ def main():
         for what, run in (("random", run_random_chunk), ("glsl", run_glsl_chunk), ("group", run_group_chunk)):
             if args.only in (None, what) and (what == "random" or compiler):
                 seeds = tuple(int(x) for x in args.seeds.split(":")) if args.seeds else SEEDS[what]
-                b, n = check_random(args.batch, [t for t in targets if what != "group" or t == "gfx9"], pool, seeds, what, run)
+                b, n = check_random(args.batch, targets, pool, seeds, what, run)
                 bad, ran = bad + b, ran + n
     for line in bad[:20]:
         print("FAIL " + line)

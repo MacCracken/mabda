@@ -57,6 +57,7 @@ fn _s75_decoupled(op): i64 {
     if (op == SM75I_FRND64) { return 1; }
     if (op == SM75I_LDG64) { return 1; }
     if (op == SM75I_LDG) { return 1; }
+    if (op == SM75I_LDS || op == SM75I_LDS64) { return 1; }
     if (op == SM75I_MUFU) { return 1; }
     if (op == SM75I_I2F) { return 1; }
     if (op == SM75I_F2I) { return 1; }
@@ -132,6 +133,13 @@ fn _s75_encode(isel, i, alloc, ins): i64 {
         # two swapped (`[R1.U32+UR2], R6` for `[R1.U32+UR6], R2`)
         return sm75_enc_stg32(ins, a, mods & 0x3F, sm75_reg(alloc, sm75i_b(isel, i)), sm75i_c(isel, i));
     }
+    if (op == SM75I_LDS) { return sm75_enc_lds(ins, d, a, sm75i_b(isel, i), 0); }
+    if (op == SM75I_LDS64) { return sm75_enc_lds(ins, d, a, sm75i_b(isel, i), 1); }
+    if (op == SM75I_STS) { return sm75_enc_sts(ins, a, sm75_reg(alloc, sm75i_b(isel, i)), sm75i_c(isel, i), 0); }
+    if (op == SM75I_STS64) { return sm75_enc_sts(ins, a, sm75_reg(alloc, sm75i_b(isel, i)), sm75i_c(isel, i), 1); }
+    if (op == SM75I_BAR) { return sm75_enc_bar(ins); }
+    if (op == SM75I_MEMBAR) { return sm75_enc_membar(ins, if ((mods & 1) != 0) { 2 } else { 0 }); }
+    if (op == SM75I_NOP) { return sm75_enc_nop(ins); }
     if (op == SM75I_EXIT) { return sm75_enc_exit(ins); }
     if (op == SM75I_BCLEAR) { return sm75_enc_bclear(ins, sm75i_a(isel, i) & 15); }
     if (op == SM75I_BSYNC) { return sm75_enc_bsync(ins, sm75i_a(isel, i) & 15); }
@@ -173,6 +181,8 @@ const SM75_LAT_DRAIN_F64 = 9;  # and after an f64 write (RedirectedFP64 -> any r
 const SM75_SB_SET_WAIT = 2;    # a scoreboard is waited on no sooner than 2 cycles after its set
 const SM75_EXIT_STALL  = 5;    # what ptxas gives EXIT
 const SM75_BSYNC_STALL = 5;    # and BSYNC
+const SM75_BAR_STALL = 5;      # BAR and MEMBAR (NAK exec_latency), and
+const SM75_NOP_STALL = 2;      # the NOP that NAK puts behind them, as NVIDIA's compiler does
 const _S75_NEVER = 0 - 1000000;
 
 fn _s75_class(op): i64 {
@@ -180,11 +190,14 @@ fn _s75_class(op): i64 {
     if (op == SM75I_BRA) { return _S75_C_CTL; }
     if (op == SM75I_EXIT) { return _S75_C_CTL; }
     if (op == SM75I_BSYNC) { return _S75_C_CTL; }
+    # 4.6.0: nothing may be in flight where a thread waits for others
+    if (op == SM75I_BAR || op == SM75I_MEMBAR || op == SM75I_NOP) { return _S75_C_CTL; }
     if (op == SM75I_BCLEAR) { return _S75_C_BAR; }
     if (op == SM75I_BSSY) { return _S75_C_BAR; }
     if (op == SM75I_ULDC) { return _S75_C_UNI; }
     if (op == SM75I_STG) { return _S75_C_DEC; }
     if (op == SM75I_STG64) { return _S75_C_DEC; }
+    if (op == SM75I_STS || op == SM75I_STS64) { return _S75_C_DEC; }
     if (op == SM75I_DADD) { return _S75_C_F64; }
     if (op == SM75I_DMUL) { return _S75_C_F64; }
     if (op == SM75I_DFMA) { return _S75_C_F64; }
@@ -255,6 +268,8 @@ fn _s75_width(op, s): i64 {
     }
     if (op == SM75I_LDG64) { if (s == 3) { return 2; } }
     if (op == SM75I_STG64) { if (s == 1) { return 2; } }
+    if (op == SM75I_LDS64) { if (s == 3) { return 2; } }
+    if (op == SM75I_STS64) { if (s == 1) { return 2; } }
     return 1;
 }
 
@@ -300,6 +315,8 @@ fn _s75_srcs(isel, i, alloc, out): i64 {
     if (op == SM75I_LDG64) { ua = 1; }
     if (op == SM75I_STG) { ua = 1; ub = 1; }
     if (op == SM75I_STG64) { ua = 1; ub = 1; }
+    if (op == SM75I_LDS || op == SM75I_LDS64) { ua = 1; }
+    if (op == SM75I_STS || op == SM75I_STS64) { ua = 1; ub = 1; }
     var k = 0;
     if (ua == 1) { k = _s75_opnd_add(alloc, out, k, sm75i_a(isel, i), _s75_width(op, 0), _s75_hi(fl, SM75I_HI_A)); }
     if (ub == 1) {
@@ -652,7 +669,11 @@ fn sm75_schedule(isel, n, alloc, ctl, ctl_len): i64 {
                 if (dr > minnext) { minnext = dr; }
                 r = r + 1;
             }
-            if (op == SM75I_BSYNC) { if (minnext < t + SM75_BSYNC_STALL) { minnext = t + SM75_BSYNC_STALL; } }
+            var still = 0;          # cycles until the next instruction, at least
+            if (op == SM75I_BSYNC) { still = SM75_BSYNC_STALL; }
+            if (op == SM75I_BAR || op == SM75I_MEMBAR) { still = SM75_BAR_STALL; }
+            if (op == SM75I_NOP) { still = SM75_NOP_STALL; }
+            if (minnext < t + still) { minnext = t + still; }
         }
         tprev = t;
         iprev = i;
@@ -735,7 +756,8 @@ fn sm75_emit(isel, n, alloc, sass, sass_len): i64 {
             } }
         if (rc < 0) { return rc; }
         var c = load64(&ctl + i * 8);
-        sm75_set_ctrl(ins, c & 15, 0, (c >> 4) & 7, (c >> 8) & 7, (c >> 12) & 0x3F, 0);
+        var yield = if (op == SM75I_BAR) { 1 } else { 0 };         # another warp may run while this one waits
+        sm75_set_ctrl(ins, c & 15, yield, (c >> 4) & 7, (c >> 8) & 7, (c >> 12) & 0x3F, 0);
         pc = pc + SM75_INS;
         i = i + 1;
     }

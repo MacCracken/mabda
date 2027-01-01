@@ -6,18 +6,24 @@ usually forgives, and raises `Hazard` for it:
   - a result read before its stall count or its scoreboard says it is there, and a register
     written over while an older read or write of it is open;
   - a register or predicate nobody wrote, one past the program's count, an odd register pair;
-  - a BSYNC that no thread can leave, and a program that does not end.
+  - a BSYNC that no thread can leave, a BAR that not every thread reaches, two different BARs reached
+    at once, and a program that does not end;
+  - workgroup memory past what the program says it has, or read before anything wrote it.
+
+The warps of a group run one after another in a random order, each as far as its next BAR, so a read that
+a barrier should have held back meets memory nobody wrote yet.
 
 It covers the instructions mabda emits; any other one is a Hazard too.
 """
 import math
 import random
 
-from spv import (M32, M64, Hazard, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor, fma, fma32, fmax,
+from spv import (M32, M64, Hazard, Mem, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor, fma, fma32, fmax,
                  fmin, fsqrt, mul, op32, op64, s32, set_flush, sub, toi)
 
 MAX_STEPS = 400000
-RZ, PT = 255, 7
+RZ, PT, URZ = 255, 7, 63
+WARP = 32
 CBUF_BASE = 0x160         # the constant-buffer byte where binding 0's address stands
 
 
@@ -27,7 +33,8 @@ def bits(w, lo, n):
 
 # Opcodes of one form (12 bits), and the ones whose bits 9..11 say where the operands stand (9 bits).
 FIXED = {0x919: "S2R", 0x981: "LDG", 0x986: "STG", 0xAB9: "ULDC", 0x947: "BRA", 0x94D: "EXIT",
-         0x918: "NOP", 0x355: "BCLEAR", 0x945: "BSSY", 0x941: "BSYNC"}
+         0x918: "NOP", 0x355: "BCLEAR", 0x945: "BSSY", 0x941: "BSYNC", 0x984: "LDS", 0x988: "STS",
+         0xB1D: "BAR", 0x992: "MEMBAR"}
 FORMED = {0x20: "FMUL", 0x21: "FADD", 0x23: "FFMA", 9: "FMNMX", 0x10: "IADD3", 0x12: "LOP3", 0x19: "SHF",
           0x24: "IMAD", 0x27: "IMADHI", 0xC: "ISETP", 7: "SEL", 2: "MOV", 0x105: "F2I", 0x106: "I2F",
           0x107: "FRND", 0x108: "MUFU", 0x28: "DMUL", 0x29: "DADD", 0x2A: "DSETP", 0x2B: "DFMA",
@@ -88,21 +95,28 @@ class Thread:
 class Group:
     """The threads of one workgroup, and the program they run."""
 
-    def __init__(self, sass, regs, mem, local_size, wgid, seed):
-        r = random.Random(seed)
+    def __init__(self, sass, regs, shared, bars, mem, local_size, wgid, seed):
+        """shared: bytes of workgroup memory; bars: may the program hold a BAR?"""
+        r = self.r = random.Random(seed)
         count = local_size[0] * local_size[1] * local_size[2]
         x, y, _ = local_size
         self.code = [decode(int.from_bytes(sass[i:i + 16], "little")) for i in range(0, len(sass), 16)]
         self.T = [Thread(i, (i % x, i // x % y, i // (x * y)), r) for i in range(count)]
         self.mem, self.wgid, self.regs, self.U = mem, wgid, regs, {}
+        self.lds, self.shared, self.bars = Mem(), shared + 255 & ~255, bars
 
     # ---- which threads run what ---------------------------------------------------------------
     def run(self):
-        ready, parked, done = [(0, frozenset(range(len(self.T))))], {}, set()
+        everyone = range(len(self.T))
+        ready = [(0, frozenset(everyone[a:a + WARP])) for a in range(0, len(self.T), WARP)]
+        self.r.shuffle(ready)
+        # parked: at a BSYNC; stopped: at a BAR, as (where to go on, threads)
+        parked, done, stopped = {}, set(), []
         steps = 0
-        while ready or parked:
+        while ready or parked or stopped:
             if not ready:
-                ready.append(self.release(parked, done))
+                free = self.release(parked, done)
+                ready = [free] if free else self.start_again(stopped, len(everyone) - len(done))
             pc, group = ready.pop()
             while True:
                 steps += 1
@@ -144,7 +158,13 @@ class Group:
                     if not group:
                         break
                 elif op == "NOP":
-                    raise Hazard("the program runs into its padding")
+                    if self.code[pc - 1]["op"] not in ("BAR", "MEMBAR"):
+                        raise Hazard("the program runs into its padding")
+                elif op in ("BAR", "MEMBAR"):
+                    self.check_stop(i, self.code[pc + 1])
+                    if op == "BAR":
+                        stopped.append((pc + 1, group))
+                        break
                 else:
                     for t in on:
                         self.execute(self.T[t], i)
@@ -166,11 +186,31 @@ class Group:
         return free
 
     def release(self, parked, done):
+        """The next threads that can leave a BSYNC, or None."""
         for key in list(parked):
             free = self.leave(parked, key, done)
             if free:
                 return key[0] + 1, free
-        raise Hazard("no thread can leave its BSYNC")
+        return None
+
+    def start_again(self, stopped, alive):
+        """Every thread that has not ended stands at one BAR: they go on, in another order."""
+        if sum(len(group) for _, group in stopped) != alive:
+            raise Hazard("no thread can leave its BSYNC" + " or its BAR" * bool(stopped))
+        if len({pc for pc, _ in stopped}) != 1:
+            raise Hazard("the threads of a group stand at different BARs")
+        out = stopped[:]
+        stopped.clear()
+        self.r.shuffle(out)
+        return out
+
+    def check_stop(self, i, behind):
+        if i["op"] == "BAR" and not self.bars:
+            raise Hazard("a BAR in a program that says it has none")
+        if bits(i["raw"], 16, 60) or bits(i["raw"], 79, 26) or i["op"] == "BAR" and bits(i["raw"], 76, 3):
+            raise Hazard("unknown form of " + i["op"])
+        if i["stall"] < 5 or behind["op"] != "NOP" or behind["stall"] < 2:
+            raise Hazard("%s without the cycles it takes" % i["op"])
 
     # ---- time, scoreboards --------------------------------------------------------------------
     def tick(self, t, i):
@@ -276,6 +316,8 @@ class Group:
             put(special[bits(w, 72, 8)])
         elif op in ("LDG", "STG"):
             self.memory(t, i, reg, pair, put, put2)
+        elif op in ("LDS", "STS"):
+            self.shared_memory(i, reg, pair, put, put2)
         elif op == "MOV":
             put(src(i["b"]))
         elif op == "IADD3":
@@ -329,6 +371,23 @@ class Group:
         else:
             data = bits(w, 32, 8)
             self.mem.wr(self.U[u], at, pair(data) if size == 2 else reg(data), size)
+
+    def shared_memory(self, i, reg, pair, put, put2):
+        """LDS / STS: address = Ra + URZ + the 24-bit offset, inside the group's own memory."""
+        w, load = i["raw"], i["op"] == "LDS"
+        size = {4: 1, 5: 2}.get(bits(w, 73, 3))
+        if size is None or bits(w, 32 if load else 64, 6) != URZ or not bits(w, 91, 1) or bits(w, 78, 2) or bits(w, 87, 1):
+            raise Hazard("unknown form of " + i["op"])
+        at = ((0 if i["a"] == RZ else reg(i["a"])) + bits(w, 40, 24)) & M32
+        if at % (4 * size):
+            raise Hazard("misaligned address")
+        if at + 4 * size > self.shared:
+            raise Hazard("workgroup memory byte %d past the %d there are" % (at, self.shared))
+        if load:
+            (put2 if size == 2 else put)(self.lds.rd("group", at, size))
+        else:
+            data = bits(w, 32, 8)
+            self.lds.wr("group", at, pair(data) if size == 2 else reg(data), size)
 
     def shift(self, t, i, reg, src, put):
         w = i["raw"]
@@ -415,7 +474,8 @@ def nearest_even(x):
     return math.copysign(float(round(x)), x)
 
 
-def run_group(sass, regs, mem, local_size, wgid, seed=0):
-    """One workgroup of a compiled program: `sass` its instructions, `regs` its register count."""
+def run_group(sass, desc, mem, local_size, wgid, seed=0):
+    """One workgroup of a compiled program: `sass` its instructions, `desc` what the module's record says:
+    its register count, the bytes of workgroup memory, whether it has a BAR."""
     set_flush(False)
-    Group(sass, regs, mem, local_size, wgid, seed).run()
+    Group(sass, *desc, mem, local_size, wgid, seed).run()
