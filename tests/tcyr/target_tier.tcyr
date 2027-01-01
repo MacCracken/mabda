@@ -1250,6 +1250,87 @@ fn test_wgpu_write_levels_stored() {
     return 0;
 }
 
+# Block number `i` of (layer, level), so that every block of an array is another one.
+fn _am_byte(layer, level, i): i64 { return (layer * 89 + level * 37 + i * 5 + 1) & 0xFF; }
+
+# The issue's own "done when" on the CPU: three layers of 64 x 32 texels with all levels, written level by level in
+# `fmt`, whose blocks are `bytes` each; every byte of every layer and level is where it belongs.
+fn _am_all_levels(fmt, bytes) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_2d_array_mipped(&ctx, 64, 32, fmt, 3, 0);
+    assert_nonnull(t, "3 layers of 64 x 32 with all levels");
+    assert_eq(_mt_llz(&ctx, t), 7003001, "  7 levels, 3 layers");
+    assert_eq(load32(&_wf_tdesc + 32), 2, "  a 2D texture");
+    assert_eq(load32(&_wf_tdesc + 44), 3, "  of 3 layers");
+    assert_eq(load32(&_wf_tdesc + 52), 7, "  and 7 levels");
+    assert_eq(load32(&_wf_vdesc + 28), WGPU_TEXTURE_VIEW_DIMENSION_2D_ARRAY, "  its view: a 2D array");
+    assert_eq(load32(&_wf_vdesc + 36), 7, "  over every level");
+    assert_eq(load32(&_wf_vdesc + 44), 3, "  and every layer");
+    var src = alloc(64 * 32 * 4);
+    var refused = 0;
+    for (var z = 0; z < 3; z = z + 1) {
+        for (var l = 0; l < 7; l = l + 1) {
+            var n = mabda_texfmt_data_size(fmt, mip_level_dim(64, l), mip_level_dim(32, l));
+            for (var i = 0; i < n; i = i + 1) { store8(src + i, _am_byte(z, l, i / bytes)); }
+            if (gpu_texture_write_layer_level(&ctx, t, z, l, src, n) != 0) { refused = refused + 1; }
+        }
+    }
+    assert_eq(refused, 0, "21 writes taken");
+    assert_eq(wf_writes(), 21, "  and handed to wgpu");
+    var wrong = 0;
+    var seen = 0;
+    for (var z = 0; z < 3; z = z + 1) {
+        for (var l = 0; l < 7; l = l + 1) {
+            var at = wf_slice(t, l, z);
+            for (var i = 0; i < wf_slice_bytes(t, l); i = i + 1) {
+                if (load8(at + i) != _am_byte(z, l, i / bytes)) { wrong = wrong + 1; }
+                seen = seen + 1;
+            }
+        }
+    }
+    assert_eq(wrong, 0, "every byte in its layer and level");
+    assert_eq(seen, if (bytes == 4) { 32772 } else { 8304 }, "  all of them looked at");
+    # A view of one layer and level takes the same write as level 0, layer 0 of its own.
+    var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_2D, 3, 1, 2, 1);
+    memset(src, 0xEE, 256);
+    assert_eq(gpu_texture_write(&ctx, v, src, wf_slice_bytes(t, 3)), 0, "through a view of layer 2, level 3");
+    assert_eq(load8(wf_slice(t, 3, 2)), 0xEE, "  which is where it goes");
+    assert_eq(load8(wf_slice(t, 3, 1)), _am_byte(1, 3, 0), "  and not into layer 1");
+    gpu_texture_view_release(&ctx, v);
+    gpu_texture_release(&ctx, t);
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    assert_eq(wf_live(), 0, "nothing left");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_wgpu_array_mipped() {
+    _am_all_levels(MABDA_TEXFMT_RGBA8, 4);
+    _am_all_levels(MABDA_TEXFMT_BC7, 16);
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    # The smaller copies can be made on the card too: a pass for each level of each layer.
+    var t = gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_RGBA8, 3, 0);
+    assert_eq(gpu_texture_generate_mipmaps(&ctx, t), 0, "the levels generated");
+    assert_eq(wf_passes(), 18, "  6 levels of 3 layers");
+    assert_eq(wf_bad(), 0, "  as wgpu wants it");
+    # The array that there was before has one level, as before.
+    var a = gpu_texture_create_2d_array(&ctx, 64, 32, MABDA_TEXFMT_RGBA8, 3);
+    assert_eq(load32(&_wf_tdesc + 52), 1, "gpu_texture_create_2d_array: one level");
+    assert_eq(_mt_llz(&ctx, a), 1003001, "  and 3 layers");
+    # A compression that the adapter lacks is refused before wgpu, with the reason, as in the other creates.
+    wf_feature(4, 0);
+    var n = wf_textures();
+    assert_eq(gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_BC7, 3, 0), 0, "BC7 without BC");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  its code");
+    assert_eq(wf_textures(), n, "  nothing made");
+    wf_uninstall();
+    return 0;
+}
+
 fn test_wgpu_buffer_read_window() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
     var ctx[216];
@@ -5366,6 +5447,7 @@ fn main() {
     test_wgpu_read_refusals_record();
     test_wgpu_write_refusals_record();
     test_wgpu_write_levels_stored();
+    test_wgpu_array_mipped();
     test_wgpu_buffer_read_window();
     test_wgpu_mip_refusals();
     test_compute_desc_builder();
