@@ -383,6 +383,22 @@ fn _bc7_decode_block(blk, out): i64 {
 # out of every rank and error, and out of every fit but that of a subset holding nothing else
 # (4.5.3 audit).
 #
+# The effort (4.6.0) says how much of that a block gets. mabda_bc7_encode takes all of it.
+#   MABDA_BC7_ALL   everything above, and the winner fitted once more with a local search;
+#   MABDA_BC7_FEW   modes 6, 5 and 4 (rotation 0, the first index selection). A block that is then
+#                   still off by more than _BC7_FEW_OFF a texel also gets the 2 best partitions of
+#                   mode 1, or of mode 7 when it has alpha;
+#   MABDA_BC7_ONE   mode 6 alone.
+# Each one's candidates are among those of the one before it, so a block is never better with less.
+const MABDA_BC7_ALL = 0;
+const MABDA_BC7_FEW = 1;
+const MABDA_BC7_ONE = 2;
+# The squared error of one texel up to which MABDA_BC7_FEW leaves a block as it is: a mean square of 4
+# in R, G and B, where a step of 2 in each is hard to see. The number is mabda's own, no part of the
+# format or of what mabda_bc7_encode_effort promises: another one trades time for quality. At 12 a
+# block of 16 texels goes on past 192.
+const _BC7_FEW_OFF = 12;
+
 # A block's search keeps its state on its own stack (_bc7_cand's `st`), so several threads may each
 # encode a block at the same time. Through 4.5.8 it stood in three globals, and threads spoiled each
 # other's blocks.
@@ -1195,16 +1211,24 @@ fn _bc7_cand(st: *i64, px, m, part, rot, isel, valid, polish, out): i64 {
     return 0;
 }
 
+# How many of a block's 16 texels `valid` holds.
+fn _bc7_texels(valid): i64 {
+    var n = 0;
+    for (var t = 0; t < 16; t = t + 1) { n = n + ((valid >> t) & 1); }
+    return n;
+}
+
 # Encode one block (px: 16 texels x 4 channels, i64) into the 16 bytes at `out`. Returns its
 # squared error.
 fn _bc7_encode_block(px, out): i64 {
-    return _bc7_encode_block_v(px, 0xFFFF, out);
+    return _bc7_encode_block_v(px, 0xFFFF, MABDA_BC7_ALL, out);
 }
 
 # _bc7_encode_block fitted to the texels of `valid` only (4.5.3 audit): every candidate's
 # partition rank and error, and the fit of every subset holding texels of `valid`, leave a
-# partial block's padding out. Returns the squared error over `valid`.
-fn _bc7_encode_block_v(px, valid, out): i64 {
+# partial block's padding out. `effort` is MABDA_BC7_ALL, _FEW or _ONE. Returns the squared error
+# over `valid`.
+fn _bc7_encode_block_v(px, valid, effort, out): i64 {
     var st: i64[2];       # see _bc7_cand
     st[0] = 1 << 62;
     st[1] = 0;
@@ -1216,8 +1240,21 @@ fn _bc7_encode_block_v(px, valid, out): i64 {
     }
     _bc7_cand(&st, px, 6, 0, 0, 0, valid, 0, out);
     if (st[0] == 0) { return 0; }
+    if (effort == MABDA_BC7_ONE) { return st[0]; }
     var parts[32];
     var errs[512];
+    if (effort == MABDA_BC7_FEW) {
+        _bc7_cand(&st, px, 5, 0, 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 4, 0, 0, 0, valid, 0, out);
+        # a partial block's limit counts its own texels, as its error does
+        if (st[0] <= _BC7_FEW_OFF * _bc7_texels(valid)) { return st[0]; }
+        var pm = if (opaque == 1) { 1 } else { 7 };
+        _bc7_part_errs(px, 2, 4 - opaque, valid, &errs);
+        _bc7_top_parts(&errs, 64, 2, &parts);
+        _bc7_cand(&st, px, pm, load64(&parts), 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, pm, load64(&parts + 8), 0, 0, valid, 0, out);
+        return st[0];
+    }
     if (opaque == 1) {
         _bc7_cand(&st, px, 5, 0, 0, 0, valid, 0, out);
         _bc7_cand(&st, px, 4, 0, 0, 0, valid, 0, out);
@@ -1282,6 +1319,20 @@ fn _bc7_encode_block_v(px, valid, out): i64 {
 # @public
 fn mabda_bc7_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
     return _bc_encode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+
+# mabda_bc7_encode with less of the search, for work that is looked at today and made again tomorrow.
+# `effort` is MABDA_BC7_ALL (the blocks of mabda_bc7_encode), MABDA_BC7_FEW or MABDA_BC7_ONE. On the
+# picture of `make bench` FEW takes about a tenth of ALL's time, and ONE a seventeenth. The size of
+# `dst`, the returns and what threads may do are mabda_bc7_encode's. Another effort is refused with
+# -GPU_ERR_FORMAT_UNSUPPORTED and its reason (gpu_last_error_message), and nothing is written.
+# @public
+fn mabda_bc7_encode_effort(src, src_len, width, height, src_pitch, dst, dst_len, effort): i64 {
+    if (effort < MABDA_BC7_ALL || effort > MABDA_BC7_ONE) {
+        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "bc7 encode: the effort is MABDA_BC7_ALL, _FEW or _ONE", 1);
+        return 0 - GPU_ERR_FORMAT_UNSUPPORTED;
+    }
+    return _bc_encode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, src_pitch, dst, dst_len, effort);
 }
 
 # Decode a BC7 image (`width` x `height`, the blocks mabda_bc7_encode writes; `src_len` bytes)

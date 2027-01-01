@@ -126,6 +126,12 @@ Windows without a warning. Of the `[deps.mabda]` table above only the last line 
 modules = ["dist/mabda-blocks.cyr"]
 ```
 
+For BC7 there are three efforts: `mabda_bc7_encode` takes the whole search, which a finished game
+wants, and `mabda_bc7_encode_effort(src, src_len, width, height, src_pitch, dst, dst_len, effort)` takes
+`MABDA_BC7_ALL` (the same), `MABDA_BC7_FEW` (about a tenth of the time) or `MABDA_BC7_ONE` (a
+seventeenth). Any number of threads may encode at once: give each whole rows of blocks, as the comment
+on `mabda_bc7_encode` says, and the blocks are those of one call.
+
 `dist/mabda.cyr` has all of it too. So a program takes one of the two, never both. `cyrius deps`
 sees to that for the libraries a program uses, because it takes a dependency named `mabda` once:
 

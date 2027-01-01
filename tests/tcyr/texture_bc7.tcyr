@@ -576,7 +576,7 @@ fn test_bc7_partial_blocks_report_their_error() {
                     }
                     t3 = t3 + 1;
                 }
-                var e = _bc7_encode_block_v(&px, valid, &out);
+                var e = _bc7_encode_block_v(&px, valid, MABDA_BC7_ALL, &out);
                 _bc7_decode_block(&out, &dec);
                 var se = 0;
                 var t4 = 0;
@@ -727,7 +727,7 @@ fn test_bc7_partial_padding_decodes_as_its_texel() {
                 var k = 0;
                 while (k < 4) {
                     _pad_block(&px, &rep, k % 2);
-                    _bc7_encode_block_v(&px, valid, &out);
+                    _bc7_encode_block_v(&px, valid, MABDA_BC7_ALL, &out);
                     _pad_count(&out, valid, &rep, &all);
                     k = k + 1;
                 }
@@ -827,6 +827,184 @@ fn test_bc7_padding_only_subsets_are_fitted() {
     return 0;
 }
 
+# The mode of a block: the number of zero bits before the first one.
+fn _blk_mode(blk): i64 {
+    var m = 0;
+    while (m < 8 && ((load8(blk) >> m) & 1) == 0) { m = m + 1; }
+    return m;
+}
+
+# 4.6.0: one picture with an effort. Returns the sum over its blocks, or 0 when a call failed. At
+# `got`: the squared error of the decoded picture, and a bit for each mode that a block has.
+fn _bc7_effort_sum(kind, w, h, effort, got): i64 {
+    var img = alloc(w * h * 4);
+    _img_make(kind, img, w, h);
+    var size = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, w, h);
+    var blocks = alloc(size);
+    var dec = alloc(w * h * 4);
+    if (mabda_bc7_encode_effort(img, w * h * 4, w, h, w * 4, blocks, size, effort) != size) { return 0; }
+    if (mabda_bc7_decode(blocks, size, w, h, dec, w * h * 4, w * 4) != 0) { return 0; }
+    var se = 0;
+    for (var i = 0; i < w * h * 4; i = i + 1) {
+        var d = (load8(img + i) & 0xFF) - (load8(dec + i) & 0xFF);
+        se = se + d * d;
+    }
+    var modes = 0;
+    for (var b = 0; b < size; b = b + 16) { modes = modes | (1 << _blk_mode(blocks + b)); }
+    store64(got, se);
+    store64(got + 8, modes);
+    return _fnv_bytes(0xCBF29CE484222325, blocks, size);
+}
+
+# The bar's images with each effort. ALL writes mabda_bc7_encode's bytes. The sums of FEW and ONE are
+# pinned, and are what the patch in hada's request writes on 4.5.8. The modes are the ones
+# that an effort may use (bit 6 for mode 6): ONE has 64, and FEW adds 4 and 5 to it, and 1 for an
+# opaque picture or 7 for one with alpha.
+fn _bc7_effort_rows(kind, w, h, few, one, name): i64 {
+    var all: i64[2];
+    var a: i64[2];
+    var b: i64[2];
+    assert_eq(_bc7_effort_sum(kind, w, h, MABDA_BC7_ALL, &all), _bc7_sum(kind, w, h), name);
+    assert_eq(_bc7_effort_sum(kind, w, h, MABDA_BC7_FEW, &a), few, "  FEW's blocks");
+    assert_eq(_bc7_effort_sum(kind, w, h, MABDA_BC7_ONE, &b), one, "  ONE's blocks");
+    var may = 0x72;
+    if (kind == 3) { may = 0xF0; }
+    assert_eq(a[1] & (0x1FF ^ may), 0, "  FEW has no other mode");
+    assert_eq(b[1], 0x40, "  ONE has mode 6 alone");
+    assert_eq(all[0] <= a[0] && a[0] <= b[0], true, "  more effort is never worse");
+    return 0;
+}
+
+fn test_bc7_efforts() {
+    _bc7_effort_rows(0, 64, 64, 1890804907050529083, 0 - 5617244314413051563,
+      "gradient: ALL is mabda_bc7_encode");
+    _bc7_effort_rows(0, 30, 22, 8684818385666187042, 153873811326903293,
+      "  with cut blocks");
+    _bc7_effort_rows(1, 64, 64, 0 - 5195490817566126817, 0 - 2778917115982358302,
+      "noise");
+    _bc7_effort_rows(1, 30, 22, 0 - 7754100224596903873, 0 - 897834395357586304,
+      "  with cut blocks");
+    _bc7_effort_rows(2, 64, 64, 0 - 8928566993131116414, 2120424840113547171,
+      "cells");
+    _bc7_effort_rows(2, 30, 22, 0 - 1843242092054392934, 7234861009876907466,
+      "  with cut blocks");
+    _bc7_effort_rows(3, 64, 64, 7642706453065461937, 0 - 5478299996613573403,
+      "a gradient in alpha too");
+    _bc7_effort_rows(3, 30, 22, 2279358910209551176, 3631554520318246240,
+      "  with cut blocks");
+    _bc7_effort_rows(4, 64, 64, 0 - 78842749992144537, 5144242844084230308,
+      "blurred noise");
+    _bc7_effort_rows(4, 30, 22, 0 - 5190681034461706897, 0 - 3539531203982825528,
+      "  with cut blocks");
+    return 0;
+}
+
+# Random blocks of every partial shape, opaque and not, with each effort: a block never fails, the
+# error it reports is its decode's over its own texels, more effort is never worse, and FEW goes on to
+# partitions exactly when modes 6, 5 and 4 leave more than 12 a texel. The noise of most blocks is
+# made so small that they come out near that limit, on either side.
+fn test_bc7_efforts_block_by_block() {
+    _bc7_init();
+    var px[512];
+    var rep[128];
+    var out[16];
+    var tmp[16];
+    var dec[64];
+    var failed = 0;
+    var wrong = 0;
+    var worse = 0;
+    var limit = 0;
+    var near = 0;      # blocks that FEW leaves, and those it goes on with
+    var far = 0;
+    var edge = 0;      # blocks that a limit of 13 a texel would have left
+    var cut = 0;       # cut blocks that a limit of 192, a whole block's, would have left
+    g_rng = 4600;
+    for (var n = 0; n < 960; n = n + 1) {
+        var opaque = n & 1;
+        var w = (n >> 1) % 4 + 1;
+        var h = (n >> 3) % 4 + 1;
+        var valid = _pad_shape(w, h, &rep);
+        _pad_block(&px, &rep, opaque);
+        if ((n / 32) % 8 != 0) {
+            var quiet = 9 + (n / 32) % 8;    # the noise goes up to 25 or to 15
+            for (var i = 0; i < 64; i = i + 1) {
+                if (opaque == 0 || i % 4 != 3) { store64(&px + i * 8, 100 + load64(&px + i * 8) / quiet); }
+            }
+        }
+        var texels = w * h;
+        var last = 0;
+        for (var effort = MABDA_BC7_ALL; effort <= MABDA_BC7_ONE; effort = effort + 1) {
+            memset(&out, 0, 16);
+            var e = _bc7_encode_block_v(&px, valid, effort, &out);
+            if (_blk_mode(&out) == 8) { failed = failed + 1; }
+            _bc7_decode_block(&out, &dec);
+            if (_bc7_block_err(&dec, &px, valid) != e) { wrong = wrong + 1; }
+            if (e < last) { worse = worse + 1; }
+            last = e;
+            if (effort == MABDA_BC7_FEW) {
+                var b3 = _bc7_encode_mode_v(&px, 6, 0, 0, 0, valid, 0, &tmp);
+                var e5 = _bc7_encode_mode_v(&px, 5, 0, 0, 0, valid, 0, &tmp);
+                var e4 = _bc7_encode_mode_v(&px, 4, 0, 0, 0, valid, 0, &tmp);
+                if (e5 < b3) { b3 = e5; }
+                if (e4 < b3) { b3 = e4; }
+                if (b3 <= 12 * texels) {
+                    near = near + 1;
+                    if (e != b3) { limit = limit + 1; }
+                } else {
+                    far = far + 1;
+                    if (b3 <= 13 * texels && e < b3) { edge = edge + 1; }
+                    if (texels < 16 && b3 <= 192 && e < b3) { cut = cut + 1; }
+                    # the two best partitions of mode 1 or 7, tried by hand
+                    var errs[512];
+                    var parts[32];
+                    _bc7_part_errs(&px, 2, 4 - opaque, valid, &errs);
+                    _bc7_top_parts(&errs, 64, 2, &parts);
+                    for (var q = 0; q < 2; q = q + 1) {
+                        var pt = load64(&parts + q * 8);
+                        var ep = _bc7_encode_mode_v(&px, 7 - 6 * opaque, pt, 0, 0, valid, 0, &tmp);
+                        if (ep < b3) { b3 = ep; }
+                    }
+                    if (e != b3) { limit = limit + 1; }
+                }
+            }
+        }
+    }
+    assert_eq(failed, 0, "no effort leaves a block empty (960 blocks, every partial shape)");
+    assert_eq(wrong, 0, "  each reports the error of what it wrote");
+    assert_eq(worse, 0, "  less effort is never better");
+    assert_eq(limit, 0, "  FEW goes on past 12 a texel, and only then");
+    assert_eq(near > 200 && far > 200, true, "  there are more than 200 blocks on either side of it");
+    assert_eq(edge > 8 && cut > 150, true, "  and blocks that 13 a texel, or 192 for a cut block, would leave");
+    return 0;
+}
+
+# What mabda_bc7_encode_effort refuses: an effort that does not exist, before it writes anything, and
+# what mabda_bc7_encode refuses, with its codes.
+fn test_bc7_effort_refusals() {
+    var img[64];
+    var dst[16];
+    memset(&img, 77, 64);
+    memset(&dst, 0xEE, 16);
+    gpu_error_clear();
+    assert_eq(mabda_bc7_encode_effort(&img, 64, 4, 4, 16, &dst, 16, 3), 0 - GPU_ERR_FORMAT_UNSUPPORTED, "effort 3");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  its code is recorded");
+    assert_eq(memeq(gpu_last_error_message(), "bc7 encode: the effort is", 25), 1, "  and its reason");
+    gpu_error_clear();
+    var low = mabda_bc7_encode_effort(&img, 64, 4, 4, 16, &dst, 16, 0 - 1);
+    assert_eq(low, 0 - GPU_ERR_FORMAT_UNSUPPORTED, "effort -1");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  recorded too");
+    assert_eq(load64(&dst), 0xEEEEEEEEEEEEEEEE, "  nothing is written");
+    assert_eq(load64(&dst + 8), 0xEEEEEEEEEEEEEEEE, "  in neither half");
+    for (var e = MABDA_BC7_ALL; e <= MABDA_BC7_ONE; e = e + 1) {
+        assert_eq(mabda_bc7_encode_effort(&img, 64, 0, 4, 16, &dst, 16, e), 0 - GPU_ERR_TEXTURE_DIMENSION, "width 0");
+        assert_eq(mabda_bc7_encode_effort(&img, 63, 4, 4, 16, &dst, 16, e), 0 - GPU_ERR_BUFFER, "  a short src");
+        assert_eq(mabda_bc7_encode_effort(&img, 64, 4, 4, 16, &dst, 15, e), 0 - GPU_ERR_BUFFER, "  a short dst");
+        assert_eq(mabda_bc7_encode_effort(0, 64, 4, 4, 16, &dst, 16, e), 0 - GPU_ERR_BUFFER, "  no src");
+        assert_eq(mabda_bc7_encode_effort(&img, 64, 4, 4, 16, &dst, 16, e), 16, "  one block");
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_bc7_decode_matches_the_hardware_verified_output();
@@ -843,5 +1021,8 @@ fn main() {
     test_bc7_partial_blocks_report_their_error();
     test_bc7_partial_padding_decodes_as_its_texel();
     test_bc7_padding_only_subsets_are_fitted();
+    test_bc7_efforts();
+    test_bc7_efforts_block_by_block();
+    test_bc7_effort_refusals();
     return assert_summary();
 }
