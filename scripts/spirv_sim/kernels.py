@@ -250,7 +250,7 @@ class Kernel:
 
     def double_conversion(self):
         r, const = self.r, self.m.const
-        name = r.choice(["SToF", "UToF", "widen", "narrow", "Ldexp", "FToS"])
+        name = r.choice(["SToF", "UToF", "widen", "narrow", "Ldexp", "FToS", "FToU"])
         if name in ("SToF", "UToF"):
             self.pool[F64].append(self.ins(name, F64, self.integer()))
         elif name == "widen":
@@ -260,6 +260,8 @@ class Kernel:
         elif name == "Ldexp":
             k = const(I32, r.choice([1, 5, M32, M32 - 20, 100])) if self.chance(.5) else self.ins("And", I32, self.integer(), const(U32, 15))
             self.pool[F64].append(self.ins("Ldexp", F64, self.value(F64), k))
+        elif name == "FToU":
+            self.pool[U32].append(self.ins("FToU", U32, self.value(F64)))
         else:
             self.pool[I32].append(self.ins("FToS", I32, self.ins("FClamp", F64, self.value(F64), const(F64, d2b(-1e6)), const(F64, d2b(1e6)))))
 
@@ -626,6 +628,8 @@ def evaluate(name, t, v, first_type):
         return d2b(x) if wide else f2b(x)
     if name == "FToS":
         return toi(b2d(v[0]) if first_type == F64 else b2f(v[0]), -2**31, 2**31 - 1) & M32
+    if name == "FToU":
+        return toi(b2d(v[0]) if first_type == F64 else b2f(v[0]), 0, M32)
     if name == "FConv":
         return cn64(d2b(b2f(fl(v[0])))) if wide else cn32(fl(f2b(b2d(v[0]))))
     raise RuntimeError("no reference for " + name)

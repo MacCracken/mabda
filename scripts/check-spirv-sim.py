@@ -55,10 +55,9 @@ SHAPES = {"p_bool": .35, "p_reorder": .3, "p_escape": .4, "p_inverted": .3, "p_s
 REFUSED = {
     "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
              "CMP_ERR_TABLE"),
-    "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE",
-             "SM75_ERR_BAD_OPERAND"),      # an f64(u32)
+    "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE"),
 }
-MAX_REFUSED = 0.05        # of the random kernels
+MAX_REFUSED = 0.01        # of the random kernels
 
 
 def error_names():
