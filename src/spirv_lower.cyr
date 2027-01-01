@@ -662,17 +662,7 @@ fn _spirv_lower_fcmp(m, vopc, a, b, result, inv): i64 {
 #   - an integer compare (v4.4.0) → MIR_OP_ISELECT, whose instruction gfx9_isel picks.
 # f64-const obj1/obj2 are materialized to VGPR pairs first, and bool ones to masks (4.6.0). Anything
 # else fails loud.
-fn _spirv_lower_select(ptr, off, wc, types, m): i64 {
-    if (wc < 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-    if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    if (mir_type_count(rty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # vector select: an open limit
-    var result = spirv_word(ptr, off + 2);
-    # The condition and both objects are value <id>s (4.5.3, #317 / #335: the mask path read an
-    # object of <id> 0 as an absent operand).
-    var cond = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (cond < 0) { return cond; }
-    var o1 = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));    if (o1 < 0) { return o1; }
-    var o2 = _spirv_operand(ptr, m, spirv_word(ptr, off + 5));    if (o2 < 0) { return o2; }
+fn _spirv_lower_select(m, rty, result, cond, o1, o2): i64 {
     if (mir_type_base(rty) == MIR_T_BOOL) {
         o1 = _spirv_bool_mask(m, o1);  if (o1 < 0) { return o1; }
         o2 = _spirv_bool_mask(m, o2);  if (o2 < 0) { return o2; }
@@ -724,25 +714,52 @@ fn _spirv_lower_select(ptr, off, wc, types, m): i64 {
     return mir_emit(m, MIR_OP_SELECT, result, rty, cond, x, y, 0);
 }
 
-# A unary op (conversion): result-type(w1), result(w2), src(w3).
+# One conversion, MIR op `mop`, of value `src` into `rid`.
 # 4.5.3 (audit #318): an f64 OpConstant source of the f64-SOURCE conversions (OpConvertFToS and
 # FToU of a double, OpFConvert to f32) goes into a VGPR pair first (_spirv_f64_arg), as at every other
 # f64 operand site: VOP1 has no 64-bit literal, so GFX9 refused `int(2.5lf)` with
 # CMP_ERR_VOP3_LITERAL where SM75 compiled it. The other conversions keep the raw <id>: an f64
 # constant there is invalid SPIR-V, and it still fails loud (gfx9_isel's operand-class check).
-fn _spirv_lower_unary(ptr, off, wc, mop, types, m): i64 {
-    if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-    if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    var src = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));   # 4.5.3 (#317 / #335)
-    if (src < 0) { return src; }
+fn _spirv_lower_unary(m, mop, rty, rid, src): i64 {
     if (mop == MIR_OP_CVT_I32_F64) { src = _spirv_f64_arg(m, src); }
     if (mop == MIR_OP_CVT_U32_F64) { src = _spirv_f64_arg(m, src); }
     if (mop == MIR_OP_FCONVERT) { src = _spirv_f64_arg(m, src); }
     if (src < 0) { return src; }
-    var e = mir_emit(m, mop, spirv_word(ptr, off + 2), rty, src, 0, 0, 0);
+    var e = mir_emit(m, mop, rid, rty, src, 0, 0, 0);
     if (e < 0) { return e; }
     return 0;
+}
+
+# A conversion instruction `op` of value `src` into a scalar of type `rty`.
+# i32<->float: the f64 variants (F.7f.10) route to the i32<->f64 cvt ops; f32 keeps the i32<->f32 ones. SToF
+# picks by the RESULT type (f64 → CVT_F64_I32); FToS by the OPERAND type (f64 operand → CVT_I32_F64).
+# (OpConvertSToF/FToS are valid SPIR-V core ops for f64, unlike the GLSL.std.450 transcendentals — see
+# the F.7f arithmetic-only decision.)
+# OpConvertUToF is UNSIGNED, and picks its op by the result type as SToF does. ⛔ 4.5.3 (audit): it lowered to
+# the signed CVT_F32 for every result type, so a u32 >= 2^31 converted negative on both native back
+# ends (wgpu is right) and an f64 result kept a stale high dword on GFX9. CVT_F32_U is the udiv macro's
+# unsigned convert (v_cvt_f32_u32; I2F.U32 on SM75). It is forced DIVERGENT (a VALU-only primitive), the
+# safe direction: its result is a VGPR either way.
+# OpConvertFToU from f32 (4.5.5): the udiv macro's saturating convert, v_cvt_u32_f32 and F2I.U32
+# toward zero. From f64 (4.6.0) v_cvt_u32_f64 and F2I.U32.F64.
+fn _spirv_lower_convert(m, op, rty, rid, src): i64 {
+    var from = _spirv_val_type(m, src);
+    if (op == SPIRV_OP_FCONVERT) { return _spirv_lower_unary(m, MIR_OP_FCONVERT, rty, rid, src); }
+    if (op == SPIRV_OP_CONVERT_S_TO_F || op == SPIRV_OP_CONVERT_U_TO_F) {
+        var signed = op == SPIRV_OP_CONVERT_S_TO_F;
+        if (rty == MIR_T_F64) {
+            return _spirv_lower_unary(m, if (signed) { MIR_OP_CVT_F64_I32 } else { MIR_OP_CVT_F64_U32 }, rty, rid, src);
+        }
+        if (rty != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # 4.5.3: a bool / int result
+        return _spirv_lower_unary(m, if (signed) { MIR_OP_CVT_F32 } else { MIR_OP_CVT_F32_U }, rty, rid, src);
+    }
+    if (op == SPIRV_OP_CONVERT_F_TO_U) {
+        if (from == MIR_T_F64) { return _spirv_lower_unary(m, MIR_OP_CVT_U32_F64, rty, rid, src); }
+        if (from != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        return _spirv_lower_unary(m, MIR_OP_CVT_U_F32, rty, rid, src);
+    }
+    if (from == MIR_T_F64) { return _spirv_lower_unary(m, MIR_OP_CVT_I32_F64, rty, rid, src); }
+    return _spirv_lower_unary(m, MIR_OP_CVT_I32, rty, rid, src);
 }
 
 # OpLoad of a vecN element (N.10c): emit N scalar loads at consecutive `esize`-byte offsets
@@ -1145,11 +1162,7 @@ fn _udiv_core(m, nn, dd, out): i64 {
 # OpUDiv: the core + the quotient's correction-2 (q+1 when m2>=D), then a divide-by-zero
 # guard pinning a deterministic 0xFFFFFFFF (the bare macro yields a-derived garbage; the
 # common GPU all-ones convention — N.9b-2).
-fn _spirv_lower_udiv(ptr, off, wc, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var result = spirv_word(ptr, off + 2);
-    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
-    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
+fn _spirv_lower_udiv(m, result, na, nb): i64 {
     var co[32];
     var rc = _udiv_core(m, na, nb, &co);
     if (rc < 0) { return rc; }
@@ -1169,11 +1182,7 @@ fn _spirv_lower_udiv(ptr, off, wc, m): i64 {
 
 # OpUMod: the same core, then the REMAINDER's correction-2 (m2-D when m2>=D). Divide-by-
 # zero → r = N (the dividend) — the standard remainder-of-zero convention (N.9c).
-fn _spirv_lower_umod(ptr, off, wc, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var result = spirv_word(ptr, off + 2);
-    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
-    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
+fn _spirv_lower_umod(m, result, na, nb): i64 {
     var co[32];
     var rc = _udiv_core(m, na, nb, &co);
     if (rc < 0) { return rc; }
@@ -1286,11 +1295,7 @@ fn _spirv_fold_f32_denorm(bits): i64 {
 # from the 2nd DIV_SCALE survives to DIV_FMAS (the FMA/MUL between never write VCC).
 # (F.7f.6b shipped it f64-only; f32 joined in v4.1.0, _spirv_lower_fdiv_f32 above. The SM75
 # target takes neither: it gets the portable MIR_OP_FDIV.)
-fn _spirv_lower_fdiv(ptr, off, wc, types, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-    var base = mir_type_base(rty);
-    if (mir_type_count(rty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+fn _spirv_lower_fdiv(m, rty, result, a, b): i64 {
     # v4.1.0 — f32 joins f64 here. The two share ONE macro: GFX9's division family is
     # structurally identical at both widths (div_scale / rcp / Newton FMAs / div_fmas /
     # div_fixup), so only the opcode set changes. f32 shipped unsupported at F.7f.6b
@@ -1298,15 +1303,11 @@ fn _spirv_lower_fdiv(ptr, off, wc, types, m): i64 {
     # ⚠ NOT lowered to mul(N, rcp(D)). v_rcp_f32 is a ~1-ulp APPROXIMATION, so the
     # cheap form is not IEEE division — the same trap F.7f.5 fell into with the
     # single-op f64 sqrt and had to revert. Correctly-rounded or fail loud.
-    if (base != MIR_T_F64) {
-        if (base != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    # a = N, the dividend; b = D, the divisor.
+    if (rty != MIR_T_F64) {
+        if (rty != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
     }
-    var f32 = base == MIR_T_F32;
-    var result = spirv_word(ptr, off + 2);
-    var a = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));   # N — dividend (numerator)
-    if (a < 0) { return a; }
-    var b = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));   # D — divisor (denominator)
-    if (b < 0) { return b; }
+    var f32 = rty == MIR_T_F32;
     if (_spirv_lower_target == SPIRV_TARGET_SM75) {
         var ta = MIR_T_F32;
         if (f32 == 0) {
@@ -1409,12 +1410,8 @@ fn _signed_prep(m, a, b, out): i64 {
 # INT_MAX) and INT_MIN / -1 wraps to INT_MIN; OpSRem / OpSMod by zero give the dividend. Both
 # back ends share this MIR, so they agree. programs/native_spirv_sdiv_e2e.cyr feeds defined lanes
 # only; nothing pins these values.
-fn _spirv_lower_sdiv(ptr, off, wc, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var result = spirv_word(ptr, off + 2);
+fn _spirv_lower_sdiv(m, result, na, nb): i64 {
     var u = MIR_T_U32;
-    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
-    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var sp[32];
     var rp = _signed_prep(m, na, nb, &sp);
     if (rp < 0) { return rp; }
@@ -1438,12 +1435,8 @@ fn _spirv_lower_sdiv(ptr, off, wc, m): i64 {
 
 # OpSRem (138): signed remainder, sign of the DIVIDEND (C `%`). Unsigned remainder of the
 # magnitudes, then apply signA via (r^signA)-signA.
-fn _spirv_lower_srem(ptr, off, wc, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var result = spirv_word(ptr, off + 2);
+fn _spirv_lower_srem(m, result, na, nb): i64 {
     var u = MIR_T_U32;
-    var na = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (na < 0) { return na; }   # 4.5.3
-    var nb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (nb < 0) { return nb; }
     var sp[32];
     var rp = _signed_prep(m, na, nb, &sp);
     if (rp < 0) { return rp; }
@@ -1465,11 +1458,7 @@ fn _spirv_lower_srem(ptr, off, wc, m): i64 {
 # OpSMod (139): floored modulo, sign of the DIVISOR. Compute the truncated remainder (srem,
 # sign of dividend), then the floored fixup: when srem != 0 AND the operand signs differ, add
 # the divisor (two chained CNDMASKs gate the add → adj = b iff both hold; else adj = 0).
-fn _spirv_lower_smod(ptr, off, wc, m): i64 {
-    if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-    var result = spirv_word(ptr, off + 2);
-    var aa_id = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (aa_id < 0) { return aa_id; }   # 4.5.3
-    var bb_id = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (bb_id < 0) { return bb_id; }
+fn _spirv_lower_smod(m, result, aa_id, bb_id): i64 {
     var u = MIR_T_U32;
     var bc = _udiv_op(m, MIR_OP_VMOV, u, bb_id, 0, 0, 0);          if (bc < 0) { return bc; }
     var sp[32];
@@ -2039,30 +2028,201 @@ fn _spirv_check_label(ptr, id): i64 {
 # OpBranchConditional / OpReturn / OpStore (no result) and OpLabel (its <id> is word 1, checked
 # by _spirv_check_label). Keep it in step with the dispatcher below.
 fn _spirv_op_has_result(op): bool {
+    if (_spirv_is_operation(op) == true) { return true; }
     if (op == SPIRV_OP_PHI) { return true; }
-    if (op == SPIRV_OP_UDIV) { return true; }
-    if (op == SPIRV_OP_FDIV) { return true; }
-    if (op == SPIRV_OP_UMOD) { return true; }
-    if (op == SPIRV_OP_SDIV) { return true; }
-    if (op == SPIRV_OP_SREM) { return true; }
-    if (op == SPIRV_OP_SMOD) { return true; }
-    if (_spirv_cmp_to_mir(op) != 0) { return true; }
-    if (_spirv_fcmp_to_vopc(op) != 0) { return true; }
-    if (_spirv_funord_opposite(op) != 0) { return true; }
-    if (op == SPIRV_OP_SELECT) { return true; }
-    if (_spirv_op_is_logical(op) == true) { return true; }
-    if (_spirv_alu_to_mir(op) != 0) { return true; }
-    if (op == SPIRV_OP_EXT_INST) { return true; }
-    if (op == SPIRV_OP_CONVERT_S_TO_F) { return true; }
-    if (op == SPIRV_OP_CONVERT_U_TO_F) { return true; }
-    if (op == SPIRV_OP_CONVERT_F_TO_U) { return true; }
-    if (op == SPIRV_OP_CONVERT_F_TO_S) { return true; }
-    if (op == SPIRV_OP_FCONVERT) { return true; }
     if (op == SPIRV_OP_COMPOSITE_CONSTRUCT) { return true; }
     if (op == SPIRV_OP_COMPOSITE_EXTRACT) { return true; }
     if (op == SPIRV_OP_ACCESS_CHAIN) { return true; }
     if (op == SPIRV_OP_LOAD) { return true; }
     return false;
+}
+
+# ---- operations over values (4.6.0) -----------------------------------------------------------
+# One instruction that reads values and makes one: arithmetic, compares, OpSelect, the operations on bools,
+# the conversions and GLSL.std.450's math. _spirv_lower_operation reads its operands from the stream, and the
+# lowerings themselves take <id>s, so that a vector can hand them its components one by one.
+
+# How many operands operation `op` reads: 0 when it is none of these. `glsl` is an OpExtInst's number.
+fn _spirv_arity(op, glsl): i64 {
+    if (op == SPIRV_OP_EXT_INST) {
+        if (glsl == GLSL_STD450_SQRT || glsl == GLSL_STD450_FLOOR || glsl == GLSL_STD450_FABS) { return 1; }
+        if (glsl == GLSL_STD450_FMIN || glsl == GLSL_STD450_FMAX || glsl == GLSL_STD450_LDEXP) { return 2; }
+        if (glsl == GLSL_STD450_FMA || glsl == GLSL_STD450_FCLAMP) { return 3; }
+        return 0;
+    }
+    if (op >= SPIRV_OP_CONVERT_F_TO_U && op <= SPIRV_OP_CONVERT_U_TO_F) { return 1; }
+    if (op == SPIRV_OP_FCONVERT) { return 1; }
+    if (op == SPIRV_OP_LOGICAL_NOT) { return 1; }
+    if (op == SPIRV_OP_SELECT) { return 3; }
+    if (op == SPIRV_OP_UDIV || op == SPIRV_OP_SDIV || op == SPIRV_OP_FDIV) { return 2; }
+    if (op == SPIRV_OP_UMOD || op == SPIRV_OP_SREM || op == SPIRV_OP_SMOD) { return 2; }
+    if (_spirv_alu_to_mir(op) != 0) { return 2; }
+    if (_spirv_cmp_to_mir(op) != 0) { return 2; }
+    if (_spirv_fcmp_to_vopc(op) != 0) { return 2; }
+    if (_spirv_funord_opposite(op) != 0) { return 2; }
+    if (_spirv_op_is_logical(op) == true) { return 2; }
+    return 0;
+}
+
+# Is `op` one of them? Every OpExtInst is, known number or not.
+fn _spirv_is_operation(op): bool {
+    if (op == SPIRV_OP_EXT_INST) { return true; }
+    return _spirv_arity(op, 0) != 0;
+}
+
+# An integer compare of a and b.
+# Its result is typed MIR_T_U32, not by its OpTypeBool result type: that lowers to MIR_T_BOOL, the
+# marker of the 0/-1 select MASK an OpFOrd* compare leaves in a register (_spirv_lower_select and
+# gfx9_isel key on it). An integer compare's bool lives in SCC or VCC, chosen in isel; typing it
+# MIR_T_BOOL would send OpSelect down the mask path.
+fn _spirv_lower_icmp(m, cop, rid, a, b): i64 {
+    if (_spirv_both_const(m, a, b) == 1) {       # 4.6.0: a bool constant, no instruction
+        return mir_set_const(m, rid, MIR_T_BOOL, _spirv_icmp_fold(cop, mir_val_payload(m, a), mir_val_payload(m, b)));
+    }
+    return mir_emit(m, cop, rid, MIR_T_U32, a, b, 0, 0);
+}
+
+# A float compare `op` of a and b → a 0/-1 mask (F.7f.8), through the f64 compare. 4.5.5: an f32 one
+# widens both operands first (every f32 is exact in f64 and a NaN stays one, so the answer is the f32
+# compare's), and an unordered one inverts the opposite ordered mask.
+fn _spirv_lower_float_compare(m, op, rid, a, b): i64 {
+    var opposite = _spirv_funord_opposite(op);
+    var vopc = _spirv_fcmp_to_vopc(if (opposite != 0) { opposite } else { op });
+    var ty = _spirv_val_type(m, a);
+    if (_spirv_val_type(m, b) != ty) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (ty == MIR_T_F32) {
+        a = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, a, 0, 0, 0);  if (a < 0) { return a; }
+        b = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, b, 0, 0, 0);  if (b < 0) { return b; }
+        ty = MIR_T_F64;
+    }
+    if (ty != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    return _spirv_lower_fcmp(m, vopc, a, b, rid, if (opposite != 0) { 1 } else { 0 });
+}
+
+# A binary ALU operation, MIR op `mop`, of a and b.
+fn _spirv_lower_alu(m, mop, rty, rid, a, b): i64 {
+    # Const-fold: both operands compile-time constants → one materialized constant
+    # (instead of an op that would fail loud once both sources are non-VGPR).
+    if (_spirv_both_const(m, a, b) == 1) { return mir_set_const(m, rid, rty, _spirv_const_fold(m, mop, a, b)); }
+    # f64 const operands → materialize into a VGPR pair first (VOP3 has no 64-bit literal). f32
+    # const operands are left for the emit to inline/literal-materialize. (F.7f.9)
+    a = _spirv_f64_arg(m, a);  if (a < 0) { return a; }
+    b = _spirv_f64_arg(m, b);  if (b < 0) { return b; }
+    return mir_emit(m, mop, rid, rty, a, b, 0, 0);
+}
+
+# GLSL.std.450 instruction `glsl` of x0 [, x1 [, x2]] → MIR float ops (uniformity is generic; the result is
+# VALU). Unknown numbers fail loud (N.8b+; _spirv_arity has the list).
+fn _spirv_lower_glsl(m, glsl, rty, rid, x0, x1, x2): i64 {
+    var n = _spirv_arity(SPIRV_OP_EXT_INST, glsl);
+    if (n == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    # f64-const operands → VGPR pairs (F.7f.9)
+    x0 = _spirv_f64_arg(m, x0);              if (x0 < 0) { return x0; }
+    if (n > 1) { x1 = _spirv_f64_arg(m, x1); if (x1 < 0) { return x1; } }
+    if (n > 2) { x2 = _spirv_f64_arg(m, x2); if (x2 < 0) { return x2; } }
+    # Unary: Sqrt, Floor, FAbs. f64 Sqrt expands to the Newton-Goldschmidt macro (F.7f.7b — GFX9
+    # v_sqrt_f64 is only an approximation); f32 keeps the single v_sqrt_f32.
+    if (glsl == GLSL_STD450_SQRT) {
+        if (rty == MIR_T_F64) { return _spirv_lower_fsqrt_f64(m, x0, rid); }
+        return mir_emit(m, MIR_OP_FSQRT, rid, rty, x0, 0, 0, 0);
+    }
+    if (glsl == GLSL_STD450_FLOOR) { return mir_emit(m, MIR_OP_FFLOOR, rid, rty, x0, 0, 0, 0); }
+    if (glsl == GLSL_STD450_FABS) { return mir_emit(m, MIR_OP_FABS, rid, rty, x0, 0, 0, 0); }
+    if (glsl == GLSL_STD450_FMIN) { return mir_emit(m, MIR_OP_FMIN, rid, rty, x0, x1, 0, 0); }
+    if (glsl == GLSL_STD450_FMAX) { return mir_emit(m, MIR_OP_FMAX, rid, rty, x0, x1, 0, 0); }
+    # Ldexp(x, k) = x * 2^k. f64 reuses MIR_OP_F64_LDEXP (a=f64 x0, b=i32 exponent x1). The 2^k
+    # primitive consumers use for a hand-rolled exp. 4.5.5: f32 goes through it too, widened
+    # and then narrowed: the f64 product is exact, so there is one rounding.
+    if (glsl == GLSL_STD450_LDEXP) {
+        if (rty == MIR_T_F64) { return mir_emit(m, MIR_OP_F64_LDEXP, rid, rty, x0, x1, 0, 0); }
+        if (rty != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        var lw = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, x0, 0, 0, 0);      if (lw < 0) { return lw; }
+        var ls = _udiv_op(m, MIR_OP_F64_LDEXP, MIR_T_F64, lw, x1, 0, 0);    if (ls < 0) { return ls; }
+        return mir_emit(m, MIR_OP_FCONVERT, rid, rty, ls, 0, 0, 0);
+    }
+    # Ternary: Fma (a*b + c) and FClamp.
+    # 4.5.3 (audit #413): GFX9 selects an f32 Fma / FClamp as v_fma_f32 / v_med3_f32, 3-source
+    # VOP3s with no literal form, so a non-inline f32 constant operand goes into a VGPR first
+    # (_spirv_f32_arg). clamp(x, 0.0, 255.0) and fma(a, b, 3.0) failed with
+    # CMP_ERR_VOP3_LITERAL. SM75 encodes the constant itself and keeps its exact MIR.
+    if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
+        x0 = _spirv_f32_arg(m, x0);  if (x0 < 0) { return x0; }
+        x1 = _spirv_f32_arg(m, x1);  if (x1 < 0) { return x1; }
+        x2 = _spirv_f32_arg(m, x2);  if (x2 < 0) { return x2; }
+    }
+    if (glsl == GLSL_STD450_FMA) { return mir_emit(m, MIR_OP_FMA, rid, rty, x0, x1, x2, 0); }
+    # FClamp(x, lo, hi) = median(x, lo, hi) when lo <= hi → a single v_med3_f32.
+    # 4.5.3 (audit #1019): GFX9 has no v_med3_f64, so an f64 clamp is GLSL.std.450's own
+    # min(max(x, lo), hi): v_max_f64, then v_min_f64 (the pair SM75 selects for FCLAMP).
+    # It was refused (GISEL_ERR_UNSUPPORTED_OP) where SM75 compiled it. SM75 keeps FCLAMP.
+    if (_spirv_lower_target == SPIRV_TARGET_GFX9 && rty == MIR_T_F64) {
+        var cx = _udiv_op(m, MIR_OP_FMAX, rty, x0, x1, 0, 0);  if (cx < 0) { return cx; }
+        return mir_emit(m, MIR_OP_FMIN, rid, rty, cx, x2, 0, 0);
+    }
+    return mir_emit(m, MIR_OP_FCLAMP, rid, rty, x0, x1, x2, 0);
+}
+
+# Operation `op` with the scalar result type `rty`, of values a [, b [, c]], into `rid`. Returns >= 0 or a
+# NEGATIVE error.
+# OpUDiv / OpUMod / OpSDiv / OpSRem / OpSMod expand to the float-reciprocal macro (no GFX9 integer
+# divide); signed ops wrap it in a sign-magnitude shell. N.9b/c/d.
+fn _spirv_scalar_op(m, op, glsl, rty, rid, a, b, c): i64 {
+    if (op == SPIRV_OP_EXT_INST) { return _spirv_lower_glsl(m, glsl, rty, rid, a, b, c); }
+    if (op == SPIRV_OP_UDIV) { return _spirv_lower_udiv(m, rid, a, b); }
+    if (op == SPIRV_OP_FDIV) { return _spirv_lower_fdiv(m, rty, rid, a, b); }
+    if (op == SPIRV_OP_UMOD) { return _spirv_lower_umod(m, rid, a, b); }
+    if (op == SPIRV_OP_SDIV) { return _spirv_lower_sdiv(m, rid, a, b); }
+    if (op == SPIRV_OP_SREM) { return _spirv_lower_srem(m, rid, a, b); }
+    if (op == SPIRV_OP_SMOD) { return _spirv_lower_smod(m, rid, a, b); }
+    if (op == SPIRV_OP_SELECT) { return _spirv_lower_select(m, rty, rid, a, b, c); }
+    if (_spirv_op_is_logical(op) == true) {
+        if (rty != MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        return _spirv_lower_logical(m, op, rid, a, b);
+    }
+    var mop = _spirv_alu_to_mir(op);
+    if (mop != 0) { return _spirv_lower_alu(m, mop, rty, rid, a, b); }
+    var cop = _spirv_cmp_to_mir(op);
+    if (cop != 0) { return _spirv_lower_icmp(m, cop, rid, a, b); }
+    if (_spirv_arity(op, 0) == 1) { return _spirv_lower_convert(m, op, rty, rid, a); }
+    return _spirv_lower_float_compare(m, op, rid, a, b);
+}
+
+# The operation at word `off`: its operands out of the stream, then _spirv_scalar_op. Returns 0 or a NEGATIVE
+# error.
+#   OpXxx:     result type(+1), result(+2), operands(+3 ..)
+#   OpExtInst: result type(+1), result(+2), set(+3), instruction(+4), operands(+5 ..)
+fn _spirv_lower_operation(ptr, off, wc, op, types, m): i64 {
+    var glsl = 0;
+    var first = 3;
+    if (op == SPIRV_OP_EXT_INST) {
+        if (wc < 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        glsl = spirv_word(ptr, off + 4);
+        first = 5;
+    }
+    var n = _spirv_arity(op, glsl);
+    if (n == 0) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    if (wc < first + n) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
+    if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    # Each operand is a value <id> (4.5.3, #317 / #335): 0 and one past id_bound are refused.
+    var v[24];
+    memset(&v, 0, 24);
+    for (var q = 0; q < n; q = q + 1) {
+        var id = _spirv_operand(ptr, m, spirv_word(ptr, off + first + q));
+        if (id < 0) { return id; }
+        store64(&v + q * 8, id);
+    }
+    var rid = spirv_word(ptr, off + 2);
+    if (mir_type_count(rty) > 1) {
+        # Component-wise vector arithmetic (N.10b): a vecN result → N scalar ops, one per
+        # component pair, reusing the whole scalar back end.
+        var mop = _spirv_alu_to_mir(op);
+        if (mop == 0) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        return _spirv_lower_vec_binop(m, mop, rty, rid, load64(&v), load64(&v + 8));
+    }
+    var r = _spirv_scalar_op(m, op, glsl, rty, rid, load64(&v), load64(&v + 8), load64(&v + 16));
+    if (r < 0) { return r; }
+    return 0;
 }
 
 # Lower one executable body instruction: this dispatcher's cases are the accepted subset. Returns
@@ -2170,234 +2330,14 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (er < 0) { return er; }
         return 0;
     }
-    # Integer comparisons → ICMP (a bool result the COND_BRANCH consumes). The
-    # OpUDiv / OpUMod / OpSDiv / OpSRem expand to the float-reciprocal macro (no GFX9
-    # integer divide); signed ops wrap it in a sign-magnitude shell. N.9b/c/d.
-    if (op == SPIRV_OP_UDIV) { return _spirv_lower_udiv(ptr, off, wc, m); }
-    if (op == SPIRV_OP_FDIV) { return _spirv_lower_fdiv(ptr, off, wc, types, m); }
-    if (op == SPIRV_OP_UMOD) { return _spirv_lower_umod(ptr, off, wc, m); }
-    if (op == SPIRV_OP_SDIV) { return _spirv_lower_sdiv(ptr, off, wc, m); }
-    if (op == SPIRV_OP_SREM) { return _spirv_lower_srem(ptr, off, wc, m); }
-    if (op == SPIRV_OP_SMOD) { return _spirv_lower_smod(ptr, off, wc, m); }
-    # An integer compare's result is typed MIR_T_U32, not by its OpTypeBool result type: that
-    # lowers to MIR_T_BOOL, the marker of the 0/-1 select MASK an OpFOrd* compare leaves in a
-    # register (_spirv_lower_select and gfx9_isel key on it). An integer compare's bool lives in
-    # SCC or VCC, chosen in isel; typing it MIR_T_BOOL would send OpSelect down the mask path.
-    var cop = _spirv_cmp_to_mir(op);
-    if (cop != 0) {
-        if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var ca = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (ca < 0) { return ca; }   # 4.5.3
-        var cb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (cb < 0) { return cb; }
-        if (_spirv_both_const(m, ca, cb) == 1) {       # 4.6.0: a bool constant, no instruction
-            return mir_set_const(m, spirv_word(ptr, off + 2), MIR_T_BOOL,
-              _spirv_icmp_fold(cop, mir_val_payload(m, ca), mir_val_payload(m, cb)));
-        }
-        return mir_emit(m, cop, spirv_word(ptr, off + 2), MIR_T_U32, ca, cb, 0, 0);
-    }
-    # Float comparison → a 0/-1 mask (F.7f.8), through the f64 compare. 4.5.5: an f32 one widens
-    # both operands first (every f32 is exact in f64 and a NaN stays one, so the answer is the f32
-    # compare's), and an unordered one inverts the opposite ordered mask. (Vector compares are an
-    # open limit, docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md.)
-    var uopp = _spirv_funord_opposite(op);
-    var fvopc = _spirv_fcmp_to_vopc(if (uopp != 0) { uopp } else { op });
-    if (fvopc != 0) {
-        if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var fa = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (fa < 0) { return fa; }   # 4.5.3
-        var fb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (fb < 0) { return fb; }
-        var fty = _spirv_val_type(m, fa);
-        if (_spirv_val_type(m, fb) != fty) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        if (fty == MIR_T_F32) {
-            fa = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, fa, 0, 0, 0);  if (fa < 0) { return fa; }
-            fb = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, fb, 0, 0, 0);  if (fb < 0) { return fb; }
-            fty = MIR_T_F64;
-        }
-        if (fty != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        return _spirv_lower_fcmp(m, fvopc, fa, fb, spirv_word(ptr, off + 2), if (uopp != 0) { 1 } else { 0 });
-    }
-    if (op == SPIRV_OP_SELECT) { return _spirv_lower_select(ptr, off, wc, types, m); }
-    if (_spirv_op_is_logical(op) == true) {
-        if (wc < if (op == SPIRV_OP_LOGICAL_NOT) { 4 } else { 5 }) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var lty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-        if (lty != MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }      # a vector of bools too
-        var la = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (la < 0) { return la; }
-        var lb = la;
-        if (op != SPIRV_OP_LOGICAL_NOT) { lb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4)); }
-        if (lb < 0) { return lb; }
-        return _spirv_lower_logical(m, op, spirv_word(ptr, off + 2), la, lb);
-    }
-    var mop = _spirv_alu_to_mir(op);
-    if (mop != 0) {
-        if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-        if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        var aop = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (aop < 0) { return aop; }   # 4.5.3
-        var bop = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (bop < 0) { return bop; }
-        var rid = spirv_word(ptr, off + 2);
-        # Component-wise vector arithmetic (N.10b): a vecN result → N scalar ops, one per
-        # component pair, reusing the whole scalar back end. Routed before the scalar fold.
-        if (mir_type_count(rty) > 1) { return _spirv_lower_vec_binop(m, mop, rty, rid, aop, bop); }
-        # Const-fold: both operands compile-time constants → one materialized constant
-        # (instead of an op that would fail loud once both sources are non-VGPR).
-        if (_spirv_both_const(m, aop, bop) == 1) {
-            var ec = mir_set_const(m, rid, rty, _spirv_const_fold(m, mop, aop, bop));
-            if (ec < 0) { return ec; }
-            return 0;
-        }
-        # f64 const operands → materialize into a VGPR pair first (VOP3 has no 64-bit literal). f32
-        # const operands are left for the emit to inline/literal-materialize. (F.7f.9)
-        var na = _spirv_f64_arg(m, aop);  if (na < 0) { return na; }
-        var nb = _spirv_f64_arg(m, bop);  if (nb < 0) { return nb; }
-        var e = mir_emit(m, mop, rid, rty, na, nb, 0, 0);
-        if (e < 0) { return e; }
-        return 0;
-    }
-    # OpExtInst: result_type(+1) result(+2) set(+3) instruction(+4) operand0(+5) [op1(+6)].
-    # GLSL.std.450 math → MIR float ops (uniformity is generic; result is VALU). Unknown
-    # ext instructions fail loud (N.8b+).
+    # 4.5.3 (audit #329): an OpExtInst of a NonSemantic.* set (DebugScope / DebugLine / DebugValue
+    # ..., NonSemantic.DebugPrintf) lowers to nothing. Tested before the operand count and the
+    # result type: DebugNoScope is 5 words, and every one of them returns void.
     if (op == SPIRV_OP_EXT_INST) {
-        # 4.5.3 (audit #329): one of a NonSemantic.* set (DebugScope / DebugLine / DebugValue
-        # ..., NonSemantic.DebugPrintf) lowers to nothing. Tested before the operand count and the
-        # result type: DebugNoScope is 5 words, and every one of them returns void.
         if (_spirv_ext_inst_is_nonsemantic(ptr, off, wc) == true) { return 0; }
-        if (wc < 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var ety = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-        if (ety == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        var glsl = spirv_word(ptr, off + 4);
-        var rid = spirv_word(ptr, off + 2);
-        var x0 = _spirv_operand(ptr, m, spirv_word(ptr, off + 5));  if (x0 < 0) { return x0; }   # 4.5.3
-        x0 = _spirv_f64_arg(m, x0);  if (x0 < 0) { return x0; }   # f64-const operand → VGPR pair (F.7f.9)
-        # Unary: Sqrt, Floor. f64 Sqrt expands to the Newton-Goldschmidt macro (F.7f.7b — GFX9
-        # v_sqrt_f64 is only an approximation); f32 keeps the single v_sqrt_f32.
-        if (glsl == GLSL_STD450_SQRT) {
-            if (mir_type_base(ety) == MIR_T_F64) {
-                if (mir_type_count(ety) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-                return _spirv_lower_fsqrt_f64(m, x0, rid);
-            }
-            var es = mir_emit(m, MIR_OP_FSQRT, rid, ety, x0, 0, 0, 0);
-            if (es < 0) { return es; }
-            return 0;
-        }
-        if (glsl == GLSL_STD450_FLOOR) {
-            var ef = mir_emit(m, MIR_OP_FFLOOR, rid, ety, x0, 0, 0, 0);
-            if (ef < 0) { return ef; }
-            return 0;
-        }
-        if (glsl == GLSL_STD450_FABS) {
-            var ea = mir_emit(m, MIR_OP_FABS, rid, ety, x0, 0, 0, 0);
-            if (ea < 0) { return ea; }
-            return 0;
-        }
-        # Binary: FMin, FMax.
-        if (wc < 7) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var x1 = _spirv_operand(ptr, m, spirv_word(ptr, off + 6));  if (x1 < 0) { return x1; }
-        x1 = _spirv_f64_arg(m, x1);  if (x1 < 0) { return x1; }   # f64-const operand → VGPR pair (F.7f.9)
-        if (glsl == GLSL_STD450_FMIN) {
-            var en = mir_emit(m, MIR_OP_FMIN, rid, ety, x0, x1, 0, 0);
-            if (en < 0) { return en; }
-            return 0;
-        }
-        if (glsl == GLSL_STD450_FMAX) {
-            var ex = mir_emit(m, MIR_OP_FMAX, rid, ety, x0, x1, 0, 0);
-            if (ex < 0) { return ex; }
-            return 0;
-        }
-        # Ldexp(x, k) = x * 2^k. f64 reuses MIR_OP_F64_LDEXP (a=f64 x0, b=i32 exponent x1). The 2^k
-        # primitive consumers use for a hand-rolled exp. 4.5.5: f32 goes through it too, widened
-        # and then narrowed: the f64 product is exact, so there is one rounding.
-        if (glsl == GLSL_STD450_LDEXP) {
-            if (ety == MIR_T_F32) {
-                var lw = _udiv_op(m, MIR_OP_FCONVERT, MIR_T_F64, x0, 0, 0, 0);      if (lw < 0) { return lw; }
-                var ls = _udiv_op(m, MIR_OP_F64_LDEXP, MIR_T_F64, lw, x1, 0, 0);    if (ls < 0) { return ls; }
-                var ln = mir_emit(m, MIR_OP_FCONVERT, rid, ety, ls, 0, 0, 0);       if (ln < 0) { return ln; }
-                return 0;
-            }
-            if (ety != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-            var ed = mir_emit(m, MIR_OP_F64_LDEXP, rid, ety, x0, x1, 0, 0);
-            if (ed < 0) { return ed; }
-            return 0;
-        }
-        # Ternary: Fma (a*b + c).
-        if (wc < 8) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var x2 = _spirv_operand(ptr, m, spirv_word(ptr, off + 7));  if (x2 < 0) { return x2; }
-        x2 = _spirv_f64_arg(m, x2);  if (x2 < 0) { return x2; }   # f64-const operand → VGPR pair (F.7f.9)
-        # 4.5.3 (audit #413): GFX9 selects an f32 Fma / FClamp as v_fma_f32 / v_med3_f32, 3-source
-        # VOP3s with no literal form, so a non-inline f32 constant operand goes into a VGPR first
-        # (_spirv_f32_arg). clamp(x, 0.0, 255.0) and fma(a, b, 3.0) failed with
-        # CMP_ERR_VOP3_LITERAL. SM75 encodes the constant itself and keeps its exact MIR.
-        var tern = 0;
-        if (glsl == GLSL_STD450_FMA) { tern = 1; }
-        if (glsl == GLSL_STD450_FCLAMP) { tern = 1; }
-        if (tern == 1) {
-            if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
-                x0 = _spirv_f32_arg(m, x0);  if (x0 < 0) { return x0; }
-                x1 = _spirv_f32_arg(m, x1);  if (x1 < 0) { return x1; }
-                x2 = _spirv_f32_arg(m, x2);  if (x2 < 0) { return x2; }
-            }
-        }
-        if (glsl == GLSL_STD450_FMA) {
-            var em = mir_emit(m, MIR_OP_FMA, rid, ety, x0, x1, x2, 0);
-            if (em < 0) { return em; }
-            return 0;
-        }
-        # FClamp(x, lo, hi) = median(x, lo, hi) when lo <= hi → a single v_med3_f32.
-        if (glsl == GLSL_STD450_FCLAMP) {
-            # 4.5.3 (audit #1019): GFX9 has no v_med3_f64, so an f64 clamp is GLSL.std.450's own
-            # min(max(x, lo), hi): v_max_f64, then v_min_f64 (the pair SM75 selects for FCLAMP).
-            # It was refused (GISEL_ERR_UNSUPPORTED_OP) where SM75 compiled it. SM75 keeps FCLAMP.
-            if (_spirv_lower_target == SPIRV_TARGET_GFX9) {
-                if (mir_type_base(ety) == MIR_T_F64) {
-                    var cx = _udiv_op(m, MIR_OP_FMAX, ety, x0, x1, 0, 0);  if (cx < 0) { return cx; }
-                    var cn = mir_emit(m, MIR_OP_FMIN, rid, ety, cx, x2, 0, 0);
-                    if (cn < 0) { return cn; }
-                    return 0;
-                }
-            }
-            var ec = mir_emit(m, MIR_OP_FCLAMP, rid, ety, x0, x1, x2, 0);
-            if (ec < 0) { return ec; }
-            return 0;
-        }
-        return 0 - MIR_ERR_UNSUPPORTED_OP;
     }
-    # i32<->float conversions. The f64 variants (F.7f.10) route to the i32<->f64 cvt ops; f32 keeps
-    # the i32<->f32 ones. SToF picks by the RESULT type (f64 → CVT_F64_I32); FToS by the OPERAND type
-    # (f64 operand → CVT_I32_F64). (OpConvertSToF/FToS are valid SPIR-V core ops for f64, unlike the
-    # GLSL.std.450 transcendentals — see the F.7f arithmetic-only decision.)
-    if (op == SPIRV_OP_CONVERT_S_TO_F) {
-        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var srt = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-        if (mir_type_base(srt) == MIR_T_F64) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F64_I32, types, m); }
-        if (mir_type_base(srt) != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }   # 4.5.3: a bool / int result
-        return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F32, types, m);
-    }
-    # OpConvertUToF is UNSIGNED, and picks its op by the result type as SToF does. ⛔ 4.5.3 (audit):
-    # it lowered to the signed CVT_F32 for every result type, so a u32 >= 2^31 converted negative
-    # on both native back ends (wgpu is right) and an f64 result kept a stale high dword on GFX9.
-    # CVT_F32_U is the udiv macro's unsigned convert (v_cvt_f32_u32; I2F.U32 on SM75). It is forced
-    # DIVERGENT (a VALU-only primitive), the safe direction: its result is a VGPR either way.
-    if (op == SPIRV_OP_CONVERT_U_TO_F) {
-        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var urt = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
-        if (mir_type_base(urt) == MIR_T_F64) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F64_U32, types, m); }
-        if (mir_type_base(urt) != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_F32_U, types, m);
-    }
-    # OpConvertFToU from f32 (4.5.5): the udiv macro's saturating convert, v_cvt_u32_f32 and F2I.U32
-    # toward zero. From f64 (4.6.0) v_cvt_u32_f64 and F2I.U32.F64.
-    if (op == SPIRV_OP_CONVERT_F_TO_U) {
-        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        var fut = _spirv_val_type(m, spirv_word(ptr, off + 3));
-        if (fut == MIR_T_F64) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_U32_F64, types, m); }
-        if (fut != MIR_T_F32) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_U_F32, types, m);
-    }
-    if (op == SPIRV_OP_CONVERT_F_TO_S) {
-        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
-        if (mir_type_base(_spirv_val_type(m, spirv_word(ptr, off + 3))) == MIR_T_F64) {
-            return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_I32_F64, types, m);
-        }
-        return _spirv_lower_unary(ptr, off, wc, MIR_OP_CVT_I32, types, m);
-    }
-    if (op == SPIRV_OP_FCONVERT) { return _spirv_lower_unary(ptr, off, wc, MIR_OP_FCONVERT, types, m); }
+    # Every operation that reads values and makes one.
+    if (_spirv_is_operation(op) == true) { return _spirv_lower_operation(ptr, off, wc, op, types, m); }
     if (op == SPIRV_OP_COMPOSITE_CONSTRUCT) { return _spirv_lower_composite_construct(ptr, off, wc, types, m); }
     if (op == SPIRV_OP_COMPOSITE_EXTRACT) {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
