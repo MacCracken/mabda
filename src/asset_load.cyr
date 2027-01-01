@@ -270,25 +270,73 @@ fn _dds_header_ok(bytes, len): bool {
     return true;
 }
 
+# 4.6.0: does this header (_dds_header_ok passed) say that the file holds a 3D texture that mabda reads? That is
+# a DX10 header with resourceDimension 4. The older headers can only name compressed formats here, or the
+# bit masks that mabda does not read, so their volumes stay refused.
+fn _dds_is_3d(bytes, len): bool {
+    if (len < 148) { return false; }
+    if ((load32(bytes + 80) & _DDPF_FOURCC) == 0) { return false; }
+    if (load32(bytes + 84) != _DDS_FOURCC_DX10) { return false; }
+    return load32(bytes + 132) == _DDS_DIM_TEXTURE3D;
+}
+
+# The slices of the 3D texture that a DDS file holds, or 0 when it holds none. One slice is a 3D texture too:
+# the header says so itself (a KTX2 header can't).
+fn _dds_depth(bytes, len): i64 {
+    if (_dds_is_3d(bytes, len)) { return load32(bytes + 24) & 0xFFFFFFFF; }
+    return 0;
+}
+
+# Why mabda makes no 3D texture of a DDS file that says it holds one, or 0: as Microsoft's loader it wants the
+# flag that the depth is set, and gpu_texture_create_3d takes no array, no cube and no compressed format. The code
+# goes to *code_out.
+fn _dds_3d_why(bytes, code_out): i64 {
+    store64(code_out, GPU_ERR_CONTAINER_PARSE);
+    if ((load32(bytes + 8) & _DDSD_DEPTH) == 0 || load32(bytes + 24) == 0) {
+        return "DDS: a 3D texture without a depth (the header's depth flag and at least one slice)";
+    }
+    store64(code_out, GPU_ERR_FORMAT_UNSUPPORTED);
+    if (load32(bytes + 140) > 1 || (load32(bytes + 136) & _DDS_MISC_CUBE) != 0) {
+        return "DDS: a 3D texture as an array or a cube, which mabda does not load";
+    }
+    var fmt = mabda_texfmt_from_dxgi_format(load32(bytes + 128));
+    if (fmt >= 0) {
+        if (mabda_texfmt_is_color_target(fmt) == 0) {
+            return "DDS: a 3D texture in a compressed format, which mabda does not load (wgpu has none)";
+        }
+    }
+    store64(code_out, 0);
+    return 0;
+}
+
 # Parse a DDS header into `out` (64 B). Returns 0 on success, or a GPU_ERR_*:
 # GPU_ERR_CONTAINER_PARSE (bad magic or dwSize / truncated / a zero side / a legacy
 # bitmask (non-FourCC) layout / an undefined resourceDimension / a cube whose faces
 # are not square) or GPU_ERR_FORMAT_UNSUPPORTED (an unknown FourCC or an unmapped
 # DXGI format: no mabda id; a partial cube, a cube array or a mipped array / cube;
-# a volume (3D) texture or a buffer).
+# a buffer; a volume that is not a DX10 file's 3D texture, and one of those that is an
+# array, a cube or compressed). A 3D texture's depth is not in `out`: _dds_depth has
+# it (4.6.0).
 fn _dds_parse(bytes, len, out): i64 {
     if (_dds_header_ok(bytes, len) == 0) { return GPU_ERR_CONTAINER_PARSE; }
     var height = load32(bytes + 12);
     var width  = load32(bytes + 16);
     var mipc = load32(bytes + 28);
     if (mipc < 1) { mipc = 1; }                            # 0 means single level
-    # 4.5.3 (audit): a volume (3D) texture is refused, not read as a 2D one: its depth
-    # slices would upload as level 0's rest and as the mips. Both header kinds carry
-    # the legacy marks, caps2 VOLUME and DDSD_DEPTH with a dwDepth past 1 (a 1-slice
-    # volume has the 2D layout); a DX10 header also has resourceDimension, below.
-    if ((load32(bytes + 112) & _DDSCAPS2_VOLUME) != 0) { return GPU_ERR_FORMAT_UNSUPPORTED; }
-    if ((load32(bytes + 8) & _DDSD_DEPTH) != 0) {
-        if ((load32(bytes + 24) & 0xFFFFFFFF) > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+    # 4.5.3 (audit): a volume (3D) texture is not read as a 2D one: its depth slices
+    # would upload as level 0's rest and as the mips. Both header kinds carry the legacy
+    # marks, caps2 VOLUME and DDSD_DEPTH with a dwDepth past 1 (a 1-slice volume has the
+    # 2D layout); a DX10 header also has resourceDimension, and with 4 there it is a 3D
+    # texture that mabda loads (4.6.0). With the marks alone it stays refused.
+    var is3d = _dds_is_3d(bytes, len);
+    if (is3d) {
+        var vcode = 0;
+        if (_dds_3d_why(bytes, &vcode) != 0) { return vcode; }
+    } else {
+        if ((load32(bytes + 112) & _DDSCAPS2_VOLUME) != 0) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+        if ((load32(bytes + 8) & _DDSD_DEPTH) != 0) {
+            if ((load32(bytes + 24) & 0xFFFFFFFF) > 1) { return GPU_ERR_FORMAT_UNSUPPORTED; }
+        }
     }
 
     var ddpf_flags = load32(bytes + 80);
@@ -313,10 +361,10 @@ fn _dds_parse(bytes, len, out): i64 {
     if (fourcc == _DDS_FOURCC_DXT3) { return GPU_ERR_FORMAT_UNSUPPORTED; }  # BC2: no id
     if (fourcc == _DDS_FOURCC_DX10) {
         if (len < 148) { return GPU_ERR_CONTAINER_PARSE; }  # + 20-byte DXT10 header
-        # 4.5.3 (audit): a texture3D or a buffer is refused; 0, 1D and 2D read as 2D.
+        # 4.5.3 (audit): a buffer is refused; 0, 1D and 2D read as 2D. 4.6.0: a texture3D
+        # has passed the checks above, and is its own kind (_dds_depth).
         var rdim = load32(bytes + 132) & 0xFFFFFFFF;
         if (rdim == _DDS_DIM_BUFFER) { return GPU_ERR_FORMAT_UNSUPPORTED; }
-        if (rdim == _DDS_DIM_TEXTURE3D) { return GPU_ERR_FORMAT_UNSUPPORTED; }
         if (rdim > _DDS_DIM_TEXTURE3D) { return GPU_ERR_CONTAINER_PARSE; }   # not a dimension
         var dxgi = load32(bytes + 128);
         # v3.4 AA.6c — DX10 array/cube from miscFlag + arraySize.
@@ -367,9 +415,17 @@ fn _dds_parse(bytes, len, out): i64 {
 # lacks the FourCC flag is a well-formed legacy uncompressed (bitmask) DDS, such as the
 # common A8R8G8B8 one, which mabda does not read. Every refusal the parse makes between
 # those two checks is FORMAT_UNSUPPORTED (a volume), so that CONTAINER_PARSE is the bitmask one.
+# 4.6.0: a 3D texture's own refusals have their own words (_dds_3d_why).
 fn _dds_parse_why(bytes, len, code): i64 {
+    if (_dds_header_ok(bytes, len) == 1) {
+        if (_dds_is_3d(bytes, len)) {
+            var vcode = 0;
+            var vwhy = _dds_3d_why(bytes, &vcode);
+            if (vwhy != 0) { return vwhy; }
+        }
+    }
     if (code == GPU_ERR_FORMAT_UNSUPPORTED) {
-        return "DDS: a format or layout mabda does not load (a volume, a cube array, a mipped array)";
+        return "DDS: a format or layout mabda does not load (an older file's volume, a cube array, a mipped array)";
     }
     var bitmask = "DDS: a legacy uncompressed (bitmask) layout, which mabda does not read (write it as DX10)";
     if (_dds_header_ok(bytes, len) == 1) {
@@ -480,13 +536,20 @@ fn _dds_load_layered(ctx, bytes, len, fmt, width, height, data_off, layers, face
 }
 
 # The refusals of a DDS file by its header that both the info and the load make (4.6.0 for the info).
-fn _dds_side_why(): i64 { return "DDS: a side is past 8192"; }
+# _dds_side_why is the one for the sides, or 0: `depth` is not 0 for a 3D texture (4.6.0).
+fn _dds_side_why(width, height, depth): i64 {
+    if (depth != 0) {
+        if (_asset_3d_sides_ok(width, height, depth) == 0) { return "DDS: a side of a 3D texture is past 2048"; }
+    }
+    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) { return "DDS: a side is past 8192"; }
+    return 0;
+}
 fn _dds_chain_why(): i64 { return "DDS: more mip levels than the natural chain"; }
 
 # 4.6.0 — what a DDS file holds, from its header: gpu_ktx2_info for DDS, with the same record and the
 # same promises. It refuses what gpu_texture_load_dds refuses from the header alone, with the same
-# code and reason. One code is another than KTX2's, as the two loads have it: a side past 8192 is
-# GPU_ERR_TEXTURE here. # @public
+# code and reason. One code is another than KTX2's, as the two loads have it: a side past 8192, or
+# past 2048 of a 3D texture, is GPU_ERR_TEXTURE here. # @public
 fn gpu_dds_info(bytes, len, out): i64 {
     if (out == 0) { return _asset_refuse(GPU_ERR_OTHER, "DDS info: no place for the answer (out is 0)"); }
     memset(out, 0, GPU_TEXFILE_INFO_SIZE);
@@ -496,28 +559,29 @@ fn gpu_dds_info(bytes, len, out): i64 {
     var w = load64(&p + _DDS_OUT_WIDTH);
     var h = load64(&p + _DDS_OUT_HEIGHT);
     var levels = load64(&p + _DDS_OUT_MIPCOUNT);
-    if (validate_dimensions(w, h, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return _asset_refuse(GPU_ERR_TEXTURE, _dds_side_why());
-    }
-    if (levels > mip_level_count(w, h)) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _dds_chain_why()); }
+    var depth = _dds_depth(bytes, len);
+    var swhy = _dds_side_why(w, h, depth);
+    if (swhy != 0) { return _asset_refuse(GPU_ERR_TEXTURE, swhy); }
+    if (levels > _asset_chain(w, h, depth)) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _dds_chain_why()); }
     store64(out + GPU_TEXFILE_WIDTH, w);
     store64(out + GPU_TEXFILE_HEIGHT, h);
     store64(out + GPU_TEXFILE_FORMAT, load64(&p + _DDS_OUT_FMT));
     store64(out + GPU_TEXFILE_LEVELS, levels);
     store64(out + GPU_TEXFILE_LAYERS, load64(&p + _DDS_OUT_LAYERS));
     store64(out + GPU_TEXFILE_FACES, load64(&p + _DDS_OUT_FACES));
+    store64(out + GPU_TEXFILE_DEPTH, depth);
     return 0;
 }
 
 # 4.5.3 (audit): every level of a 2D file, one after the other from byte `off` on, must be in the file
 # BEFORE a texture is made or written, as _ktx2_check_levels does for KTX2 (a 128-byte header made a full
 # mip chain, then failed and released it). `levels` is at most the chain's 14, each level at most 512 MiB:
-# the sum can't overflow. 0, or why the file is refused (GPU_ERR_CONTAINER_PARSE): a static string.
-# 4.6.0: shared by both loads.
-fn _dds_levels_why(len, off, fmt, width, height, levels): i64 {
+# the sum can't overflow (a 3D texture's: 2^36 bytes). 0, or why the file is refused
+# (GPU_ERR_CONTAINER_PARSE): a static string. 4.6.0: shared by both loads, and `depth` is a 3D texture's slices.
+fn _dds_levels_why(len, off, fmt, width, height, depth, levels): i64 {
     var need = 0;
     for (var l = 0; l < levels; l = l + 1) {
-        var n = mabda_texfmt_data_size(fmt, mip_level_dim(width, l), mip_level_dim(height, l));
+        var n = _asset_level_bytes(fmt, width, height, depth, l);
         if (n <= 0) { return "DDS: a level has no size"; }
         need = need + n;
     }
@@ -526,7 +590,7 @@ fn _dds_levels_why(len, off, fmt, width, height, levels): i64 {
 }
 
 # 4.6.0 — load a DDS file into one layer of a texture that exists: gpu_texture_load_ktx2_into for DDS,
-# with the same rules, and the same codes but for two things. A side past 8192 is GPU_ERR_TEXTURE, and
+# with the same rules, and the same codes but for two things. A side past the limit is GPU_ERR_TEXTURE, and
 # a DDS is never packed, so there is no decoder and no budget. The levels are written from `bytes`. # @public
 fn gpu_texture_load_dds_into(ctx, tex, layer, bytes, len): i64 {
     var rc = _asset_into_args(ctx, tex);
@@ -546,7 +610,7 @@ fn gpu_texture_load_dds_into(ctx, tex, layer, bytes, len): i64 {
     var p[64];
     _dds_parse(bytes, len, &p);   # where the levels begin; gpu_dds_info has read the same header
     var off = load64(&p + _DDS_OUT_DATAOFF);
-    var why = _dds_levels_why(len, off, fmt, w, h, levels);
+    var why = _dds_levels_why(len, off, fmt, w, h, 0, levels);
     if (why != 0) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, why); }
     for (var l = 0; l < levels; l = l + 1) {
         var n = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l));
@@ -568,6 +632,9 @@ fn gpu_texture_load_dds_into(ctx, tex, layer, bytes, len): i64 {
 # no T#: written and read back, but refused by gpu_render_pass_bind_texture until
 # native has a sampleable mip chain (open work, docs/development/roadmap.md, "native
 # sampleable mip chains"). A single-level file (2D, array or cube) loads sampleable.
+# 4.6.0: a DX10 file with resourceDimension 4 makes a 3D texture (gpu_texture_create_3d) with
+# its levels, each written with all its slices: on wgpu, in the uncompressed formats, up to
+# 2048 a side. gpu_texture_depth tells the program what it got.
 fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     if (ctx == 0) { return gpu_err_result(GPU_ERR_OTHER); }
     var out[64];
@@ -580,6 +647,7 @@ fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     var off    = load64(&out + _DDS_OUT_DATAOFF);
     var faces  = load64(&out + _DDS_OUT_FACES);
     var layers = load64(&out + _DDS_OUT_LAYERS);
+    var depth  = _dds_depth(bytes, len);
     # Caps gate BEFORE create: a format the backend cannot sample (on native AMD e.g.
     # BC6H, BGRA8 or RGBA16F; on wgpu, BC on an adapter without it) fails loud here,
     # before anything is created. It answers for the format only: on native AMD a 2D
@@ -590,35 +658,37 @@ fn gpu_texture_load_dds_result(ctx, bytes, len): i64 {
     }
     # 4.5.3 (audit): and the backend must have the create / write this file's shape takes
     # (NVIDIA has none of them, whatever the format), before the levels are checked.
-    if (_asset_backend_can_load(ctx, mipc, layers, faces, 0) == 0) {
-        var nwhy = "DDS: this backend has no create for this texture (sampleable, mipped, array or cube)";
+    if (_asset_backend_can_load(ctx, mipc, layers, faces, depth) == 0) {
+        var nwhy = "DDS: this backend has no create for this texture (sampleable, mipped, array, cube or 3D)";
         return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, nwhy);
     }
     # A side past the texture limit is refused as create refuses it (GPU_ERR_TEXTURE),
     # before the checks below size the levels (they cannot size such a side).
-    if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
-        return _asset_fail(GPU_ERR_TEXTURE, _dds_side_why());
-    }
+    var swhy = _dds_side_why(width, height, depth);
+    if (swhy != 0) { return _asset_fail(GPU_ERR_TEXTURE, swhy); }
     # v3.4 AA.6c — array / cube: single-level (parse enforced mipc==1 for total>1).
     if (layers * faces > 1) {
         return _dds_load_layered(ctx, bytes, len, fmt, width, height, off, layers, faces);
     }
     # A mip_count larger than the natural chain is a malformed container.
-    if (mipc > mip_level_count(width, height)) {
+    if (mipc > _asset_chain(width, height, depth)) {
         return _asset_fail(GPU_ERR_CONTAINER_PARSE, _dds_chain_why());
     }
     # Every level must be in the file before the texture is created. The upload loop below keeps its
     # own span check.
     var trunc_why = "DDS: the file ends before its last level";
-    var lwhy = _dds_levels_why(len, off, fmt, width, height, mipc);
+    var lwhy = _dds_levels_why(len, off, fmt, width, height, depth, mipc);
     if (lwhy != 0) { return _asset_fail(GPU_ERR_CONTAINER_PARSE, lwhy); }
-    var tex = _asset_create_2d(ctx, width, height, fmt, mipc);
+    var tex = 0;
+    if (depth != 0) {
+        tex = gpu_texture_create_3d(ctx, width, height, depth, fmt, mipc);
+    } else {
+        tex = _asset_create_2d(ctx, width, height, fmt, mipc);
+    }
     if (tex == 0) { return gpu_err_result(GPU_ERR_TEXTURE); }
     var level = 0;
     while (level < mipc) {
-        var lw = mip_level_dim(width, level);
-        var lh = mip_level_dim(height, level);
-        var n = mabda_texfmt_data_size(fmt, lw, lh);
+        var n = _asset_level_bytes(fmt, width, height, depth, level);
         # The pre-pass above already refused both; kept as defense.
         if (n <= 0) { return _asset_release_why(ctx, tex, GPU_ERR_CONTAINER_PARSE, "DDS: a level has no size"); }
         if (off + n > len) { return _asset_release_why(ctx, tex, GPU_ERR_CONTAINER_PARSE, trunc_why); }  # truncated

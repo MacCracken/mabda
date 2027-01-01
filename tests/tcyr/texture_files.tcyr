@@ -112,6 +112,23 @@ fn _tf_dds(dxgi, fourcc, w, h, levels, misc, images): i64 {
     }
     return at;
 }
+# A DDS file with a 3D texture of w x h x d: a DX10 header, then level after level, in each slice after slice.
+fn _tf_dds_3d(dxgi, w, h, d, levels): i64 {
+    _tf_dds(dxgi, 0, w, h, 40, 0, 1);         # the header alone
+    var b = &g_file;
+    store32(b + 8, _DDSD_DEPTH);
+    store32(b + 24, d);
+    store32(b + 28, levels);
+    store32(b + 132, _DDS_DIM_TEXTURE3D);
+    var fmt = mabda_texfmt_from_dxgi_format(dxgi);
+    var at = 148;
+    for (var l = 0; l < levels; l = l + 1) {
+        var n = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l)) * mip_level_dim(d, l);
+        for (var i = 0; i < n && at + i < 32768; i = i + 1) { store8(b + at + i, _tf_byte(l, i)); }
+        at = at + n;
+    }
+    return at;
+}
 var g_dds = 0;             # 1: the calls below are the ones for DDS
 
 # ---- a file's header ----
@@ -961,8 +978,69 @@ fn test_ktx2_3d_load(): i64 {
     return 0;
 }
 
+fn test_dds_3d(): i64 {
+    wf_install(&g_table, &g_ctx);
+    g_dds = 1;
+    gpu_error_clear();
+    var n = _tf_dds_3d(61, 16, 8, 32, 6);
+    assert_eq(_tf_info(n), 0, "DDS: R8, 16 x 8 x 32 with 6 levels");
+    assert_eq(_tf_word(GPU_TEXFILE_DEPTH), 32, "  its slices");
+    assert_eq(_tf_word(GPU_TEXFILE_LEVELS), 6, "  its levels");
+    _tf_3d_right(gpu_texture_load_dds(&g_ctx, &g_file, n), 16, 8, 32, MABDA_TEXFMT_R8, 6, "  it loads");
+    n = _tf_dds_3d(28, 5, 7, 3, 2);
+    _tf_3d_right(gpu_texture_load(&g_ctx, &g_file, n), 5, 7, 3, MABDA_TEXFMT_RGBA8, 2, "RGBA8, by gpu_texture_load");
+    n = _tf_dds_3d(28, 4, 4, 1, 1);
+    assert_eq(_tf_info(n), 0, "one slice");
+    assert_eq(_tf_word(GPU_TEXFILE_DEPTH), 1, "  is a 3D texture too");
+    var tex = gpu_texture_load_dds(&g_ctx, &g_file, n);
+    assert_eq(load32(wf_tex(tex) + 8), 3, "  and loads as one");
+    gpu_texture_release(&g_ctx, tex);
+    _tf_dds_3d(10, 2048, 2048, 2048, 12);
+    assert_eq(_tf_info(148), 0, "the largest: 2048 x 2048 x 2048, RGBA16F, 12 levels");
+    var te = GPU_ERR_TEXTURE;
+    var cpe = GPU_ERR_CONTAINER_PARSE;
+    var fu = GPU_ERR_FORMAT_UNSUPPORTED;
+    _tf_refused(_tf_dds_3d(61, 2049, 1, 1, 1), te, "3D: a width of 2049");
+    assert_eq(_tf_says("3D texture is past 2048"), 1, "  says which limit");
+    _tf_refused(_tf_dds_3d(61, 1, 2049, 1, 1), te, "3D: a height of 2049");
+    _tf_refused(_tf_dds_3d(61, 1, 1, 2049, 1), te, "3D: 2049 slices");
+    _tf_dds_3d(61, 8, 8, 8, 1);
+    store32(&g_file + 24, 0xFFFFFFFF);
+    _tf_refused(4096, te, "3D: 4,294,967,295 slices");
+    _tf_refused(_tf_dds_3d(61, 8, 8, 16, 6), cpe, "3D: six levels, where the longest side has five");
+    n = _tf_dds_3d(61, 8, 8, 8, 1);
+    store32(&g_file + 8, 0);
+    _tf_refused(n, cpe, "3D: no flag for the depth");
+    assert_eq(_tf_says("without a depth"), 1, "  says so");
+    n = _tf_dds_3d(61, 8, 8, 8, 1);
+    store32(&g_file + 140, 2);
+    _tf_refused(n, fu, "3D: an array");
+    assert_eq(_tf_says("as an array or a cube"), 1, "  says so");
+    _tf_refused(_tf_dds_3d(98, 8, 8, 8, 1), fu, "3D: BC7");
+    assert_eq(_tf_says("compressed format"), 1, "  says so");
+    # cut short, and nothing is made; into a layer, no
+    n = _tf_dds_3d(28, 5, 7, 3, 2);
+    var textures = wf_textures();
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_dds(&g_ctx, &g_file, n - 1), 0, "one byte short");
+    assert_eq(gpu_last_error(), cpe, "  refused as damaged");
+    assert_eq(wf_textures(), textures, "  before a texture is made");
+    var arr = gpu_texture_create_2d_array_mipped(&g_ctx, 5, 7, MABDA_TEXFMT_RGBA8, 4, 2);
+    wf_count_from_0();
+    gpu_error_clear();
+    _tf_no(_tf_load(arr, 1, n), te, "the file holds a 3D texture", "a 3D file into a layer");
+    assert_eq(wf_bad(), 0, "wgpu has nothing to say");
+    g_dds = 0;
+    wf_uninstall();
+    return 0;
+}
+
 # The native backends make no 3D texture: refused as a file for them, before its levels are read.
 fn test_3d_native_refused(): i64 {
+    _tf_native(BACKEND_KIND_AMD);
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_dds(&g_amd, &g_file, _tf_dds_3d(28, 8, 8, 4, 1)), 0, "native AMD: no 3D DDS");
+    assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  refused");
     var n = _tf_ktx2_3d(37, 8, 8, 4, 1, 0);
     for (var k = 0; k < 2; k = k + 1) {
         _tf_native(if (k == 0) { BACKEND_KIND_AMD } else { BACKEND_KIND_NVIDIA });
@@ -992,6 +1070,7 @@ fn main(): i64 {
     test_dds_into_layers();
     test_ktx2_3d_info();
     test_ktx2_3d_load();
+    test_dds_3d();
     test_3d_native_refused();
     return assert_summary();
 }
