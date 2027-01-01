@@ -1112,11 +1112,11 @@ check-fixtures: check-ranga-fixtures check-f64-fixtures
 		echo "check-cf-fixtures: SKIPPED (spirv-as / spirv-val not on PATH; install SPIRV-Tools)"; \
 	fi
 
-# What the two native compilers make of the control-flow corpus and of random kernels, run on a
+# What the two native compilers make of the corpus, of random kernels and of random GLSL, run on a
 # simulated GFX9 and a simulated SM75 and compared lane by lane with the right answer
-# (scripts/check-spirv-sim.py, no GPU). Its self-test breaks a right program four times first. Run it
-# before a card program after any change of a compiler: a wrong loop can hang a GPU. Without llvm-mc or
-# SPIRV-Tools the part that needs them is reported SKIPPED by name; CI (CI=true) fails instead.
+# (scripts/check-spirv-sim.py, no GPU). Its self-test breaks a few right programs first. Run it
+# before a card program after any change of a compiler: a wrong loop can hang a GPU. Without llvm-mc,
+# SPIRV-Tools or glslang the part that needs them is reported SKIPPED by name; CI (CI=true) fails instead.
 build/spirv_batch: programs/diagnostics/spirv_batch.cyr $(PROG_DEPS)
 	@mkdir -p build
 	$(CYRIUS) build programs/diagnostics/spirv_batch.cyr $@
