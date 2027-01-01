@@ -3419,6 +3419,125 @@ fn test_native_tex_build_tiled_copy_packet() {
     return 0;
 }
 
+# 4.6.0 (T24): what the copy engine would do with a linear-to-tiled packet, read by the packet's own fields as Mesa
+# writes them (ac_emit_sdma_copy_tiled_sub_window, SDMA 4.0). `lin` is the memory at the linear VA. `surf` holds the
+# slices' elements row after row, `ext_w` a row, where the engine would put them through the swizzle: which element
+# goes where is the packet's, where that element lies is the hardware's.
+fn _sd_run(pkt, base_va, tiled_size, lin, surf, slice_bytes): i64 {
+    if ((load32(pkt) & 0xFFFF) != 0x501) { return 0 - 1; }
+    if ((load32(pkt) >> 31) != 0) { return 0 - 2; }
+    var va = load32(pkt + 4) | (load32(pkt + 8) << 32);
+    var slice = (va - base_va) / tiled_size;
+    if (base_va + slice * tiled_size != va) { return 0 - 3; }
+    var ox = load32(pkt + 12) & 0x3FFF;
+    var oy = (load32(pkt + 12) >> 16) & 0x3FFF;
+    var ext_w = ((load32(pkt + 16) >> 16) & 0x3FFF) + 1;
+    var ext_h = (load32(pkt + 20) & 0x3FFF) + 1;
+    if ((load32(pkt + 16) & 0xFFFF) != 0 || (load32(pkt + 20) >> 16) != 0) { return 0 - 4; }   # z 0, one slice
+    var bytes = 1 << (load32(pkt + 24) & 7);
+    if (load32(pkt + 36) != 0 || (load32(pkt + 40) & 0xFFFF) != 0) { return 0 - 5; }           # the linear corner
+    var pitch = ((load32(pkt + 40) >> 16) & 0x3FFF) + 1;
+    var w = (load32(pkt + 48) & 0x3FFF) + 1;
+    var h = ((load32(pkt + 48) >> 16) & 0x3FFF) + 1;
+    if (load32(pkt + 52) != 0) { return 0 - 6; }
+    if (ox + w > ext_w || oy + h > ext_h || w > pitch) { return 0 - 7; }
+    for (var y = 0; y < h; y = y + 1) {
+        memcpy(surf + slice * slice_bytes + ((oy + y) * ext_w + ox) * bytes, lin + y * pitch * bytes, w * bytes);
+    }
+    return 0;
+}
+
+# Parts of a tiled slice: the packet for the whole is the one that it was, and random parts land in their place. What no
+# CPU can show is that the engine reads the corner as Mesa writes it: the gate on a card does, and until it has,
+# _NATIVE_TILED_REGIONS is 0 and the public call refuses a part.
+fn test_native_tiled_part_packet() {
+    var t[64];
+    var base = 0xFFFF800180000000;
+    _nr_tex(&t, 0, MABDA_TEXFMT_BC7, 300, 260, 1, 2, 0x200100);   # 75 x 65 blocks, in 64 KiB blocks of 64 x 64
+    store64(&t + NATIVE_TEX_FIELD_VA, base);
+    native_tex_set_sw_mode(&t, GFX9_SW_MODE_64KB_S);
+    var tp[56];
+    native_tex_tiled_params(MABDA_TEXFMT_BC7, 300, 260, &tp);
+    var size = load64(&tp + 32);
+    assert_eq(size, 262144, "300 x 260 in BC7: 4 blocks of 64 KiB a slice");
+    var whole[56];
+    var pkt[56];
+    assert_eq(native_tex_build_tiled_copy_packet(&whole, &t, 0xFFFF800200000000, 0, 1), 56, "the whole of slice 1");
+    var want: i64[14];
+    store64(&want, 0x501);
+    store64(&want + 8, 0x80040000);          # the slice
+    store64(&want + 16, 0xFFFF8001);
+    store64(&want + 24, 0);                  # no corner
+    store64(&want + 32, 74 << 16);
+    store64(&want + 40, 64);
+    store64(&want + 48, 4 | (9 << 3) | (1 << 9) | (127 << 16));
+    store64(&want + 56, 0);
+    store64(&want + 64, 0xFFFF8002);
+    store64(&want + 72, 0);
+    store64(&want + 80, 74 << 16);
+    store64(&want + 88, 75 * 65 - 1);
+    store64(&want + 96, 74 | (64 << 16));
+    store64(&want + 104, 0);
+    var wrong = 0;
+    for (var i = 0; i < 14; i = i + 1) { if (load32(&whole + i * 4) != load64(&want + i * 8)) { wrong = wrong + 1; } }
+    assert_eq(wrong, 0, "  all 14 words as before there were parts");
+    _native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, 1, 0, 0, 75, 65);
+    assert_eq(memeq(&pkt, &whole, 56), 1, "  and the part that is the whole: the same words");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, 0, 60, 62, 15, 3), 56, "a part");
+    assert_eq(load32(&pkt + 12), 60 | (62 << 16), "  word 3: its corner, x low, y high");
+    assert_eq(load32(&pkt + 48), 14 | (2 << 16), "  word 12: its size");
+    assert_eq(load32(&pkt + 40), 14 << 16, "  word 10: the staging's rows are the part's");
+    assert_eq(load32(&pkt + 44), 44, "  word 11: and its slice");
+    assert_eq(load32(&pkt + 16), load32(&whole + 16), "  words 4 and 5: the surface's extent");
+    assert_eq(load32(&pkt + 20), load32(&whole + 20), "  is the whole's");
+    assert_eq(load32(&pkt + 24), load32(&whole + 24), "  word 6: so is its epitch");
+    memset(&pkt, 0xAA, 56);
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 61, 0, 15, 1), 0, "a part past the right edge");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 0, 63, 1, 3), 0, "past the bottom");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 0 - 1, 0, 1, 1), 0, "a negative corner");
+    assert_eq(_sdma_dirty_bytes(&pkt, 56), 0, "  refused, and nothing written");
+    # Random parts of both slices, through the packet's reading above, against the model.
+    var slice = 75 * 65 * 16;
+    var surf = alloc(slice * 2);
+    var model = alloc(slice * 2);
+    var lin = alloc(slice);
+    _rm_seed = 24;
+    rm_noise(surf, slice * 2);
+    memcpy(model, surf, slice * 2);
+    var r: i64[6];
+    wrong = 0;
+    for (var i = 0; i < 300; i = i + 1) {
+        rm_pick(&r, MABDA_TEXFMT_BC7, 300, 260, 2);
+        var cols = rm_blocks(load64(&r + 24), 4);
+        var rows = rm_blocks(load64(&r + 32), 4);
+        rm_noise(lin, cols * rows * 16);
+        _native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, load64(&r + 16), load64(&r) / 4,
+          load64(&r + 8) / 4, cols, rows);
+        if (_sd_run(&pkt, base, size, lin, surf, slice) != 0) { wrong = wrong + 1; }
+        rm_put(model, 75 * 16, slice, MABDA_TEXFMT_BC7, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+          load64(&r + 32), 1, lin);
+        if (i % 20 == 0) { if (memeq(model, surf, slice * 2) == 0) { wrong = wrong + 1; } }
+    }
+    assert_eq(wrong, 0, "300 random parts: each in its place");
+    assert_eq(memeq(model, surf, slice * 2), 1, "  and every other block as it was");
+    # The copy itself, as far as it goes without a device: what it refuses, and the staging that a right part reaches.
+    var ctx[216];
+    _nr_ctx(&ctx);
+    gpu_error_clear();
+    var out = "tiled copy (native AMD): the part leaves the surface";
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 75, 0, 1, 1), GPU_ERR_TEXTURE, out,
+      "column 75");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 0, 65, 1, 1), GPU_ERR_TEXTURE, out, "row 65");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 0 - 1, 0, 1, 1), GPU_ERR_TEXTURE, out, "-1");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 0, 0, 0, 0, 0, 0, 1), GPU_ERR_TEXTURE, out, "0 x 1");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 31, 0, 0, 0, 0, 2, 1), GPU_ERR_BUFFER,
+      "tiled copy (native AMD): n is not the surface's block footprint", "a byte short");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 32, 0, 0, 73, 64, 2, 1), GPU_ERR_OTHER,
+      "tiled copy (native AMD): the staging BO could not be created", "the last two blocks: on to the staging");
+    assert_eq(_NATIVE_TILED_REGIONS, 0, "until the gate is green on a card, the public call refuses a part");
+    return 0;
+}
+
 # 4.5.3 (audit #1031) — the texture write / read slots' argument checks, each with
 # every other argument valid: a live 64-byte record (the old fixture was a 32-byte
 # array) mapped at a 16-byte host buffer, SIZE 16 (2x2 RGBA8). The old "null src"
@@ -9466,6 +9585,7 @@ fn main() {
     test_native_layer_write_mipped_level0();
     test_native_texture_write_region();
     test_native_texture_write_region_refusals();
+    test_native_tiled_part_packet();
     test_native_linear_create_padded_span();
     test_native_buffer_create_release_guards();
     test_native_buffer_write_read_roundtrip();
