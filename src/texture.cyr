@@ -201,6 +201,13 @@ fn mip_level_count(width, height): i64 {
     return levels;
 }
 
+# 4.6.0: the levels of a 3D texture's whole chain: floor(log2(the longest of three sides)) + 1.
+# Its slices halve with each level as width and height do (mip_level_dim). # @public
+fn mip_level_count_3d(width, height, depth): i64 {
+    if (depth > width) { return mip_level_count(depth, height); }
+    return mip_level_count(width, height);
+}
+
 # v3.1 [M.1]: dimension of `dim` at mip `level` (level 0 = full size).
 # Halve once per level, floor, clamped to a minimum of 1 (the WebGPU /
 # GFX9 convention — a 1px dimension stops halving). Shared by both
@@ -486,8 +493,39 @@ fn gpu_texture_create_cube(ctx, size, fmt, mip_count): i64 {
     return fncall4(slot, ctx, size, fmt, mc);
 }
 
+# 4.6.0 — create a 3D texture: `depth` slices of (width x height) in `fmt`, mip_count levels (0 = the
+# full chain: mip_level_count_3d, for the slices halve too). A shader declares it as texture_3d<f32>
+# and filters between the slices as between the rows; gpu_bgl_texture takes it as GPU_VIEW_3D, and
+# GPU_ADDRESS_REPEAT repeats along all three axes. Every uncompressed colour format
+# (mabda_texfmt_is_color_target); each side 1 .. MABDA_MAX_TEXTURE_DIM_3D (2048). Where a call takes a
+# layer, it is the slice here. It is sampled, written and copied; a render pass does not draw into it.
+# Returns a texture handle, or 0 with the reason recorded. On wgpu; the native backends have no 3D
+# textures (the not-impl error). # @public
+fn gpu_texture_create_3d(ctx, width, height, depth, fmt, mip_count): i64 {
+    if (ctx == 0) { return 0; }
+    if (width <= 0 || height <= 0 || depth <= 0) {
+        return _gpu_tex_fail(GPU_ERR_TEXTURE, "3D texture: a side is not positive");
+    }
+    if (width > MABDA_MAX_TEXTURE_DIM_3D || height > MABDA_MAX_TEXTURE_DIM_3D || depth > MABDA_MAX_TEXTURE_DIM_3D) {
+        return _gpu_tex_fail(GPU_ERR_TEXTURE, "3D texture: a side is past MABDA_MAX_TEXTURE_DIM_3D (2048)");
+    }
+    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
+    if (mabda_texfmt_is_color_target(fmt) == 0) {
+        return _gpu_tex_fail(GPU_ERR_FORMAT_UNSUPPORTED,
+          "3D texture: an uncompressed colour format is needed (no compressed and no depth format)");
+    }
+    var full = mip_level_count_3d(width, height, depth);
+    var mc = if (mip_count == 0) { full } else { mip_count };
+    if (mc < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "3D texture: a negative mip_count"); }
+    if (mc > full) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "3D texture: mip_count is past the natural chain"); }
+    var slot = backend_get_slot(gpu_ctx_backend(ctx), BACKEND_SLOT_TEXTURE_CREATE_3D);
+    if (slot == 0) { return _gpu_tex_no_slot("3D texture: this backend has none"); }
+    return fncall6(slot, ctx, width, height, depth, fmt, mc);
+}
+
 # v3.4 AA.0 — upload one array layer / cube face at one mip level. `layer` is the
-# slice index (0..layers-1, or the 0..5 face for a cube); `level` the mip. The
+# slice index (0..layers-1, or the 0..5 face for a cube; a 3D texture's slice at that level,
+# of which each level has half as many, 4.6.0); `level` the mip. The
 # slot dispatch is fncall6 (Cyrius-to-Cyrius, like gpu_compute_dispatch). The
 # extern-C "fncall6 hazard" was itself disproven in cyrius 6.3.26 (a %fs/TLS
 # issue, not an ABI bug); a Cyrius backend filler was never affected regardless.
@@ -618,7 +656,8 @@ fn gpu_texture_generate_mipmaps(ctx, tex): i64 {
 # deprecated, native only). Returns 0 or a GPU_ERR_*: GPU_ERR_OTHER for a null ctx or
 # a ctx with no backend, the not-impl error for an unfilled slot (4.5.3 audit: it was
 # GPU_ERR_OTHER, unlike gpu_texture_write_level and the other texture dispatchers). 4.6.0: these
-# three record their reason too.
+# three record their reason too. Of a 3D texture it writes all slices of level 0, slice after
+# slice without gaps, and `n` is one slice's size times their number.
 fn gpu_texture_write(ctx, tex, src, n): i64 {
     if (ctx == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
     var b = gpu_ctx_backend(ctx);
@@ -637,7 +676,7 @@ fn gpu_texture_write(ctx, tex, src, n): i64 {
 # backend record here (a NativeTexture on native AMD, the WGPU_TEX_SIZE
 # record on wgpu), so the level-bounds + per-level-size validation lives in
 # the fillers that know the texture's representation. Returns 0|GPU_ERR_*, the reason recorded
-# (here since 4.6.0).
+# (here since 4.6.0). Of a 3D texture all slices of the level, as gpu_texture_write.
 fn gpu_texture_write_level(ctx, tex, level, src, n): i64 {
     if (ctx == 0)  { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
     if (level < 0) { return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: a negative level"); }
@@ -654,7 +693,8 @@ fn gpu_texture_write_level(ctx, tex, level, src, n): i64 {
 # codes of gpu_texture_write (4.5.3, audit #473; native AMD read a mipped texture's
 # whole chain only, NVIDIA any prefix). wgpu does not read back a compressed format
 # (the not-impl error). Returns 0 or a GPU_ERR_*, as gpu_texture_write: GPU_ERR_OTHER
-# for a null ctx or no backend, the not-impl error for an unfilled slot (4.5.3).
+# for a null ctx or no backend, the not-impl error for an unfilled slot (4.5.3). Of a 3D texture it
+# reads all slices of level 0 (4.6.0); another level is read through a view of it.
 fn gpu_texture_read(ctx, tex, dst, n): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     var b = gpu_ctx_backend(ctx);

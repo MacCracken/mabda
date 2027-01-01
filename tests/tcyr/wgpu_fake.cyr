@@ -23,6 +23,8 @@ const WF_MAX_VIEW = 512;
 const WF_MAX_BUF = 16;
 const WF_MAX_OP = 64;
 const WF_LOG = 256;
+const WF_MAX_LAYOUT = 16;
+const _WF_H_LAYOUT = 0xB60000;
 const _WF_ARENA = 0x2000000;       # 32 MiB of texels. A texture that does not fit has no store: it only counts.
 const _WF_H_TEX = 0x7E0000;        # a handle is its kind plus the index, so a wrong one is seen
 const _WF_H_VIEW = 0x770000;
@@ -39,7 +41,9 @@ var _wf_op: i64[1024];     # 64 x 16: encoder, kind (1 texture to texture, 2 tex
 var _wf_log: i64[2304];    # 256 x 9: each texture write's level, x, y, z, w, h, d, source, bytes
 var _wf_pass: i64[2048];   # 256 x 8: each render pass's encoder, view, depthSlice, load, store, pipeline, group, draws
 var _wf_draw: i64[1024];   # 256 x 4: each draw's pass, vertices, instances, first instance
+var _wf_layout: i64[272];  # 16 x 17: each bind group layout's entry count, then binding and view dimension of 8
 var _wf_datt: i64[6];      # the last pass's depth attachment (48 B), 0 when it had none
+var _wf_samp: i64[8];      # the last sampler descriptor (64 B)
 var _wf_tdesc: i64[10];    # the last texture descriptor (80 B)
 var _wf_vdesc: i64[8];     # the last view descriptor (64 B)
 var _wf_mem = 0;
@@ -55,6 +59,7 @@ var _wf_nenc = 0;
 var _wf_ncopy = 0;
 var _wf_nsubmit = 0;
 var _wf_ngroup = 0;
+var _wf_nlayout = 0;
 var _wf_npipe = 0;
 var _wf_nmodule = 0;
 var _wf_live = 0;          # objects made and not released
@@ -719,7 +724,35 @@ fn _wf_draw_fn(p, vc, ic, fv, fi): i64 {
 }
 fn _wf_pass_release(p): i64 { _wf_live = _wf_live - 1; return 0; }
 
-# ---- what the blits need around them ----
+# ---- bind groups, and what the blits need around them ----
+# A layout of texture, buffer and sampler entries (WGPUBindGroupLayoutEntry, 120 B: binding +8, the texture's view
+# dimension +84). Entries past the eighth are not kept.
+fn _wf_create_layout(device, d): i64 {
+    if (_wf_fails(18) == 1) { return 0; }
+    if (_wf_nlayout >= WF_MAX_LAYOUT) { _wf_fault("the fake is out of bind group layouts"); return 0; }
+    var l = &_wf_layout + _wf_nlayout * 136;
+    memset(l, 0, 136);
+    for (var i = 0; i < load64(d + 24); i = i + 1) {
+        if (i < 8) {
+            store64(l, i + 1);
+            store64(l + 8 + i * 16, load32(load64(d + 32) + i * 120 + 8));
+            store64(l + 16 + i * 16, load32(load64(d + 32) + i * 120 + 84));
+        }
+    }
+    _wf_nlayout = _wf_nlayout + 1;
+    _wf_live = _wf_live + 1;
+    return _WF_H_LAYOUT + _wf_nlayout - 1;
+}
+# The view dimension that layout `h` wants at `binding`, or 0 (no texture there, or a pipeline's own layout).
+fn _wf_wants_dim(h, binding): i64 {
+    var i = h - _WF_H_LAYOUT;
+    if (i < 0 || i >= _wf_nlayout) { return 0; }
+    var l = &_wf_layout + i * 136;
+    for (var k = 0; k < load64(l); k = k + 1) {
+        if (load64(l + 8 + k * 16) == binding) { return load64(l + 16 + k * 16); }
+    }
+    return 0;
+}
 fn _wf_create_group(device, d): i64 {
     if (_wf_fails(20) == 1) { return 0; }
     var e = load64(d + 40);
@@ -728,6 +761,7 @@ fn _wf_create_group(device, d): i64 {
         if (h != 0) {
             var v = _wf_v(h);
             var t = 0;
+            var want = _wf_wants_dim(load64(d + 24), load32(e + i * 56 + 8));
             if (v != 0) { t = _wf_t(load64(v + 8)); }
             if (v == 0) {
                 _wf_fault("bind group: not a live view");
@@ -735,6 +769,8 @@ fn _wf_create_group(device, d): i64 {
                 _wf_fault("bind group: a view of a released texture");
             } elif (_wf_has_stencil(load64(t + 40)) == 1 && load64(v + 64) == WGPU_TEXTURE_ASPECT_ALL) {
                 _wf_fault("bind group: a view of depth and stencil together");
+            } elif (want != 0 && want != load64(v + 24)) {
+                _wf_fault("bind group: the view's dimension is not the layout's");
             }
         }
     }
@@ -755,7 +791,11 @@ fn _wf_create_pipeline(device, d): i64 {
     return 0x910000 + _wf_npipe;
 }
 fn _wf_get_layout(p, i): i64 { _wf_live = _wf_live + 1; return 0xB70000; }
-fn _wf_create_sampler(device, d): i64 { _wf_live = _wf_live + 1; return 0x5A0000; }
+fn _wf_create_sampler(device, d): i64 {
+    memcpy(&_wf_samp, d, 64);
+    _wf_live = _wf_live + 1;
+    return 0x5A0000;
+}
 fn _wf_drop1(h): i64 { _wf_live = _wf_live - 1; return 0; }
 fn _wf_noop1(h): i64 { return 0; }
 fn _wf_has_feature(h, f): i64 {
@@ -799,6 +839,7 @@ fn wf_install(table, ctx): i64 {
     store64(table + 12 * 8, &_wf_noop1);
     store64(table + 15 * 8, &_wf_release_buffer);
     store64(table + 16 * 8, &_wf_create_module);
+    store64(table + 18 * 8, &_wf_create_layout);
     store64(table + 20 * 8, &_wf_create_group);
     store64(table + 21 * 8, &_wf_drop1);
     store64(table + 23 * 8, &_wf_drop1);
@@ -841,6 +882,7 @@ fn wf_install(table, ctx): i64 {
     _wf_nop = 0;
     _wf_nenc = 0;
     _wf_ngroup = 0;
+    _wf_nlayout = 0;
     _wf_npipe = 0;
     _wf_nmodule = 0;
     _wf_live = 0;
