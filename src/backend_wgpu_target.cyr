@@ -109,6 +109,9 @@ fn _wgpu_att_unfit(t, want_depth): i64 {
     var fmt = _wgpu_tex_fmt(t);
     if (want_depth == 1) {
         if (mabda_texfmt_is_depth(fmt) == 0) { return "render pass: the depth attachment is not a depth format"; }
+        if (mabda_texfmt_has_stencil(fmt) == 1 && _wgpu_tex_aspect(t) != 0) {   # 4.6.0
+            return "render pass: depth and stencil are attached together, not a view of one of them";
+        }
 
     } else {
         if (mabda_texfmt_is_color_target(fmt) == 0) {
@@ -386,8 +389,8 @@ fn _backend_wgpu_render_pass_begin(ctx, rt, clear_color_ptr): i64 {
 # ================================================================
 # Texture views
 # ================================================================
-# `vr` is gpu_texture_view_create's request: dim +0, base_mip +8, mip_count +16,
-# base_layer +24, layer_count +32 (0 count = to the last), relative to `tex`
+# `vr` is gpu_texture_view_create's request: dim +0 (u32), aspect +4 (u32, 4.6.0), base_mip +8,
+# mip_count +16, base_layer +24, layer_count +32 (0 count = to the last), relative to `tex`
 # (itself possibly a view). The record's base level / layer are absolute. 4.6.0: a 3D texture is seen
 # as one (GPU_VIEW_3D, one layer, the slices of its first level), every other texture as 2D or a cube.
 fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
@@ -396,7 +399,7 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     if (vr == 0) { return 0; }
     var handle = load64(tex);
     if (handle == 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the texture was released"); return 0; }
-    var dim = load64(vr);
+    var dim = load32(vr);
     var bm = load64(vr + 8);
     var mc = load64(vr + 16);
     var bl = load64(vr + 24);
@@ -454,6 +457,31 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     var fmt = _wgpu_tex_fmt(tex);
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     if (wfmt == 0) { return 0; }
+    # 4.6.0: one aspect. A view of a view keeps the aspect of the first, and cannot ask for the other.
+    # WebGPU wants the aspect's own format with it: the view of a depth is Depth24Plus or Depth32Float, that
+    # of a stencil Stencil8.
+    var aspect = load32(vr + 4);
+    var shown = _wgpu_tex_aspect(tex);
+    if (aspect == 0) { aspect = shown; }
+    if (shown != 0 && aspect != shown) {
+        _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the view it is made from shows the other aspect");
+        return 0;
+    }
+    if (aspect == GPU_ASPECT_DEPTH_ONLY) {
+        if (mabda_texfmt_is_depth(fmt) == 0) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the format has no depth");
+            return 0;
+        }
+        wfmt = WGPU_TEXTURE_FORMAT_DEPTH32_FLOAT;
+        if (fmt == MABDA_TEXFMT_DEPTH24PLUS_STENCIL8) { wfmt = WGPU_TEXTURE_FORMAT_DEPTH24_PLUS; }
+    }
+    if (aspect == GPU_ASPECT_STENCIL_ONLY) {
+        if (mabda_texfmt_has_stencil(fmt) == 0) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the format has no stencil");
+            return 0;
+        }
+        wfmt = WGPU_TEXTURE_FORMAT_STENCIL8;
+    }
     var abm = _wgpu_tex_base_mip(tex) + bm;
     var abl = _wgpu_tex_base_layer(tex) + bl;
     # A view of a multisampled colour target sees its resolve texture (+0).
@@ -462,6 +490,7 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     var device = gpu_ctx_device(ctx);
     var vd[64];
     _wgpu_view_desc_fill(&vd, wfmt, dim, abm, mc, abl, lc);
+    if (aspect != 0) { store32(&vd + 48, aspect); }   # GPU_ASPECT_* are WGPUTextureAspect's numbers
     var scoped = _wgpu_scope_open(device);
     var view = wgpu_texture_create_view(handle, &vd);
     if (scoped == 0) {
@@ -480,6 +509,7 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     }
     store32(t + 64, abm);
     store32(t + 68, abl);
+    store16(t + _WGPU_TEX_OFF_ASPECT, aspect);
     if (dim == GPU_VIEW_3D) { store16(t + _WGPU_TEX_OFF_SLICES, _wgpu_tex_zsize(tex, bm)); }
     return t;
 }
