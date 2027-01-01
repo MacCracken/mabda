@@ -1,0 +1,143 @@
+# Mabda test suite — what a value is in the SPIR-V lowering: constants and the compares of them, bools as
+# 0 / -1 masks, vectors part by part, whole structs and matrices, register variables.
+#
+# Whether the lanes come out right is the corpus's business (make check-spirv-sim runs every kernel of
+# tests/spirv/control_flow/). These rows look at the MIR: what each form becomes, and what is refused.
+
+include "tests/tcyr/compiler_common.cyr"
+include "tests/tcyr/spirv_cf_kernels.cyr"
+
+# ---- lower a corpus kernel, keep its MIR ----
+# The module's buffers live in one block of this many bytes (the caller's): vals, instrs, ptrs,
+# blocks, then the SPIR-V tables and the module itself.
+const LK_MEM = 130000;
+fn _lk_lower(name, target, m, mem): i64 {
+    var k = 0;
+    while (k < CFK_COUNT && streq(cfk_name(k), name) == 0) { k = k + 1; }
+    if (k == CFK_COUNT) { return 0 - 9999; }
+    var spv = mem + 98304;
+    var n = cfk_build(k, spv);
+    var idb = spirv_hdr_id_bound(spv);
+    var types = mem + 80000;
+    var consts = mem + 86200;
+    var deco = mem + 90300;
+    var outbi = mem + 94400;
+    if (idb > 256) { return 0 - CMP_ERR_TABLE; }
+    spirv_build_type_table(spv, n, types, 6144);
+    spirv_build_const_table(spv, n, consts, 4096);
+    spirv_build_decoration_table(spv, n, deco, 4096);
+    mir_mod_init(m, mem, 40960, mem + 40960, 32768, mem + 73728, 4096, mem + 77824, 32, idb);
+    spirv_lower_set_target(target);
+    var r = spirv_lower_module(spv, n, types, consts, deco, m, outbi, 2048);
+    spirv_lower_set_target(SPIRV_TARGET_GFX9);
+    return r;
+}
+
+# How many MIR instructions of op `op` the module has.
+fn _lk_count(m, op): i64 {
+    var c = 0;
+    for (var i = 0; i < mir_n_instrs(m); i = i + 1) {
+        if (mir_instr_op(m, i) == op) { c = c + 1; }
+    }
+    return c;
+}
+
+# ---- compares of two constants ----
+# Every compare at every pair of the values where one could go wrong, against the same question asked
+# of i64 values: zero-extended for the unsigned compares, sign-extended for the signed ones.
+fn _lv_sext(v): i64 { return (v ^ 0x80000000) - 0x80000000; }
+fn _lv_icmp(op, a, b): i64 {
+    if (op == MIR_OP_ICMP_EQ) { return if (a - b == 0) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_NE) { return if (a - b == 0) { 0 } else { 1 }; }
+    if (op >= MIR_OP_ICMP_SLT) { a = _lv_sext(a); b = _lv_sext(b); }
+    if (op == MIR_OP_ICMP_ULT || op == MIR_OP_ICMP_SLT) { return if (a < b) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_UGT || op == MIR_OP_ICMP_SGT) { return if (b < a) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_ULE || op == MIR_OP_ICMP_SLE) { return if (b < a) { 0 } else { 1 }; }
+    return if (a < b) { 0 } else { 1 };
+}
+
+fn test_icmp_fold() {
+    var v[40];
+    store64(&v + 0, 0);
+    store64(&v + 8, 1);
+    store64(&v + 16, 0x7FFFFFFF);
+    store64(&v + 24, 0x80000000);
+    store64(&v + 32, 0xFFFFFFFF);
+    var wrong = 0;
+    var n = 0;
+    for (var op = MIR_OP_ICMP_EQ; op <= MIR_OP_ICMP_SGE; op = op + 1) {
+        if (mir_op_is_icmp(op) == false) { continue; }
+        for (var i = 0; i < 5; i = i + 1) {
+            for (var j = 0; j < 5; j = j + 1) {
+                var want = if (_lv_icmp(op, load64(&v + i * 8), load64(&v + j * 8)) == 1) { MIR_BOOL_TRUE } else { 0 };
+                if (_spirv_icmp_fold(op, load64(&v + i * 8), load64(&v + j * 8)) != want) { wrong = wrong + 1; }
+                n = n + 1;
+            }
+        }
+    }
+    assert_eq(n, 250, "ten compares, five values on each side");
+    assert_eq(wrong, 0, "each folds to the compare's answer");
+    return 0;
+}
+
+# A compare of two constants leaves no instruction, and neither does a branch or a select on one: only the
+# side that is taken is reached.
+fn test_const_compare_lowers_to_nothing() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    for (var t = SPIRV_TARGET_GFX9; t <= SPIRV_TARGET_SM75; t = t + 1) {
+        assert_eq(_lk_lower("cmp_two_literals", t, &m, mem), 0, "cmp_two_literals lowers");
+        assert_eq(_lk_count(&m, MIR_OP_ICMP_UGT), 0, "  without a compare");
+        assert_eq(_lk_count(&m, MIR_OP_ISELECT), 0, "  and without a select");
+        assert_eq(_lk_lower("cmp_two_literals_branch", t, &m, mem), 0, "cmp_two_literals_branch lowers");
+        assert_eq(_lk_count(&m, MIR_OP_COND_BRANCH), 0, "  each conditional branch goes one way");
+        assert_eq(_lk_lower("bool_const", t, &m, mem), 0, "bool_const lowers: OpConstantTrue / False have values");
+        assert_eq(_lk_count(&m, MIR_OP_ISELECT), 1, "  only the select on %lt is left");
+    }
+    return 0;
+}
+
+# The seed pass: a bool constant's value, and a malformed one.
+fn test_bool_constants_seed() {
+    var buf[64];
+    memset(&buf, 0, 64);
+    store32(&buf + 0, 0x07230203);
+    store32(&buf + 12, 16);
+    store32(&buf + 20, (3 << 16) | SPIRV_OP_CONSTANT_TRUE);   store32(&buf + 24, 4);   store32(&buf + 28, 9);
+    store32(&buf + 32, (3 << 16) | SPIRV_OP_CONSTANT_FALSE);  store32(&buf + 36, 4);   store32(&buf + 40, 10);
+    var types[512];
+    memset(&types, 0, 512);
+    _spirv_set_type(&types, 4, SPIRV_TYK_BOOL, 0, 0, 16);
+    _spirv_set_type(&types, 2, SPIRV_TYK_INT, 32, 0, 16);
+    var deco[512];
+    memset(&deco, 0xFF, 512);
+    var outbi[128];
+    memset(&outbi, 0xFF, 128);
+    var m[80];
+    var vals[2560];
+    var instrs[512];
+    var ptrs[128];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 2560, &instrs, 512, &ptrs, 128, &blocks, 32, 16);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0, "true and false seed");
+    assert_eq(mir_val_kind(&m, 9), MIR_VK_CONST, "OpConstantTrue is a constant");
+    assert_eq(mir_val_type(&m, 9), MIR_T_BOOL, "  a mask");
+    assert_eq(mir_val_payload(&m, 9), MIR_BOOL_TRUE, "  of all ones");
+    assert_eq(mir_val_payload(&m, 10), 0, "OpConstantFalse is 0");
+    store32(&buf + 24, 2);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0 - MIR_ERR_UNSUPPORTED_TYPE,
+      "OpConstantTrue of a type that is no bool is refused");
+    store32(&buf + 24, 4);
+    store32(&buf + 28, 16);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0 - MIR_ERR_ID_OOR,
+      "and one whose result is past id_bound");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_icmp_fold();
+    test_const_compare_lowers_to_nothing();
+    test_bool_constants_seed();
+    return assert_summary();
+}

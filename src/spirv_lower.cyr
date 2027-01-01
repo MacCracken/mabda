@@ -67,6 +67,8 @@ const SPIRV_OP_FUNORD_LESSTHANEQUAL  = 189;
 const SPIRV_OP_FUNORD_GREATERTHANEQUAL = 191;
 const SPIRV_OP_SELECT         = 169;   # F.7f.8 — cond ? x : y (v_bfi_b32 blend)
 const SPIRV_OP_RETURN         = 253;
+const SPIRV_OP_CONSTANT_TRUE  = 41;   # a bool constant (4.6.0)
+const SPIRV_OP_CONSTANT_FALSE = 42;
 # Debug lines (4.5.3, audit #329): they lower to nothing, in a body and among a block's phis.
 const SPIRV_OP_LINE           = 8;
 const SPIRV_OP_NO_LINE        = 317;
@@ -294,6 +296,18 @@ fn _spirv_lower_seed_globals(ptr, byte_len, types, deco, m, out_bi): i64 {
                 if (cr < 0) { return cr; }
             }
         }
+        # A bool constant is a 0 / -1 mask like the one a float compare leaves in a register
+        # (MIR_T_BOOL), so OpSelect and the bool operations take it as they take that mask. 4.6.0.
+        if (op == SPIRV_OP_CONSTANT_TRUE || op == SPIRV_OP_CONSTANT_FALSE) {
+            if (wc < 3) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+            var bty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb);
+            if (bty != MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+            var brid = _spirv_check_label(ptr, spirv_word(ptr, off + 2));
+            if (brid < 0) { return brid; }
+            var bval = if (op == SPIRV_OP_CONSTANT_TRUE) { MIR_BOOL_TRUE } else { 0 };
+            var bcr = mir_set_const(m, spirv_word(ptr, off + 2), MIR_T_BOOL, bval);
+            if (bcr < 0) { return bcr; }
+        }
         # OpConstantComposite is structurally identical to OpCompositeConstruct (same
         # [type, result, constituents…] layout); its constituents are scalar OpConstants
         # already seeded above (they precede it in the stream), so the same packer registers
@@ -449,6 +463,34 @@ fn _spirv_cmp_to_mir(op): i64 {
     return 0;
 }
 
+# 1 if `id` is a compile-time constant. Any <id> may be asked about: one outside the table is not.
+fn _spirv_is_const(m, id): bool {
+    if (id <= 0) { return false; }
+    if (id >= load64(m + 64)) { return false; }
+    return mir_val_kind(m, id) == MIR_VK_CONST;
+}
+
+# The integer compare `op` (MIR_OP_ICMP_*) of two constants: MIR_BOOL_TRUE or 0. A signed compare is the
+# unsigned one of both values with their sign bits flipped. 4.6.0: the compares were not folded, so two
+# constants outside the inline range met in one instruction (CMP_ERR_TWO_LITERALS on GFX9).
+fn _spirv_icmp_fold(op, a, b): i64 {
+    var x = a & 0xFFFFFFFF;
+    var y = b & 0xFFFFFFFF;
+    if (op >= MIR_OP_ICMP_SLT && op <= MIR_OP_ICMP_SGE) {
+        x = x ^ 0x80000000;
+        y = y ^ 0x80000000;
+    }
+    var r = false;
+    if (op == MIR_OP_ICMP_EQ) { r = x == y; }
+    if (op == MIR_OP_ICMP_NE) { r = x != y; }
+    if (op == MIR_OP_ICMP_ULT || op == MIR_OP_ICMP_SLT) { r = x < y; }
+    if (op == MIR_OP_ICMP_UGT || op == MIR_OP_ICMP_SGT) { r = x > y; }
+    if (op == MIR_OP_ICMP_ULE || op == MIR_OP_ICMP_SLE) { r = x <= y; }
+    if (op == MIR_OP_ICMP_UGE || op == MIR_OP_ICMP_SGE) { r = x >= y; }
+    if (r == true) { return MIR_BOOL_TRUE; }
+    return 0;
+}
+
 # Ordered float comparison SPIR-V opcode → the GFX9 f64 VOPC opcode (or 0 if not an ordered float
 # cmp); an f32 compare is widened to f64 (4.5.5). F.7f.8.
 fn _spirv_fcmp_to_vopc(op): i64 {
@@ -510,6 +552,14 @@ fn _spirv_lower_select(ptr, off, wc, types, m): i64 {
     var cond = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (cond < 0) { return cond; }
     var o1 = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));    if (o1 < 0) { return o1; }
     var o2 = _spirv_operand(ptr, m, spirv_word(ptr, off + 5));    if (o2 < 0) { return o2; }
+    # 4.6.0: a constant condition (OpConstantTrue / False, a compare of two constants) picks its object
+    # here. A constant object stays a constant; any other is copied.
+    if (_spirv_is_const(m, cond) == true) {
+        if (mir_type_base(mir_val_type(m, cond)) != MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        var pick = if (mir_val_payload(m, cond) != 0) { o1 } else { o2 };
+        if (_spirv_is_const(m, pick) == true) { return mir_set_const(m, result, rty, mir_val_payload(m, pick)); }
+        return mir_emit(m, MIR_OP_VMOV, result, rty, pick, 0, 0, 0);
+    }
     # ENFORCE: cond must be a 0/-1 select MASK — an OpFOrd* result (SSA, MIR_T_BOOL). v_bfi_b32 needs
     # exactly 0/0xFFFFFFFF; any other cond (a bool CONSTANT, or an integer-compare bool which lowers to
     # VCC/SCC with no mask register) would silently corrupt the blend. Fail loud instead. (F.7f.8 review.)
@@ -1697,6 +1747,10 @@ fn _spirv_label_before(ptr, off, l): i64 {
 # When BOTH targets are backward, neither may need a copy: the flags name one target only, so
 # such a branch with any copy fails loud (LOWER_ERR_CONTROL_FLOW).
 fn _spirv_lower_cond_branch(ptr, off, cond, tb, tc, m, types): i64 {
+    # A constant condition (4.6.0) goes one way only.
+    if (_spirv_is_const(m, cond) == true && mir_val_type(m, cond) == MIR_T_BOOL) {
+        if (mir_val_payload(m, cond) != 0) { tc = tb; } else { tb = tc; }
+    }
     # Both targets the same: an unconditional branch, lowered as OpBranch is (its copies first)
     # (4.4.0 audit MEDIUM-1). A both-backward latch `OpBranchConditional %c %H %H` used to get
     # its back-edge phi copies AFTER the COND_BRANCH, and GFX9 isel, which turns an equal-target
@@ -1899,6 +1953,10 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var ca = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (ca < 0) { return ca; }   # 4.5.3
         var cb = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (cb < 0) { return cb; }
+        if (_spirv_both_const(m, ca, cb) == 1) {       # 4.6.0: a bool constant, no instruction
+            return mir_set_const(m, spirv_word(ptr, off + 2), MIR_T_BOOL,
+              _spirv_icmp_fold(cop, mir_val_payload(m, ca), mir_val_payload(m, cb)));
+        }
         return mir_emit(m, cop, spirv_word(ptr, off + 2), MIR_T_U32, ca, cb, 0, 0);
     }
     # Float comparison → a 0/-1 mask (F.7f.8), through the f64 compare. 4.5.5: an f32 one widens

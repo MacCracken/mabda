@@ -52,7 +52,7 @@ CHUNK = 50                # kernels compiled and disassembled at once
 SHAPES = {}
 REFUSED = {
     "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
-             "CMP_ERR_TABLE", "CMP_ERR_TWO_LITERALS"),      # a compare of two constants
+             "CMP_ERR_TABLE"),
     "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE",
              "SM75_ERR_BAD_OPERAND"),      # an f64(u32), and a branch on a bool phi
 }

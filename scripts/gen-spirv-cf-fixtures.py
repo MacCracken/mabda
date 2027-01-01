@@ -16,6 +16,9 @@ and may override either for the NVIDIA (SM75) compiler, where the hardware diffe
     ; nv-want: <python expression over lane i>
     ; nv-refuse: <mabda error constant>
 (e.g. an OpReturn inside a divergent loop is refused on AMD and legal on NVIDIA).
+A body that needs a type, a constant, a variable or a decoration the head does not have brings it:
+    ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
+    ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
 Three kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
 the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), and oob_label (if_div with its merge
 label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0).
@@ -29,6 +32,7 @@ USAGE
     scripts/gen-spirv-cf-fixtures.py --check   exit 1 if the checked-in fixture is stale
 """
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -151,6 +155,23 @@ def head_text(h):
     return open(os.path.join(SRC, "head_%s.spvasm" % h if h else "head.spvasm")).read()
 
 
+def extras_of(body, what):
+    """The body's `; decl:` or `; deco:` lines, without their marker."""
+    mark = "; %s:" % what
+    return [line.strip()[len(mark):].strip() for line in body.splitlines() if line.strip().startswith(mark)]
+
+
+def module_text(h, body):
+    """The kernel's whole assembly: its head, what the body declares, the body."""
+    head = head_text(h)
+    for what, before in (("deco", r"^ *%void = "), ("decl", r"^ *%main = OpFunction ")):
+        lines = extras_of(body, what)
+        if lines:
+            at = re.search(before, head, re.M).start()
+            head = head[:at] + "".join("               %s\n" % x for x in lines) + head[at:]
+    return head + body
+
+
 def collect():
     """Every kernel, assembled: kernels = [(name, head group, text, (kind, value))], words = {name:
     the module}, nv = {name: the (kind, value) for NVIDIA where it differs, else None}. The fixture
@@ -161,7 +182,9 @@ def collect():
         if fn.endswith(".body"):
             body = open(os.path.join(SRC, fn)).read()
             h = head_of(body)
-            kernels.append((fn[:-5], h, head_text(h) + body, meta_of(body)))
+            # a kernel that brings its own declarations shares a shorter start with its like
+            g = h + ("+deco" if extras_of(body, "deco") else "+decl" if extras_of(body, "decl") else "")
+            kernels.append((fn[:-5], g, module_text(h, body), meta_of(body)))
             nv[fn[:-5]] = nv_meta_of(body)
     kernels.append(("if_nest8", "", head_text("") + nest_body(8), ("want", "D if i == 0 else min(i, 8)")))
     kernels.append(("if_nest9", "", head_text("") + nest_body(9), ("refuse", "GISEL_ERR_NESTED_SELECTION")))
@@ -181,6 +204,10 @@ def lanes(val):
     """The `want` expression's value for each lane."""
     return [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg}, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
+
+
+def head_fn(group):
+    return "_cfk_head" + ("_" + group.replace("+", "_").strip("_") if group else "")
 
 
 def build():
@@ -222,9 +249,11 @@ def build():
     o.append("")
     for g in groups:
         pre = prefix[g]
-        hname = "head_%s.spvasm" % g if g else "head.spvasm"
-        o.append(f"# {hname} + the entry block prologue ({len(pre)} words; word 3, id_bound, is per kernel).")
-        o.append(f"fn _cfk_head{'_' + g if g else ''}(b): i64 {{")
+        h, _, more = g.partition("+")
+        hname = "head_%s.spvasm" % h if h else "head.spvasm"
+        what = f"{hname}, as far as its kernels with `; {more}:` lines share it" if more else f"{hname} + the entry block prologue"
+        o.append(f"# {what} ({len(pre)} words; word 3, id_bound, is per kernel).")
+        o.append(f"fn {head_fn(g)}(b): i64 {{")
         o += w4_lines("b", pre, 0)
         o.append(f"    return {len(pre)};")
         o.append("}")
@@ -234,7 +263,7 @@ def build():
         plen = len(prefix[g])
         o.append(f"# [{idx}] {name} — {kind}: {val}")
         o.append(f"fn _cfk_{name}(b): i64 {{")
-        o.append(f"    _cfk_head{'_' + g if g else ''}(b);")
+        o.append(f"    {head_fn(g)}(b);")
         o.append(f"    store32(b + 12, {w[3]});   # id_bound")
         o += w4_lines("b", w[plen:], plen)
         o.append(f"    return {len(w) * 4};")
