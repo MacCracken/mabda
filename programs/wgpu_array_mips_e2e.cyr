@@ -1,0 +1,381 @@
+# programs/wgpu_array_mips_e2e.cyr — 2D arrays with smaller copies, and parts of them, on hardware (4.6.0)
+#
+# A compute shader reads every texel of every layer and level with textureLoad, and the program compares
+# each with what it wrote: an array of 64 x 32 x 3 with all its 7 levels, 8193 texels. Nothing is filtered,
+# so a wrong layer, level or corner is a wrong number.
+#
+#   A — RGBA8: written level by level, read back whole; textureNumLevels and textureNumLayers.
+#   B — RGBA8: gpu_texture_write_rect and _write_box: a part in the middle, one at each edge, one texel, a
+#       whole level, one box over all three layers; after each, all 8193 texels are compared.
+#   C — RGBA8: gpu_texture_generate_mipmaps makes levels 1 to 6 of every layer from its own level 0.
+#   D — BC7: as A, with blocks that mabda_bc7_encode made; the card's texels are mabda_bc7_decode's.
+#   E — BC7: as B, with parts in whole blocks, also in the levels that are smaller than a block.
+#   F — no call along the way left an error with wgpu (gpu_error_take).
+#
+# D and E say SKIP by name on an adapter without BC. Skips cleanly without a GPU.
+# Linked with deps/wgpu_main.c via `make test-wgpu-array-mips-e2e`.
+include "src/lib.cyr"
+
+var _e2e_passes = 0;
+
+fn _e2e_line(fd, tag, msg): i64 {
+    var line[512];
+    var tl = strlen(tag);
+    var ml = strlen(msg);
+    if (tl > 64) { tl = 64; }
+    if (tl + ml > 511) { ml = 511 - tl; }
+    memcpy(&line, tag, tl);
+    memcpy(&line + tl, msg, ml);
+    store8(&line + tl + ml, 10);
+    syscall(1, fd, &line, tl + ml + 1);
+    return 0;
+}
+fn _pass(msg): i64 { _e2e_line(1, "PASS: ", msg); _e2e_passes = _e2e_passes + 1; return 0; }
+fn _fail(msg): i64 {
+    _e2e_line(2, "FAIL: ", msg);
+    if (gpu_last_error() != 0) { _e2e_line(2, "      ", gpu_last_error_message()); }
+    return 1;
+}
+fn _info_int(label, v): i64 {
+    var nb[64];
+    memset(&nb, 0, 64);
+    fmt_int_buf(v, &nb);
+    _e2e_line(1, label, &nb);
+    return 0;
+}
+fn _e2e_summary(): i64 {
+    var nb[32];
+    memset(&nb, 0, 32);
+    store8(&nb, 10);
+    fmt_int_buf(_e2e_passes, &nb + 1);
+    _e2e_line(1, &nb, " passed, 0 failed");
+    return 0;
+}
+
+const W = 64;
+const H = 32;
+const LAYERS = 3;
+const LEVELS = 7;
+const TEXELS = 8193;       # all layers and levels
+
+# One dispatch reads one level of one layer into out[at ..]; `counts` writes what the shader sees of the view.
+var _WGSL = "struct K { layer: u32, level: u32, at: u32, pad: u32 };
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@group(0) @binding(2) var<uniform> k: K;
+@compute @workgroup_size(8, 8) fn texels(@builtin(global_invocation_id) id: vec3<u32>) {
+    let s = textureDimensions(t, k.level);
+    if (id.x >= s.x || id.y >= s.y) { return; }
+    out[k.at + id.y * s.x + id.x] = pack4x8unorm(textureLoad(t, id.xy, k.layer, k.level));
+}
+@compute @workgroup_size(1) fn counts() {
+    let s = textureDimensions(t, 0);
+    out[0] = textureNumLevels(t);
+    out[1] = textureNumLayers(t);
+    out[2] = s.x;
+    out[3] = s.y;
+}
+";
+
+const COMP = 4;            # the compute stage
+const STORAGE = 0x80;
+const UNIFORM = 0x40;
+const COPY_SRC = 0x04;
+const COPY_DST = 0x08;
+
+var _bgl = 0;
+var _pipe_texels = 0;
+var _pipe_counts = 0;
+var _out = 0;              # the shader's answers
+var _ubuf = 0;             # one window of 256 bytes for each layer and level
+var _got = 0;              # the answers on the CPU
+var _want = 0;             # every texel that the texture should show
+
+fn _at(layer, level): i64 {
+    var at = layer * (TEXELS / LAYERS);
+    for (var l = 0; l < level; l = l + 1) { at = at + mip_level_dim(W, l) * mip_level_dim(H, l); }
+    return at;
+}
+
+fn _setup(ctx): i64 {
+    gpu_error_take(ctx);
+    gpu_error_clear();
+    var m = gpu_shader_module_create(ctx, _WGSL, strlen(_WGSL));
+    if (m == 0) { return _fail("the shader module"); }
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, COMP, GPU_SAMPLE_UNFILTERABLE_FLOAT, GPU_VIEW_2D_ARRAY, 0);
+    gpu_bgl_storage(l, 1, COMP, 0, 0, 0);
+    gpu_bgl_uniform(l, 2, COMP, 1, 16);
+    _bgl = gpu_bind_group_layout_create(ctx, l);
+    if (_bgl == 0) { return _fail("the layout (a 2D array texture, storage, a uniform)"); }
+    var d = gpu_compute_desc_new(m, "texels");
+    gpu_compute_desc_bind_group_layout(d, 0, _bgl);
+    _pipe_texels = gpu_compute_pipeline_create_desc(ctx, d);
+    var c = gpu_compute_desc_new(m, "counts");
+    gpu_compute_desc_bind_group_layout(c, 0, _bgl);
+    _pipe_counts = gpu_compute_pipeline_create_desc(ctx, c);
+    if (_pipe_texels == 0 || _pipe_counts == 0) { return _fail("the compute pipelines"); }
+    _out = gpu_buffer_create(ctx, TEXELS * 4 + 4, STORAGE | COPY_SRC | COPY_DST);
+    _ubuf = gpu_buffer_create(ctx, LAYERS * LEVELS * 256, UNIFORM | COPY_DST);
+    if (_out == 0 || _ubuf == 0) { return _fail("the buffers"); }
+    _got = alloc(TEXELS * 4 + 4);
+    _want = alloc(TEXELS * 4);
+    var u = alloc(LAYERS * LEVELS * 256);
+    memset(u, 0, LAYERS * LEVELS * 256);
+    for (var z = 0; z < LAYERS; z = z + 1) {
+        for (var v = 0; v < LEVELS; v = v + 1) {
+            var p = u + (z * LEVELS + v) * 256;
+            store32(p, z);
+            store32(p + 4, v);
+            store32(p + 8, _at(z, v));
+        }
+    }
+    if (gpu_buffer_write(ctx, _ubuf, 0, u, LAYERS * LEVELS * 256) != 0) { return _fail("the uniforms"); }
+    return 0;
+}
+
+fn _group(ctx, tex): i64 {
+    var g = gpu_bind_group_new(_bgl);
+    gpu_bg_texture(g, 0, tex);
+    gpu_bg_buffer(g, 1, _out, 0, 0);
+    gpu_bg_buffer(g, 2, _ubuf, 0, 16);
+    return gpu_bind_group_create(ctx, g);
+}
+
+# What a shader sees of `tex`: levels, layers and the size of level 0.
+fn _counts_ok(ctx, tex): i64 {
+    var bg = _group(ctx, tex);
+    if (bg == 0) { return 0; }
+    var cp = gpu_compute_pass_begin(ctx);
+    var offs[8];
+    store32(&offs, 0);
+    var rc = gpu_compute_pass_set_pipeline(ctx, cp, _pipe_counts);
+    rc = rc | gpu_compute_pass_set_bind_group(ctx, cp, 0, bg, 1, &offs);
+    rc = rc | gpu_compute_pass_dispatch(ctx, cp, 1, 1, 1);
+    rc = rc | gpu_compute_pass_end(ctx, cp);
+    rc = rc | gpu_buffer_read(ctx, _out, 0, _got, 16);
+    if (rc != 0) { return 0; }
+    if (load32(_got) != LEVELS || load32(_got + 4) != LAYERS) { return 0; }
+    return load32(_got + 8) == W && load32(_got + 12) == H;
+}
+
+# Every texel of `tex` as the card reads it, against `_want`: how many differ, or -1 when a call failed.
+fn _differ(ctx, tex): i64 {
+    var bg = _group(ctx, tex);
+    if (bg == 0) { return 0 - 1; }
+    memset(_got, 0xA5, TEXELS * 4);
+    if (gpu_buffer_write(ctx, _out, 0, _got, TEXELS * 4) != 0) { return 0 - 1; }
+    var cp = gpu_compute_pass_begin(ctx);
+    if (cp == 0) { return 0 - 1; }
+    var rc = gpu_compute_pass_set_pipeline(ctx, cp, _pipe_texels);
+    for (var i = 0; i < LAYERS * LEVELS; i = i + 1) {
+        var offs[8];
+        store32(&offs, i * 256);
+        rc = rc | gpu_compute_pass_set_bind_group(ctx, cp, 0, bg, 1, &offs);
+        rc = rc | gpu_compute_pass_dispatch(ctx, cp, W / 8, H / 8, 1);
+    }
+    rc = rc | gpu_compute_pass_end(ctx, cp);
+    rc = rc | gpu_buffer_read(ctx, _out, 0, _got, TEXELS * 4);
+    if (rc != 0) { return 0 - 1; }
+    var n = 0;
+    for (var t = 0; t < TEXELS; t = t + 1) {
+        if (load32(_got + t * 4) != load32(_want + t * 4)) {
+            if (n == 0) { _info_int("    the first texel that differs: ", t); }
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+var _seed = 1;
+fn _noise(): i64 {
+    _seed = (_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (_seed >> 12) & 0xFF;
+}
+
+# ---- one format ----
+# What the texture holds, as the writes give it: tight rows of `bb` bytes for `b` x `b` texels, layer after layer and
+# level after level. The blocks are `_data`, what a shader sees of them is `_want`.
+var _fmt = 0;
+var _b = 1;
+var _bb = 4;
+var _data = 0;
+
+fn _blocks(texels): i64 { return (texels + _b - 1) / _b; }
+fn _level_bytes(level): i64 { return _blocks(mip_level_dim(W, level)) * _blocks(mip_level_dim(H, level)) * _bb; }
+fn _data_at(layer, level): i64 {
+    var at = 0;
+    for (var l = 0; l < LEVELS; l = l + 1) {
+        if (l < level) { at = at + _level_bytes(l); }
+        at = at + layer * _level_bytes(l);
+    }
+    return _data + at;
+}
+
+# A new picture of w x h texels at `out`, tight: noise for RGBA8, and for BC7 noise over a ramp, encoded.
+fn _picture(w, h, out): i64 {
+    if (_b == 1) {
+        for (var i = 0; i < w * h * 4; i = i + 1) { store8(out + i, _noise()); }
+        return 0;
+    }
+    var px[8192];          # at most 64 x 32 texels
+    for (var t = 0; t < w * h; t = t + 1) {
+        store8(&px + t * 4, (t * 3 + _noise() / 4) & 0xFF);
+        store8(&px + t * 4 + 1, _noise() / 2);
+        store8(&px + t * 4 + 2, (t / w * 7) & 0xFF);
+        store8(&px + t * 4 + 3, 255);
+    }
+    mabda_bc7_encode_effort(&px, 8192, w, h, w * 4, out, mabda_texfmt_data_size(_fmt, w, h), MABDA_BC7_FEW);
+    return 0;
+}
+
+# `_want` for one level of one layer, out of `_data`.
+fn _show(layer, level): i64 {
+    var w = mip_level_dim(W, level);
+    var h = mip_level_dim(H, level);
+    var to = _want + _at(layer, level) * 4;
+    if (_b == 1) { memcpy(to, _data_at(layer, level), w * h * 4); return 0; }
+    mabda_bc7_decode(_data_at(layer, level), _level_bytes(level), w, h, to, w * h * 4, w * 4);
+    return 0;
+}
+
+# A new array with all levels, each written whole. 0 when something failed.
+fn _array(ctx): i64 {
+    var tex = gpu_texture_create_2d_array_mipped(ctx, W, H, _fmt, LAYERS, 0);
+    if (tex == 0) { return 0; }
+    if (gpu_texture_levels(ctx, tex) != LEVELS || gpu_texture_layers(ctx, tex) != LAYERS) { return 0; }
+    for (var z = 0; z < LAYERS; z = z + 1) {
+        for (var l = 0; l < LEVELS; l = l + 1) {
+            _picture(mip_level_dim(W, l), mip_level_dim(H, l), _data_at(z, l));
+            _show(z, l);
+            if (gpu_texture_write_layer_level(ctx, tex, z, l, _data_at(z, l), _level_bytes(l)) != 0) { return 0; }
+        }
+    }
+    return tex;
+}
+
+# Write `w` x `h` texels at (x, y) of `level` into `d` layers from `z` on, in the texture and in the model, and compare
+# all texels. Returns how many differ, or -1.
+fn _part(ctx, tex, level, x, y, z, w, h, d): i64 {
+    var one = mabda_texfmt_data_size(_fmt, w, h);
+    var src = alloc(one * d);
+    for (var i = 0; i < d; i = i + 1) {
+        _picture(w, h, src + i * one);
+        var row = _blocks(w) * _bb;
+        var pitch = _blocks(mip_level_dim(W, level)) * _bb;
+        for (var r = 0; r < _blocks(h); r = r + 1) {
+            memcpy(_data_at(z + i, level) + (y / _b + r) * pitch + x / _b * _bb, src + i * one + r * row, row);
+        }
+        _show(z + i, level);
+    }
+    var rc = 0;
+    if (d == 1) { rc = gpu_texture_write_rect(ctx, tex, z, level, x, y, w, h, src, one); }
+    if (d > 1) { rc = gpu_texture_write_box(ctx, tex, level, x, y, z, w, h, d, src, one * d); }
+    if (rc != 0) { return 0 - 1; }
+    return _differ(ctx, tex);
+}
+
+fn _check_format(ctx, fmt, b, bb): i64 {
+    _fmt = fmt;
+    _b = b;
+    _bb = bb;
+    _data = alloc(TEXELS * 4 + LAYERS * LEVELS * 16);
+    var tex = _array(ctx);
+    if (tex == 0) { return _fail("the array with all its levels, written level by level"); }
+    if (_counts_ok(ctx, tex) == 0) { return _fail("the shader sees other levels, layers or sizes"); }
+    var n = _differ(ctx, tex);
+    if (n != 0) { _info_int("    texels that differ: ", n); return _fail("the texels of each layer and level"); }
+    if (b == 1) {
+        _pass("A: RGBA8, 64 x 32 x 3 with 7 levels: a shader reads all 8193 texels right");
+    } else {
+        _pass("D: BC7, 64 x 32 x 3 with 7 levels: all 8193 texels are mabda_bc7_decode's");
+    }
+    # x, y, z, w, h, d, level: the middle, the four edges, a corner, the whole of a small level, all layers
+    var p: i64[63];
+    memset(&p, 0, 504);
+    var q = &p;
+    var s = 4;             # a side in whole blocks
+    _put(q, 16, 8, 1, 24, 12, 1, 0);
+    _put(q + 56, 0, 12, 0, s, 8, 1, 0);
+    _put(q + 112, W - s, 4, 2, s, 16, 1, 0);
+    _put(q + 168, 8, 0, 0, 40, s, 1, 0);
+    _put(q + 224, 20, H - s, 1, 12, s, 1, 0);
+    _put(q + 280, 28, 12, 2, s, s, 1, 1);
+    _put(q + 336, 0, 0, 1, 4, 2, 1, 4);
+    _put(q + 392, 0, 0, 2, 1, 1, 1, 6);
+    _put(q + 448, 4, 4, 0, 8, 8, 3, 1);
+    for (var i = 0; i < 9; i = i + 1) {
+        q = &p + i * 56;
+        n = _part(ctx, tex, load64(q + 48), load64(q), load64(q + 8), load64(q + 16), load64(q + 24), load64(q + 32),
+          load64(q + 40));
+        if (n != 0) {
+            _info_int("    part: ", i);
+            _info_int("    texels that differ: ", n);
+            return _fail("a part of a level: it or a texel beside it is wrong");
+        }
+    }
+    if (b == 1) {
+        n = _part(ctx, tex, 2, 5, 3, 1, 1, 1, 1);
+        if (n != 0) { return _fail("one texel of level 2"); }
+        _pass("B: RGBA8: ten parts, each in its place, and every other texel as it was");
+    } else {
+        _pass("E: BC7: nine parts in whole blocks, also where a level is smaller than one");
+    }
+    gpu_texture_release(ctx, tex);
+    return 0;
+}
+
+fn _put(q, x, y, z, w, h, d, level): i64 {
+    store64(q, x);
+    store64(q + 8, y);
+    store64(q + 16, z);
+    store64(q + 24, w);
+    store64(q + 32, h);
+    store64(q + 40, d);
+    store64(q + 48, level);
+    return 0;
+}
+
+# Each layer one colour at level 0, and the other levels made: they have their own layer's colour.
+fn _check_generate(ctx): i64 {
+    var tex = gpu_texture_create_2d_array_mipped(ctx, W, H, MABDA_TEXFMT_RGBA8, LAYERS, 0);
+    if (tex == 0) { return _fail("C: the array"); }
+    var px = alloc(W * H * 4);
+    for (var z = 0; z < LAYERS; z = z + 1) {
+        var colour = 0xFF000000 | (40 + z * 80) | ((200 - z * 60) << 8) | ((z * 100) << 16);
+        for (var i = 0; i < W * H; i = i + 1) { store32(px + i * 4, colour); }
+        if (gpu_texture_write_layer_level(ctx, tex, z, 0, px, W * H * 4) != 0) {
+            return _fail("C: level 0 of a layer");
+        }
+        for (var t = 0; t < TEXELS / LAYERS; t = t + 1) { store32(_want + (_at(z, 0) + t) * 4, colour); }
+    }
+    if (gpu_texture_generate_mipmaps(ctx, tex) != 0) { return _fail("C: gpu_texture_generate_mipmaps of an array"); }
+    var n = _differ(ctx, tex);
+    if (n != 0) { _info_int("    texels that differ: ", n); return _fail("C: the levels that were made"); }
+    _pass("C: levels 1 to 6 of every layer, made from its own level 0");
+    gpu_texture_release(ctx, tex);
+    return 0;
+}
+
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    var res_tag, res = gpu_context_from_preinit(preinit_ptr);
+    if (is_err_result(res_tag) == 1) {
+        _e2e_line(2, "SKIP: ", "no GPU available");
+        return 0;
+    }
+    var ctx = res;
+    _pass("GPU context created");
+    if (_setup(ctx) != 0) { return 1; }
+    if (_check_format(ctx, MABDA_TEXFMT_RGBA8, 1, 4) != 0) { return 1; }
+    if (_check_generate(ctx) != 0) { return 1; }
+    if (gpu_ctx_supports_format(ctx, MABDA_TEXFMT_BC7) == 1) {
+        if (_check_format(ctx, MABDA_TEXFMT_BC7, 4, 16) != 0) { return 1; }
+    } else {
+        _e2e_line(1, "SKIP: ", "D and E: the adapter has no BC compression");
+    }
+    if (gpu_error_take(ctx) != 0) { return _fail("F: wgpu had an error to report"); }
+    _pass("F: no call left an error with wgpu");
+    _e2e_summary();
+    return 0;
+}

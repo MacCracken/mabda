@@ -666,6 +666,16 @@ build/wgpu_array_sample_e2e: build/wgpu_array_sample_e2e.o deps/wgpu_main.o
 test-wgpu-array-sample-e2e: build/wgpu_array_sample_e2e
 	./build/wgpu_array_sample_e2e
 
+# 4.6.0 — wgpu 2D arrays with smaller copies: a compute shader reads every texel of every layer and level of
+# a 64 x 32 x 3 array with 7 levels, RGBA8 and BC7, after whole writes, parts and generated levels.
+build/wgpu_array_mips_e2e: build/wgpu_array_mips_e2e.o deps/wgpu_main.o
+	$(GCC) deps/wgpu_main.o build/wgpu_array_mips_e2e.o \
+		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
+
+.PHONY: test-wgpu-array-mips-e2e
+test-wgpu-array-mips-e2e: build/wgpu_array_mips_e2e
+	./build/wgpu_array_mips_e2e
+
 # v3.4.1 AA.3c — wgpu draw-time layer selection: a FIXED array WGSL reads a
 # @binding(2) uniform; gpu_render_pass_bind_texture_layer picks the slice per draw.
 build/wgpu_array_layer_select_e2e: build/wgpu_array_layer_select_e2e.o deps/wgpu_main.o
@@ -1998,7 +2008,8 @@ WGPU_GATES = test-phase0 test-compute-e2e test-render-e2e test-render-graph-e2e 
              test-target-tier-e2e test-compute-tier-e2e test-timestamps-e2e test-spirv-e2e \
              test-f64-compute-e2e \
              test-compressed-texture-e2e test-wgpu-transfer-copy-e2e test-wgpu-texture-sample-e2e \
-             test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-layer-select-e2e \
+             test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-mips-e2e \
+             test-wgpu-array-layer-select-e2e \
              test-wgpu-cube-sample-e2e
 
 # Developer gate: every headless wgpu integration program, tallied.
