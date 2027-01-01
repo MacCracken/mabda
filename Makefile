@@ -25,6 +25,7 @@
 #                         seat-closeout.sh a desktop / ssh shell or an active display manager (stubs)
 #   make version-check  — VERSION vs CHANGELOG, README, the [deps.mabda] tags, the guides' stamps
 #   make check-bundles  — every dist/ bundle compiles alone; dist/mabda-blocks.cyr for Linux and Windows
+#   make build-texture-threads — the compressors' cold-thread test for aarch64 and riscv64 (qemu runs it)
 #   make build-gpu-programs — compile-check every programs/*.cyr (cyrius check; nothing runs)
 #   make lint-deferrals — cyrius lint --strict-deferrals over every linted file
 #   make example-link   — build examples/stdlib-consumer, never run it (link step needs wgpu-native)
@@ -41,8 +42,8 @@
 #   make test-native-submit-setup — v3 Phase B.3.a ctx/BO-list/VA setup (requires DRM hardware)
 #   make test-all       — version-check + doc claims + workflow hygiene + dangerous patterns + lint
 #                         + fmt-check + vet + static gates + build-rule check + deferral lint + dist
-#                         regen + the bundles on their own + DCE smoke build + CPU tests + self-tests + fuzz + fixture checks +
-#                         program compile check + example link: CI's gates but the bench (no GPU)
+#                         regen + the bundles on their own + DCE smoke build + CPU tests + the threads
+#                         test for two other processors + self-tests + fuzz + fixture checks + program compile check + example link: CI's gates but the bench (no GPU)
 #   make lint / fmt-check / vet  — quality gates (also in test-all)
 #   make clean          — scrub build/
 
@@ -149,6 +150,15 @@ test-raw-include: check-lib-wiring
 	@mkdir -p build
 	$(CYRIUS) build --no-deps tests/tcyr/mabda_raw_include.tcyr build/mabda_raw_include
 	./build/mabda_raw_include
+
+# The block compressors in threads that start cold, for the two processors that may show one thread's
+# stores to another in another order (4.6.0; tests/tcyr/texture_threads.tcyr says what it looks for).
+# qemu runs both programs where it is installed, which proves the code, but not the order: on x86_64
+# qemu keeps it. The proof is a run on a machine of each: copy build/texture_threads_aarch64 and
+# build/texture_threads_riscv64 there and start each some fifty times. Each has to end with 0.
+.PHONY: build-texture-threads
+build-texture-threads: check-lib-wiring
+	@mkdir -p build; CYRIUS="$(CYRIUS)" sh scripts/build-texture-threads.sh
 
 .PHONY: bench
 bench: check-lib-wiring
@@ -460,7 +470,7 @@ check-workflows:
 .PHONY: test-all
 test-all: version-check check-doc-claims check-workflows check-dangerous-patterns lint fmt-check vet \
           check-buffer-sizing check-stack-array-sizing check-program-write-lengths check-build-rules \
-          lint-deferrals dist check-bundles build test check-count-script check-fuzz-logs check-make-dry-run \
+          lint-deferrals dist check-bundles build test build-texture-threads check-count-script check-fuzz-logs check-make-dry-run \
           check-lib-wiring-guard check-kernel-log fuzz check-fixtures check-gate-rollups build-gpu-programs \
           example-link
 
