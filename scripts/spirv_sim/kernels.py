@@ -8,7 +8,9 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   ops, depth        instructions to spend, and how deep ifs and loops nest
   f64, vec, vn      an f64 buffer; a vecN buffer and N
   p_if, p_loop, p_store, p_div
-  p_vector          operations on whole vectors: conversions, compares, selects, GLSL's math, divisions
+  p_vector          operations on whole vectors: conversions, compares, selects, GLSL's math, divisions,
+                    what rearranges them, and vectors carried by phis
+  p_unary           ~x, -x, casts of the bits, copies
   p_bool            bool phis, OpLogical*, compares of constants, bool constants
   p_escape          an if whose last block leaves the loop or the switch, or goes on to the loop's next turn
   p_switch          an OpSwitch with a default alone around a few blocks, as a function with early returns
@@ -34,7 +36,7 @@ U32, I32, F32, F64 = "u32", "i32", "f32", "f64"
 def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
-             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_bool=0, p_escape=0,
+             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_bool=0, p_escape=0,
              p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
@@ -259,6 +261,22 @@ class Kernel:
             t = r.choice(["vec", "uvec"])
             a, b = (r.choice(pool["vec"]), r.choice(pool["vec"])) if t == "vec" else (one("uvec", uvec), one("uvec", uvec))
             pool[t].append(self.ins("Select", self.vec_type if t == "vec" else uvec, one("bvec", bvec), a, b))
+        elif q < .94:
+            kind, t = r.choice([("vec", F32), ("uvec", U32), ("bvec", "bool")])
+            v = r.choice(pool["vec"]) if kind == "vec" else one(kind, uvec if kind == "uvec" else bvec)
+            if self.chance(.5):
+                x = self.value(F32) if t == F32 else self.integer() if t == U32 else self.any_bool()
+                pool[kind].append(self.ins("Insert", ("vec", t, n), x, v, r.randrange(n)))
+            else:
+                w = r.choice(pool["vec"]) if kind == "vec" else one(kind, uvec if kind == "uvec" else bvec)
+                pool[kind].append(self.ins("Shuffle", ("vec", t, n), v, w, *[r.randrange(2 * n) for _ in range(n)]))
+        elif q < .97:
+            if self.chance(.5):
+                pool["mask"].append(self.ins(r.choice(["Any", "All"]), "bool", one("bvec", bvec)))
+            elif self.chance(.5):
+                pool[F32].append(self.ins("Dot", F32, r.choice(pool["vec"]), r.choice(pool["vec"])))
+            else:
+                pool["vec"].append(self.ins("Times", self.vec_type, r.choice(pool["vec"]), self.value(F32)))
         elif self.chance(.5):
             pool[U32].append(self.ins("Extract", U32, one("uvec", uvec), r.randrange(n)))
         else:
@@ -266,7 +284,18 @@ class Kernel:
 
     def integer_operation(self):
         r, const = self.r, self.m.const
-        names = ["IAdd", "ISub", "IMul", "And", "Or", "Xor", "Shl", "Shr"]
+        if self.chance(self.shape["p_unary"]):
+            name = r.choice(["Not", "SNeg", "Bitcast", "FNeg", "Copy"])
+            if name == "Copy" and self.pool["flag"]:
+                self.pool["flag"].append(self.ins("Copy", "bool", r.choice(self.pool["flag"])))
+            elif name == "FNeg" or name == "Bitcast" and self.chance(.3):
+                a = self.value(F32) if name == "FNeg" else self.integer()
+                self.pool[F32].append(self.ins(name, F32, a))
+            else:
+                a = self.value(F32) if name == "Bitcast" else self.integer()
+                self.pool[U32].append(self.ins(name, U32, a))
+            return
+        names = ["IAdd", "ISub", "IMul", "And", "Or", "Xor", "Shl", "Shr", "Sra"]
         if self.chance(self.shape["p_div"]):
             names += ["IAdd", "ISub", "UDiv", "UMod", "SDiv", "SRem", "SMod"]
         name, t, b = r.choice(names), r.choice([U32, U32, I32]), None
@@ -279,7 +308,7 @@ class Kernel:
                 b = self.ins("Or", U32, self.ins("And", U32, self.integer(), const(U32, 0x7FFFFFFF)), const(U32, 1))
             else:
                 b = const(I32, r.choice([1, 3, 7, M32 - 6, M32 - 2]))
-        elif name in ("Shl", "Shr"):
+        elif name in ("Shl", "Shr", "Sra"):
             b = self.ins("And", U32, self.integer(), const(U32, 31)) if self.chance(.6) else const(U32, r.choice([0, 1, 5, 31, 33]))
         a = self.integer()
         self.pool[t].append(self.ins(name, t, a, self.integer() if b is None else b))
@@ -344,11 +373,16 @@ class Kernel:
     def since(self, mark):
         return {t: v[mark[t]:] for t, v in self.pool.items()}
 
+    def type_of(self, t):
+        n = self.vec_type[2]
+        return {"mask": "bool", "vec": self.vec_type, "uvec": ("vec", U32, n), "bvec": ("vec", "bool", n)}.get(t, t)
+
     def phis(self, edges):
         """Up to three phis at the top of the fresh block. edges: (predecessor, values of its own)."""
         r, bools, made = self.r, self.shape["p_bool"] > 0, []
         for _ in range(r.randrange(0, 4)):
-            t = r.choice([U32, F32, I32] + ([F64] if self.shape["f64"] else []) + (["mask"] if self.pool["mask"] else []))
+            t = r.choice([U32, F32, I32] + ([F64] if self.shape["f64"] else []) + (["mask"] if self.pool["mask"] else []) +
+                         ([v for v in ("vec", "uvec", "bvec") if self.pool[v]] if self.shape["p_vector"] else []))
             pairs = []
             for label, own in edges:
                 mine = (own.get(t) or []) + ((own.get("flag") or []) if t == "mask" and bools else [])
@@ -358,12 +392,14 @@ class Kernel:
                     v = r.choice(self.pool["mask"] + (self.pool["flag"] if bools else []))
                     if bools and self.chance(.1):
                         v = self.m.const("bool", self.chance(.5))
+                elif t in ("vec", "uvec", "bvec"):
+                    v = r.choice(self.pool[t])
                 else:
                     v = self.value(t)
                 pairs += [v, label]
             made.append((t, pairs))
         for t, pairs in made:
-            self.pool[t].append(self.ins("Phi", "bool" if t == "mask" else t, *pairs))
+            self.pool[t].append(self.ins("Phi", self.type_of(t), *pairs))
 
     def sequence(self, depth, n):
         for _ in range(n):
@@ -454,6 +490,10 @@ class Kernel:
             n = m.const(U32, r.choice([1, 2, 3, 4])) if fresh else self.ins("IAdd", U32, n, one)
         carried = [[t, m.id(), self.value(t)] for t in
                    [r.choice([U32, F32, U32] + ([F64] if shape["f64"] else [])) for _ in range(r.randrange(0, 4))]]
+        if shape["p_vector"]:
+            for t in ("vec", "uvec"):
+                if self.pool[t] and self.chance(.5):
+                    carried += [[t, m.id(), r.choice(self.pool[t])] for _ in range(r.randrange(1, 3))]
         entries = [before]
         if fresh and not self.cur.ins and self.chance(shape["p_shared_merge"]):
             entries, head = self.cur.preds, self.cur.label
@@ -464,7 +504,8 @@ class Kernel:
         self.cur.ins.append(("Phi", i, U32, [i_next, latch] + [x for e in entries for x in (zero, e)]))
         for p in carried:
             p.append([None, latch] + [x for e in entries for x in (p[2], e)])
-            self.cur.ins.append(("Phi", p[1], p[0], p[3]))
+            m.ty(self.type_of(p[0]))
+            self.cur.ins.append(("Phi", p[1], self.type_of(p[0]), p[3]))
         for p in carried:
             self.pool[p[0]].append(p[1])
         self.pool[U32].append(i)
@@ -504,7 +545,8 @@ class Kernel:
         for t, _, _, pairs in carried:       # often another carried value: two of them may swap
             q = r.random()
             same = [x[1] for x in carried if x[0] == t]
-            pairs[0] = r.choice(same) if q < .3 else r.choice(self.pool[t][-6:]) if q < .9 else self.value(t)
+            last = r.choice(self.pool[t][-6:])
+            pairs[0] = r.choice(same) if q < .3 else last if q < .9 or t in ("vec", "uvec") else self.value(t)
         if counted:
             self.cur.term = ("br", head, None)
         else:
@@ -554,8 +596,8 @@ class Kernel:
                     w += words(62, *a)
                 elif name == "Chain":
                     w += words(65, ti, i, a[0], m.const(I32, 0), a[1])
-                elif name in ("Extract", "Construct", "Phi"):
-                    w += words({"Extract": 81, "Construct": 80, "Phi": 245}[name], ti, i, *a)
+                elif name in ("Extract", "Construct", "Phi", "Insert", "Shuffle"):
+                    w += words({"Extract": 81, "Construct": 80, "Phi": 245, "Insert": 82, "Shuffle": 79}[name], ti, i, *a)
                 elif name in EXT:
                     w += words(12, ti, i, m.glsl, EXT[name], *a)
                 else:
@@ -598,6 +640,12 @@ class Kernel:
                     env[i] = env[a[0]][a[1]]
                 elif name == "Construct":
                     env[i] = tuple(env[x] for x in a)
+                elif name == "Insert":
+                    env[i] = tuple(env[a[0]] if k == a[2] else x for k, x in enumerate(env[a[1]]))
+                elif name == "Shuffle":
+                    env[i] = tuple((env[a[0]] + env[a[1]])[k] for k in a[2:])
+                elif name == "Times":
+                    env[i] = tuple(op32(mul, x, env[a[1]]) for x in env[a[0]])
                 else:
                     env[i] = evaluate(name, t, [env[x] for x in a], types.get(a[0]))
             t, came_from = b.term, b.label
@@ -635,6 +683,20 @@ def evaluate(name, t, v, first_type):
     if isinstance(t, tuple):
         elem = first_type[1] if isinstance(first_type, tuple) else first_type
         return tuple(evaluate(name, t[1], [x[k] for x in v], elem) for k in range(t[2]))
+    if name in ("Any", "All"):
+        return any(v[0]) if name == "Any" else all(v[0])
+    if name == "Dot":
+        products = [op32(mul, a, b) for a, b in zip(*v)]
+        total = products[0]
+        for p in products[1:]:
+            total = op32(add, total, p)
+        return total
+    if name in ("Not", "SNeg", "Bitcast", "Copy"):
+        return {"Not": lambda a: ~a & M32, "SNeg": lambda a: -a & M32}.get(name, lambda a: a)(v[0])
+    if name == "FNeg":
+        return (op64 if t == F64 else op32)(lambda a: -a, v[0])
+    if name == "Sra":
+        return s32(v[0]) >> (v[1] & 31) & M32
     if name in ("IAdd", "ISub", "IMul", "And", "Or", "Xor"):
         a, b = v
         return {"IAdd": a + b, "ISub": a - b, "IMul": a * b, "And": a & b, "Or": a | b, "Xor": a ^ b}[name] & M32

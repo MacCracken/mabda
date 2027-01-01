@@ -30,6 +30,20 @@ const SPIRV_OP_ACCESS_CHAIN    = 65;
 const SPIRV_OP_CONSTANT_COMPOSITE = 44;
 const SPIRV_OP_COMPOSITE_CONSTRUCT = 80;
 const SPIRV_OP_COMPOSITE_EXTRACT = 81;
+const SPIRV_OP_UNDEF           = 1;    # 4.6.0: these and the ones up to OpNot
+const SPIRV_OP_CONSTANT_NULL   = 46;
+const SPIRV_OP_VECTOR_SHUFFLE  = 79;
+const SPIRV_OP_COMPOSITE_INSERT = 82;
+const SPIRV_OP_COPY_OBJECT     = 83;
+const SPIRV_OP_BITCAST         = 124;
+const SPIRV_OP_SNEGATE         = 126;
+const SPIRV_OP_FNEGATE         = 127;
+const SPIRV_OP_VECTOR_TIMES_SCALAR = 142;
+const SPIRV_OP_DOT             = 148;
+const SPIRV_OP_ANY             = 154;
+const SPIRV_OP_ALL             = 155;
+const SPIRV_OP_SHR_ARITHMETIC  = 195;
+const SPIRV_OP_NOT             = 200;
 const SPIRV_OP_CONVERT_F_TO_U  = 109;
 const SPIRV_OP_CONVERT_F_TO_S  = 110;
 const SPIRV_OP_CONVERT_S_TO_F  = 111;
@@ -275,11 +289,28 @@ fn _spirv_seed_variable(types, deco, m, out_bi, ptr, off, vid, sclass): i64 {
     return 0;
 }
 
+# Make `rid` the zero value of SPIR-V type `tid` (4.6.0): a constant, or a vector of them.
+fn _spirv_set_zero(m, types, tid, idb, rid): i64 {
+    var ty = _mir_lower_type(types, tid, idb);
+    if (ty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var n = mir_type_count(ty);
+    if (n == 1) { return mir_set_const(m, rid, ty, 0); }
+    var z = mir_alloc_synth_id(m);
+    if (z < 0) { return z; }
+    var r = mir_set_const(m, z, mir_type_base(ty), 0);
+    if (r < 0) { return r; }
+    var packed = 0;
+    for (var i = 0; i < n; i = i + 1) { packed = packed | (z << (i * 16)); }
+    return mir_set_vector(m, rid, ty, packed);
+}
+
 fn _spirv_lower_seed_globals(ptr, byte_len, types, deco, m, out_bi): i64 {
     var idb = spirv_hdr_id_bound(ptr);
     var total = byte_len / 4;
     var off = SPIRV_HEADER_WORDS;
     while (off < total) {
+        # Only what stands ahead of the functions: an OpUndef may stand in one too, and is lowered there.
+        if (spirv_op(spirv_word(ptr, off)) == SPIRV_OP_FUNCTION) { break; }
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         var op = spirv_op(w0);
@@ -319,6 +350,14 @@ fn _spirv_lower_seed_globals(ptr, byte_len, types, deco, m, out_bi): i64 {
         # [type, result, constituents…] layout); its constituents are scalar OpConstants
         # already seeded above (they precede it in the stream), so the same packer registers
         # the vecN constant. A const array/struct composite is non-vector → fails loud. (N.10d)
+        # OpConstantNull is every bit 0; an OpUndef may be anything, and is 0 too (4.6.0).
+        if (op == SPIRV_OP_CONSTANT_NULL || op == SPIRV_OP_UNDEF) {
+            if (wc < 3) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            var nid = _spirv_check_label(ptr, spirv_word(ptr, off + 2));
+            if (nid < 0) { return nid; }
+            var nr = _spirv_set_zero(m, types, spirv_word(ptr, off + 1), idb, spirv_word(ptr, off + 2));
+            if (nr < 0) { return nr; }
+        }
         if (op == SPIRV_OP_CONSTANT_COMPOSITE) {
             var ccr = _spirv_lower_composite_construct(ptr, off, wc, types, m);
             if (ccr < 0) { return ccr; }
@@ -351,6 +390,8 @@ fn _spirv_alu_to_mir(op): i64 {
     if (op == SPIRV_OP_FADD) { return MIR_OP_FADD; }
     if (op == SPIRV_OP_FSUB) { return MIR_OP_FSUB; }
     if (op == SPIRV_OP_FMUL) { return MIR_OP_FMUL; }
+    if (op == SPIRV_OP_SHR_ARITHMETIC) { return MIR_OP_ASHR; }              # 4.6.0
+    if (op == SPIRV_OP_VECTOR_TIMES_SCALAR) { return MIR_OP_FMUL; }         # 4.6.0: the scalar stands for each factor
     return 0;
 }
 
@@ -446,6 +487,10 @@ fn _spirv_const_fold(m, mop, a, b): i64 {
     if (mop == MIR_OP_XOR) { return va ^ vb; }
     if (mop == MIR_OP_SHL) { return (va << (vb & 31)) & 0xFFFFFFFF; }
     if (mop == MIR_OP_SHR) { return (va >> (vb & 31)) & 0xFFFFFFFF; }
+    if (mop == MIR_OP_ASHR) {        # the sign bit comes in from the left
+        var in_from_left = if (va >= 0x80000000) { (0xFFFFFFFF << (32 - (vb & 31))) & 0xFFFFFFFF } else { 0 };
+        return (va >> (vb & 31)) | in_from_left;
+    }
     var fa = f32_to(_spirv_fold_f32_denorm(va));
     var fb = f32_to(_spirv_fold_f32_denorm(vb));
     if (mop == MIR_OP_FADD) { return _spirv_fold_f32_denorm(f32_from(f64_add(fa, fb)) & 0xFFFFFFFF); }
@@ -1516,6 +1561,8 @@ fn _spirv_lower_composite_construct(ptr, off, wc, types, m): i64 {
     while (i < wc - 3) {
         var c = _spirv_operand(ptr, m, spirv_word(ptr, off + 3 + i));
         if (c < 0) { return c; }
+        c = _spirv_whole_value(m, c);      # 4.6.0: uvec4(gl_GlobalInvocationID, 1)
+        if (c < 0) { return c; }
         var nc = 1;
         if (mir_is_vector(m, c) == 1) {
             nc = mir_type_count(mir_val_type(m, c));
@@ -1752,15 +1799,29 @@ fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
                 # 4.5.3 (#317 / #335): a source <id> of 0 copied "nothing" (SM75: RZ).
                 var psrc = _spirv_operand(ptr, m, spirv_word(ptr, off + k));
                 if (psrc < 0) { return psrc; }
-                store64(&res + np * 8, result);
-                store8(&seen + result, 2);
-                store64(&srcs + np * 8, psrc);
                 # The phi's own result type (word 1): it may not be lowered yet on a forward edge.
                 var pty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb);
                 if (pty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-                if (mir_type_count(pty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-                store64(&tys + np * 8, pty);
-                np = np + 1;
+                var vn = mir_type_count(pty);
+                if (vn > 1) {
+                    var pv = _spirv_phi_vector(m, result, pty);
+                    if (pv < 0) { return pv; }
+                    psrc = _spirv_whole_value(m, psrc);
+                    if (psrc < 0) { return psrc; }
+                    if (mir_is_vector(m, psrc) == false) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+                    if (mir_type_count(mir_val_type(m, psrc)) != vn) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+                }
+                if (np + vn > MIR_MAX_CAP_IDS) { return 0 - LOWER_ERR_CONTROL_FLOW; }
+                # ⚠ The mark belongs to each <id> that is COPIED INTO: for a vector its components'. Two vectors
+                # that change places in a loop gave one of them twice when only the phi's own <id> was marked.
+                for (var vi = 0; vi < vn; vi = vi + 1) {
+                    var into = _spirv_comp_of(m, result, vi);
+                    store64(&res + np * 8, into);
+                    store8(&seen + into, 2);
+                    store64(&srcs + np * 8, _spirv_comp_of(m, psrc, vi));
+                    store64(&tys + np * 8, mir_type_base(pty));
+                    np = np + 1;
+                }
                 k = wc;
             }
             k = k + 2;
@@ -1809,6 +1870,21 @@ fn _spirv_emit_phi_moves(ptr, byte_len, from_label, to_label, m, types): i64 {
     return 0;
 }
 
+# A vector phi is one scalar phi for each component (4.6.0). Its components are values of their own, made by
+# whoever comes first, an edge into its block or the OpPhi: every later one finds them.
+fn _spirv_phi_vector(m, id, pty): i64 {
+    if (mir_val_kind(m, id) == MIR_VK_VECTOR) { return 0; }
+    var packed = 0;
+    for (var i = 0; i < mir_type_count(pty); i = i + 1) {
+        var c = mir_alloc_synth_id(m);
+        if (c < 0) { return c; }
+        var r = _mir_set_val(m, c, MIR_VK_SSA, mir_type_base(pty), MIR_DIVERGENT, 0 - 1, 0);
+        if (r < 0) { return r; }
+        packed = packed | (c << (i * 16));
+    }
+    return mir_set_vector(m, id, pty, packed);
+}
+
 # Make the masks that the bool phis of `to_label` copy on this edge (4.6.0). A back-edge's copies stand
 # after the branch, where only moves may (gfx9_isel's _gisel_edge_moves), so this runs ahead of the
 # branch, and the copies then find the masks made (_spirv_bool_mask keeps one for each block).
@@ -1828,11 +1904,13 @@ fn _spirv_phi_masks(ptr, byte_len, from_label, to_label, m, types): i64 {
         if (pw < 0) { return pw; }
         var pty = MIR_T_VOID;
         if (op == SPIRV_OP_PHI && wc >= 5) { pty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb); }
-        if (pty == MIR_T_BOOL) {
+        if (mir_type_base(pty) == MIR_T_BOOL) {
             for (var k = 3; k + 1 < wc; k = k + 2) {
                 if (spirv_word(ptr, off + k + 1) == from_label) {
                     var sv = _spirv_operand(ptr, m, spirv_word(ptr, off + k));  if (sv < 0) { return sv; }
-                    var r = _spirv_bool_mask(m, sv);                            if (r < 0) { return r; }
+                    for (var j = 0; j < mir_type_count(pty); j = j + 1) {
+                        var r = _spirv_bool_mask(m, _spirv_comp_of(m, sv, j));  if (r < 0) { return r; }
+                    }
                     break;
                 }
             }
@@ -1979,6 +2057,10 @@ fn _spirv_op_has_result(op): bool {
     if (op == SPIRV_OP_PHI) { return true; }
     if (op == SPIRV_OP_COMPOSITE_CONSTRUCT) { return true; }
     if (op == SPIRV_OP_COMPOSITE_EXTRACT) { return true; }
+    if (op == SPIRV_OP_COMPOSITE_INSERT) { return true; }
+    if (op == SPIRV_OP_VECTOR_SHUFFLE) { return true; }
+    if (op == SPIRV_OP_COPY_OBJECT) { return true; }
+    if (op == SPIRV_OP_UNDEF) { return true; }
     if (op == SPIRV_OP_ACCESS_CHAIN) { return true; }
     if (op == SPIRV_OP_LOAD) { return true; }
     return false;
@@ -2000,6 +2082,10 @@ fn _spirv_arity(op, glsl): i64 {
     if (op >= SPIRV_OP_CONVERT_F_TO_U && op <= SPIRV_OP_CONVERT_U_TO_F) { return 1; }
     if (op == SPIRV_OP_FCONVERT) { return 1; }
     if (op == SPIRV_OP_LOGICAL_NOT) { return 1; }
+    if (op == SPIRV_OP_BITCAST || op == SPIRV_OP_NOT) { return 1; }
+    if (op == SPIRV_OP_SNEGATE || op == SPIRV_OP_FNEGATE) { return 1; }
+    if (op == SPIRV_OP_ANY || op == SPIRV_OP_ALL) { return 1; }
+    if (op == SPIRV_OP_DOT) { return 2; }
     if (op == SPIRV_OP_SELECT) { return 3; }
     if (op == SPIRV_OP_UDIV || op == SPIRV_OP_SDIV || op == SPIRV_OP_FDIV) { return 2; }
     if (op == SPIRV_OP_UMOD || op == SPIRV_OP_SREM || op == SPIRV_OP_SMOD) { return 2; }
@@ -2044,6 +2130,29 @@ fn _spirv_lower_float_compare(m, op, rid, a, b): i64 {
     }
     if (ty != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
     return _spirv_lower_fcmp(m, vopc, a, b, rid, if (opposite != 0) { 1 } else { 0 });
+}
+
+# OpBitcast of a scalar: the same 32 bits under another type. A constant stays one; anything else is copied,
+# for the type belongs to the value.
+fn _spirv_lower_bitcast(m, rty, rid, a): i64 {
+    var from = _spirv_val_type(m, a);
+    if (rty == MIR_T_F64 || from == MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (rty == MIR_T_BOOL || from == MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (_spirv_is_const(m, a) == true) { return mir_set_const(m, rid, rty, mir_val_payload(m, a) & 0xFFFFFFFF); }
+    return mir_emit(m, MIR_OP_VMOV, rid, rty, a, 0, 0, 0);
+}
+
+# OpNot, OpSNegate and OpFNegate (4.6.0), each a binary ALU operation with a constant: a ^ -1, 0 - a, -0.0 - a
+# (0.0 - a would turn +0.0 into +0.0).
+fn _spirv_lower_unary_alu(m, op, rty, rid, a): i64 {
+    var k = mir_alloc_synth_id(m);
+    if (k < 0) { return k; }
+    var bits = if (op == SPIRV_OP_NOT) { 0xFFFFFFFF } else { 0 };
+    if (op == SPIRV_OP_FNEGATE) { bits = if (rty == MIR_T_F64) { 1 << 63 } else { 0x80000000 }; }
+    var r = mir_set_const(m, k, rty, bits);
+    if (r < 0) { return r; }
+    if (op == SPIRV_OP_NOT) { return _spirv_lower_alu(m, MIR_OP_XOR, rty, rid, a, k); }
+    return _spirv_lower_alu(m, if (op == SPIRV_OP_FNEGATE) { MIR_OP_FSUB } else { MIR_OP_ISUB }, rty, rid, k, a);
 }
 
 # A binary ALU operation, MIR op `mop`, of a and b.
@@ -2130,6 +2239,10 @@ fn _spirv_scalar_op(m, op, glsl, rty, rid, a, b, c): i64 {
     if (mop != 0) { return _spirv_lower_alu(m, mop, rty, rid, a, b); }
     var cop = _spirv_cmp_to_mir(op);
     if (cop != 0) { return _spirv_lower_icmp(m, cop, rid, a, b); }
+    if (op == SPIRV_OP_BITCAST) { return _spirv_lower_bitcast(m, rty, rid, a); }
+    if (op == SPIRV_OP_NOT || op == SPIRV_OP_SNEGATE || op == SPIRV_OP_FNEGATE) {
+        return _spirv_lower_unary_alu(m, op, rty, rid, a);
+    }
     if (_spirv_arity(op, 0) == 1) { return _spirv_lower_convert(m, op, rty, rid, a); }
     return _spirv_lower_float_compare(m, op, rid, a, b);
 }
@@ -2169,6 +2282,128 @@ fn _spirv_whole_value(m, id): i64 {
     return v;
 }
 
+# Do the components of types a and b hold the same kind of number? SPIR-V lets an integer operation mix
+# signed and unsigned operands.
+fn _spirv_same_kind(a, b): bool {
+    var x = mir_type_base(a);
+    var y = mir_type_base(b);
+    if (x == MIR_T_I32) { x = MIR_T_U32; }
+    if (y == MIR_T_I32) { y = MIR_T_U32; }
+    return x == y;
+}
+
+# The operations that make one value of a whole vector (4.6.0): OpAny and OpAll of a vector of bools, OpDot of
+# two vectors of floats (the products added from the left).
+fn _spirv_lower_reduce(m, op, rty, rid, a, b): i64 {
+    a = _spirv_whole_value(m, a);  if (a < 0) { return a; }
+    if (mir_is_vector(m, a) == false) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var n = mir_type_count(mir_val_type(m, a));
+    var dot = op == SPIRV_OP_DOT;
+    if (dot) {
+        if (mir_is_vector(m, b) == false) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        if (mir_val_type(m, a) != mir_val_type(m, b)) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    }
+    if (rty != mir_type_base(mir_val_type(m, a))) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (dot == false && rty != MIR_T_BOOL) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (dot) { if (rty != MIR_T_F32 && rty != MIR_T_F64) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; } }
+    var sum = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var x = mir_vec_comp(m, a, i);
+        if (dot) {
+            var p = mir_alloc_synth_id(m);                                           if (p < 0) { return p; }
+            var e = _spirv_lower_alu(m, MIR_OP_FMUL, rty, p, x, mir_vec_comp(m, b, i));  if (e < 0) { return e; }
+            x = p;
+        }
+        if (i == 0) { sum = x; continue; }
+        var into = rid;
+        if (i < n - 1) { into = mir_alloc_synth_id(m); }
+        if (into < 0) { return into; }
+        var r = 0;
+        if (dot) { r = _spirv_lower_alu(m, MIR_OP_FADD, rty, into, sum, x); } else {
+            var with = if (op == SPIRV_OP_ANY) { SPIRV_OP_LOGICAL_OR } else { SPIRV_OP_LOGICAL_AND };
+            r = _spirv_lower_logical(m, with, into, sum, x);
+        }
+        if (r < 0) { return r; }
+        sum = into;
+    }
+    return 0;
+}
+
+# OpVectorShuffle: each component one of the two vectors' a and b, counted through both; 0xFFFFFFFF is none
+# (any value: 0). No instruction (4.6.0).
+fn _spirv_lower_shuffle(ptr, off, wc, types, m): i64 {
+    if (wc < 7) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var idb = spirv_hdr_id_bound(ptr);
+    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb);
+    if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var n = mir_type_count(rty);
+    if (wc - 5 != n) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var a = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (a < 0) { return a; }
+    var b = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (b < 0) { return b; }
+    var va = _spirv_whole_value(m, a);                         if (va < 0) { return va; }
+    var vb = va;
+    if (b != a) { vb = _spirv_whole_value(m, b); }             if (vb < 0) { return vb; }
+    if (mir_is_vector(m, va) == false || mir_is_vector(m, vb) == false) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var na = mir_type_count(mir_val_type(m, va));
+    var nb = mir_type_count(mir_val_type(m, vb));
+    if (mir_type_base(mir_val_type(m, va)) != mir_type_base(rty)) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (mir_type_base(mir_val_type(m, vb)) != mir_type_base(rty)) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var packed = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var from = spirv_word(ptr, off + 5 + i);
+        var c = 0;
+        if (from == 0xFFFFFFFF) {
+            c = mir_alloc_synth_id(m);                                 if (c < 0) { return c; }
+            var z = mir_set_const(m, c, mir_type_base(rty), 0);        if (z < 0) { return z; }
+        } else {
+            if (from >= na + nb) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            c = if (from < na) { mir_vec_comp(m, va, from) } else { mir_vec_comp(m, vb, from - na) };
+        }
+        packed = packed | (c << (i * 16));
+    }
+    return mir_set_vector(m, spirv_word(ptr, off + 2), rty, packed);
+}
+
+# OpCompositeInsert %object %composite index, into a vector: the vector with one component another. No
+# instruction (4.6.0).
+fn _spirv_lower_insert(ptr, off, wc, types, m): i64 {
+    if (wc != 6) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var rty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
+    if (rty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var obj = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (obj < 0) { return obj; }
+    var vec = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (vec < 0) { return vec; }
+    vec = _spirv_whole_value(m, vec);                            if (vec < 0) { return vec; }
+    if (mir_is_vector(m, vec) == false) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    if (mir_val_type(m, vec) != rty) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var k = mir_val_kind(m, obj);
+    if (k != MIR_VK_CONST && k != MIR_VK_SSA) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    # a bool may be a flag, which is typed u32
+    var fits = mir_type_count(mir_val_type(m, obj)) == 1 && _spirv_same_kind(mir_val_type(m, obj), rty) == true;
+    if (mir_type_base(rty) == MIR_T_BOOL && _spirv_icmp_def(m, obj) >= 0) { fits = true; }
+    if (fits == false) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var at = spirv_word(ptr, off + 5);
+    if (at >= mir_type_count(rty)) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    var packed = mir_val_payload(m, vec);
+    packed = packed ^ (mir_vec_comp(m, vec, at) << (at * 16)) ^ (obj << (at * 16));
+    return mir_set_vector(m, spirv_word(ptr, off + 2), rty, packed);
+}
+
+# OpCopyObject: another name for a value (4.6.0). A value in a register is copied; a flag has none, so its
+# compare is made again; every other kind is only a record.
+fn _spirv_lower_copy(m, rid, a): i64 {
+    if (mir_val_kind(m, a) == MIR_VK_NONE) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+    if (mir_val_kind(m, a) != MIR_VK_SSA) {
+        return _mir_set_val(m, rid, mir_val_kind(m, a), mir_val_type(m, a), mir_val_unif(m, a),
+          mir_val_def(m, a), mir_val_payload(m, a));
+    }
+    var d = _spirv_icmp_def(m, a);
+    if (d >= 0) {
+        return mir_emit(m, mir_instr_op(m, d), rid, MIR_T_U32, mir_instr_a(m, d), mir_instr_b(m, d), 0,
+          mir_instr_flags(m, d));
+    }
+    return mir_emit(m, MIR_OP_VMOV, rid, mir_val_type(m, a), a, 0, 0, 0);
+}
+
 # Operation `op` with a vecN result (N.10b for the ALU, 4.6.0 for the rest: the conversions, the compares,
 # OpSelect, GLSL.std.450's math, the divisions): N scalar operations, one for each component, into consecutive
 # synth ids, and the result is their vector. The back ends see scalars only. v[] holds the n operands. Each is a
@@ -2188,7 +2423,7 @@ fn _spirv_lower_vector_op(m, op, glsl, rty, rid, v, n): i64 {
         if (mir_is_vector(m, id) == true) {
             if (mir_type_count(mir_val_type(m, id)) != count) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
             if (alu || (op == SPIRV_OP_SELECT && q > 0)) {
-                if (mir_type_base(mir_val_type(m, id)) != base_ty) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+                if (_spirv_same_kind(mir_val_type(m, id), rty) == false) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
             }
         } else {
             if (alu == false && cond == false) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
@@ -2241,6 +2476,9 @@ fn _spirv_lower_operation(ptr, off, wc, op, types, m): i64 {
         store64(&v + q * 8, id);
     }
     var rid = spirv_word(ptr, off + 2);
+    if (op == SPIRV_OP_ANY || op == SPIRV_OP_ALL || op == SPIRV_OP_DOT) {
+        return _spirv_lower_reduce(m, op, rty, rid, load64(&v), load64(&v + 8));
+    }
     if (mir_type_count(rty) > 1) { return _spirv_lower_vector_op(m, op, glsl, rty, rid, &v, n); }
     var r = _spirv_scalar_op(m, op, glsl, rty, rid, load64(&v), load64(&v + 8), load64(&v + 16));
     if (r < 0) { return r; }
@@ -2282,7 +2520,7 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var pty = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
         if (pty == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-        if (mir_type_count(pty) != 1) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+        if (mir_type_count(pty) != 1) { return _spirv_phi_vector(m, spirv_word(ptr, off + 2), pty); }
         # A loop-carried value is per-lane in every kernel that indexes by
         # invocation id, and classifying it UNIFORM would file it into an SGPR that
         # the body's VALU writes cannot target. DIVERGENT is the safe direction: it
@@ -2362,6 +2600,16 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     # Every operation that reads values and makes one.
     if (_spirv_is_operation(op) == true) { return _spirv_lower_operation(ptr, off, wc, op, types, m); }
     if (op == SPIRV_OP_COMPOSITE_CONSTRUCT) { return _spirv_lower_composite_construct(ptr, off, wc, types, m); }
+    if (op == SPIRV_OP_COMPOSITE_INSERT) { return _spirv_lower_insert(ptr, off, wc, types, m); }
+    if (op == SPIRV_OP_VECTOR_SHUFFLE) { return _spirv_lower_shuffle(ptr, off, wc, types, m); }
+    if (op == SPIRV_OP_COPY_OBJECT) {
+        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        var src = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));  if (src < 0) { return src; }
+        return _spirv_lower_copy(m, spirv_word(ptr, off + 2), src);
+    }
+    if (op == SPIRV_OP_UNDEF) {
+        return _spirv_set_zero(m, types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr), spirv_word(ptr, off + 2));
+    }
     if (op == SPIRV_OP_COMPOSITE_EXTRACT) {
         if (wc < 5) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         var ety = _mir_lower_type(types, spirv_word(ptr, off + 1), spirv_hdr_id_bound(ptr));
@@ -2941,6 +3189,25 @@ fn spirv_lower_module(ptr, byte_len, types, consts, deco, m, out_bi, out_bi_len)
     return r;
 }
 
+# Every operand of the finished MIR names a value that something has made; -MIR_ERR_UNSUPPORTED_OP for one
+# that nothing has: an instruction or a constant that is not lowered here (4.6.0). It reached the encoder,
+# and the refusal there named the operand (CMP_ERR_UNSUPPORTED_OPERAND, SM75_ERR_BAD_OPERAND), not what is
+# missing. Asked at the end, for a back-edge's phi copy may stand ahead of what it reads.
+fn _spirv_check_defined(m): i64 {
+    for (var i = 0; i < mir_n_instrs(m); i = i + 1) {
+        var fl = mir_instr_flags(m, i);
+        for (var q = 0; q < 3; q = q + 1) {
+            var id = mir_instr_a(m, i);
+            if (q == 1) { id = mir_instr_b(m, i); }
+            if (q == 2) { id = mir_instr_c(m, i); }
+            if (id != 0 && (fl & (MIR_FLAG_A_IMM << q)) == 0) {
+                if (mir_val_kind(m, id) == MIR_VK_NONE) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            }
+        }
+    }
+    return 0;
+}
+
 fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi_len): i64 {
     var entry = spirv_find_entry_point(ptr, byte_len);
     if (entry == 0 - 1) { return 0 - LOWER_ERR_NO_ENTRY; }
@@ -2987,6 +3254,8 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     if (fc_chk < 0) { return fc_chk; }
     var br = _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry, &lsz);
     if (br < 0) { return br; }
+    var ud = _spirv_check_defined(m);
+    if (ud < 0) { return ud; }
     mir_finalize_block0(m);
     mir_run_uniformity(m);
     return SPIRV_LOWER_OK;

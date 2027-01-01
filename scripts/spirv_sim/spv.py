@@ -218,6 +218,8 @@ OPC = {
     "UGE": 174, "SGE": 175, "ULT": 176, "SLT": 177, "ULE": 178, "SLE": 179, "FOE": 180, "FONE": 182,
     "FOLT": 184, "FUNE": 183, "FOGT": 186, "FOLE": 188, "FOGE": 190, "Select": 169, "LEq": 164, "LNe": 165,
     "LOr": 166, "LAnd": 167, "LNot": 168, "SToF": 111, "UToF": 112, "FToS": 110, "FToU": 109, "FConv": 115,
+    "Not": 200, "SNeg": 126, "FNeg": 127, "Bitcast": 124, "Copy": 83, "Sra": 195, "Any": 154, "All": 155, "Dot": 148,
+    "Times": 142,
 }
 EXT = {"FAbs": 4, "Floor": 8, "Sqrt": 31, "FMin": 37, "FMax": 40, "FClamp": 43, "Fma": 50, "Ldexp": 53}
 SC_INPUT, SC_BUFFER = 1, 12

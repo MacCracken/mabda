@@ -174,6 +174,14 @@ def ret_nested(i):
     return s + 1000
 
 
+def un_ops(i):
+    m = 0xFFFFFFFF
+    sra = lambda x, n: ((x ^ 0x80000000) - 0x80000000) >> n & m
+    x = (-i & m) ^ (~i & m) ^ sra(-i & m, 2) ^ (-5 & m) ^ (~5 & m) ^ sra(0xFFFFFFFB, 1)
+    x ^= struct.unpack("<I", struct.pack("<f", -float(i)))[0]
+    return x + (~-i & m) + 4 * i * i + 36
+
+
 def lcg(x, steps):
     """`steps` of x = x * 5 + 7 mod 2^32 (loop_lcg's chain)."""
     for _ in range(steps):
@@ -326,7 +334,7 @@ def lanes(val):
     """The `want` expression's value for each lane."""
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested))
+                                                 ret_nested, un_ops))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
 

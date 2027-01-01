@@ -225,8 +225,9 @@ fn test_operation_arity() {
         if (n == 3) { threes = threes + 1; }
         if (n != 0) { assert_eq(_spirv_op_has_result(op), true, "an operation has a result <id>"); }
     }
-    assert_eq(ones, 6, "one operand: the five conversions and OpLogicalNot");
-    assert_eq(twos, 43, "two: 11 ALU ops, 6 divisions, 10 integer and 12 float compares, 4 on bools");
+    assert_eq(ones, 12,
+      "one operand: the five conversions, OpLogicalNot, OpNot, two negations, OpBitcast, OpAny, OpAll");
+    assert_eq(twos, 46, "two: 13 ALU ops, 6 divisions, 10 integer and 12 float compares, 4 on bools, OpDot");
     assert_eq(threes, 1, "three: OpSelect");
     assert_eq(_spirv_arity(SPIRV_OP_EXT_INST, GLSL_STD450_FCLAMP), 3, "FClamp reads three");
     assert_eq(_spirv_arity(SPIRV_OP_EXT_INST, 13), 0, "Sin is not lowered");
@@ -325,6 +326,120 @@ fn test_builtin_as_a_vector() {
     return 0;
 }
 
+# ---- what rearranges values ----
+# %20 = <op> %2 a [b ...] with the operand words w1 .. w4 (0xFFFFFFFE: not there), over _lv_one's values. %11 is the
+# uvec2 (%5, %6), %12 the uvec3 (%5, %6, %5), %13 the bvec2 (%7, %8).
+fn _lv_vec(op, rty, w1, w2, w3, w4, m, mem): i64 {
+    var buf[64];
+    var n = 3;
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 5); store32(&buf + 36, 6);
+    _lv_one(&buf, 5, SPIRV_OP_IADD, m, mem);
+    mir_set_vector(m, 11, MIR_T_U32 | (2 << 8), 5 | (6 << 16));
+    mir_set_vector(m, 12, MIR_T_U32 | (3 << 8), 5 | (6 << 16) | (5 << 32));
+    mir_set_vector(m, 13, MIR_T_BOOL | (2 << 8), 7 | (8 << 16));
+    _mir_set_val(m, 20, MIR_VK_NONE, 0, 0, 0, 0);
+    var types = mem + 8000;
+    _spirv_set_type(types, 14, SPIRV_TYK_VECTOR, 2, 2, 32);
+    _spirv_set_type(types, 15, SPIRV_TYK_VECTOR, 2, 3, 32);
+    _spirv_set_type(types, 16, SPIRV_TYK_VECTOR, 4, 2, 32);
+    store32(&buf + 24, rty);
+    if (w1 != 0xFFFFFFFE) { store32(&buf + 32, w1); n = 4; }
+    if (w2 != 0xFFFFFFFE) { store32(&buf + 36, w2); n = 5; }
+    if (w3 != 0xFFFFFFFE) { store32(&buf + 40, w3); n = 6; }
+    if (w4 != 0xFFFFFFFE) { store32(&buf + 44, w4); n = 7; }
+    store32(&buf + 20, (n << 16) | op);
+    var lsz[24];
+    memset(&lsz, 0, 24);
+    return _spirv_lower_one_instr(&buf, 5, n, op, types, 0, 0, m, &lsz);
+}
+
+fn test_rearranging_values() {
+    var m[80];
+    var mem = alloc(16384);
+    var no = 0xFFFFFFFE;
+    var bad = 0 - MIR_ERR_UNSUPPORTED_OP;
+    var bty = 0 - MIR_ERR_UNSUPPORTED_TYPE;
+    # OpCompositeInsert %8 into component 1, OpVectorShuffle 2 0 of (a, b): records only
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 11, 0, no, &m, mem), 0, "an insert lowers");
+    assert_eq(mir_n_instrs(&m), 2, "  to no instruction");
+    assert_eq(mir_vec_comp(&m, 20, 0) * 100 + mir_vec_comp(&m, 20, 1), 606, "  component 0 is the object now");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 11, 2, no, &m, mem), bad, "past the vector");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 8, 11, 0, no, &m, mem), bty, "a bool into a uvec2");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 15, 6, 11, 0, no, &m, mem), bty, "a uvec2 as a uvec3");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 5, 0, no, &m, mem), bad, "into a scalar");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 16, 7, 13, 1, no, &m, mem), 0, "a compare into a bvec2");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 14, 11, 12, 3, 0, &m, mem), 0, "a shuffle of a uvec2 and a uvec3");
+    assert_eq(mir_vec_comp(&m, 20, 0) * 100 + mir_vec_comp(&m, 20, 1), 605, "  3 is the second of b, 0 the first of a");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 14, 11, 12, 5, 0, &m, mem), bad, "a component past both");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 15, 11, 12, 1, 0, &m, mem), bad, "two components for a uvec3");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 16, 11, 12, 1, 0, &m, mem), bty, "numbers as bools");
+    # OpAny, OpAll, OpDot
+    assert_eq(_lv_vec(SPIRV_OP_ANY, 4, 13, no, no, no, &m, mem), 0, "OpAny of a bvec2");
+    assert_eq(mir_instr_op(&m, mir_n_instrs(&m) - 1), MIR_OP_OR, "  an OR");
+    assert_eq(mir_instr_result(&m, mir_n_instrs(&m) - 1), 20, "  into the result");
+    assert_eq(_lv_vec(SPIRV_OP_ALL, 4, 13, no, no, no, &m, mem), 0, "OpAll");
+    assert_eq(mir_instr_op(&m, mir_n_instrs(&m) - 1), MIR_OP_AND, "  an AND");
+    assert_eq(_lv_vec(SPIRV_OP_ALL, 4, 11, no, no, no, &m, mem), bty, "OpAll of numbers");
+    assert_eq(_lv_vec(SPIRV_OP_ANY, 4, 8, no, no, no, &m, mem), bty, "OpAny of one bool");
+    assert_eq(_lv_vec(SPIRV_OP_DOT, 2, 11, 11, no, no, &m, mem), bty, "OpDot of integers");
+    # a value nothing has made: the reason is that, not a bad operand
+    _lv_vec(SPIRV_OP_IADD, 2, 5, 6, no, no, &m, mem);
+    assert_eq(_spirv_check_defined(&m), 0, "every operand names a value");
+    _lv_vec(SPIRV_OP_IADD, 2, 5, 25, no, no, &m, mem);
+    assert_eq(_spirv_check_defined(&m), bad, "%25, which nothing defined");
+    assert_eq(_lv_vec(SPIRV_OP_COPY_OBJECT, 2, 25, no, no, no, &m, mem), bad, "  nor is it copied");
+    # OpUndef and zero values: a constant each, the vector's components one
+    assert_eq(_lv_vec(SPIRV_OP_UNDEF, 15, no, no, no, no, &m, mem), 0, "OpUndef of a uvec3");
+    assert_eq(mir_val_kind(&m, mir_vec_comp(&m, 20, 2)), MIR_VK_CONST, "  is three constants");
+    assert_eq(mir_val_payload(&m, mir_vec_comp(&m, 20, 2)), 0, "  of 0");
+    # a bit cast to a float: the value has the new type, a constant stays one
+    assert_eq(_lv_vec(SPIRV_OP_BITCAST, 2, 8, no, no, no, &m, mem), bty, "a bool has no bits to cast");
+    return 0;
+}
+
+# The arithmetic shift of constants, each amount, against the same shift of a sign-extended i64.
+fn test_ashr_fold() {
+    var wrong = 0;
+    var m[80];
+    var mem = alloc(16384);
+    _lv_vec(SPIRV_OP_UNDEF, 2, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, &m, mem);
+    for (var n = 0; n < 40; n = n + 1) {
+        for (var k = 0; k < 4; k = k + 1) {
+            var v = 0x80000000;
+            if (k == 1) { v = 0xFFFFFF85; }
+            if (k == 2) { v = 0x7FFFFFFF; }
+            if (k == 3) { v = 5; }
+            mir_set_const(&m, 21, MIR_T_U32, v);
+            mir_set_const(&m, 22, MIR_T_U32, n);
+            var want = v;
+            for (var s = 0; s < (n & 31); s = s + 1) { want = (want >> 1) | (want & 0x80000000); }
+            if (_spirv_const_fold(&m, MIR_OP_ASHR, 21, 22) != want) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "forty amounts of four values");
+    return 0;
+}
+
+# A phi of a vector: a copy for each component, and the swap of two vectors through temporaries.
+fn test_vector_phi_copies() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    assert_eq(_lk_lower("vec_phi_swap", SPIRV_TARGET_GFX9, &m, mem), 0, "vec_phi_swap lowers");
+    # the back-edge: j, p.x, p.y, q.x, q.y, each through a temporary, for p's components are q's sources
+    var back = 0 - 1;
+    for (var i = 0; i < mir_n_instrs(&m); i = i + 1) { if (mir_instr_op(&m, i) == MIR_OP_BRANCH) { back = i; } }
+    var temps = 0;
+    for (var t = back - 10; t < back - 5; t = t + 1) {
+        for (var w = back - 5; w < back; w = w + 1) {
+            if (mir_instr_a(&m, w) == mir_instr_result(&m, t)) { temps = temps + 1; }
+            if (mir_instr_a(&m, t) == mir_instr_result(&m, w)) { temps = temps + 100; }
+        }
+    }
+    assert_eq(temps % 100, 5, "five copies, each out of a temporary");
+    assert_eq(temps / 100, 4, "  and four of those read what the copies write");
+    return 0;
+}
+
 # A bool phi's copies: on a back-edge they stand behind the COND_BRANCH, where only moves may, so the mask
 # must be made ahead of it. On GFX9 a flag's mask is one v_cndmask_b32_e64 of two inline constants.
 fn test_bool_phi_masks() {
@@ -356,5 +471,8 @@ fn main(): i64 {
     test_operation_arity();
     test_vector_operations();
     test_builtin_as_a_vector();
+    test_rearranging_values();
+    test_ashr_fold();
+    test_vector_phi_copies();
     return assert_summary();
 }
