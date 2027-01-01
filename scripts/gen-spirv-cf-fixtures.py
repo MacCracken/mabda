@@ -19,9 +19,11 @@ and may override either for the NVIDIA (SM75) compiler, where the hardware diffe
 A body that needs a type, a constant, a variable or a decoration the head does not have brings it:
     ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
-Three kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
-the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), and oob_label (if_div with its merge
-label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0).
+Six kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
+the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), oob_label (if_div with its merge
+label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0),
+and three past a cap that stood until 4.6.0: phi_65 (64 phis in a block), phi_lines_131 (130 debug
+lines among them) and ns_imports_9 (8 NonSemantic.* imports).
 
 Needs spirv-as / spirv-val (SPIRV-Tools) to regenerate AND to --check: the check re-assembles
 every kernel and compares the result with the checked-in file. CI installs SPIRV-Tools for
@@ -61,6 +63,54 @@ def nest_body(depth):
         lines += [f"               OpBranch %m{k}", f"        %m{k} = OpLabel"]
     lines += ["               OpReturn", "               OpFunctionEnd"]
     return "\n".join(lines) + "\n"
+
+
+# The head's u32 constants, and their names.
+CONSTANTS = [(v, "%%c%d" % v) for v in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 48, 64, 111, 222, 333, 444, 1000, 2000)]
+
+
+def phi_65_body():
+    """A loop of x & 7 turns that carries 65 values round, each taking its neighbour's: every copy of the
+    back-edge reads what another one writes. Value k starts as constant k % 20."""
+    n, c = 65, [name for _, name in CONSTANTS]
+    lines = ["%n = OpBitwiseAnd %uint %av %c7", "OpBranch %h", "%h = OpLabel", "%j = OpPhi %uint %c0 %entry %jn %l"]
+    lines += [f"%p{k} = OpPhi %uint {c[k % 20]} %entry %p{(k + 1) % n} %l" for k in range(n)]
+    lines += ["%lc = OpULessThan %bool %j %n", "OpLoopMerge %x1 %l None", "OpBranchConditional %lc %l %x1",
+              "%l = OpLabel", "%jn = OpIAdd %uint %j %c1", "OpBranch %h", "%x1 = OpLabel",
+              "%m = OpIMul %uint %p64 %c2000", "%r = OpIAdd %uint %p0 %m", "OpStore %po %r", "OpReturn", "OpFunctionEnd"]
+    return "\n".join(lines) + "\n"
+
+
+def phi_65_want(i):
+    start = [CONSTANTS[k % 20][0] for k in range(65)]
+    return start[(i & 7) % 65] + 2000 * start[((i & 7) + 64) % 65]
+
+
+def phi_lines_body():
+    """An if whose merge block has 131 OpLines between its label and its second phi."""
+    lines = ["%c = OpULessThan %bool %av %c32", "OpSelectionMerge %m None", "OpBranchConditional %c %t %m",
+             "%t = OpLabel", "%y = OpIAdd %uint %av %c5", "OpBranch %m", "%m = OpLabel", "%p = OpPhi %uint %c111 %entry %y %t"]
+    lines += [f"OpLine %file {k + 1} 1" for k in range(131)]
+    lines += ["%q = OpPhi %uint %c0 %entry %c1000 %t", "%r = OpIAdd %uint %p %q", "OpStore %po %r", "OpReturn", "OpFunctionEnd"]
+    return "\n".join(lines) + "\n"
+
+
+def ns_imports_text():
+    """if_div's answer in a module with nine NonSemantic.* imports, an instruction of the last among them."""
+    head = head_text("").replace("               OpMemoryModel", '               OpExtension "SPV_KHR_non_semantic_info"\n' + "".join(
+        f'        %ns{k} = OpExtInstImport "NonSemantic.Mabda.Test{k}"\n' for k in range(1, 10)) + "               OpMemoryModel")
+    return head + """
+         %dbg = OpExtInst %void %ns9 1 %c5
+           %c = OpUGreaterThanEqual %bool %av %c32
+                OpSelectionMerge %m None
+                OpBranchConditional %c %t %m
+           %t = OpLabel
+                OpStore %po %c111
+                OpBranch %m
+           %m = OpLabel
+                OpReturn
+                OpFunctionEnd
+"""
 
 
 def lcg(x, steps):
@@ -188,6 +238,11 @@ def collect():
             nv[fn[:-5]] = nv_meta_of(body)
     kernels.append(("if_nest8", "", head_text("") + nest_body(8), ("want", "D if i == 0 else min(i, 8)")))
     kernels.append(("if_nest9", "", head_text("") + nest_body(9), ("refuse", "GISEL_ERR_NESTED_SELECTION")))
+    kernels.append(("phi_65", "", head_text("") + phi_65_body(), ("want", "phi_65_want(i)")))
+    kernels.append(("phi_lines_131", "dbg", head_text("dbg") + phi_lines_body(), ("want", "1005 + i if i < 32 else 111")))
+    kernels.append(("ns_imports_9", "+deco", ns_imports_text(), ("want", "111 if i >= 32 else D")))
+    for name in ("phi_65", "phi_lines_131", "ns_imports_9"):
+        nv[name] = None
     # NVIDIA keeps a PC per thread: no saved-EXEC pairs, so no nesting limit.
     nv["if_nest9"] = ("want", "D if i == 0 else min(i, 9)")
     words = {}
@@ -202,7 +257,7 @@ def collect():
 
 def lanes(val):
     """The `want` expression's value for each lane."""
-    return [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg}, {"i": i}) & 0xFFFFFFFF
+    return [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg, "phi_65_want": phi_65_want}, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
 
 

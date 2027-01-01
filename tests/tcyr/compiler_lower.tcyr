@@ -2898,9 +2898,9 @@ fn test_spirv_member_offset_validation() {
 
 # #333 — the per-branch phi scan was capped only by phis MATCHED: a block of OpPhis with no pair
 # for this edge was walked whole, every pair of every phi, once per branch into it (~10^10 word
-# reads for a crafted module). It stops at the 65th phi now (LOWER_ERR_CONTROL_FLOW: every phi
-# lists every parent, so a valid block that size fails on its 65th copy anyway), and a phi with
-# more pairs than id_bound allows distinct parents is refused. A 65-parent phi still copies.
+# reads for a crafted module). The words that all scans of a module read are bounded now
+# (LOWER_PHI_WORK_MAX, 4.6.0; before it a 65th phi stopped the walk), two phis may not share a result,
+# and a phi with more pairs than id_bound allows distinct parents is refused. A 65-parent phi still copies.
 fn test_spirv_phi_scan_bounded() {
     var buf[1700];
     var m[80];
@@ -2927,10 +2927,17 @@ fn test_spirv_phi_scan_bounded() {
         store32(&buf + (w + 4) * 4, 8);
         i = i + 1;
     }
+    _lower_phi_work = LOWER_PHI_WORK_MAX - 65 * 5;
+    assert_eq(_spirv_emit_phi_moves(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0,
+      "65 phis without this edge: walked, nothing to copy, and the last word the module may read");
     assert_eq(_spirv_emit_phi_moves(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0 - LOWER_ERR_CONTROL_FLOW,
-      "a 65th phi stops the walk (it scanned them all, copying nothing)");
-    assert_eq(_spirv_emit_phi_moves(&buf, (7 + 64 * 5) * 4, 7, 9, &m, &types), 0,
-      "64 phis without this edge: walked, nothing to copy");
+      "one scan more is past LOWER_PHI_WORK_MAX");
+    assert_eq(_spirv_phi_masks(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0 - LOWER_ERR_CONTROL_FLOW,
+      "  the scan for bool phis counts as well");
+    _lower_phi_work = 0;
+    store32(&buf + (7 + 5 + 2) * 4, 100);
+    assert_eq(_spirv_emit_phi_moves(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "two phis of a block with one result are refused");
     # One phi of 2 * id_bound + 3 words: more pairs than there are <id>s for distinct parents.
     var wl = 2 * 200 + 3;
     store32(&buf + 28, (wl << 16) | SPIRV_OP_PHI);
@@ -2975,21 +2982,19 @@ fn _lw_put_phi(b, w, ty, res, src, parent): i64 {
     return w + 5;
 }
 
-# #328 — the phi-copy limits at their boundaries; only the 65th UNMATCHED phi was pinned (#333).
-# LOWER_PHI_EDGE_MAX phis copied on one edge lower with a VMOV each and one more is refused: the
-# copy tables hold 64 (a regression there writes past them). One phi copies with at most three
-# instructions, so an edge's copies fit the COND_BRANCH's 8-bit count (MIR_CB_MOVES_MAX).
+# #328 — what one edge copies. 4.6.0: no cap of 64 phis any more; the tables hold one copy for each
+# <id> there can be, and one phi takes at most three instructions, so an edge's copies fit the
+# COND_BRANCH's 12-bit count (MIR_CB_MOVES_MAX).
 fn test_spirv_phi_edge_limits() {
-    assert_eq(LOWER_PHI_EDGE_MAX <= 64, 1, "the copy tables in _spirv_emit_phi_moves hold 64 (res / srcs / tys[512])");
-    assert_eq(LOWER_PHI_EDGE_MAX * 3 <= MIR_CB_MOVES_MAX, 1, "an edge's copies (3 a phi) fit the 8-bit count");
+    assert_eq(MIR_MAX_CAP_IDS * 3 <= MIR_CB_MOVES_MAX, 1, "an edge's copies (3 a phi) fit the 12-bit count");
     var buf[1700];
     var m[80];
     var vals[9600];      # cap_ids 240: synth ids 200..239
-    var instrs[4096];
+    var instrs[8192];
     var ptrs[128];
     var blocks[64];
     var types[4800];
-    assert_eq(mir_mod_init(&m, &vals, 9600, &instrs, 4096, &ptrs, 128, &blocks, 32, 200), 0, "the module");
+    assert_eq(mir_mod_init(&m, &vals, 9600, &instrs, 8192, &ptrs, 128, &blocks, 32, 200), 0, "the module");
     _lw_phi_values(&m, &types);
     memset(&buf, 0, 1700);
     store32(&buf + 0, 0x07230203); store32(&buf + 12, 200);
@@ -3007,9 +3012,8 @@ fn test_spirv_phi_edge_limits() {
     assert_eq(mir_instr_op(&m, n0 + 63), MIR_OP_VMOV, "  the last a VMOV");
     assert_eq(mir_instr_result(&m, n0 + 63), 163, "  into %163");
     n0 = mir_n_instrs(&m);
-    assert_eq(_spirv_emit_phi_moves(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0 - LOWER_ERR_CONTROL_FLOW,
-      "a 65th copied phi is refused");
-    assert_eq(mir_n_instrs(&m), n0, "  before any copy");
+    assert_eq(_spirv_emit_phi_moves(&buf, (7 + 65 * 5) * 4, 7, 9, &m, &types), 0, "65 copied phis lower too");
+    assert_eq(mir_n_instrs(&m) - n0, 65, "  a copy each");
     # The most one phi takes: %20 = OpPhi %f64 %21 (an f64 constant) beside %22 = OpPhi %f64 %20,
     # which reads %20 (a parallel-copy clash: every copy goes through a temporary). %20 takes
     # F64_CONST, its temporary's VMOV and its VMOV; %22 two VMOVs.
@@ -3025,6 +3029,45 @@ fn test_spirv_phi_edge_limits() {
     assert_eq(mir_instr_a(&m, n0 + 2), 20, "  %22's temporary reads %20 before it is written");
     assert_eq(mir_instr_result(&m, n0 + 3), 20, "  then %20");
     assert_eq(mir_instr_result(&m, n0 + 4), 22, "  and %22");
+    return 0;
+}
+
+# 4.6.0 — 130 phis on a back-edge, each taking its neighbour's value: 260 copies behind the COND_BRANCH,
+# more than the 8 bits the count had. The header is %9, its phis %30 .. %159, the branch is in %7.
+fn test_spirv_phi_many_back_edge_copies() {
+    var buf[2800];
+    var m[80];
+    var vals[24000];     # cap_ids 600
+    var instrs[12800];
+    var ptrs[128];
+    var blocks[64];
+    var types[4800];
+    assert_eq(mir_mod_init(&m, &vals, 24000, &instrs, 12800, &ptrs, 128, &blocks, 32, 200), 0, "the module");
+    _lw_phi_values(&m, &types);
+    _mir_set_val(&m, 6, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0 - 1, 0);                       # the condition
+    memset(&buf, 0, 2800);
+    store32(&buf + 0, 0x07230203); store32(&buf + 12, 200);
+    store32(&buf + 20, (2 << 16) | SPIRV_OP_LABEL); store32(&buf + 24, 9);
+    var w = 7;
+    for (var k = 0; k < 130; k = k + 1) { w = _lw_put_phi(&buf, w, 2, 30 + k, 30 + (k + 1) % 130, 7); }
+    store32(&buf + w * 4, (2 << 16) | SPIRV_OP_LABEL); store32(&buf + (w + 1) * 4, 7);
+    var at = w + 2;
+    store32(&buf + at * 4, (4 << 16) | SPIRV_OP_BRANCH_CONDITIONAL);
+    _lower_lab_ptr = 0;
+    _lower_phi_work = 0;
+    _lower_byte_len = (at + 4) * 4;
+    _lower_cur_label = 7;
+    var bi = _spirv_lower_cond_branch(&buf, at, 6, 9, 8, &m, &types);
+    assert_eq(bi, 0, "a back-edge with 130 phis lowers");
+    var fl = mir_instr_flags(&m, bi);
+    assert_eq((fl >> MIR_CB_MOVES_SHIFT) & MIR_CB_MOVES_MAX, 260, "  the count says 260 copies behind the branch");
+    assert_eq(fl & MIR_CB_MOVES_ON_TRUE, MIR_CB_MOVES_ON_TRUE, "  on the TRUE edge");
+    assert_eq(fl & MIR_CB_MOVES_ON_FALSE, 0, "  not on the other");
+    assert_eq(mir_n_instrs(&m), 261, "  a temporary and a copy each");
+    assert_eq(mir_instr_a(&m, 1), 31, "  the first temporary reads %31");
+    assert_eq(mir_instr_result(&m, 131), 30, "  and the first copy writes %30");
+    _lower_byte_len = 0;
+    _lower_cur_label = 0;
     return 0;
 }
 
@@ -3067,9 +3110,8 @@ fn test_spirv_cond_branch_both_backward() {
 
 # #329 — OpLine / OpNoLine. SPIR-V lets them sit between a block's OpLabel and its phis and among
 # the phis; the phi scan stopped at the first one, so the phis after it got no copies on any edge,
-# and a body's OpLine was MIR_ERR_UNSUPPORTED_OP. The scan steps over at most LOWER_PHI_LINES_MAX.
+# and a body's OpLine was MIR_ERR_UNSUPPORTED_OP. Until 4.6.0 it stepped over 130 of them at most.
 fn test_spirv_debug_lines() {
-    assert_eq(LOWER_PHI_LINES_MAX, 2 * LOWER_PHI_EDGE_MAX + 2, "an OpLine / OpNoLine pair a phi, two more");
     var buf[1700];
     var m[80];
     var vals[9600];      # cap_ids 240: synth ids 200..239
@@ -3098,20 +3140,15 @@ fn test_spirv_debug_lines() {
     assert_eq(mir_n_instrs(&m) - n0, 2, "  both copied (none were: the scan stopped at the OpLine)");
     assert_eq(mir_instr_result(&m, n0), 100, "  %100");
     assert_eq(mir_instr_result(&m, n0 + 1), 101, "  %101");
-    # The cap: LOWER_PHI_LINES_MAX OpNoLine ahead of a phi are stepped over, one more is refused.
-    var k = 0;
-    while (k < LOWER_PHI_LINES_MAX + 1) {
-        store32(&buf + (7 + k) * 4, (1 << 16) | SPIRV_OP_NO_LINE);
-        k = k + 1;
-    }
-    w = _lw_put_phi(&buf, 7 + LOWER_PHI_LINES_MAX + 1, 2, 100, 5, 7);
+    # 400 OpNoLine ahead of a phi are stepped over, each counted against LOWER_PHI_WORK_MAX.
+    for (var k = 0; k < 400; k = k + 1) { store32(&buf + (7 + k) * 4, (1 << 16) | SPIRV_OP_NO_LINE); }
+    w = _lw_put_phi(&buf, 7 + 400, 2, 100, 5, 7);
     n0 = mir_n_instrs(&m);
+    _lower_phi_work = LOWER_PHI_WORK_MAX - 404;
     assert_eq(_spirv_emit_phi_moves(&buf, w * 4, 7, 9, &m, &types), 0 - LOWER_ERR_CONTROL_FLOW,
-      "one OpNoLine past LOWER_PHI_LINES_MAX is refused");
-    # One line fewer: an OpNoLine at word 5 and the OpLabel at word 6 (two words), so 130 follow it.
-    store32(&buf + 20, (1 << 16) | SPIRV_OP_NO_LINE);
-    store32(&buf + 24, (2 << 16) | SPIRV_OP_LABEL); store32(&buf + 28, 9);
-    assert_eq(_spirv_emit_phi_moves(&buf, w * 4, 7, 9, &m, &types), 0, "LOWER_PHI_LINES_MAX of them lower");
+      "400 lines and a phi are 405 words: one too many is refused");
+    _lower_phi_work = 0;
+    assert_eq(_spirv_emit_phi_moves(&buf, w * 4, 7, 9, &m, &types), 0, "with room they lower");
     assert_eq(mir_n_instrs(&m) - n0, 1, "  and the phi after them is copied");
     # In a body both lower to nothing.
     n0 = mir_n_instrs(&m);
@@ -3162,7 +3199,7 @@ fn _lw_put_ext5(b, w, rid, es, instr): i64 {
 # #329 — NonSemantic.* sets (SPV_KHR_non_semantic_info): debug information a consumer may ignore.
 # _spirv_check_ext_sets refused every OpExtInst not of the GLSL.std.450 import; one of a
 # NonSemantic import passes now (with or without a GLSL import), any other set is still refused
-# (OpenCL.std: its numbers mean other things), and so is a ninth NonSemantic import. In a body, the
+# (OpenCL.std: its numbers mean other things). In a body, the
 # lowering skips a NonSemantic OpExtInst only inside a lowering whose check passed.
 fn test_spirv_ext_sets_nonsemantic() {
     var buf[640];
@@ -3199,18 +3236,23 @@ fn test_spirv_ext_sets_nonsemantic() {
     assert_eq(_spirv_ext_inst_is_nonsemantic(&buf, e2 - 5, 4), false, "  nor a 4-word OpExtInst");
     _lower_ext_ptr = 0;
     _lower_ext_glsl = 0;
-    # LOWER_NS_SETS_MAX NonSemantic imports pass the check, one more is refused.
+    # 12 NonSemantic imports pass the check (4.6.0; a ninth was refused), each of them known.
     memset(&buf, 0, 640);
     store32(&buf + 0, 0x07230203); store32(&buf + 12, 64);
     w = 5;
     var k = 0;
-    while (k < LOWER_NS_SETS_MAX) {
+    while (k < 12) {
         w = _lw_put_import(&buf, w, 10 + k, 1);
         k = k + 1;
     }
-    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0, "LOWER_NS_SETS_MAX NonSemantic imports pass");
-    w = _lw_put_import(&buf, w, 10 + k, 1);
-    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0 - LOWER_ERR_EXT_SET, "  one more is refused");
+    w = _lw_put_ext5(&buf, w, 40, 21, 1);
+    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0, "twelve NonSemantic imports, an OpExtInst of the last");
+    store32(&buf + (w - 2) * 4, 22);
+    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0 - LOWER_ERR_EXT_SET, "  one that names no import is refused");
+    store32(&buf + (w - 2) * 4, MIR_MAX_CAP_IDS);
+    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0 - LOWER_ERR_EXT_SET, "  and a set past every <id>");
+    store32(&buf + 24, MIR_MAX_CAP_IDS);
+    assert_eq(_spirv_check_ext_sets(&buf, w * 4), 0 - LOWER_ERR_EXT_SET, "  and an import whose <id> is past them");
     return 0;
 }
 
@@ -3456,6 +3498,7 @@ fn main(): i64 {
     test_spirv_lower_fclamp_f64();
     test_spirv_lower_entry_points();
     test_spirv_phi_edge_limits();
+    test_spirv_phi_many_back_edge_copies();
     test_spirv_cond_branch_both_backward();
     test_spirv_debug_lines();
     test_spirv_ext_sets_nonsemantic();
