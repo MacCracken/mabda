@@ -136,7 +136,7 @@ def fixtures():
     return module
 
 
-A_WORDS, LOCAL_SIZE = 64, (64, 1, 1)          # what the card gates give every kernel
+A_WORDS, LOCAL_SIZE = 1024, (64, 1, 1)        # what the card gates give every kernel
 
 
 def corpus_memory(untouched):

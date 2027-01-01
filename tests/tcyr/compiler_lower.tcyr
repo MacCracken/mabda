@@ -276,23 +276,31 @@ fn test_mir_add_ptr() {
     var m[80];
     var vals[640];
     var instrs[512];
-    var ptrs[64];
+    var ptrs[96];
     var blocks[32];
-    mir_mod_init(&m, &vals, 640, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    mir_mod_init(&m, &vals, 640, &instrs, 512, &ptrs, 96, &blocks, 32, 16);
     var p = mir_add_ptr(&m, 5, 0, MIR_T_F32, 7, 0, 1);
     assert_eq(p, 0, "first ptr index 0");
     assert_eq(mir_ptr_binding(&m, 0), 0, "binding 0");
     assert_eq(mir_ptr_elem_type(&m, 0), MIR_T_F32, "elem f32");
     assert_eq(mir_ptr_off_id(&m, 0), 7, "off_id 7");
     assert_eq(mir_ptr_const_off(&m, 0), 0, "const_off 0");
-    assert_eq(mir_ptr_dynamic(&m, 0), 1, "dynamic 1");
+    assert_eq(mir_ptr_extra(&m, 0), 1, "extra 1");
     assert_eq(mir_val_kind(&m, 5), MIR_VK_PTR, "val 5 is PTR");
     assert_eq(mir_val_payload(&m, 5), 0, "val 5 payload = ptr 0");
     var p2 = mir_add_ptr(&m, 6, 1, MIR_T_F32, 0, 16, 0);
     assert_eq(p2, 1, "second ptr index 1");
     assert_eq(mir_ptr_binding(&m, 1), 1, "binding 1");
     assert_eq(mir_ptr_const_off(&m, 1), 16, "const_off 16");
-    assert_eq(mir_ptr_dynamic(&m, 1), 0, "dynamic 0");
+    assert_eq(mir_ptr_extra(&m, 1), 0, "extra 0");
+    # the high halves of the first two slots (4.6.0): a chain's place in the stream, a RowMajor column's step
+    var p3 = mir_add_ptr(&m, 7, 2 | (900 << 32), (MIR_T_F32 | (2 << 8)) | (16 << 32), 7, 12, 0x80000010);
+    assert_eq(mir_ptr_binding(&m, p3), 2, "binding 2");
+    assert_eq(mir_ptr_word(&m, p3), 900, "  its chain at word 900");
+    assert_eq(mir_ptr_elem_type(&m, p3), MIR_T_F32 | (2 << 8), "  a vec2");
+    assert_eq(mir_ptr_comp_step(&m, p3), 16, "  whose components are 16 bytes apart");
+    assert_eq(mir_ptr_const_off(&m, p3), 12, "  12 bytes on");
+    assert_eq(mir_ptr_extra(&m, p3), 0x80000010, "  in a RowMajor matrix");
     return 0;
 }
 
@@ -1389,9 +1397,9 @@ fn test_spirv_lower_constant_composite() {
     return 0;
 }
 
-# N.10c review — reject a non-std430 ArrayStride on a vec-element array (would silently
-# mis-address). std430 (or absent) is accepted; a mismatch fails loud.
-fn test_spirv_array_stride_validation() {
+# The step from one array element to the next is the ArrayStride the module states, whatever it is (4.6.0: until
+# then one other than std430's was refused, LOWER_ERR_ARRAY_STRIDE); without one it is std430's.
+fn test_spirv_array_stride() {
     var buf[64];
     store32(&buf + 12, 64);   # id bound
     var types[1536];
@@ -1404,13 +1412,24 @@ fn test_spirv_array_stride_validation() {
     # OpDecorate %8 ArrayStride 16 (vec4 std430) at off 5, wc 4 — byte_len 36 = 9 words
     store32(&buf + 20, (4 << 16) | 71); store32(&buf + 24, 8);
     store32(&buf + 28, 6); store32(&buf + 32, 16);
-    assert_eq(_spirv_check_array_strides(&buf, 36, &types, 64), 0, "vec4 stride 16 ok");
+    assert_eq(_spirv_array_step(&buf, 9, &types, 8, 64), 16, "vec4 stride 16");
     store32(&buf + 32, 32);   # ArrayStride 32 -> non-std430
-    assert_eq(_spirv_check_array_strides(&buf, 36, &types, 64) < 0, 1, "vec4 stride 32 rejected");
-    store32(&buf + 24, 9); store32(&buf + 32, 16);   # %9 (vec3) ArrayStride 16 (std430 padded)
-    assert_eq(_spirv_check_array_strides(&buf, 36, &types, 64), 0, "vec3 stride 16 ok");
-    store32(&buf + 32, 12);   # vec3 tightly-packed 12 -> non-std430
-    assert_eq(_spirv_check_array_strides(&buf, 36, &types, 64) < 0, 1, "vec3 stride 12 rejected");
+    assert_eq(_spirv_array_step(&buf, 9, &types, 8, 64), 32, "vec4 stride 32");
+    store32(&buf + 24, 9); store32(&buf + 32, 12);   # %9 (vec3), tightly packed
+    assert_eq(_spirv_array_step(&buf, 9, &types, 9, 64), 12, "vec3 stride 12");
+    assert_eq(_spirv_array_step(&buf, 9, &types, 8, 64), 16, "a vec4 array without one: std430's 16");
+    store32(&buf + 24, 8);
+    assert_eq(_spirv_array_step(&buf, 9, &types, 9, 64), 16, "a vec3 array without one: std430's 16");
+    store32(&buf + 24, 9); store32(&buf + 32, 0);
+    assert_eq(_spirv_array_step(&buf, 9, &types, 9, 64), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "a stride of 0 is refused");
+    _spirv_set_type(&types, 10, SPIRV_TYK_RUNTIME_ARRAY, 8, 0, 64);
+    assert_eq(_spirv_array_step(&buf, 9, &types, 10, 64), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "an array of arrays needs one");
+    _lower_scan_work = LOWER_SCAN_WORK_MAX + 1;
+    store32(&buf + 32, 12);
+    assert_eq(_spirv_member_deco(&buf, 9, 9, 0 - 1, SPIRV_DECO_ARRAY_STRIDE), 0 - 1,
+      "past the work bound nothing is found");
+    _lower_scan_work = 0;
+    assert_eq(_spirv_member_deco(&buf, 9, 9, 0 - 1, SPIRV_DECO_ARRAY_STRIDE), 12, "  within it the stride is");
     return 0;
 }
 
@@ -1626,7 +1645,7 @@ fn test_spirv_lower_saxpy() {
     assert_eq(mir_n_ptrs(&m), 2, "2 access-chain ptrs");
     assert_eq(mir_ptr_binding(&m, 0), 0, "ptr0 binding 0");
     assert_eq(mir_ptr_elem_type(&m, 0), MIR_T_F32, "ptr0 elem f32");
-    assert_eq(mir_ptr_dynamic(&m, 0), 1, "ptr0 dynamic");
+    assert_eq(mir_ptr_word(&m, 0) * 4, 448, "ptr0 knows its chain's word");
     assert_eq(mir_ptr_binding(&m, 1), 1, "ptr1 binding 1");
     assert_eq(mir_val_kind(&m, 20), MIR_VK_PTR, "%20 is a ptr");
     assert_eq(mir_val_payload(&m, 20), 0, "%20 -> ptr 0");
@@ -1647,11 +1666,11 @@ fn test_spirv_lower_access_chain_variants() {
     var ptrs[128];
     var blocks[32];
     # constant array index -> the byte offset is VMOV-materialized into a VGPR (N.10b: the
-    # FLAT emitter needs a VGPR per-lane offset), so the ptr is dynamic with const_off 0.
+    # FLAT emitter needs a VGPR per-lane offset), so the ptr has an offset value and const_off 0.
     var n = _spv_build_saxpy(&buf);
     store32(&buf + 468, 16);   # first access chain array index %19 -> %16 (const 0)
     assert_eq(_spv_saxpy_lower(&buf, n, &m, &vals, &instrs, &ptrs, &blocks), 0, "const-index lower ok");
-    assert_eq(mir_ptr_dynamic(&m, 0), 1, "const index -> VGPR-materialized offset");
+    assert_eq(mir_ptr_off_id(&m, 0) != 0, 1, "const index -> VGPR-materialized offset");
     assert_eq(mir_ptr_const_off(&m, 0), 0, "const_off folded into the VGPR (0)");
     # integer const array index whose byte offset overflows i32 -> MIR_ERR_OVERFLOW.
     # Repoint %15 to the uint type so it is an integer const of value 0x40000000.
@@ -2738,7 +2757,7 @@ fn test_spirv_lower_access_chain_base() {
     assert_eq(mir_ptr_binding(&m, mir_val_payload(&m, 40)), 2, "  with the BUFVAR's binding, not the deco row's -1");
     store32(&buf + 44, 41); store32(&buf + 48, 40);
     assert_eq(_spirv_lower_one_instr(&buf, 9, 6, 65, &types, &consts, &deco, &m, &lsz), bad,
-      "an access chain of an access chain is refused");
+      "a chain on a chain that does not stand ahead of it is refused (4.6.0 walks one that does)");
     return 0;
 }
 
@@ -2772,6 +2791,18 @@ fn test_spirv_lower_chain_member0() {
     store32(&buf + (at + 1) * 4, 13); store32(&buf + (at + 2) * 4, 0);
     store32(&buf + (at + 3) * 4, SPIRV_DECO_COL_MAJOR);
     at = at + 4;
+    # the declarations: %12, the matrix %15 of three vec2 columns, the block %13 (its member is patched below)
+    store32(&buf + at * 4, (5 << 16) | SPIRV_OP_TYPE_STRUCT);
+    store32(&buf + (at + 1) * 4, 12); store32(&buf + (at + 2) * 4, 6);
+    store32(&buf + (at + 3) * 4, 5); store32(&buf + (at + 4) * 4, 5);
+    at = at + 5;
+    store32(&buf + at * 4, (4 << 16) | SPIRV_OP_TYPE_MATRIX);
+    store32(&buf + (at + 1) * 4, 15); store32(&buf + (at + 2) * 4, 6); store32(&buf + (at + 3) * 4, 3);
+    at = at + 4;
+    var blk = at + 2;
+    store32(&buf + at * 4, (3 << 16) | SPIRV_OP_TYPE_STRUCT);
+    store32(&buf + (at + 1) * 4, 13); store32(&buf + blk * 4, 12);
+    at = at + 3;
     store32(&buf + at * 4, (4 << 16) | SPIRV_OP_VARIABLE);     # OpVariable %14 %30 StorageBuffer
     store32(&buf + (at + 1) * 4, 14); store32(&buf + (at + 2) * 4, 30); store32(&buf + (at + 3) * 4, 12);
     at = at + 4;
@@ -2828,6 +2859,7 @@ fn test_spirv_lower_chain_member0() {
     store32(&buf + (md2 + 3) * 4, SPIRV_DECO_OFFSET);
     # a matrix (no table kind): column * MatrixStride when it is ColMajor
     _spirv_set_type(&types, 13, SPIRV_TYK_STRUCT, 1, 15, 64);        # struct { %15 }, %15 the matrix
+    store32(&buf + blk * 4, 15);
     store32(&buf + (at + 1) * 4, 8);
     var n0 = mir_n_instrs(&m);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "a column lowers");
@@ -2837,12 +2869,15 @@ fn test_spirv_lower_chain_member0() {
     assert_eq(mir_instr_op(&m, n0 + 1), MIR_OP_IMUL, "  index * step");
     assert_eq(mir_instr_b(&m, n0 + 1), 32, "  by MatrixStride");
     store32(&buf + (mdc + 3) * 4, 4);                                # RowMajor
-    assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), bad,
-      "a RowMajor column is refused");
+    assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0,
+      "a RowMajor column lowers (4.6.0)");
+    assert_eq(mir_instr_b(&m, n0 + 2), 4, "  one component further for each column");
+    assert_eq(mir_ptr_comp_step(&m, mir_val_payload(&m, 40)), 32, "  its own components MatrixStride apart");
     store32(&buf + (mdc + 3) * 4, SPIRV_DECO_COL_MAJOR);
     store32(&buf + (mdm + 3) * 4, SPIRV_DECO_OFFSET);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), bad,
       "a matrix with no MatrixStride is refused");
+    store32(&buf + (mdm + 3) * 4, SPIRV_DECO_MATRIX_STRIDE);
     # an array of blocks, %12[3] or %12[]: the first index picks the block, the second is the member.
     # Block 0 is the variable's own binding; its member goes by Offset, not index * 4.
     var ak = SPIRV_TYK_ARRAY;
@@ -2866,38 +2901,30 @@ fn test_spirv_lower_chain_member0() {
     # member 0 a vector: a component index, at its std430 step
     _spirv_set_type(&types, 13, SPIRV_TYK_STRUCT, 1, 6, 64);
     _spirv_set_type(&types, 14, SPIRV_TYK_POINTER, 12, 13, 64);
+    store32(&buf + blk * 4, 6);
     n0 = mir_n_instrs(&m);
     assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), 0, "v.y lowers");
     assert_eq(mir_instr_a(&m, n0), 4, "  component 1 at byte 4");
+    store32(&buf + (at + 5) * 4, 22);
+    assert_eq(_spirv_lower_one_instr(&buf, at, 6, op, &types, &consts, &deco, &m, &lsz), bad,
+      "a vec2 has no component 2");
     return 0;
 }
 
-# #316 — the access chain puts member 0 at byte 0 of its block (the array's index * stride has no
-# member term), and `OpMemberDecorate %S 0 Offset 16` (GLSL `layout(offset = 16)`) was never read: the
-# kernel addressed 16 bytes low. A non-zero member-0 Offset is refused (LOWER_ERR_MEMBER_OFFSET),
-# the sibling of the ArrayStride check; any other member's Offset, and another decoration of
-# member 0, are left alone.
-fn test_spirv_member_offset_validation() {
-    var buf[64];
-    memset(&buf, 0, 64);
-    store32(&buf + 12, 64);   # id bound
-    # OpMemberDecorate %8 0 Offset 0 at word 5 (wc 5): byte_len 40 = 10 words
-    store32(&buf + 20, (5 << 16) | SPIRV_OP_MEMBER_DECORATE);
-    store32(&buf + 24, 8); store32(&buf + 28, 0); store32(&buf + 32, SPIRV_DECO_OFFSET); store32(&buf + 36, 0);
-    assert_eq(_spirv_check_member_offsets(&buf, 40), 0, "member 0 at Offset 0 is std430");
-    store32(&buf + 36, 16);
-    assert_eq(_spirv_check_member_offsets(&buf, 40), 0 - LOWER_ERR_MEMBER_OFFSET, "member 0 at Offset 16 is refused");
-    store32(&buf + 28, 1);
-    assert_eq(_spirv_check_member_offsets(&buf, 40), 0, "member 1 at Offset 16 is not addressed: left alone");
-    store32(&buf + 28, 0); store32(&buf + 32, SPIRV_DECO_BUILTIN); store32(&buf + 36, 28);
-    assert_eq(_spirv_check_member_offsets(&buf, 40), 0, "member 0 decorated BuiltIn: not a layout, left alone");
-    # Through a whole lowering: the wgsize fixture's `OpMemberDecorate %S 0 Offset 0`, patched to 16.
+# #316 — `OpMemberDecorate %S 0 Offset 16` (GLSL `layout(offset = 16)`) was never read until 4.5.3: the kernel
+# addressed 16 bytes low. It was refused then (LOWER_ERR_MEMBER_OFFSET), for the whole module; since 4.6.0 the
+# chain adds every member's Offset.
+fn test_spirv_member_offset() {
     var spv[640];
     var n = _spv_build_wgsize(&spv);
     var md = _spv_find_op(&spv, n, SPIRV_OP_MEMBER_DECORATE);
     assert_eq(load32(&spv + (md + 3) * 4), SPIRV_DECO_OFFSET, "the fixture's member-0 Offset");
     store32(&spv + (md + 4) * 4, 16);
-    assert_eq(_lw_lower(&spv, n), 0 - LOWER_ERR_MEMBER_OFFSET, "a kernel whose array sits at byte 16 is refused");
+    assert_eq(_lw_lower(&spv, n), 0, "a kernel whose array sits at byte 16 lowers");
+    store32(&spv + (md + 4) * 4, 0x80000000);
+    assert_eq(_lw_lower(&spv, n), 0 - MIR_ERR_OVERFLOW, "an Offset past 2^31 is refused");
+    store32(&spv + (md + 4) * 4, 2);
+    assert_eq(_lw_lower(&spv, n), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "and one that a word cannot be read at");
     store32(&spv + (md + 4) * 4, 0);
     assert_eq(_lw_lower(&spv, n), 0, "at byte 0 it lowers");
     return 0;
@@ -3394,7 +3421,7 @@ fn test_spirv_tables_truncated_tail() {
 
 # 4.5.3 audit (#319): spirv_lower_module lowered whatever it was handed. Its walks assume a validated
 # stream, and five advance by the word count alone, so a word count of 0 hung the call (a header,
-# OpEntryPoint GLCompute %1 "m", then a zero word: _spirv_check_array_strides looped forever) and a
+# OpEntryPoint GLCompute %1 "m", then a zero word: a scan over the decorations looped forever) and a
 # truncated tail was read past byte_len. It validates first now: -CMP_ERR_VALIDATE, as the drivers.
 fn test_spirv_lower_module_validates() {
     var buf[64];
@@ -3473,7 +3500,7 @@ fn main(): i64 {
     test_spirv_lower_vec_load_store();
     test_spirv_lower_vec_access_chain();
     test_spirv_lower_constant_composite();
-    test_spirv_array_stride_validation();
+    test_spirv_array_stride();
     test_spirv_ext_set_validation();
     test_spirv_lower_seed_bufvar();
     test_spirv_lower_negatives();
@@ -3500,7 +3527,7 @@ fn main(): i64 {
     test_spirv_lower_seed_ids();
     test_spirv_lower_access_chain_base();
     test_spirv_lower_chain_member0();
-    test_spirv_member_offset_validation();
+    test_spirv_member_offset();
     test_spirv_phi_scan_bounded();
     test_spirv_lower_fclamp_f64();
     test_spirv_lower_entry_points();

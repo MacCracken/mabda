@@ -145,7 +145,7 @@ const SPIRV_SC_STORAGE_BUFFER = 12;
 const SPIRV_LOWER_OK        = 0;
 const LOWER_ERR_CONTROL_FLOW  = 26;
 const LOWER_ERR_NO_ENTRY    = 27;
-const LOWER_ERR_ARRAY_STRIDE  = 28;   # an array ArrayStride disagrees with the assumed std430
+const LOWER_ERR_ARRAY_STRIDE  = 28;   # (not returned since 4.6.0) an ArrayStride other than std430's
 const LOWER_ERR_EXT_SET     = 29;   # an OpExtInst references a non-GLSL.std.450 ext set
 # v4.1.0 — OpSelect on an integer-compare condition (ranga M6). Split out of the
 # generic MIR_ERR_UNSUPPORTED_OP so the two distinct reasons a select can be
@@ -177,6 +177,7 @@ const LOWER_ERR_FLOAT_CONTROLS = 38;
 # 4.5.3 (audit #316) — a struct member 0 decorated with a non-zero Offset. The access chain puts
 # the runtime array at byte 0 of its block (std430, like the ArrayStride it checks), and the Offset
 # was never read, so GLSL's `layout(offset = 16) float d[];` read and wrote 16 bytes low.
+# (Not returned since 4.6.0: a chain adds every member's Offset.)
 const LOWER_ERR_MEMBER_OFFSET = 39;
 # 4.5.3 (audit #321) — more than one GLCompute OpEntryPoint (a WGSL file with two @compute
 # functions, say). gpu_compute_dispatch takes no entry name, so native lowered the first and ran
@@ -816,7 +817,8 @@ fn _spirv_lower_convert(m, op, rty, rid, src): i64 {
 # array<dvec2>: programs/native_spirv_f64_vec_e2e.cyr.)
 fn _spirv_lower_vec_load(m, result, elem, count, off_id, pidx): i64 {
     var base_ty = mir_type_base(elem);
-    var esize = if (base_ty == MIR_T_F64) { 8 } else { 4 };
+    var esize = mir_ptr_comp_step(m, pidx);       # a column of a RowMajor matrix (4.6.0)
+    if (esize == 0) { esize = _spirv_comp_bytes(elem); }
     var base = mir_alloc_synth_id(m);
     if (base < 0) { return base; }
     var k = 1;
@@ -850,7 +852,8 @@ fn _spirv_lower_vec_load(m, result, elem, count, off_id, pidx): i64 {
 fn _spirv_lower_vec_store(m, elem, count, off_id, pidx, value): i64 {
     if (mir_is_vector(m, value) != 1) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     if (mir_type_count(mir_val_type(m, value)) != count) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    var esize = if (mir_type_base(elem) == MIR_T_F64) { 8 } else { 4 };
+    var esize = mir_ptr_comp_step(m, pidx);
+    if (esize == 0) { esize = _spirv_comp_bytes(elem); }
     var i = 0;
     while (i < count) {
         var coff = off_id;
@@ -888,6 +891,7 @@ fn _spirv_lower_load(ptr, off, wc, m): i64 {
     if (k == MIR_VK_PTR) {
         var pidx = mir_val_payload(m, src);
         var elem = mir_ptr_elem_type(m, pidx);
+        if (elem == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }      # a whole struct, array, matrix
         var ecount = mir_type_count(elem);
         if (ecount > 1) {
             return _spirv_lower_vec_load(m, spirv_word(ptr, off + 2), elem, ecount, mir_ptr_off_id(m, pidx), pidx);
@@ -911,6 +915,7 @@ fn _spirv_lower_store(ptr, off, wc, m): i64 {
     var value = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
     if (value < 0) { return value; }
     var elem = mir_ptr_elem_type(m, pidx);
+    if (elem == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
     var ecount = mir_type_count(elem);
     if (ecount > 1) { return _spirv_lower_vec_store(m, elem, ecount, mir_ptr_off_id(m, pidx), pidx, value); }
     value = _spirv_f64_arg(m, value);  if (value < 0) { return value; }   # f64-const store value → VGPR pair (F.7f.9)
@@ -919,24 +924,31 @@ fn _spirv_lower_store(ptr, off, wc, m): i64 {
     return 0;
 }
 
-# Record the access in the ptr side-table. Both callers pass const_off 0 and dynamic 1: the byte
-# offset is always the VGPR value off_id (a constant index is copied into one), so the record's
-# const_off / dynamic fields are unused. They fit the FLAT immediate offset, an optimization not
-# taken (docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md).
-fn _spirv_finish_ptr(m, rid, binding, elem, off_id, const_off, dynamic): i64 {
-    var pr = mir_add_ptr(m, rid, binding, elem, off_id, const_off, dynamic);
-    if (pr < 0) { return pr; }
-    return 0;
-}
-
-# ---- the block an access chain walks (4.5.5) ----------------------------------------------
-# Both scans read the module-level instructions before word `lim`, the chain's own offset (types,
+# ---- access chains (4.6.0) --------------------------------------------------------------------
+# A chain walks from its variable's type down to what it points at, index by index, and adds up a byte offset
+# out of the module's own layout: a constant part, and a value for what the indices leave open. Any nesting, any
+# member. ⛔ Until 4.5.5 every second index was an array index and moved by the std430 stride of the RESULT type,
+# and until 4.6.0 exactly two indices into member 0 were taken, with std430's strides assumed and two checks that
+# refused every other layout in the whole module (LOWER_ERR_ARRAY_STRIDE, LOWER_ERR_MEMBER_OFFSET).
+#
+# The scans below read the module-level instructions before word `lim`, the chain's own offset (types,
 # decorations and global variables all precede the functions).
+const SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN = 66;      # an OpAccessChain that promises more
+const SPIRV_DECO_ROW_MAJOR = 4;       # OpMemberDecorate %struct <member> RowMajor (a matrix member)
+const LOWER_CHAIN_MAX = 32;           # the indices of one chain, its base chains' included
+
+# The instructions that all these scans may read in one module, 64 Mi: past it nothing is found, and the chain
+# that asked is refused. A crafted module of many long chains over a long list of decorations would otherwise
+# cost ~10^11 reads; a real one reads some thousands.
+const LOWER_SCAN_WORK_MAX = 0x4000000;
+var _lower_scan_work = 0;     # read so far, for the module being lowered
 
 # The type <id> the variable `base` points at (its OpVariable's pointer type, resolved), or 0.
 fn _spirv_var_pointee(ptr, lim, types, base, idb): i64 {
+    if (_lower_scan_work > LOWER_SCAN_WORK_MAX) { return 0; }
     var off = SPIRV_HEADER_WORDS;
     while (off < lim) {
+        _lower_scan_work = _lower_scan_work + 1;
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0; }
@@ -955,19 +967,23 @@ fn _spirv_var_pointee(ptr, lim, types, base, idb): i64 {
     return 0;
 }
 
-# The operand of `OpMemberDecorate <sid> <member> <which> [operand]`: 0 for a decoration that takes
-# none, -1 when the member has no such decoration.
-fn _spirv_member_deco(ptr, lim, sid, member, which): i64 {
+# The operand of `OpMemberDecorate <id> <member> <which> [operand]`, or with member -1 of `OpDecorate <id>
+# <which> [operand]`: 0 for a decoration that takes none, -1 when there is no such decoration.
+fn _spirv_member_deco(ptr, lim, id, member, which): i64 {
+    if (_lower_scan_work > LOWER_SCAN_WORK_MAX) { return 0 - 1; }
+    var want = if (member < 0) { SPIRV_OP_DECORATE } else { SPIRV_OP_MEMBER_DECORATE };
+    var at = if (member < 0) { 2 } else { 3 };        # the word that names the decoration
     var off = SPIRV_HEADER_WORDS;
     while (off < lim) {
+        _lower_scan_work = _lower_scan_work + 1;
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { return 0 - 1; }
-        if (spirv_op(w0) == SPIRV_OP_MEMBER_DECORATE && wc >= 4) {
-            if (spirv_word(ptr, off + 1) == sid && spirv_word(ptr, off + 2) == member) {
-                if (spirv_word(ptr, off + 3) == which) {
-                    if (wc < 5) { return 0; }
-                    return spirv_word(ptr, off + 4);
+        if (spirv_op(w0) == want && wc > at) {
+            if (spirv_word(ptr, off + 1) == id && spirv_word(ptr, off + at) == which) {
+                if (member < 0 || spirv_word(ptr, off + 2) == member) {
+                    if (wc == at + 1) { return 0; }
+                    return spirv_word(ptr, off + at + 1);
                 }
             }
         }
@@ -976,150 +992,235 @@ fn _spirv_member_deco(ptr, lim, sid, member, which): i64 {
     return 0 - 1;
 }
 
-# What the second index of a chain into the block at `base` does, by the type of the block's
-# member 0. ⛔ Until 4.5.5 nothing read that type: every second index was an array index and moved
-# by the std430 stride of the RESULT type, so `s.b` in `struct { struct { vec2 a; float b; } s; }`
-# read byte 4 (index 1 * 4) where b sits at byte 8, and a row_major matrix column read consecutive
-# words. Each compiled on both native back ends and read or wrote the wrong bytes.
-#   an array, a runtime array, a vector   index * `stride` (the pre-pass has checked ArrayStride)
-#   a struct                              the index names a member: that member's Offset
-#   a ColMajor matrix                     column * MatrixStride
-# The variable may also be an array of blocks (`bufs[0].b`). The caller has checked that the chain's
-# first index is the constant 0, which there is the block at the variable's own binding, so the
-# second names a member of that block: the struct case. (Another block is another binding: refused.)
-# Writes the byte step to *step and returns 0, or, for a struct member, writes its byte offset and
-# returns 1. Anything else (a RowMajor matrix, whose column is not contiguous; a layout with no
-# decoration) is refused with MIR_ERR_BAD_ACCESS_CHAIN.
-fn _spirv_chain_step(ptr, lim, types, consts, base, aidx, idb, stride, step): i64 {
-    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
-    store64(step, stride);
-    var block = _spirv_var_pointee(ptr, lim, types, base, idb);
-    var bk = spirv_type_kind(types, block);
-    var blocks = 0;      # 1 for an array of blocks
-    if (bk == SPIRV_TYK_ARRAY) { blocks = 1; }
-    if (bk == SPIRV_TYK_RUNTIME_ARRAY) { blocks = 1; }
-    if (blocks == 0) { if (bk != SPIRV_TYK_STRUCT) { return bad; } }
-    var t0 = if (blocks == 1) { spirv_type_p0(types, block) } else { spirv_type_p1(types, block) };
-    if (t0 == 0) { return bad; }
-    if (t0 >= idb) { return bad; }
-    var kind = spirv_type_kind(types, t0);
-    if (blocks == 1) { if (kind != SPIRV_TYK_STRUCT) { return bad; } }
-    if (kind == SPIRV_TYK_RUNTIME_ARRAY) { return 0; }
-    if (kind == SPIRV_TYK_ARRAY) { return 0; }
-    if (kind == SPIRV_TYK_VECTOR) { return 0; }
-    if (kind == SPIRV_TYK_STRUCT) {
-        # SPIR-V requires a constant member index.
-        if (spirv_const_type(consts, aidx) == 0) { return bad; }
-        var member = spirv_const_value(consts, aidx);
-        if (member >= spirv_type_p0(types, t0)) { return bad; }
-        var at = _spirv_member_deco(ptr, lim, t0, member, SPIRV_DECO_OFFSET);
-        if (at < 0) { return bad; }
-        store64(step, at);
-        return 1;
+# The word offset of the OpType* that declares type `tid`, or -1: the type table keeps no member types, no
+# matrix. From the table of this module (_spirv_build_label_table), else by a scan.
+fn _spirv_type_word(ptr, lim, tid): i64 {
+    if (_lower_lab_ptr != 0 && _lower_lab_ptr == ptr) {
+        if (tid <= 0) { return 0 - 1; }
+        if (tid >= _lower_lab_n) { return 0 - 1; }
+        return load64(_lower_lab + (MIR_MAX_CAP_IDS + tid) * 8);
     }
-    # OpTypeMatrix has no table kind; its layout decorations are the member's in the block.
-    if (kind != SPIRV_TYK_NONE) { return bad; }
-    if (_spirv_member_deco(ptr, lim, block, 0, SPIRV_DECO_COL_MAJOR) < 0) { return bad; }
-    var cols = _spirv_member_deco(ptr, lim, block, 0, SPIRV_DECO_MATRIX_STRIDE);
-    if (cols <= 0) { return bad; }
-    store64(step, cols);
+    var off = SPIRV_HEADER_WORDS;
+    while (off < lim) {
+        var w0 = spirv_word(ptr, off);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0 - 1; }
+        if (_spirv_op_is_type(spirv_op(w0)) == true && wc >= 2) {
+            if (spirv_word(ptr, off + 1) == tid) { return off; }
+        }
+        off = off + wc;
+    }
+    return 0 - 1;
+}
+fn _spirv_op_is_type(op): bool { return op >= SPIRV_OP_TYPE_VOID && op <= SPIRV_OP_TYPE_FUNCTION; }
+
+# The bytes of one component of scalar or vector type `ty`.
+fn _spirv_comp_bytes(ty): i64 { return if (mir_type_base(ty) == MIR_T_F64) { 8 } else { 4 }; }
+
+# The walk so far: [constant bytes, the value that adds the rest or 0, every step and offset ORed].
+const _WALK_BYTES = 24;
+
+# Add index * stride. A constant index must be an INTEGER one (else its bits would be reinterpreted), and the
+# offset must not overflow i32. A dynamic one gets no guard: an out-of-bounds array index is UNDEFINED in SPIR-V
+# (the consumer owns in-range indices), and runtime bounds-checking is out of the compiler's scope. N.10c #5.
+fn _spirv_walk_index(types, consts, m, walk, idx, stride, idb): i64 {
+    store64(walk + 16, load64(walk + 16) | stride);
+    if (spirv_const_type(consts, idx) != 0) {
+        var ity = _mir_lower_type(types, spirv_const_type(consts, idx), idb);
+        if (ity != MIR_T_I32) { if (ity != MIR_T_U32) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; } }
+        var civ = spirv_const_value(consts, idx);
+        if (civ > 0) { if (stride > (0x7FFFFFFF / civ)) { return 0 - MIR_ERR_OVERFLOW; } }
+        return _spirv_walk_bytes(walk, civ * stride);
+    }
+    var d = _udiv_op(m, MIR_OP_IMUL, MIR_T_U32, idx, stride, 0, MIR_FLAG_B_IMM);
+    if (d < 0) { return d; }
+    if (load64(walk + 8) != 0) {
+        d = _udiv_op(m, MIR_OP_IADD, MIR_T_U32, load64(walk + 8), d, 0, 0);
+        if (d < 0) { return d; }
+    }
+    store64(walk + 8, d);
     return 0;
 }
 
-# OpAccessChain into member 0 of a bound block, exactly two indices: result-type(w1,
-# pointer-to-element), result(w2, %ptr), base(w3, %var), member-index(w4, const = 0), index(w5,
-# id). The element is a scalar or a vecN: of member 0's (runtime) array, a component of its vector,
-# a member of its struct (4.5.5), or a column of its ColMajor matrix (4.5.5); or, in an array of
-# blocks, a member of block 0 (4.5.5). Records a (binding,
-# byte-offset) access; the byte offset, index * step or the member's Offset (_spirv_chain_step),
-# goes in the VGPR off_id: a constant one (overflow-guarded) is copied into one, a dynamic index
-# multiplied into one by a synth IMUL. Deeper nesting / a non-zero member / a non-pointer
-# result-type all fail loud (open: docs/development/issues/
-# 2026-12-07-native-gfx9-compiler-open-limits.md). The dynamic-index range vs the array length is
-# an N.6/audit gate (runtime length not statically known here).
+# Add a constant number of bytes.
+fn _spirv_walk_bytes(walk, n): i64 {
+    var t = load64(walk) + n;
+    if (t > 0x7FFFFFFF) { return 0 - MIR_ERR_OVERFLOW; }
+    store64(walk, t);
+    store64(walk + 16, load64(walk + 16) | n);
+    return 0;
+}
+
+# The bytes from one element of array type `t` to the next: its ArrayStride, or without one std430's for a scalar
+# or vector element (vec3 is padded to vec4), as it always was. Negative for an element neither of these covers.
+fn _spirv_array_step(ptr, lim, types, t, idb): i64 {
+    var stride = _spirv_member_deco(ptr, lim, t, 0 - 1, SPIRV_DECO_ARRAY_STRIDE);
+    if (stride == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    if (stride > 0) { return stride; }
+    var et = _mir_lower_type(types, spirv_type_p0(types, t), idb);
+    if (et == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    var n = mir_type_count(et);
+    return _spirv_comp_bytes(et) * if (n == 1) { 1 } else { if (n == 2) { 2 } else { 4 } };
+}
+
+# The matrix layout that member `mem` of struct `t` gives the matrices in it: its MatrixStride, with bit 31 set when
+# it is RowMajor; 0 without a full set of decorations.
+const _LAYOUT_ROW_MAJOR = 0x80000000;
+fn _spirv_matrix_layout(ptr, lim, t, mem): i64 {
+    var stride = _spirv_member_deco(ptr, lim, t, mem, SPIRV_DECO_MATRIX_STRIDE);
+    if (stride <= 0 || stride > 0x7FFFFFFF) { return 0; }
+    if (_spirv_member_deco(ptr, lim, t, mem, SPIRV_DECO_ROW_MAJOR) >= 0) { return stride | _LAYOUT_ROW_MAJOR; }
+    if (_spirv_member_deco(ptr, lim, t, mem, SPIRV_DECO_COL_MAJOR) >= 0) { return stride; }
+    return 0;
+}
+
+# The indices of the chain at word `off` from its variable down, into idx[] (LOWER_CHAIN_MAX i64): a base that is
+# a chain itself is walked again from the variable, its own indices first. Writes the variable to *base. Returns
+# how many, or a NEGATIVE error.
+fn _spirv_chain_indices(ptr, off, m, idb, idx, base): i64 {
+    var n = 0;
+    while (true) {
+        var more = spirv_op_wordcount(spirv_word(ptr, off)) - 4;
+        if (more < 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        if (n + more > LOWER_CHAIN_MAX) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        for (var q = n - 1; q >= 0; q = q - 1) { store64(idx + (q + more) * 8, load64(idx + q * 8)); }
+        for (var k = 0; k < more; k = k + 1) {
+            var ix = spirv_word(ptr, off + 4 + k);
+            if (ix == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+            if (ix >= idb) { return 0 - MIR_ERR_ID_OOR; }
+            store64(idx + k * 8, ix);
+        }
+        n = n + more;
+        var b = spirv_word(ptr, off + 3);
+        if (b == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        if (b >= idb) { return 0 - MIR_ERR_ID_OOR; }
+        if (b >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
+        store64(base, b);
+        if (mir_val_kind(m, b) != MIR_VK_PTR) { return n; }
+        var at = mir_ptr_word(m, mir_val_payload(m, b));       # always ahead of `off`, so this ends
+        if (at <= 0 || at >= off) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        off = at;
+    }
+    return n;
+}
+
+# OpAccessChain / OpInBoundsAccessChain: result-type(w1, a pointer), result(w2), base(w3), indices(w4 ..).
+# Records what the pointer is in the ptr side-table (mir_add_ptr): the binding, the type it points at, and its
+# byte offset, which goes into a VGPR: a constant one is copied into one, for the load / store emitters take
+# the per-lane offset there (N.10b).
+# ⛔ 4.5.3 (audit #315): the base must be a bound buffer variable (a BUFVAR the seed pass made from a
+# StorageBuffer / Uniform OpVariable), and its binding comes from that record. Any other base was accepted,
+# with its binding read from the decoration table for whatever <id> it was: a Workgroup / Private / Input
+# variable, a push-constant block (seeded with no Binding: -1). An undecorated one failed late as
+# CMP_ERR_BINDING_RANGE; one decorated Binding 256 passed GFX9's binding check as 256 & 0xFF = 0 and read
+# and wrote the kernel's binding 0.
 fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     var idb = spirv_hdr_id_bound(ptr);
-    if (wc != 6) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    if (wc < 4) { return bad; }
     var rty = spirv_word(ptr, off + 1);
     var rid = spirv_word(ptr, off + 2);
-    var base = spirv_word(ptr, off + 3);
-    var midx = spirv_word(ptr, off + 4);
-    var aidx = spirv_word(ptr, off + 5);
-    if (rty == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    if (rty == 0) { return bad; }
     if (rty >= idb) { return 0 - MIR_ERR_ID_OOR; }
-    if (base == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    if (base >= idb) { return 0 - MIR_ERR_ID_OOR; }
-    if (midx >= idb) { return 0 - MIR_ERR_ID_OOR; }
-    if (aidx == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    if (aidx >= idb) { return 0 - MIR_ERR_ID_OOR; }
-    # ⛔ 4.5.3 (audit #315): the base must be a bound buffer variable (a BUFVAR the seed pass made
-    # from a StorageBuffer / Uniform OpVariable), and its binding comes from that record. Any other
-    # base was accepted, with its binding read from the decoration table for whatever <id> it was:
-    # a Workgroup / Private / Input variable, an access chain, a push-constant block (seeded with no
-    # Binding: -1). An undecorated one failed late as CMP_ERR_BINDING_RANGE; one decorated Binding
-    # 256 passed GFX9's binding check as 256 & 0xFF = 0 and read and wrote the kernel's binding 0.
-    # (cap_ids is checked too: spirv_lower_module takes any MirMod, so id_bound <= cap_ids is the
-    # production frames' promise, not this function's.)
-    if (base >= load64(m + 64)) { return 0 - MIR_ERR_ID_OOR; }
-    if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+    var idx[256];        # LOWER_CHAIN_MAX i64
+    var basep[8];
+    var n = _spirv_chain_indices(ptr, off, m, idb, &idx, &basep);
+    if (n < 0) { return n; }
+    var base = load64(&basep);
+    if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return bad; }
     var binding = mir_val_payload(m, base);
-    if (binding < 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }   # no Binding decoration
-    if (spirv_type_kind(types, rty) != SPIRV_TYK_POINTER) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    var elem = _mir_lower_type(types, spirv_type_p1(types, rty), idb);
-    if (elem == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
-    # Element stride: a scalar element is `esize` bytes (4 for i32/f32, 8 for f64 — F.7e); a vecN
-    # element uses the std430 array stride (vec2 → 2*esize, vec3/vec4 → 4*esize; vec3 is padded).
-    # N.10c: this is what lets `array<vecN>` be indexed, with OpLoad/OpStore scalarizing the
-    # element into consecutive components. std430 is the SSBO default, and the layout is assumed
-    # rather than read: the pre-passes refuse what disagrees with it, an ArrayStride other than
-    # this stride (_spirv_check_array_strides) and a member 0 not at byte 0
-    # (_spirv_check_member_offsets, 4.5.3).
-    var esize = if (mir_type_base(elem) == MIR_T_F64) { 8 } else { 4 };
-    var ecount = mir_type_count(elem);
-    var stride = esize;
-    if (ecount != 1) {
-        stride = if (ecount == 2) { esize * 2 } else { esize * 4 };
+    if (binding < 0) { return bad; }       # no Binding decoration
+    if (spirv_type_kind(types, rty) != SPIRV_TYK_POINTER) { return bad; }
+    var t = _spirv_var_pointee(ptr, off, types, base, idb);
+    var k = 0;
+    # An array of blocks (`bufs[0].b`): element 0 is the variable's own binding. Another one is another binding.
+    if (spirv_type_kind(types, t) == SPIRV_TYK_ARRAY || spirv_type_kind(types, t) == SPIRV_TYK_RUNTIME_ARRAY) {
+        if (n == 0) { return bad; }
+        if (spirv_const_type(consts, load64(&idx)) == 0) { return bad; }
+        if (spirv_const_value(consts, load64(&idx)) != 0) { return bad; }
+        t = spirv_type_p0(types, t);
+        k = 1;
     }
-    # MVP: single-member struct, the member index must be the constant 0.
-    if (spirv_const_type(consts, midx) == 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    if (spirv_const_value(consts, midx) != 0) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-    # What the index steps over is member 0's type, not the result's (4.5.5).
-    var step[8];
-    var how = _spirv_chain_step(ptr, off, types, consts, base, aidx, idb, stride, &step);
-    if (how < 0) { return how; }
-    stride = load64(&step);
-    # constant array index -> materialize the constant byte offset into a VGPR. The index
-    # must be an INTEGER constant (else its bits would be reinterpreted as the index), and
-    # the byte offset must not overflow i32. The FLAT load/store emitter requires the per-lane
-    # offset in a VGPR (the immediate-offset FLAT form is a later optimization), so a constant
-    # index is VMOV'd into a synth VGPR rather than folded to a const_off the back end can't
-    # consume — this is what enables constant-index buffer access (N.10b; prior kernels only
-    # ever used the dynamic gid offset). The offset is uniform, but a VMOV forces it to a VGPR,
-    # which is correct: every lane addresses the same element.
-    if (spirv_const_type(consts, aidx) != 0) {
-        var aty = _mir_lower_type(types, spirv_const_type(consts, aidx), idb);
-        if (aty != MIR_T_I32) {
-            if (aty != MIR_T_U32) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
-        }
-        var civ = spirv_const_value(consts, aidx);
-        if (how == 1) { civ = 1; }          # a struct member: its Offset, once
-        if (civ > 0) { if (stride > (0x7FFFFFFF / civ)) { return 0 - MIR_ERR_OVERFLOW; } }
-        var coff = mir_alloc_synth_id(m);
-        if (coff < 0) { return coff; }
-        var em = mir_emit(m, MIR_OP_VMOV, coff, MIR_T_U32, civ * stride, 0, 0, MIR_FLAG_A_IMM);
-        if (em < 0) { return em; }
-        return _spirv_finish_ptr(m, rid, binding, elem, coff, 0, 1);
+    if (spirv_type_kind(types, t) != SPIRV_TYK_STRUCT) { return bad; }
+    var walk[24];        # _WALK_BYTES
+    memset(&walk, 0, _WALK_BYTES);
+    var layout = 0;      # the matrix layout of the member the walk is inside (_spirv_matrix_layout)
+    var apart = 0;       # bytes between two components of the vector reached, 0 when they lie together
+    while (k < n) {
+        var ix = load64(&idx + k * 8);
+        k = k + 1;
+        if (t <= 0) { return bad; }
+        if (t >= idb) { return 0 - MIR_ERR_ID_OOR; }
+        var kind = spirv_type_kind(types, t);
+        var r = 0;
+        if (kind == SPIRV_TYK_STRUCT) {
+            # the index names a member (SPIR-V requires a constant): that member's Offset
+            if (spirv_const_type(consts, ix) == 0) { return bad; }
+            var mem = spirv_const_value(consts, ix);
+            if (mem >= spirv_type_p0(types, t)) { return bad; }
+            var at = _spirv_member_deco(ptr, off, t, mem, SPIRV_DECO_OFFSET);
+            if (at < 0) {
+                if (mem != 0) { return bad; }
+                at = 0;        # member 0 without one is at 0, as it always was
+            }
+            r = _spirv_walk_bytes(&walk, at);
+            layout = _spirv_matrix_layout(ptr, off, t, mem);
+            if (mem == 0) { t = spirv_type_p1(types, t); } else {       # the table has member 0's type
+                var sw = _spirv_type_word(ptr, off, t);
+                if (sw < 0) { return bad; }
+                t = spirv_word(ptr, sw + 2 + mem);
+            }
+        } else { if (kind == SPIRV_TYK_ARRAY || kind == SPIRV_TYK_RUNTIME_ARRAY) {
+                var step = _spirv_array_step(ptr, off, types, t, idb);
+                if (step < 0) { return step; }
+                r = _spirv_walk_index(types, consts, m, &walk, ix, step, idb);
+                t = spirv_type_p0(types, t);
+            } else { if (kind == SPIRV_TYK_VECTOR) {
+                    var vt = _mir_lower_type(types, t, idb);
+                    if (vt == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+                    if (spirv_const_type(consts, ix) != 0) {
+                        if (spirv_const_value(consts, ix) >= mir_type_count(vt)) { return bad; }
+                    }
+                    var cstep = if (apart != 0) { apart } else { _spirv_comp_bytes(vt) };
+                    r = _spirv_walk_index(types, consts, m, &walk, ix, cstep, idb);
+                    apart = 0;
+                    t = spirv_type_p0(types, t);
+                } else {
+                    # OpTypeMatrix has no table kind; word 2 of its declaration is the column's type. A column of a
+                    # RowMajor matrix is one component further on, and its own components are MatrixStride apart.
+                    if (kind != SPIRV_TYK_NONE) { return bad; }
+                    var mw = _spirv_type_word(ptr, off, t);
+                    if (mw < 0) { return bad; }
+                    if (spirv_op(spirv_word(ptr, mw)) != SPIRV_OP_TYPE_MATRIX || layout == 0) { return bad; }
+                    t = spirv_word(ptr, mw + 2);
+                    var ct = _mir_lower_type(types, t, idb);
+                    if (ct == MIR_T_UNSUPPORTED) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+                    var mstride = layout & 0x7FFFFFFF;
+                    apart = if ((layout & _LAYOUT_ROW_MAJOR) != 0) { mstride } else { 0 };
+                    var colstep = if (apart != 0) { _spirv_comp_bytes(ct) } else { mstride };
+                    r = _spirv_walk_index(types, consts, m, &walk, ix, colstep, idb);
+                } } }
+        if (r < 0) { return r; }
     }
-    # dynamic array index -> off_id = aidx * stride (synth IMUL; stride immediate). No overflow
-    # guard: aidx is a runtime value, and an out-of-bounds array index is UNDEFINED in SPIR-V
-    # (the consumer owns in-range indices) — unlike the constant path, which folds at compile
-    # time and so CAN bound the offset. Runtime bounds-checking is out of the compiler's scope
-    # (a non-regression: the gid-indexed scalar path has always behaved this way). N.10c review #5.
-    var off_id = mir_alloc_synth_id(m);
+    # The result must point at the type reached. A struct, an array or a matrix is none the back ends know
+    # (MIR_T_UNSUPPORTED): its type <id> is compared.
+    var want = spirv_type_p1(types, rty);
+    var elem = _mir_lower_type(types, want, idb);
+    if (elem != _mir_lower_type(types, t, idb)) { return bad; }
+    if (elem == MIR_T_UNSUPPORTED) { if (want != t) { return bad; } }
+    # Every access is aligned to its own size in each constant part and each step: SM75 faults otherwise.
+    var bytes = if (elem == MIR_T_UNSUPPORTED) { 4 } else { _spirv_comp_bytes(elem) };
+    if (((load64(&walk + 16) | apart) & (bytes - 1)) != 0) { return bad; }
+    # one value for the whole offset
+    var off_id = load64(&walk + 8);
+    var fixed = load64(&walk);
+    if (off_id == 0) { off_id = _udiv_op(m, MIR_OP_VMOV, MIR_T_U32, fixed, 0, 0, MIR_FLAG_A_IMM); } else {
+        if (fixed != 0) { off_id = _udiv_op(m, MIR_OP_IADD, MIR_T_U32, off_id, fixed, 0, MIR_FLAG_B_IMM); }
+    }
     if (off_id < 0) { return off_id; }
-    var e = mir_emit(m, MIR_OP_IMUL, off_id, MIR_T_U32, aidx, stride, 0, MIR_FLAG_B_IMM);
-    if (e < 0) { return e; }
-    return _spirv_finish_ptr(m, rid, binding, elem, off_id, 0, 1);
+    var pr = mir_add_ptr(m, rid, binding | (off << 32), elem | (apart << 32), off_id, 0, layout);
+    if (pr < 0) { return pr; }
+    return 0;
 }
 
 # Expand GlobalInvocationId.comp into the standard compute index identity
@@ -1619,7 +1720,8 @@ var _lower_byte_len = 0;
 # compile after the program's alloc_reset(), or after the reset of the alloc_push scope the first one
 # ran in, wrote up to 8 KiB of label offsets over the program's data.
 # 4.6.0: an entry also carries what the lowering has seen of its block, above the offset's 32 bits.
-var _lower_lab = 0;       # MIR_MAX_CAP_IDS i64: label <id> -> word offset of its OpLabel | LAB_*, or -1
+var _lower_lab = 0;       # MIR_MAX_CAP_IDS i64: label <id> -> word offset of its OpLabel | LAB_*, or -1;
+# then as many again: type <id> -> word offset of its OpType*, or -1 (4.6.0)
 const LAB_LOWERED = 0x10000000000;     # the block's OpLabel has been lowered
 const LAB_LOOP    = 0x20000000000;     # the block has an OpLoopMerge: it is a loop's header
 var _lower_lab_resets = 0;   # _mabda_kept_lost's mark for it
@@ -1633,11 +1735,12 @@ fn _spirv_build_label_table(ptr, byte_len): i64 {
     if (idb <= 0) { return 0; }
     if (idb > MIR_MAX_CAP_IDS) { return 0; }
     if (_mabda_kept_lost(&_lower_lab_resets) == 1) { _lower_lab = 0; }
-    if (_lower_lab == 0) { _lower_lab = _mabda_keep(MIR_MAX_CAP_IDS * 8); }
+    if (_lower_lab == 0) { _lower_lab = _mabda_keep(2 * MIR_MAX_CAP_IDS * 8); }
     if (_lower_lab == 0) { return 0; }
     var j = 0;
     while (j < idb) {
         store64(_lower_lab + j * 8, 0 - 1);
+        store64(_lower_lab + (MIR_MAX_CAP_IDS + j) * 8, 0 - 1);
         j = j + 1;
     }
     var total = byte_len / 4;
@@ -1646,12 +1749,13 @@ fn _spirv_build_label_table(ptr, byte_len): i64 {
         var w0 = spirv_word(ptr, off);
         var wc = spirv_op_wordcount(w0);
         if (wc == 0) { off = total; } else {
-            if (spirv_op(w0) == SPIRV_OP_LABEL) {
-                if (wc >= 2) {
-                    var id = spirv_word(ptr, off + 1);
-                    if (id > 0) { if (id < idb) {
-                            if (load64(_lower_lab + id * 8) < 0) { store64(_lower_lab + id * 8, off); }
-                        } }
+            var row = 0 - 1;
+            if (spirv_op(w0) == SPIRV_OP_LABEL) { row = 0; }
+            if (_spirv_op_is_type(spirv_op(w0)) == true) { row = MIR_MAX_CAP_IDS; }
+            if (row >= 0 && wc >= 2) {
+                var id = spirv_word(ptr, off + 1);
+                if (id > 0 && id < idb) {
+                    if (load64(_lower_lab + (row + id) * 8) < 0) { store64(_lower_lab + (row + id) * 8, off); }
                 }
             }
             off = off + wc;
@@ -2062,6 +2166,7 @@ fn _spirv_op_has_result(op): bool {
     if (op == SPIRV_OP_COPY_OBJECT) { return true; }
     if (op == SPIRV_OP_UNDEF) { return true; }
     if (op == SPIRV_OP_ACCESS_CHAIN) { return true; }
+    if (op == SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN) { return true; }
     if (op == SPIRV_OP_LOAD) { return true; }
     return false;
 }
@@ -2647,7 +2752,9 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
         if (e2 < 0) { return e2; }
         return 0;
     }
-    if (op == SPIRV_OP_ACCESS_CHAIN) { return _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m); }
+    if (op == SPIRV_OP_ACCESS_CHAIN || op == SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN) {
+        return _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m);
+    }
     if (op == SPIRV_OP_LOAD) { return _spirv_lower_load(ptr, off, wc, m); }
     if (op == SPIRV_OP_STORE) { return _spirv_lower_store(ptr, off, wc, m); }
     return 0 - MIR_ERR_UNSUPPORTED_OP;
@@ -2829,86 +2936,6 @@ fn _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry_id, lsz): i64 
         var past = _spirv_block_end(ptr, end, at, &t);
         r = _spirv_lower_words(ptr, if (k == 0) { body } else { at }, past, types, consts, deco, m, lsz);
         if (r < 0) { return r; }
-    }
-    return 0;
-}
-
-# An array type's ArrayStride must match the std430 stride the access-chain assumes (computed
-# from the element type: scalar `esize`, vec2 2*esize, vec3/vec4 4*esize; esize = 4 for i32/f32,
-# 8 for f64 — F.7e). Returns 0 if it matches (or the element is one we don't lower — the
-# access-chain rejects it later), else a NEGATIVE error. Kept in lock-step with the stride
-# computed in _spirv_lower_access_chain.
-fn _spirv_std430_stride_ok(types, array_tid, idb, declared): i64 {
-    var elem = _mir_lower_type(types, spirv_type_p0(types, array_tid), idb);
-    if (elem == MIR_T_UNSUPPORTED) { return 0; }
-    var es = if (mir_type_base(elem) == MIR_T_F64) { 8 } else { 4 };
-    var ec = mir_type_count(elem);
-    var expect = es;
-    if (ec == 2) { expect = es * 2; }
-    if (ec > 2) { expect = es * 4; }
-    if (declared != expect) { return 0 - LOWER_ERR_ARRAY_STRIDE; }
-    return 0;
-}
-
-# The access-chain assumes the std430 array stride (no ArrayStride decoration is consulted).
-# To keep that honest, scan OpDecorate for an explicit ArrayStride on an Array/RuntimeArray and
-# fail loud if it disagrees with std430 — a non-std430 layout would otherwise SILENTLY
-# mis-address (e.g. a tightly-packed vec3 array stride 12 vs the assumed 16). N.10c review.
-fn _spirv_check_array_strides(ptr, byte_len, types, idb): i64 {
-    var total = byte_len / 4;
-    var off = SPIRV_HEADER_WORDS;
-    while (off < total) {
-        var w0 = spirv_word(ptr, off);
-        var wc = spirv_op_wordcount(w0);
-        if (spirv_op(w0) == SPIRV_OP_DECORATE) {
-            if (wc >= 4) {
-                if (spirv_word(ptr, off + 2) == SPIRV_DECO_ARRAY_STRIDE) {
-                    var tid = spirv_word(ptr, off + 1);
-                    if (tid != 0) {
-                        if (tid < idb) {
-                            var k = spirv_type_kind(types, tid);
-                            if (k == SPIRV_TYK_RUNTIME_ARRAY) {
-                                var r = _spirv_std430_stride_ok(types, tid, idb, spirv_word(ptr, off + 3));
-                                if (r < 0) { return r; }
-                            }
-                            if (k == SPIRV_TYK_ARRAY) {
-                                var r2 = _spirv_std430_stride_ok(types, tid, idb, spirv_word(ptr, off + 3));
-                                if (r2 < 0) { return r2; }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        off = off + wc;
-    }
-    return 0;
-}
-
-# 4.5.3 (audit #316) — the access chain also assumes the runtime array is member 0 at byte 0 of its
-# block: the byte offset is index * stride, with no member term. The sibling of the ArrayStride
-# check above: an `OpMemberDecorate %S 0 Offset N` with N != 0 (GLSL `layout(offset = 16)`, an
-# HLSL packoffset) fails loud (LOWER_ERR_MEMBER_OFFSET) instead of addressing N bytes low, which
-# wgpu does not do. Module-wide, like the stride scan: an unused block with such a member is
-# refused too. Other members' offsets are never addressed (the chain refuses a non-zero member).
-fn _spirv_check_member_offsets(ptr, byte_len): i64 {
-    var total = byte_len / 4;
-    var off = SPIRV_HEADER_WORDS;
-    while (off < total) {
-        var w0 = spirv_word(ptr, off);
-        var wc = spirv_op_wordcount(w0);
-        if (wc == 0) { return 0; }   # malformed: spirv_validate_stream refuses it first
-        if (off + wc > total) { return 0; }
-        if (spirv_op(w0) == SPIRV_OP_MEMBER_DECORATE) {
-            if (wc >= 5) {
-                if (spirv_word(ptr, off + 2) == 0) {
-                    if (spirv_word(ptr, off + 3) == SPIRV_DECO_OFFSET) {
-                        if (spirv_word(ptr, off + 4) != 0) { return 0 - LOWER_ERR_MEMBER_OFFSET; }
-                    }
-                }
-            }
-        }
-        off = off + wc;
     }
     return 0;
 }
@@ -3216,10 +3243,6 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     if (spirv_count_entry_points(ptr, byte_len, SPIRV_EXEC_MODEL_GLCOMPUTE) > 1) {
         return 0 - LOWER_ERR_ENTRY_AMBIGUOUS;
     }
-    var as_chk = _spirv_check_array_strides(ptr, byte_len, types, spirv_hdr_id_bound(ptr));
-    if (as_chk < 0) { return as_chk; }
-    var mo_chk = _spirv_check_member_offsets(ptr, byte_len);   # 4.5.3 (#316)
-    if (mo_chk < 0) { return mo_chk; }
     var es_chk = _spirv_check_ext_sets(ptr, byte_len);
     if (es_chk < 0) { return es_chk; }
     # Every OpExtInst names the GLSL.std.450 import or a NonSemantic.* one now; the body skips the
@@ -3234,6 +3257,7 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     _lower_true = 0;
     _lower_false = 0;
     _lower_phi_work = 0;
+    _lower_scan_work = 0;
     # ⚠ The return was discarded before 4.4.0, which was safe only while it could not
     # fail. It can now (a short out_bi), and continuing would read an unset table.
     var rb = _spirv_resolve_builtins(ptr, byte_len, spirv_hdr_id_bound(ptr), out_bi, out_bi_len);
