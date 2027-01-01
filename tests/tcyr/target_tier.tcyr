@@ -10,6 +10,7 @@
 # HW: programs/target_tier_e2e.cyr, compute_tier_e2e.cyr, timestamps_e2e.cyr, surface_wayland_e2e.cyr.
 include "src/lib.cyr"
 include "lib/assert.cyr"
+include "tests/tcyr/wgpu_fake.cyr"
 
 # ---------------------------------------------------------------------------
 # mock wgpu
@@ -3018,7 +3019,7 @@ fn test_texture_info_wgpu() {
     assert_eq(gpu_texture_format(&ctx, 0), 0 - 1, "null handle: format -1");
     assert_eq(gpu_texture_width(0, tex), 0, "null ctx: width 0");
     assert_eq(gpu_texture_format(0, tex), 0 - 1, "null ctx: format -1");
-    var info[24];
+    var info[48];
     assert_eq(_backend_wgpu_texture_info(&ctx, tex, 0), GPU_ERR_OTHER, "filler: null out");
     assert_eq(_backend_wgpu_texture_info(&ctx, tex, &info), 0, "filler: 0");
     assert_eq(load64(&info + 16), MABDA_TEXFMT_RGBA8_SRGB, "filler: format @+16");
@@ -3027,6 +3028,130 @@ fn test_texture_info_wgpu() {
     assert_eq(gpu_texture_format(&ctx, tex), 0 - 1, "a backend without the slot: format -1");
     assert_eq(_mt_wrong, 0, "no wrong slot");
     _mt_uninstall();
+    return 0;
+}
+
+# 4.6.0: levels, layers and slices, packed so that one row shows all three.
+fn _mt_llz(ctx, t): i64 {
+    return gpu_texture_levels(ctx, t) * 1000000 + gpu_texture_layers(ctx, t) * 1000 + gpu_texture_depth(ctx, t);
+}
+
+# One texture write past mabda, so that the fake alone judges it. 1 = refused, and nothing was stored.
+fn _wf_try(tex, level, x, y, z, w, h, d, bpr, rpi, size): i64 {
+    var info[32];
+    var lay[16];
+    var ext[16];
+    memset(&info, 0, 32);
+    store64(&info, load64(tex));
+    store32(&info + 8, level);
+    store32(&info + 12, x);
+    store32(&info + 16, y);
+    store32(&info + 20, z);
+    store32(&info + 24, 1);
+    store64(&lay, 0);
+    store32(&lay + 8, bpr);
+    store32(&lay + 12, rpi);
+    store32(&ext, w);
+    store32(&ext + 4, h);
+    store32(&ext + 8, d);
+    var src[256];
+    memset(&src, 0x7C, 256);
+    var n = wf_bad();
+    wgpu_queue_write_texture(0xD1, &info, &src, size, &lay, &ext);
+    return wf_bad() - n;
+}
+
+# The fake of tests/tcyr/wgpu_fake.cyr judges the suites that use it, so it is judged first: it takes what
+# wgpu takes and refuses what wgpu refuses, and it keeps the bytes where they belong.
+fn test_wgpu_fake() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_2d_fmt_mipped(&ctx, 8, 8, MABDA_TEXFMT_BC7, 4);
+    assert_eq(_wf_try(t, 0, 4, 4, 0, 4, 4, 1, 16, 1, 16), 0, "one block of BC7 at (4, 4)");
+    assert_eq(load8(wf_level(t, 0) + 48), 0x7C, "  stored as the fourth block");
+    assert_eq(load8(wf_level(t, 0) + 32) + load8(wf_level(t, 1)), 0, "  and nowhere else");
+    assert_eq(_wf_try(t, 2, 0, 0, 0, 4, 4, 1, 16, 1, 16), 0, "a level of 2 x 2 texels is one block");
+    assert_eq(_wf_try(t, 2, 0, 0, 0, 2, 2, 1, 16, 1, 16), 1, "  of 4 x 4: 2 x 2 refused");
+    assert_eq(_wf_try(t, 0, 2, 0, 0, 4, 4, 1, 16, 1, 16), 1, "a corner off the blocks refused");
+    assert_eq(_wf_try(t, 0, 4, 0, 0, 8, 4, 1, 32, 1, 32), 1, "past the right edge refused");
+    assert_eq(_wf_try(t, 0, 0, 0, 1, 4, 4, 1, 16, 1, 16), 1, "past the layers refused");
+    assert_eq(_wf_try(t, 4, 0, 0, 0, 4, 4, 1, 16, 1, 16), 1, "past the levels refused");
+    assert_eq(_wf_try(t, 0, 0, 0, 0, 8, 4, 1, 16, 1, 32), 1, "bytesPerRow under a row refused");
+    assert_eq(_wf_try(t, 0, 0, 0, 0, 4, 8, 1, 16, 2, 31), 1, "a byte too few refused");
+    var n = wf_bad();
+    assert_eq(gpu_texture_create_2d(&ctx, 10, 8, MABDA_TEXFMT_BC7), 0, "level 0 off the blocks refused, as wgpu does");
+    assert_eq(wf_bad(), n + 1, "  by the fake");
+    assert_streq(gpu_last_error_message(), "create texture: not whole blocks", "  whose reason mabda records");
+    # A readback goes through a copy, a submit and a mapped buffer, and returns what was stored.
+    wf_count_from_0();
+    var rt = gpu_texture_create_2d(&ctx, 3, 2, MABDA_TEXFMT_RGBA8);
+    var px[24];
+    var got[24];
+    for (var i = 0; i < 24; i = i + 1) { store8(&px + i, i * 7 + 1); }
+    assert_eq(gpu_texture_write(&ctx, rt, &px, 24), 0, "3 x 2 RGBA8 written");
+    assert_eq(gpu_texture_read(&ctx, rt, &got, 24), 0, "  read back");
+    assert_eq(memeq(&px, &got, 24), 1, "  the same bytes");
+    assert_eq(wf_submits(), 1, "  after one submit");
+    assert_eq(wf_bad(), 0, "  without a complaint");
+    # A pass is seen with its attachment, and everything that is made is released.
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, rt, GPU_LOAD_LOAD, 0);
+    var p = gpu_render_pass_begin_desc(&ctx, pd);
+    assert_eq(gpu_render_pass_end(&ctx, p), 0, "a pass on a texture of one level");
+    assert_eq(wf_passes(), 1, "  seen");
+    assert_eq(wf_pass_of(0, 3), GPU_LOAD_LOAD, "  with its load operation");
+    gpu_pass_desc_free(pd);
+    gpu_texture_release(&ctx, rt);
+    gpu_texture_release(&ctx, t);
+    assert_eq(wf_live(), 0, "nothing is left, the handle of the refused texture neither");
+    wf_uninstall();
+    return 0;
+}
+
+# What a texture, a target, a view and a frame say of their levels, layers and slices.
+fn test_texture_levels_layers_wgpu() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var tex = gpu_texture_create_2d_rgba8_mipped(&ctx, 40, 20, 0);
+    assert_eq(_mt_llz(&ctx, tex), 6001001, "40 x 20 with its whole chain: 6 levels, 1 layer, 1 slice");
+    assert_eq(_mt_llz(&ctx, gpu_texture_create_2d(&ctx, 40, 20, MABDA_TEXFMT_R8)), 1001001, "one level");
+    assert_eq(_mt_llz(&ctx, gpu_texture_create_2d_array(&ctx, 8, 8, MABDA_TEXFMT_BC7, 256)), 1256001, "256 layers");
+    var cube = gpu_texture_create_cube(&ctx, 16, MABDA_TEXFMT_RGBA8, 0);
+    assert_eq(_mt_llz(&ctx, cube), 5006001, "a cube: its faces are 6 layers");
+    assert_eq(_mt_llz(&ctx, gpu_render_target_create(&ctx, 9, 7, MABDA_TEXFMT_RGBA8, 4)), 1001001, "a target");
+    var v = gpu_texture_view_create(&ctx, cube, GPU_VIEW_2D_ARRAY, 1, 3, 2, 4);
+    assert_eq(_mt_llz(&ctx, v), 3004001, "a view: the 3 levels and 4 layers that it shows");
+    gpu_texture_view_release(&ctx, v);
+    assert_eq(_mt_llz(&ctx, v), 0, "a released view: 0 of each");
+    gpu_texture_release(&ctx, tex);
+    assert_eq(_mt_llz(&ctx, tex), 0, "a released texture: 0 of each");
+    assert_eq(_mt_llz(&ctx, 0), 0, "a null handle: 0 of each");
+    assert_eq(_mt_llz(0, cube), 0, "a null ctx: 0 of each");
+    # The record holds both numbers of the word at +40: neither reads the other's half.
+    var rec[80];
+    _mt_tex(&rec, MABDA_TEXFMT_R8, 64, 32, 7, 1, 4, WGPU_TEX_KIND_TEXTURE, 0x17);
+    assert_eq(_wgpu_tex_is_3d(&rec), 0, "a record without slices is not a 3D texture");
+    store16(&rec + _WGPU_TEX_OFF_SLICES, 20);
+    assert_eq(_wgpu_tex_samples(&rec), 4, "the samples beside 20 slices");
+    assert_eq(_wgpu_tex_is_3d(&rec), 1, "a record with slices is one");
+    assert_eq(_mt_llz(&ctx, &rec), 7001020, "7 levels, 1 layer, 20 slices");
+    assert_eq(_wgpu_tex_zsize(&rec, 2), 5, "20 slices are 5 at level 2");
+    assert_eq(_wgpu_tex_zsize(&rec, 6), 1, "  and 1 at level 6");
+    store16(&rec + _WGPU_TEX_OFF_SLICES, 1);
+    assert_eq(_wgpu_tex_is_3d(&rec), 1, "a 3D texture of one slice is a 3D texture");
+    var info[48];
+    memset(&info, 0x5A, 48);
+    _gpu_texture_info(&ctx, &rec, &info);
+    assert_eq(load64(&info + _TEX_INFO_DEPTH), 1, "  and the record says so: depth 1");
+    _gpu_texture_info(&ctx, cube, &info);
+    assert_eq(load64(&info + _TEX_INFO_DEPTH), 0, "  where a cube says 0");
+    memset(&info, 0x5A, 48);
+    assert_eq(_gpu_texture_info(&ctx, 0, &info), GPU_ERR_TEXTURE, "no texture");
+    assert_eq(load64(&info + _TEX_INFO_LEVELS) | load64(&info), 0, "  leaves zeros, not what stood there");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
     return 0;
 }
 
@@ -3064,8 +3189,21 @@ fn test_texture_info_native() {
     assert_eq(gpu_texture_width(&ctx, &rt), 120, "AMD target width");
     assert_eq(gpu_texture_height(&ctx, &rt), 90, "AMD target height");
     assert_eq(gpu_texture_format(&ctx, &rt), MABDA_TEXFMT_RGBA8, "AMD target: RGBA8");
+    # 4.6.0: levels and layers, from the texture's own fields; the zeros of a target and of a texture
+    # without layers are one of each.
+    assert_eq(_mt_llz(&ctx, &tex), 1001001, "AMD: a record with 0 levels and 0 layers has one of each");
+    assert_eq(_mt_llz(&ctx, &rt), 1001001, "AMD: so does a target");
+    store32(&tex + NATIVE_TEX_FIELD_MIP_COUNT, 9);
+    assert_eq(_mt_llz(&ctx, &tex), 9001001, "AMD: a chain of 9 levels");
+    store32(&tex + NATIVE_TEX_FIELD_MIP_COUNT, 1);
+    native_tex_set_slice_count(&tex, 12);
+    assert_eq(_mt_llz(&ctx, &tex), 1012001, "AMD: 12 layers");
+    native_tex_set_slice_count(&tex, 6);
+    native_tex_set_cube(&tex);
+    assert_eq(_mt_llz(&ctx, &tex), 1006001, "AMD: a cube has 6 (its flag is not part of the number)");
     store64(&tex, 0);
     assert_eq(gpu_texture_width(&ctx, &tex), 0, "AMD: a released texture (handle 0) refused");
+    assert_eq(_mt_llz(&ctx, &tex), 0, "AMD: released: 0 of each");
     assert_eq(gpu_texture_format(&ctx, &tex), 0 - 1, "AMD: released -> -1");
     var nt[48];
     memset(&nt, 0, 48);
@@ -3077,6 +3215,7 @@ fn test_texture_info_native() {
     assert_eq(gpu_texture_width(&ctx, &nt), 33, "NVIDIA texture width");
     assert_eq(gpu_texture_height(&ctx, &nt), 17, "NVIDIA texture height");
     assert_eq(gpu_texture_format(&ctx, &nt), MABDA_TEXFMT_BC1, "NVIDIA texture format (+40, not AMD's +44)");
+    assert_eq(_mt_llz(&ctx, &nt), 1001001, "NVIDIA: one level, one layer (+40 is its format, not a number of levels)");
     store64(&rt, 0x14);
     assert_eq(gpu_texture_format(&ctx, &rt), MABDA_TEXFMT_RGBA8, "NVIDIA target: RGBA8");
     assert_eq(_backend_native_texture_info(0, &tex, &rt), GPU_ERR_OTHER, "AMD filler: null ctx");
@@ -3497,11 +3636,14 @@ fn test_wgpu_texture_info_dropped_frame() {
     var ctx[216];
     var be[1024];
     var fr[80];
-    var info[24];
+    var info[48];
     _mt_install(&table);
     _mt_ctx(&ctx, &be);
     _mt_tex(&fr, MABDA_TEXFMT_BGRA8, 32, 16, 1, 1, 1, WGPU_TEX_KIND_SURFACE, 0x10);
     assert_eq(_backend_wgpu_texture_info(&ctx, &fr, &info), 0, "an acquired frame answers");
+    assert_eq(load64(&info + _TEX_INFO_LEVELS), 1, "  with one level");
+    assert_eq(load64(&info + _TEX_INFO_LAYERS), 1, "  and one layer");
+    assert_eq(load64(&info + _TEX_INFO_DEPTH), 0, "  and no slices: not a 3D texture");
     assert_eq(load64(&info + 8), 16, "its height");
     store64(&fr, 0);
     store64(&fr + 8, 0);
@@ -5141,6 +5283,8 @@ fn main() {
     test_native_target_subset();
     test_wgpu_texture_create_caps();
     test_texture_info_wgpu();
+    test_wgpu_fake();
+    test_texture_levels_layers_wgpu();
     test_texture_info_native();
     test_wgpu_single_channel_targets();
     test_wgpu_records_pooled();
