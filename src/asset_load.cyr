@@ -20,11 +20,14 @@
 # that call's own reason: the create dispatchers record their refusals, wgpu's
 # error scope records the API's (texture.cyr), and on native AMD the write slots
 # (whole, per level, per layer, and the tiled copy under them) and the mip
-# generation's checks and wait record theirs (4.5.3). Two kinds still record none:
-# a wgpu write slot's own level, layer or size check, and a GPU step that fails
-# inside a mip generation (the native downsample kernel's BO or dispatch). Then the
-# Err's code is the only reason, and the channel keeps whatever an earlier call
+# generation's checks and wait record theirs (4.5.3), and so do wgpu's writes
+# (4.6.0). One kind still records none: a GPU step that fails inside a mip
+# generation (the native downsample kernel's BO or dispatch). Then the Err's
+# code is the only reason, and the channel keeps whatever an earlier call
 # left there: clear it (gpu_error_clear) before a load to tell the two apart.
+#
+# 4.6.0: gpu_texture_load_ktx2_into puts a file's levels into one layer of a texture that exists. It
+# writes only after everything in the file was checked and unpacked.
 
 # ----------------------------------------------------------------
 # Caps-on-ctx gate (AL.0e, landed with its first consumer per AL.3).
@@ -97,6 +100,90 @@ const GPU_TEXFILE_INFO_SIZE = 72;
 fn _asset_refuse(code, why): i64 {
     _gpu_err_record(code, why, 1);
     return code;
+}
+
+# ----------------------------------------------------------------
+# A file into one layer of a texture that exists (4.6.0)
+# ----------------------------------------------------------------
+# What the load into a layer shares between the kinds of files. `fi` is the file's GPU_TEXFILE_* record.
+
+# 0 when the call has what it needs, else the refusal: before anything in the file is read.
+fn _asset_into_args(ctx, tex): i64 {
+    if (ctx == 0) { return _asset_refuse(GPU_ERR_OTHER, "load into a layer: null ctx"); }
+    if (gpu_ctx_backend(ctx) == 0) {
+        return _asset_refuse(GPU_ERR_OTHER, "load into a layer: the context has no backend");
+    }
+    if (tex == 0) { return _asset_refuse(GPU_ERR_OTHER, "load into a layer: null texture"); }
+    return 0;
+}
+
+# 0 when the file fits layer `layer` of `tex`, else the refusal. The sizes are read as they are: the
+# layer of a cube is a face, and a view answers for the levels and layers that it shows. The texture's
+# number of layers goes to *layers_out.
+fn _asset_into_unfit(ctx, tex, layer, fi, layers_out): i64 {
+    var ti[48];
+    var irc = _gpu_texture_info(ctx, tex, &ti);
+    if (irc == GPU_ERR_NOT_IMPLEMENTED) {   #skip-lint
+        return _asset_refuse(irc, "load into a layer: this backend does not say what a texture is");
+    }
+    if (irc != 0) {
+        return _asset_refuse(GPU_ERR_TEXTURE,
+          "load into a layer: the texture was released (or is a surface frame already shown)");
+    }
+    var layers = load64(&ti + _TEX_INFO_LAYERS);
+    store64(layers_out, layers);
+    if (load64(fi + GPU_TEXFILE_LAYERS) * load64(fi + GPU_TEXFILE_FACES) > 1) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file has layers or faces of its own");
+    }
+    if (load64(&ti + _TEX_INFO_DEPTH) != 0) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the texture is a 3D one (gpu_texture_write_box)");
+    }
+    if (layer < 0) { return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: a negative layer"); }
+    if (layer >= layers) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the layer is outside the texture's layers");
+    }
+    if (load64(fi + GPU_TEXFILE_FORMAT) != load64(&ti + _TEX_INFO_FORMAT)) {
+        return _asset_refuse(GPU_ERR_TEXTURE,
+          "load into a layer: the file's format is not the texture's (an sRGB twin is another one)");
+    }
+    if (load64(fi + GPU_TEXFILE_WIDTH) != load64(&ti + _TEX_INFO_WIDTH)) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file's width is not the texture's");
+    }
+    if (load64(fi + GPU_TEXFILE_HEIGHT) != load64(&ti + _TEX_INFO_HEIGHT)) {
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file's height is not the texture's");
+    }
+    if (load64(fi + GPU_TEXFILE_LEVELS) != load64(&ti + _TEX_INFO_LEVELS)) {
+        if (load64(fi + GPU_TEXFILE_GENERATE) == 1) {
+            return _asset_refuse(GPU_ERR_TEXTURE,
+              "load into a layer: the file has one level and wants the others made, which would touch every layer");
+        }
+        return _asset_refuse(GPU_ERR_TEXTURE, "load into a layer: the file has another number of levels");
+    }
+    return 0;
+}
+
+# The backend's write that reaches every level of one layer, as a slot of its table: a layer of several,
+# else a level, else the whole texture (NVIDIA's, which have one level). 0, the refusal recorded, when
+# the backend has none of them for this texture.
+fn _asset_into_slot(ctx, layers, levels): i64 {
+    var b = gpu_ctx_backend(ctx);
+    var want = BACKEND_SLOT_TEXTURE_WRITE_LEVEL;
+    if (layers > 1) { want = BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL; }
+    if (backend_get_slot(b, want) != 0) { return want; }
+    if (layers * levels == 1) {
+        if (backend_get_slot(b, BACKEND_SLOT_TEXTURE_WRITE) != 0) { return BACKEND_SLOT_TEXTURE_WRITE; }
+    }
+    _asset_refuse(GPU_ERR_NOT_IMPLEMENTED, "load into a layer: this backend writes no such texture");   #skip-lint
+    return 0;
+}
+
+# Write one level: 0 or the code of the write, which records its reason.
+fn _asset_into_write(ctx, slot, tex, layer, level, src, n): i64 {
+    if (slot == BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL) {
+        return gpu_texture_write_layer_level(ctx, tex, layer, level, src, n);
+    }
+    if (slot == BACKEND_SLOT_TEXTURE_WRITE_LEVEL) { return gpu_texture_write_level(ctx, tex, level, src, n); }
+    return gpu_texture_write(ctx, tex, src, n);
 }
 
 # ----------------------------------------------------------------
@@ -649,6 +736,14 @@ fn _ktx2_scheme_ready(scheme): i64 {
     return 0;
 }
 
+# Why a file whose scheme is not ready is refused: which decoder it needs.
+fn _ktx2_decoder_why(scheme): i64 {
+    if (scheme == KTX2_SC_ZLIB) {
+        return "KTX2: a zlib level needs gpu_ktx2_set_zlib_decoder(&zlib_decompress_capped) first";
+    }
+    return "KTX2: a zstd level needs gpu_ktx2_set_zstd_decoder(&zstd_decompress) first";
+}
+
 # The span checks of level-index entry `idx` (0 or a POSITIVE GPU_ERR_*), shared by the
 # pre-pass that runs before the texture is created and by the load (4.5.0 audit).
 fn _ktx2_level_span(bytes, len, idx, scheme, expected, min_off): i64 {
@@ -672,6 +767,7 @@ fn _ktx2_level_span(bytes, len, idx, scheme, expected, min_off): i64 {
 # mprotect refuses a 4 KiB-aligned guard on a kernel with larger pages, which the load took for
 # "no memory": most zstd / ZLIB KTX2 files were refused on arm64 macOS.
 const _KTX2_GUARD = 65536;
+var _ktx2_maps_live = 0;    # decoded levels that are mapped and not given back yet: 0 between loads
 fn _ktx2_page_up(n): i64 { return ((n + _KTX2_GUARD - 1) / _KTX2_GUARD) * _KTX2_GUARD; }
 
 # Unmap a decoded level's mapping, recording a failure on the error channel (it cannot fail
@@ -728,6 +824,7 @@ fn _ktx2_level_data(bytes, len, idx, scheme, expected, min_off, mapped_out): i64
         return 0 - GPU_ERR_CONTAINER_PARSE;                           # corrupt, short or long
     }
     store64(mapped_out, 1);
+    _ktx2_maps_live = _ktx2_maps_live + 1;
     return dst;
 }
 
@@ -737,6 +834,7 @@ fn _ktx2_level_done(addr, expected, mapped): i64 {
     if (mapped == 1) {
         var body = _ktx2_page_up(expected);
         _ktx2_unmap(addr + expected - body, body + _KTX2_GUARD);
+        _ktx2_maps_live = _ktx2_maps_live - 1;
     }
     return 0;
 }
@@ -974,11 +1072,7 @@ fn gpu_texture_load_ktx2_result(ctx, bytes, len): i64 {
     var scheme = load64(&out + 56);
     if (_ktx2_scheme_ready(scheme) == 0) {
         # On the error channel too: gpu_texture_load_ktx2 (handle | 0) drops the Result's detail.
-        var dwhy = "KTX2: a zstd level needs gpu_ktx2_set_zstd_decoder(&zstd_decompress) first";
-        if (scheme == KTX2_SC_ZLIB) {
-            dwhy = "KTX2: a zlib level needs gpu_ktx2_set_zlib_decoder(&zlib_decompress_capped) first";
-        }
-        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, dwhy);
+        return _asset_fail(GPU_ERR_FORMAT_UNSUPPORTED, _ktx2_decoder_why(scheme));
     }
     var fmt    = load64(&out + 0);
     var width  = load64(&out + 8);
@@ -1057,6 +1151,78 @@ fn gpu_texture_load_ktx2(ctx, bytes, len): i64 {
     var r_tag, r = gpu_texture_load_ktx2_result(ctx, bytes, len);
     if (is_err_result(r_tag) == 1) { return 0; }
     return r;
+}
+
+# 4.6.0 — load a KTX2 file into one layer of a texture that exists: every level of the file goes to the
+# same level of `tex`, in layer `layer`. `tex` is a texture (layer 0), a cube (the layer is a face: +X,
+# -X, +Y, -Y, +Z, -Z), an array, or on wgpu a view, which counts from its own first level and layer. No
+# other layer changes, and nothing of the texture is made again: it stays bound where it is.
+#
+# The file has to fit as it is: a 2D picture of the texture's width, height, format and number of
+# levels. gpu_ktx2_info reads them first. Returns 0 or a GPU_ERR_*, the reason recorded:
+#   GPU_ERR_OTHER                a null ctx or texture, or a context without a backend
+#   GPU_ERR_TEXTURE              the file is good, but not for this place: another size, format (the
+#                                sRGB twin too) or number of levels, layers or faces of its own, a
+#                                layer outside of the texture, a 3D texture, a released one
+#   GPU_ERR_CONTAINER_PARSE      the file is damaged or cut short
+#   GPU_ERR_FORMAT_UNSUPPORTED   mabda does not read such a file, or has no decoder for it
+#                                (gpu_ktx2_set_zstd_decoder, _zlib_decoder)
+#   GPU_ERR_OUT_OF_MEMORY        packed, and past gpu_ktx2_set_max_decoded_bytes, or no memory
+# A file that is refused changes nothing: every level is checked and unpacked before the first is
+# written. So a packed file's levels are all in memory at once, at most the budget, and given back
+# before the call returns; a stored file is written from `bytes`. Only a device that fails half way
+# (GPU_ERR_DEVICE_LOST on a native backend) leaves the layer with some levels new and some old.
+# wgpu takes every format, level and layer that the texture has; native AMD a 2D texture with its
+# levels and a layer or face of one level, compressed ones too; NVIDIA its RGBA8 textures. # @public
+fn gpu_texture_load_ktx2_into(ctx, tex, layer, bytes, len): i64 {
+    var rc = _asset_into_args(ctx, tex);
+    if (rc != 0) { return rc; }
+    var fi[72];
+    rc = gpu_ktx2_info(bytes, len, &fi);
+    if (rc != 0) { return rc; }
+    var scheme = load64(&fi + GPU_TEXFILE_PACKED);
+    if (_ktx2_scheme_ready(scheme) == 0) {
+        return _asset_refuse(GPU_ERR_FORMAT_UNSUPPORTED, _ktx2_decoder_why(scheme));
+    }
+    var layers = 0;
+    rc = _asset_into_unfit(ctx, tex, layer, &fi, &layers);
+    if (rc != 0) { return rc; }
+    var w = load64(&fi + GPU_TEXFILE_WIDTH);
+    var h = load64(&fi + GPU_TEXFILE_HEIGHT);
+    var fmt = load64(&fi + GPU_TEXFILE_FORMAT);
+    var levels = load64(&fi + GPU_TEXFILE_LEVELS);
+    var slot = _asset_into_slot(ctx, layers, levels);
+    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    rc = _ktx2_check_levels(bytes, len, scheme, fmt, w, h, levels, 1);
+    if (rc != 0) { return rc; }
+    # Each level's bytes: where the file has them, or a mapping of its own. 8192 texels have 14 levels,
+    # and gpu_ktx2_info refuses more; a 15th would be written past these.
+    var at: i64[14];
+    var mapped: i64[14];
+    if (levels > 14) { return _asset_refuse(GPU_ERR_CONTAINER_PARSE, _ktx2_chain_why()); }
+    var bc1 = _ktx2_bc1_rgb(bytes);
+    var got = 0;
+    while (got < levels && rc == 0) {
+        var lw = mip_level_dim(w, got);
+        var lh = mip_level_dim(h, got);
+        var d = _ktx2_level_data(bytes, len, _KTX2_LEVELIDX_OFF + got * _KTX2_LEVELIDX_SZ, scheme,
+          mabda_texfmt_data_size(fmt, lw, lh), _KTX2_LEVELIDX_OFF + levels * _KTX2_LEVELIDX_SZ, &mapped + got * 8);
+        if (d < 0) { rc = _asset_refuse(0 - d, _ktx2_data_why(0 - d)); break; }
+        at[got] = d;
+        got = got + 1;
+        if (bc1 == 1) {   # 4.5.3 (audit finding 1038)
+            if (_bc1_rgb_differs(d, lw, lh, 1) == 1) {
+                rc = _asset_refuse(GPU_ERR_FORMAT_UNSUPPORTED, _ktx2_bc1_rgb_why());
+            }
+        }
+    }
+    # Everything is there, or rc says what is wrong: write, and give back what was unpacked.
+    for (var l = 0; l < got; l = l + 1) {
+        var n = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l));
+        if (rc == 0) { rc = _asset_into_write(ctx, slot, tex, layer, l, at[l], n); }
+        _ktx2_level_done(at[l], n, mapped[l]);
+    }
+    return rc;
 }
 
 # ----------------------------------------------------------------

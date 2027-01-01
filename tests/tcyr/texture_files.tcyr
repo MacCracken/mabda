@@ -193,11 +193,451 @@ fn test_ktx2_info_refusals(): i64 {
     return 0;
 }
 
+# ---- a file into one layer ----
+# Every layer and level of `tex` (a record of the fake's) gets a byte of its own.
+fn _tf_mark(layer, level): i64 { return 0x80 + layer * 8 + level; }
+fn _tf_mark_all(tex): i64 {
+    for (var z = 0; z < gpu_texture_layers(&g_ctx, tex); z = z + 1) {
+        for (var l = 0; l < gpu_texture_levels(&g_ctx, tex); l = l + 1) {
+            memset(wf_slice(tex, l, z), _tf_mark(z, l), wf_slice_bytes(tex, l));
+        }
+    }
+    wf_count_from_0();
+    return 0;
+}
+
+# How many layers and levels of `tex` do not hold what they should: the file's bytes in `layer` (from level 0 on),
+# the mark of _tf_mark_all everywhere else. layer -1: marks everywhere.
+fn _tf_wrong(tex, layer): i64 {
+    var wrong = 0;
+    for (var z = 0; z < gpu_texture_layers(&g_ctx, tex); z = z + 1) {
+        for (var l = 0; l < gpu_texture_levels(&g_ctx, tex); l = l + 1) {
+            var p = wf_slice(tex, l, z);
+            var bad = 0;
+            for (var i = 0; i < wf_slice_bytes(tex, l); i = i + 1) {
+                var want = _tf_mark(z, l);
+                if (z == layer) { want = _tf_byte(l, i); }
+                if ((load8(p + i) & 0xFF) != want) { bad = 1; }
+            }
+            wrong = wrong + bad;
+        }
+    }
+    return wrong;
+}
+
+# A file with all levels of w x h in `vk` into each layer of `tex`, one after the other.
+fn _tf_into_each(tex, vk, w, h, name): i64 {
+    var levels = gpu_texture_levels(&g_ctx, tex);
+    var layers = gpu_texture_layers(&g_ctx, tex);
+    var n = _tf_ktx2(vk, w, h, levels, 0, 0, 1);
+    var failed = 0;
+    var wrong = 0;
+    var writes = 0;
+    for (var z = 0; z < layers; z = z + 1) {
+        _tf_mark_all(tex);
+        if (gpu_texture_load_ktx2_into(&g_ctx, tex, z, &g_file, n) != 0) { failed = failed + 1; }
+        wrong = wrong + _tf_wrong(tex, z);
+        writes = writes + wf_writes();
+    }
+    assert_eq(failed, 0, name);
+    assert_eq(wrong, 0, "  every level in its layer, and no other layer or level touched");
+    assert_eq(writes, layers * levels, "  one write for each level");
+    assert_eq(wf_bad(), 0, "  and wgpu has nothing to say");
+    gpu_texture_release(&g_ctx, tex);
+    return 0;
+}
+
+fn test_ktx2_into_layers(): i64 {
+    wf_install(&g_table, &g_ctx);
+    # the issue's own case: a BC7 file with all levels into the second layer
+    _tf_into_each(gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0), 145, 16, 16, "BC7, a cube of 5 levels");
+    _tf_into_each(gpu_texture_create_2d_array_mipped(&g_ctx, 20, 12, MABDA_TEXFMT_BC7_SRGB, 3, 0), 146, 20, 12,
+      "BC7 sRGB, 3 layers of 20 x 12 with 5 levels: cut blocks");
+    _tf_into_each(gpu_texture_create_2d_array_mipped(&g_ctx, 20, 12, MABDA_TEXFMT_RGBA8, 3, 4), 37, 20, 12,
+      "RGBA8, 3 layers with 4 levels of 5");
+    _tf_into_each(gpu_texture_create_2d_array(&g_ctx, 12, 8, MABDA_TEXFMT_BC1, 4), 133, 12, 8,
+      "BC1, 4 layers, one level");
+    _tf_into_each(gpu_texture_create_cube(&g_ctx, 8, MABDA_TEXFMT_RGBA16F, 0), 97, 8, 8, "RGBA16F, a cube");
+    _tf_into_each(gpu_texture_create_2d_fmt_mipped(&g_ctx, 16, 8, MABDA_TEXFMT_BC3, 0), 137, 16, 8,
+      "BC3, a 2D texture: layer 0");
+    _tf_into_each(gpu_texture_create_2d_sampleable(&g_ctx, 5, 7, MABDA_TEXFMT_RGBA8), 37, 5, 7, "RGBA8, one level");
+    # a view counts from its first level and layer, and the file has the view's levels
+    var cube = gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0);
+    var face = gpu_texture_view_create(&g_ctx, cube, GPU_VIEW_2D, 0, 5, 3, 1);
+    _tf_mark_all(cube);
+    var n = _tf_ktx2(145, 16, 16, 5, 0, 0, 1);
+    assert_eq(gpu_texture_load_ktx2_into(&g_ctx, face, 0, &g_file, n), 0, "through a view of face 3");
+    assert_eq(_tf_wrong(cube, 3), 0, "  into face 3, and nowhere else");
+    var small = gpu_texture_view_create(&g_ctx, cube, GPU_VIEW_2D, 2, 1, 4, 1);
+    _tf_mark_all(cube);
+    n = _tf_ktx2(145, 4, 4, 1, 0, 0, 1);
+    assert_eq(gpu_texture_load_ktx2_into(&g_ctx, small, 0, &g_file, n), 0, "a file of 4 x 4 through a view of level 2");
+    assert_eq(load8(wf_slice(cube, 2, 4)) & 0xFF, _tf_byte(0, 0), "  into level 2 of face 4");
+    assert_eq(load8(wf_slice(cube, 2, 4) + 15) & 0xFF, _tf_byte(0, 15), "  all of it");
+    memset(wf_slice(cube, 2, 4), _tf_mark(4, 2), 16);
+    assert_eq(_tf_wrong(cube, 0 - 1), 0, "  and nothing else");
+    gpu_texture_view_release(&g_ctx, face);
+    gpu_texture_view_release(&g_ctx, small);
+    gpu_texture_release(&g_ctx, cube);
+    wf_uninstall();
+    return 0;
+}
+
+# ---- what does not fit ----
+# `rc`, what a load answered: the code, words with `why` in them, and a texture as it was.
+var g_cube = 0;      # BC7, 16 x 16 with 5 levels, marked
+fn _tf_says(text): i64 {
+    var msg = gpu_last_error_message();
+    var n = strlen(text);
+    for (var i = 0; i + n <= strlen(msg); i = i + 1) {
+        if (memeq(msg + i, text, n) == 1) { return 1; }
+    }
+    return 0;
+}
+fn _tf_no(rc, code, why, name): i64 {
+    assert_eq(rc, code, name);
+    assert_eq(gpu_last_error(), code, "  recorded");
+    assert_eq(_tf_says(why), 1, "  with its reason");
+    assert_eq(wf_writes(), 0, "  nothing was written");
+    assert_eq(_ktx2_maps_live, 0, "  and nothing stays unpacked");
+    gpu_error_clear();
+    wf_count_from_0();
+    return 0;
+}
+fn _tf_load(tex, layer, n): i64 { return gpu_texture_load_ktx2_into(&g_ctx, tex, layer, &g_file, n); }
+
+# A decoder that gives the bytes of _tf_byte and fails from its call number `_tf_dec_bad` on (-1: never).
+var _tf_dec_n = 0;
+var _tf_dec_bad = 0 - 1;
+fn _tf_zstd(src, src_len, dst, cap): i64 {
+    var level = load8(src);
+    for (var i = 0; i < cap; i = i + 1) { store8(dst + i, _tf_byte(level, i)); }
+    _tf_dec_n = _tf_dec_n + 1;
+    if (_tf_dec_n - 1 == _tf_dec_bad) { return cap - 1; }
+    return cap;
+}
+# The file of _tf_ktx2 as a packed one: 8 bytes a level, the first is its number.
+fn _tf_packed(vk, w, h, levels): i64 {
+    _tf_ktx2(vk, w, h, levels, KTX2_SC_ZSTD, 0, 1);
+    var at = 80 + levels * 24;
+    for (var l = 0; l < levels; l = l + 1) {
+        store64(&g_file + 80 + l * 24, at + l * 8);
+        store64(&g_file + 88 + l * 24, 8);
+        store64(&g_file + at + l * 8, l);
+    }
+    return at + levels * 8;
+}
+
+fn test_ktx2_into_refusals(): i64 {
+    var te = GPU_ERR_TEXTURE;
+    var cpe = GPU_ERR_CONTAINER_PARSE;
+    var fu = GPU_ERR_FORMAT_UNSUPPORTED;
+    wf_install(&g_table, &g_ctx);
+    g_cube = gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0);
+    _tf_mark_all(g_cube);
+    gpu_error_clear();
+    var n = _tf_ktx2(145, 16, 16, 5, 0, 0, 1);
+    # what the call itself lacks
+    _tf_no(gpu_texture_load_ktx2_into(0, g_cube, 1, &g_file, n), GPU_ERR_OTHER, "null ctx", "no context");
+    _tf_no(_tf_load(0, 1, n), GPU_ERR_OTHER, "null texture", "no texture");
+    var empty: i64[32];
+    memset(&empty, 0, GPU_CONTEXT_SIZE);
+    _tf_no(gpu_texture_load_ktx2_into(&empty, g_cube, 1, &g_file, n), GPU_ERR_OTHER, "no backend", "no backend");
+    # the place
+    _tf_no(_tf_load(g_cube, 6, n), te, "the layer is outside", "layer 6 of 6");
+    _tf_no(_tf_load(g_cube, 0x7FFFFFFFFFFFFFFF, n), te, "the layer is outside", "the largest layer there is");
+    _tf_no(_tf_load(g_cube, 0 - 1, n), te, "a negative layer", "layer -1");
+    var gone = gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0);
+    gpu_texture_release(&g_ctx, gone);
+    _tf_no(_tf_load(gone, 1, n), te, "was released", "a released texture");
+    # the file is good, and does not fit
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(146, 16, 16, 5, 0, 0, 1)), te, "format is not", "the sRGB twin");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(37, 16, 16, 5, 0, 0, 1)), te, "format is not", "RGBA8 for BC7");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 8, 16, 5, 0, 0, 1)), te, "width is not", "half as wide");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 16, 12, 5, 0, 0, 1)), te, "height is not", "12 of 16 high");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 16, 16, 4, 0, 0, 1)), te, "another number of levels", "4 levels for 5");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 16, 16, 1, 0, 0, 6)), te, "layers or faces of its own",
+      "a cube as a file");
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 16, 16, 1, 0, 6, 1)), te, "layers or faces of its own",
+      "an array as a file");
+    var plain = gpu_texture_create_2d_fmt_mipped(&g_ctx, 16, 16, MABDA_TEXFMT_RGBA8, 0);
+    _tf_no(_tf_load(plain, 0, _tf_ktx2(37, 16, 16, 0, 0, 0, 1)), te, "wants the others made",
+      "levelCount 0 for 5 levels");
+    _tf_no(_tf_load(plain, 1, _tf_ktx2(37, 16, 16, 5, 0, 0, 1)), te, "the layer is outside", "layer 1 of a 2D texture");
+    var flat = gpu_texture_create_2d_sampleable(&g_ctx, 16, 16, MABDA_TEXFMT_RGBA8);
+    assert_eq(_tf_load(flat, 0, _tf_ktx2(37, 16, 16, 0, 0, 0, 1)), 0, "levelCount 0 into a texture of one level goes");
+    wf_count_from_0();
+    # mabda does not read it
+    _tf_no(_tf_load(g_cube, 1, _tf_ktx2(145, 16, 16, 5, KTX2_SC_BASISLZ, 0, 1)), fu, "does not load", "BasisLZ");
+    gpu_ktx2_set_zstd_decoder(0);
+    _tf_no(_tf_load(g_cube, 1, _tf_packed(145, 16, 16, 5)), fu, "gpu_ktx2_set_zstd_decoder", "zstd without a decoder");
+    store32(&g_file + 44, KTX2_SC_ZLIB);
+    _tf_no(_tf_load(g_cube, 1, 80 + 5 * 32), fu, "gpu_ktx2_set_zlib_decoder", "zlib without one");
+    # the file is damaged
+    _tf_no(_tf_load(g_cube, 1, 79), cpe, "malformed", "79 bytes");
+    n = _tf_ktx2(145, 16, 16, 5, 0, 0, 1);
+    _tf_no(_tf_load(g_cube, 1, n - 1), cpe, "not in the file", "one byte short: level 0 is the last in the file");
+    for (var l = 0; l < 5; l = l + 1) {
+        n = _tf_ktx2(145, 16, 16, 5, 0, 0, 1);
+        store64(&g_file + 80 + l * 24, n - 15);
+        _tf_no(_tf_load(g_cube, 1, n), cpe, "not in the file", "a level that runs past the end");
+    }
+    # packed, and only the last level is bad: found before the first write
+    gpu_ktx2_set_zstd_decoder(&_tf_zstd);
+    n = _tf_packed(145, 16, 16, 5);
+    for (var bad = 0; bad < 5; bad = bad + 1) {
+        _tf_dec_n = 0;
+        _tf_dec_bad = bad;
+        _tf_no(_tf_load(g_cube, 1, n), cpe, "did not decode", "one level does not unpack");
+        assert_eq(_tf_dec_n, bad + 1, "  and no level after it is tried");
+    }
+    _tf_dec_bad = 0 - 1;
+    var all = 256 + 64 + 16 + 16 + 16;
+    gpu_ktx2_set_max_decoded_bytes(all - 1);
+    _tf_no(_tf_load(g_cube, 1, n), GPU_ERR_OUT_OF_MEMORY, "past the budget", "one byte past the budget");
+    gpu_ktx2_set_max_decoded_bytes(all);
+    assert_eq(_tf_wrong(g_cube, 0 - 1), 0, "after all of that every face is as it was");
+    assert_eq(_tf_load(g_cube, 1, n), 0, "exactly the budget goes");
+    assert_eq(_tf_wrong(g_cube, 1), 0, "  into face 1");
+    assert_eq(_ktx2_maps_live, 0, "  and every level is given back");
+    gpu_ktx2_set_max_decoded_bytes(0);
+    gpu_ktx2_set_zstd_decoder(0);
+    assert_eq(wf_bad(), 0, "wgpu has nothing to say");
+    wf_uninstall();
+    return 0;
+}
+
+# BC1_RGB: an index 3 of a three-colour block reads as black there and as a hole in mabda's BC1. In the last
+# level alone, and nothing is written.
+fn test_ktx2_into_bc1_rgb(): i64 {
+    wf_install(&g_table, &g_ctx);
+    var tex = gpu_texture_create_2d_array_mipped(&g_ctx, 16, 16, MABDA_TEXFMT_BC1, 2, 0);
+    _tf_mark_all(tex);
+    gpu_error_clear();
+    for (var k = 0; k < 2; k = k + 1) {
+        var n = _tf_ktx2(131, 16, 16, 5, 0, 0, 1);
+        for (var at = 80 + 5 * 24; at < n; at = at + 8) {
+            store32(&g_file + at, 0x0000FFFF);        # c0 > c1: four colours, where no index differs
+            store32(&g_file + at + 4, 0xE4E4E4E4);
+        }
+        if (k == 0) {
+            var last = load64(&g_file + 80 + 4 * 24);
+            store32(&g_file + last, 0xFFFF0000);      # c0 < c1, and index 3 in the one texel of level 4
+            store32(&g_file + last + 4, 0x3);
+            _tf_no(_tf_load(tex, 1, n), GPU_ERR_FORMAT_UNSUPPORTED, "BC1_RGB", "a hole in the last level");
+            assert_eq(_tf_wrong(tex, 0 - 1), 0, "  every layer is as it was");
+        } else {
+            assert_eq(_tf_load(tex, 1, n), 0, "without it the file goes as BC1");
+            assert_eq(wf_writes(), 5, "  all five levels");
+        }
+    }
+    wf_uninstall();
+    return 0;
+}
+
+# The real packed files through sankoch, each into layer 2 of 3 (the good ones), or refused.
+fn test_ktx2_into_packed(): i64 {
+    wf_install(&g_table, &g_ctx);
+    gpu_ktx2_set_zstd_decoder(&zstd_decompress);
+    gpu_ktx2_set_zlib_decoder(&zlib_decompress_capped);
+    var good = 0;
+    var bad = 0;
+    for (var k = 0; k < KTX2SC_COUNT; k = k + 1) {
+        var n = ktx2sc_build(k, &g_file);
+        var fmt = mabda_texfmt_from_vk_format(load32(&g_file + 12));
+        if (load32(&g_file + 32) > 1 || load32(&g_file + 36) > 1) { continue; }   # layers of its own: above
+        if (fmt < 0) { continue; }
+        var w = load32(&g_file + 20);
+        var h = load32(&g_file + 24);
+        var levels = load32(&g_file + 40);
+        var tex = gpu_texture_create_2d_array_mipped(&g_ctx, w, h, fmt, 3, levels);
+        _tf_mark_all(tex);
+        gpu_error_clear();
+        var rc = _tf_load(tex, 2, n);
+        assert_eq(rc, ktx2sc_expect(k), ktx2sc_name(k));
+        assert_eq(_ktx2_maps_live, 0, "  every level is given back");
+        if (rc == 0) {
+            var wrong = 0;
+            for (var l = 0; l < levels; l = l + 1) {
+                for (var i = 0; i < wf_slice_bytes(tex, l); i = i + 1) {
+                    if ((load8(wf_slice(tex, l, 2) + i) & 0xFF) != ktx2sc_payload_byte(ktx2sc_seed(k), l, i)) {
+                        wrong = wrong + 1;
+                    }
+                }
+                memset(wf_slice(tex, l, 2), _tf_mark(2, l), wf_slice_bytes(tex, l));
+            }
+            assert_eq(wrong, 0, "  the formula's bytes in layer 2");
+            good = good + 1;
+        } else {
+            assert_eq(gpu_last_error(), rc, "  recorded");
+            assert_eq(wf_writes(), 0, "  nothing was written");
+            bad = bad + 1;
+        }
+        assert_eq(_tf_wrong(tex, 0 - 1), 0, "  and nothing else touched");
+        gpu_texture_release(&g_ctx, tex);
+    }
+    assert_eq(good >= 3 && bad >= 5, true, "three good files or more, and five bad ones");
+    gpu_ktx2_set_zstd_decoder(0);
+    gpu_ktx2_set_zlib_decoder(0);
+    wf_uninstall();
+    return 0;
+}
+
+# A thousand loads into a layer take nothing from the bump heap, packed or not.
+fn test_ktx2_into_heap(): i64 {
+    wf_install(&g_table, &g_ctx);
+    gpu_ktx2_set_zstd_decoder(&_tf_zstd);
+    var tex = gpu_texture_create_2d_array_mipped(&g_ctx, 8, 8, MABDA_TEXFMT_BC7, 2, 0);
+    for (var packed = 0; packed < 2; packed = packed + 1) {
+        var n = 0;
+        if (packed == 1) { n = _tf_packed(145, 8, 8, 4); } else { n = _tf_ktx2(145, 8, 8, 4, 0, 0, 1); }
+        var failed = _tf_load(tex, 1, n);
+        var before = alloc_used();
+        for (var i = 0; i < 1000; i = i + 1) { failed = failed | _tf_load(tex, i & 1, n); }
+        assert_eq(failed, 0, "a thousand loads into a layer");
+        assert_eq(alloc_used() - before, 0, "  0 bytes of the bump heap");
+    }
+    assert_eq(_ktx2_maps_live, 0, "every level is given back");
+    gpu_ktx2_set_zstd_decoder(0);
+    wf_uninstall();
+    return 0;
+}
+
+# ---- the native backends ----
+# Records over host memory: native AMD writes a 2D texture's levels through its level write and a layer of an
+# array or cube through its layer write, and NVIDIA, which has neither, the whole texture.
+var g_amd: i64[32];
+var g_mem: i64[2048];
+var g_rec: i64[9];
+
+fn _tf_native(kind): i64 {
+    memset(&g_amd, 0, GPU_CONTEXT_SIZE);
+    if (kind == BACKEND_KIND_AMD) { store64(&g_amd + 32, backend_native_new()); }
+    if (kind == BACKEND_KIND_NVIDIA) { store64(&g_amd + 32, backend_nvidia_new()); }
+    memset(&g_mem, 0xA5, 16384);
+    memset(&g_rec, 0, 72);
+    return 0;
+}
+
+fn test_ktx2_into_native(): i64 {
+    # a BC7 chain of 16 x 12: 5 levels in one piece of linear storage
+    _tf_native(BACKEND_KIND_AMD);
+    store64(&g_rec + NATIVE_TEX_FIELD_ADDR, &g_mem);
+    store64(&g_rec + NATIVE_TEX_FIELD_SIZE, native_tex_chain_size(MABDA_TEXFMT_BC7, 16, 12, 5));
+    store64(&g_rec, 1);
+    store32(&g_rec + NATIVE_TEX_FIELD_WIDTH, 16);
+    store32(&g_rec + NATIVE_TEX_FIELD_HEIGHT, 12);
+    store32(&g_rec + NATIVE_TEX_FIELD_FMT, MABDA_TEXFMT_BC7);
+    store32(&g_rec + NATIVE_TEX_FIELD_MIP_COUNT, 5);
+    var n = _tf_ktx2(145, 16, 12, 5, 0, 0, 1);
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 0, &g_file, n), 0, "native AMD: a BC7 chain");
+    var wrong = 0;
+    for (var l = 0; l < 5; l = l + 1) {
+        var off = native_tex_level_offset(MABDA_TEXFMT_BC7, 16, 12, l);
+        var size = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, mip_level_dim(16, l), mip_level_dim(12, l));
+        for (var i = 0; i < size; i = i + 1) {
+            if ((load8(&g_mem + off + i) & 0xFF) != _tf_byte(l, i)) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "  every level at its place");
+    assert_eq(load8(&g_mem + native_tex_chain_size(MABDA_TEXFMT_BC7, 16, 12, 5)) & 0xFF, 0xA5,
+      "  nothing past the chain");
+    # four layers of 4 x 4 RGBA8, one level
+    _tf_native(BACKEND_KIND_AMD);
+    store64(&g_rec, 1);
+    store64(&g_rec + NATIVE_TEX_FIELD_ADDR, &g_mem);
+    store64(&g_rec + NATIVE_TEX_FIELD_SIZE, 64);
+    store32(&g_rec + NATIVE_TEX_FIELD_WIDTH, 4);
+    store32(&g_rec + NATIVE_TEX_FIELD_HEIGHT, 4);
+    native_tex_set_slice_count(&g_rec, 4);
+    n = _tf_ktx2(37, 4, 4, 1, 0, 0, 1);
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 2, &g_file, n), 0, "native AMD: layer 2 of 4");
+    wrong = 0;
+    for (var b = 0; b < 320; b = b + 1) {
+        var want = 0xA5;
+        if (b >= 128 && b < 192) { want = _tf_byte(0, b - 128); }
+        if ((load8(&g_mem + b) & 0xFF) != want) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "  and no other layer");
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 2, &g_file, _tf_ktx2(37, 4, 4, 3, 0, 0, 1)), GPU_ERR_TEXTURE,
+      "  its arrays have one level: a file with three does not fit");
+    store64(&g_rec, 0);
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 2, &g_file, n), GPU_ERR_TEXTURE, "  a released one");
+    # NVIDIA: RGBA8, one level, one layer
+    _tf_native(BACKEND_KIND_NVIDIA);
+    store64(&g_rec + NV_TEX_HANDLE, 3);
+    store64(&g_rec + NV_TEX_ADDR, &g_mem);
+    store64(&g_rec + NV_TEX_SIZE, 9 * 5 * 4);
+    store32(&g_rec + NV_TEX_WIDTH, 9);
+    store32(&g_rec + NV_TEX_HEIGHT, 5);
+    store32(&g_rec + NV_TEX_FMT, MABDA_TEXFMT_RGBA8);
+    n = _tf_ktx2(37, 9, 5, 1, 0, 0, 1);
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 0, &g_file, n), 0, "NVIDIA: an RGBA8 file of one level");
+    wrong = 0;
+    for (var c = 0; c < 180; c = c + 1) { if ((load8(&g_mem + c) & 0xFF) != _tf_byte(0, c)) { wrong = wrong + 1; } }
+    assert_eq(wrong, 0, "  all of it");
+    assert_eq(load8(&g_mem + 180) & 0xFF, 0xA5, "  nothing past it");
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 1, &g_file, n), GPU_ERR_TEXTURE, "  it has one layer");
+    assert_eq(_tf_says("the layer is outside"), 1, "  and says so");
+    return 0;
+}
+
+# A backend without the write for such a texture refuses before it unpacks, and a write that fails half way ends the
+# load with its code: what was unpacked is given back.
+var _tf_w_n = 0;
+fn _tf_w_info(ctx, t, out): i64 {
+    store64(out + _TEX_INFO_WIDTH, 16);
+    store64(out + _TEX_INFO_HEIGHT, 16);
+    store64(out + _TEX_INFO_FORMAT, MABDA_TEXFMT_BC7);
+    store64(out + _TEX_INFO_LEVELS, 5);
+    store64(out + _TEX_INFO_LAYERS, 2);
+    return 0;
+}
+fn _tf_w_write(ctx, tex, layer, level, src, n): i64 {
+    _tf_w_n = _tf_w_n + 1;
+    if (_tf_w_n == 3) { return GPU_ERR_DEVICE_LOST; }
+    return 0;
+}
+fn test_ktx2_into_write_fails(): i64 {
+    var b = backend_new();
+    memset(&g_amd, 0, GPU_CONTEXT_SIZE);
+    store64(&g_amd + 32, b);
+    gpu_ktx2_set_zstd_decoder(&_tf_zstd);
+    _tf_dec_n = 0;
+    var n = _tf_packed(145, 16, 16, 5);
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 1, &g_file, n), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "a backend that does not say what a texture is");
+    assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "  recorded");   #skip-lint
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_INFO, &_tf_w_info);
+    gpu_error_clear();
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 1, &g_file, n), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "one without the write");
+    assert_eq(_tf_says("writes no such texture"), 1, "  with its reason");
+    assert_eq(_tf_dec_n, 0, "  nothing was unpacked for it");
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, &_tf_w_write);
+    assert_eq(gpu_texture_load_ktx2_into(&g_amd, &g_rec, 1, &g_file, n), GPU_ERR_DEVICE_LOST, "the third write fails");
+    assert_eq(_tf_w_n, 3, "  no write after it");
+    assert_eq(_tf_dec_n, 5, "  all five levels had been unpacked");
+    assert_eq(_ktx2_maps_live, 0, "  and are given back");
+    gpu_ktx2_set_zstd_decoder(0);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     test_ktx2_info();
     test_ktx2_info_formats();
     test_ktx2_info_refusals();
+    test_ktx2_into_layers();
+    test_ktx2_into_refusals();
+    test_ktx2_into_bc1_rgb();
+    test_ktx2_into_packed();
+    test_ktx2_into_heap();
+    test_ktx2_into_native();
+    test_ktx2_into_write_fails();
     return assert_summary();
 }
 
