@@ -16,7 +16,9 @@
 # 3. BOTH. A program whose libraries want mabda in two sizes, one dist/mabda.cyr and one
 #    dist/mabda-blocks.cyr, names the whole one itself. It then gets that one alone, and builds
 #    without a duplicate definition.
-# `--self-test` runs 1 and 2 on throwaway trees, good and bad.
+# 4. NOTICES. A bundle with a table that somebody else wrote holds that one's notice, whole, above the
+#    table and in the same module: who takes a bundle alone never sees the LICENSE-* files beside it.
+# `--self-test` runs 1, 2 and 4 on throwaway trees, good and bad.
 set -u
 
 CYRIUS=${CYRIUS:-cyrius}
@@ -112,6 +114,57 @@ check_both() {
     return 0
 }
 
+# The function at a table | a line of its copyright | the file with the notice, in the root.
+NOTICES='_bc7_init|Copyright (c) Microsoft Corporation.|LICENSE-DIRECTXTEX
+_native_block256_2d|Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.|LICENSE-MESA
+native_sdma_build_copy_tiled|Copyright 2025 Valve Corporation|LICENSE-MESA
+_s75_raw|Copyright © 2025 Red Hat.|LICENSE-MESA
+native_nv_bl_block_h_log2|Copyright © 2024 Collabora, Ltd.|LICENSE-MESA'
+
+# notice BUNDLE FUNCTION COPYRIGHT LICENSE -> 0 the notice is there, 1 it is not, 3 no such function.
+# The words are LICENSE's from "Permission is hereby granted" to the end, each on its own line.
+notice() {
+    awk -v fn="fn $2(" -v who="$3" '
+        FNR == NR { if (/^Permission is hereby granted/) on = 1
+                    if (on) want[++k] = $0
+                    next }
+        /^# --- .* ---$/ { line = 0; seen = 0; got = 0 }
+        index($0, fn) == 1 { found = 1; if (got) { good = 1 }; exit }
+        {
+            t = $0
+            if (sub(/^# ?/, "", t)) {
+                if (t == who) { seen = 1; line = 0 }
+                if (seen && line < k) { line = (t == want[line + 1]) ? line + 1 : (t == want[1]) }
+                if (seen && line == k) got = 1
+            } else { seen = 0; line = 0 }
+        }
+        END { if (k < 15) exit 2; if (!found) exit 3; exit !good }' "$4" "$1"
+}
+
+check_notices() {
+    n_bad=0
+    n_n=0
+    for b in $(bundles "$1"); do
+        [ -f "$1/dist/$b.cyr" ] || { echo "  FAIL dist/$b.cyr is not there: run \`make dist\`"; n_bad=1; continue; }
+        while IFS='|' read -r fn who lic; do
+            notice "$1/dist/$b.cyr" "$fn" "$who" "$1/$lic"
+            case $? in
+                0) n_n=$((n_n + 1)) ;;
+                3) ;;
+                *) echo "  FAIL dist/$b.cyr has $fn without \"$who\" and the words of $lic above it"; n_bad=1 ;;
+            esac
+        done <<LIST
+$NOTICES
+LIST
+    done
+    # the core has all five tables and the small bundle one: a name that changed would pass unseen
+    if [ "$n_bad" -eq 0 ] && [ "$n_n" -lt "${2:-6}" ]; then
+        echo "  FAIL only $n_n tables of others were found in the bundles, of ${2:-6}"; n_bad=1
+    fi
+    [ "$n_bad" -ne 0 ] || echo "  ok   the notices of others stand at their tables, $n_n in all bundles"
+    return $n_bad
+}
+
 if [ "${1:-}" = --self-test ]; then
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/mabda-bundles-XXXXXX") || exit 2
     trap 'rm -rf "$tmp"' EXIT
@@ -121,7 +174,7 @@ if [ "${1:-}" = --self-test ]; then
     tree() {
         mkdir -p "$tmp/$1/dist" "$tmp/$1/tests/bundles" || exit 2
         cp -R lib "$tmp/$1/lib" && cp dist/mabda-blocks.cyr "$tmp/$1/dist/" || exit 2
-        cp tests/bundles/blocks_alone.cyr "$tmp/$1/tests/bundles/" || exit 2
+        cp tests/bundles/blocks_alone.cyr "$tmp/$1/tests/bundles/" && cp LICENSE-* "$tmp/$1/" || exit 2
         { grep '^cyrius = ' cyrius.cyml | sed '1i [package]\nname = "mabda"\nversion = "1.0.0"\nlanguage = "cyrius"'
           printf '[lib.blocks]\nmodules = []\n'; } > "$tmp/$1/cyrius.cyml"
     }
@@ -150,6 +203,16 @@ if [ "${1:-}" = --self-test ]; then
     tree wrong      # a decoder that gives something else
     sed -i 's/^fn _bcn_third(a, b): i64 {.*/fn _bcn_third(a, b): i64 { return 0; }/' "$tmp/wrong/dist/mabda-blocks.cyr"
     case_of wrong check_blocks 1 "ended with"
+    one_notice() { check_notices "$1" 1; }
+    case_of good one_notice 0 "1 in all bundles"
+    for cut in '/^# Copyright (c) Microsoft/d' '/^# copies or substantial portions/d' '/^# Permission is hereby/,/^# SOFTWARE$/d'; do
+        tree quiet      # a bundle whose notice lost its first line, one in the middle, or all but the first
+        sed -i "$cut" "$tmp/quiet/dist/mabda-blocks.cyr"
+        case_of quiet one_notice 1 "has _bc7_init without"
+    done
+    tree renamed    # the table under another name: not found is not clean
+    sed -i 's/_bc7_init/_bc7_start/g' "$tmp/renamed/dist/mabda-blocks.cyr"
+    case_of renamed one_notice 1 "only 0 tables"
     [ $st_bad -eq 0 ] || { echo "check-bundles --self-test: FAILED"; exit 1; }
     echo "check-bundles --self-test: OK ($st_n cases)"
     exit 0
@@ -159,5 +222,6 @@ bad=0
 check_alone . || bad=1
 check_blocks . || bad=1
 check_both . || bad=1
+check_notices . || bad=1
 [ $bad -eq 0 ] || { echo "check-bundles: FAILED"; exit 1; }
 echo "check-bundles: OK"

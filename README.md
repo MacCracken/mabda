@@ -335,3 +335,11 @@ for the policy.
 ## License
 
 GPL-3.0-only
+
+Two parts of mabda are from others, both under the MIT license:
+
+- The partition and anchor tables of BC7 in `src/texture_bc7.cyr` are from Microsoft's DirectXTex. A
+  program that is built with that file, so also one with `dist/mabda.cyr` or `dist/mabda-blocks.cyr`, has
+  to have the notice in [LICENSE-DIRECTXTEX](LICENSE-DIRECTXTEX) in its documentation or beside it.
+- A few tables of the native backends are from Mesa. [LICENSE-MESA](LICENSE-MESA) says which, and holds
+  the notice that a program with `dist/mabda.cyr` has to have in the same way.
