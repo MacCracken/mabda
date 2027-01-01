@@ -1638,6 +1638,17 @@ build/native_ktx2_sc_load_e2e: programs/native_ktx2_sc_load_e2e.cyr $(PROG_DEPS)
 test-native-ktx2-sc-load-e2e: build/native_ktx2_sc_load_e2e
 	./build/native_ktx2_sc_load_e2e
 
+# 4.6.0 — parts of a texture on native AMD: written through the CPU's mapping, read by the texture unit.
+# A padded RGBA8 array after each of 24 parts, a part over a drawn target, and tiled BC7 layers, whose
+# parts are either refused and change nothing, or right.
+build/native_texture_rect_e2e: programs/native_texture_rect_e2e.cyr $(PROG_DEPS)
+	@mkdir -p build
+	$(CYRIUS) build programs/native_texture_rect_e2e.cyr $@
+
+.PHONY: test-native-texture-rect-e2e
+test-native-texture-rect-e2e: build/native_texture_rect_e2e
+	./build/native_texture_rect_e2e
+
 # 4.5.0 — BC7 against the Cezanne's texture unit: random blocks of every mode, and the CPU
 # encoder's output, sampled and compared texel by texel with mabda's CPU decode.
 build/native_bc7_e2e: programs/native_bc7_e2e.cyr $(PROG_DEPS)
