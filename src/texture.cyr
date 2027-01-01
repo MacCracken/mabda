@@ -281,6 +281,12 @@ fn _gpu_tex_fail(code, msg): i64 {
     return 0;
 }
 
+# 4.6.0: the same for the calls that return their code: a write, a region.
+fn _gpu_tex_refuse(code, msg): i64 {
+    _gpu_err_record(code, msg, 1);
+    return code;
+}
+
 # A create whose backend slot is empty (NVIDIA fills only the RGBA8 one).
 fn _gpu_tex_no_slot(msg): i64 {
     return _gpu_tex_fail(GPU_ERR_NOT_IMPLEMENTED, msg);   #skip-lint
@@ -411,23 +417,52 @@ fn gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mip_count): i64 {
     return fncall5(slot, ctx, width, height, fmt, mc);
 }
 
+# 0 when an array create takes these arguments, else the refusal recorded and its code.
+fn _gpu_tex_array_check(width, height, fmt, layers): i64 {
+    var rc = _gpu_tex_dims_check(width, height);
+    if (rc != 0) { return rc; }
+    if (layers < 1) { return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture: an array needs at least 1 layer"); }
+    if (layers > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {   # untrusted-layer bound
+        return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture: layers is past MABDA_MAX_TEXTURE_ARRAY_LAYERS (256)");
+    }
+    return _gpu_tex_fmt_check(fmt);
+}
+
 # v3.4 AA.0 — create a 2D ARRAY texture: `layers` slices of (width x height) in
-# `fmt`, single-level. A mipped array needs a mip count here: open work, with the
-# loaders' mipped arrays / cubes (docs/development/roadmap.md, "mipped array / cube loads").
+# `fmt`, one level each (gpu_texture_create_2d_array_mipped gives them smaller copies).
 # Returns a texture handle or 0 (invalid args, or the backend slot unfilled:
 # native AMD and wgpu fill it, NVIDIA does not), the reason recorded (4.5.3). # @public
 fn gpu_texture_create_2d_array(ctx, width, height, fmt, layers): i64 {
     if (ctx == 0) { return 0; }
-    if (_gpu_tex_dims_check(width, height) != 0) { return 0; }
-    if (layers < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: an array needs at least 1 layer"); }
-    if (layers > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {   # untrusted-layer bound
-        return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: layers is past MABDA_MAX_TEXTURE_ARRAY_LAYERS (256)");
-    }
-    if (_gpu_tex_fmt_check(fmt) != 0) { return 0; }
+    if (_gpu_tex_array_check(width, height, fmt, layers) != 0) { return 0; }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY);
     if (slot == 0) { return _gpu_tex_no_slot("texture: this backend has no array create"); }
     return fncall5(slot, ctx, width, height, fmt, layers);
+}
+
+# 4.6.0 — a 2D array whose layers have smaller copies: `layers` slices of (width x height) in `fmt`,
+# mip_count levels (0 = the full chain, as in the other creates). Each layer and level is written with
+# gpu_texture_write_layer_level, or levels 1 and on are made from level 0 with
+# gpu_texture_generate_mipmaps (for the formats that it takes). The default view is a 2D array over
+# every level and layer, which a shader declares as texture_2d_array. Returns a texture handle, or 0
+# with the reason recorded. One level, asked for or because the picture is 1 x 1, is what
+# gpu_texture_create_2d_array makes, on native AMD too. More than one is wgpu's: native AMD's arrays have
+# one level, and NVIDIA has no arrays (the not-impl error). # @public
+fn gpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers, mip_count): i64 {
+    if (ctx == 0) { return 0; }
+    if (_gpu_tex_array_check(width, height, fmt, layers) != 0) { return 0; }
+    var full = mip_level_count(width, height);
+    var mc = if (mip_count == 0) { full } else { mip_count };
+    if (mc < 1) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: a negative mip_count"); }
+    if (mc > full) { return _gpu_tex_fail(GPU_ERR_TEXTURE, "texture: mip_count is past the natural chain"); }
+    var b = gpu_ctx_backend(ctx);
+    var one = backend_get_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY);
+    if (one == 0) { return _gpu_tex_no_slot("texture: this backend has no array create"); }
+    if (mc == 1) { return fncall5(one, ctx, width, height, fmt, layers); }
+    var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY_MIPPED);
+    if (slot == 0) { return _gpu_tex_no_slot("texture: this backend's arrays have one level (pass mip_count 1)"); }
+    return fncall6(slot, ctx, width, height, fmt, layers, mc);
 }
 
 # v3.4 AA.0 — create a CUBEMAP texture: 6 faces of (size x size) in `fmt`,
@@ -456,15 +491,94 @@ fn gpu_texture_create_cube(ctx, size, fmt, mip_count): i64 {
 # slot dispatch is fncall6 (Cyrius-to-Cyrius, like gpu_compute_dispatch). The
 # extern-C "fncall6 hazard" was itself disproven in cyrius 6.3.26 (a %fs/TLS
 # issue, not an ABI bug); a Cyrius backend filler was never affected regardless.
-# Returns 0 on success, else a GPU_ERR_* (the not-impl error if the slot is unfilled). # @public
+# Returns 0 on success, else a GPU_ERR_* (the not-impl error if the slot is unfilled), the reason
+# recorded (here since 4.6.0). # @public
 fn gpu_texture_write_layer_level(ctx, tex, layer, level, src, n): i64 {
-    if (ctx == 0)  { return GPU_ERR_OTHER; }
-    if (layer < 0) { return GPU_ERR_TEXTURE; }
-    if (level < 0) { return GPU_ERR_TEXTURE; }
+    if (ctx == 0)  { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
+    if (layer < 0) { return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: a negative layer"); }
+    if (level < 0) { return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: a negative level"); }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (slot == 0) {
+        return _gpu_tex_refuse(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture write: this backend writes no single layers");
+    }
     return fncall6(slot, ctx, tex, layer, level, src, n);
+}
+
+# ================================================================
+# 4.6.0 — write a part of a texture
+# ================================================================
+# Both calls go through here: the one place where a region is checked, by the one rule for blocks
+# (_tex_region_check, src/texture_format.cyr). The backend gets a region that fits and refuses only what
+# it alone knows. Nothing is written by a call that refuses.
+fn _gpu_texture_write_region(ctx, tex, level, x, y, z, w, h, d, src, n): i64 {
+    if (ctx == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
+    if (tex == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null texture"); }
+    if (src == 0) { return _gpu_tex_refuse(GPU_ERR_BUFFER, "texture write: null source"); }
+    var b = gpu_ctx_backend(ctx);
+    if (b == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: the context has no backend"); }
+    var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION);
+    if (slot == 0) {
+        return _gpu_tex_refuse(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture write: this backend writes no regions");
+    }
+    var info[48];
+    if (_gpu_texture_info(ctx, tex, &info) != 0) {
+        return _gpu_tex_refuse(GPU_ERR_TEXTURE,
+          "texture write: the texture was released (or is a surface frame already shown)");
+    }
+    var fmt = load64(&info + _TEX_INFO_FORMAT);
+    if (mabda_texfmt_is_depth(fmt) == 1) {
+        return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: depth is written by rendering");
+    }
+    if (level < 0 || level >= load64(&info + _TEX_INFO_LEVELS)) {
+        return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: the level is outside the texture's mip levels");
+    }
+    # What z counts: a 3D texture's slices, which halve with the level, or layers, which do not.
+    var zs = load64(&info + _TEX_INFO_LAYERS);
+    if (load64(&info + _TEX_INFO_DEPTH) != 0) { zs = mip_level_dim(load64(&info + _TEX_INFO_DEPTH), level); }
+    var part[48];
+    var rc = _tex_region_check(fmt, mip_level_dim(load64(&info + _TEX_INFO_WIDTH), level),
+      mip_level_dim(load64(&info + _TEX_INFO_HEIGHT), level), zs, x, y, z, w, h, d, n, &part);
+    if (rc != 0) { return _gpu_tex_refuse(rc, load64(&part + _TEX_PART_WHY)); }
+    var rq[80];
+    store64(&rq + _TEX_RQ_TEX, tex);
+    store64(&rq + _TEX_RQ_LEVEL, level);
+    store64(&rq + _TEX_RQ_X, x);
+    store64(&rq + _TEX_RQ_Y, y);
+    store64(&rq + _TEX_RQ_Z, z);
+    store64(&rq + _TEX_RQ_W, w);
+    store64(&rq + _TEX_RQ_H, h);
+    store64(&rq + _TEX_RQ_D, d);
+    store64(&rq + _TEX_RQ_SRC, src);
+    store64(&rq + _TEX_RQ_N, n);
+    return fncall2(slot, ctx, &rq);
+}
+
+# Write `w` x `h` texels at (x, y) of one `level` of one `layer` (an array's layer, a cube's face, a 3D
+# texture's slice) and leave every other texel as it is. `src` holds the region in tight rows, and `n` is its size:
+# mabda_texfmt_data_size(fmt, w, h). Level and layer count from a view's first ones.
+# A compressed format is written in whole blocks: x and y lie on a block, and w and h are whole
+# blocks or end exactly at the level's edge (of a level 50 texels wide, 50 and 52 both mean all
+# of it). A level's smaller copies are not made again: write them too, or call
+# gpu_texture_generate_mipmaps. Like the other writes it lands in order with the work already
+# submitted. Returns 0, or a GPU_ERR_* with the reason recorded and nothing written:
+#   GPU_ERR_OTHER    a null ctx or texture
+#   GPU_ERR_BUFFER   a null source, or another `n`
+#   GPU_ERR_TEXTURE  a region, level or layer outside of the texture, a side that is not positive, a corner or
+#                    a side off the blocks, a released texture, a depth texture, a surface frame
+#   the not-impl error from a backend that cannot write the region # @public
+fn gpu_texture_write_rect(ctx, tex, layer, level, x, y, w, h, src, n): i64 {
+    return _gpu_texture_write_region(ctx, tex, level, x, y, layer, w, h, 1, src, n);
+}
+
+# The same for `d` layers, faces or slices at once, from number `z` on: a box of a 3D texture, or one
+# rectangle in several layers of an array or faces of a cube. `src` holds slice after slice without
+# gaps, and `n` is mabda_texfmt_data_size(fmt, w, h) x d. The rules and codes are
+# gpu_texture_write_rect's. # @public
+fn gpu_texture_write_box(ctx, tex, level, x, y, z, w, h, d, src, n): i64 {
+    return _gpu_texture_write_region(ctx, tex, level, x, y, z, w, h, d, src, n);
 }
 
 # v3.1 [M.6b]: fill mip levels 1..N-1 of `tex` by a 2x2 box-filter downsample
@@ -503,13 +617,17 @@ fn gpu_texture_generate_mipmaps(ctx, tex): i64 {
 # stores, for a mipped texture the whole padded chain (its pre-4.5.3 contract;
 # deprecated, native only). Returns 0 or a GPU_ERR_*: GPU_ERR_OTHER for a null ctx or
 # a ctx with no backend, the not-impl error for an unfilled slot (4.5.3 audit: it was
-# GPU_ERR_OTHER, unlike gpu_texture_write_level and the other texture dispatchers).
+# GPU_ERR_OTHER, unlike gpu_texture_write_level and the other texture dispatchers). 4.6.0: these
+# three record their reason too.
 fn gpu_texture_write(ctx, tex, src, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
+    if (ctx == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
     var b = gpu_ctx_backend(ctx);
-    if (b == 0) { return GPU_ERR_OTHER; }
+    if (b == 0) { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: the context has no backend"); }
     var slot = backend_get_slot(b, BACKEND_SLOT_TEXTURE_WRITE);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (slot == 0) {
+        return _gpu_tex_refuse(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture write: this backend has no texture write");
+    }
     return fncall4(slot, ctx, tex, src, n);
 }
 
@@ -518,13 +636,17 @@ fn gpu_texture_write(ctx, tex, src, n): i64 {
 # texture gpu_texture_write can't. Thin dispatcher: `tex` is an opaque
 # backend record here (a NativeTexture on native AMD, the WGPU_TEX_SIZE
 # record on wgpu), so the level-bounds + per-level-size validation lives in
-# the fillers that know the texture's representation. Returns 0|GPU_ERR_*.
+# the fillers that know the texture's representation. Returns 0|GPU_ERR_*, the reason recorded
+# (here since 4.6.0).
 fn gpu_texture_write_level(ctx, tex, level, src, n): i64 {
-    if (ctx == 0)  { return GPU_ERR_OTHER; }
-    if (level < 0) { return GPU_ERR_TEXTURE; }
+    if (ctx == 0)  { return _gpu_tex_refuse(GPU_ERR_OTHER, "texture write: null ctx"); }
+    if (level < 0) { return _gpu_tex_refuse(GPU_ERR_TEXTURE, "texture write: a negative level"); }
     var slot = backend_get_slot(gpu_ctx_backend(ctx),
       BACKEND_SLOT_TEXTURE_WRITE_LEVEL);
-    if (slot == 0) { return GPU_ERR_NOT_IMPLEMENTED; }   #skip-lint
+    if (slot == 0) {
+        return _gpu_tex_refuse(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+          "texture write: this backend writes no single levels");
+    }
     return fncall5(slot, ctx, tex, level, src, n);
 }
 
@@ -557,7 +679,10 @@ fn gpu_texture_release(ctx, tex): i64 {
 # gpu_texture_view_create, gpu_render_target_create* or gpu_surface_acquire_target
 # returns, on every backend. A view's size is its base level's. The context is the
 # one that made the handle: a handle is a backend record, laid out per backend.
+# 4.6.0: levels, layers and slices too. `out` is _TEX_INFO_SIZE bytes, 0 in whatever the call
+# did not fill (src/backend.cyr).
 fn _gpu_texture_info(ctx, t, out): i64 {
+    memset(out, 0, _TEX_INFO_SIZE);
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (t == 0) { return GPU_ERR_TEXTURE; }
     var b = gpu_ctx_backend(ctx);
@@ -578,21 +703,48 @@ fn _gpu_texture_info(ctx, t, out): i64 {
 
 # Width in texels, or 0 for a null or released handle (see above).
 fn gpu_texture_width(ctx, t): i64 {
-    var info[24];
+    var info[48];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
-    return load64(&info);
+    return load64(&info + _TEX_INFO_WIDTH);
 }
 
 # Height in texels, or 0 for a null or released handle (see above).
 fn gpu_texture_height(ctx, t): i64 {
-    var info[24];
+    var info[48];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
-    return load64(&info + 8);
+    return load64(&info + _TEX_INFO_HEIGHT);
 }
 
 # The MABDA_TEXFMT_* id, or -1 for a null or released handle (0 is RGBA8; see above).
 fn gpu_texture_format(ctx, t): i64 {
-    var info[24];
+    var info[48];
     if (_gpu_texture_info(ctx, t, &info) != 0) { return 0 - 1; }
-    return load64(&info + 16);
+    return load64(&info + _TEX_INFO_FORMAT);
+}
+
+# 4.6.0: how many mip levels `t` has, 1 for a texture without smaller copies, a target and a surface
+# frame. A view answers for the levels that it shows. 0 for a null or released handle (see above). # @public
+fn gpu_texture_levels(ctx, t): i64 {
+    var info[48];
+    if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
+    return load64(&info + _TEX_INFO_LEVELS);
+}
+
+# 4.6.0: how many array layers `t` has: a cube's faces are 6 layers, and a texture that is no array
+# has 1, a 3D texture too (its slices are gpu_texture_depth's). A view answers for the layers that
+# it shows. 0 for a null or released handle (see above). # @public
+fn gpu_texture_layers(ctx, t): i64 {
+    var info[48];
+    if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
+    return load64(&info + _TEX_INFO_LAYERS);
+}
+
+# 4.6.0: how many slices a 3D texture has at its first level (a view's: at the level it begins with;
+# the slices halve with each level, as width and height do). 1 for every other texture, on every
+# backend. 0 for a null or released handle (see above). # @public
+fn gpu_texture_depth(ctx, t): i64 {
+    var info[48];
+    if (_gpu_texture_info(ctx, t, &info) != 0) { return 0; }
+    if (load64(&info + _TEX_INFO_DEPTH) == 0) { return 1; }
+    return load64(&info + _TEX_INFO_DEPTH);
 }

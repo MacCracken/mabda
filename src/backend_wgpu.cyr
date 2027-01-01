@@ -496,15 +496,17 @@ fn _backend_wgpu_shader_module_release(ctx, shmod): i64 {
 #   +16: fmt      i64 MABDA_TEXFMT_*
 #   +24: width    u32 (of level base_mip)     +28: height u32
 #   +32: mips     u32 (levels it spans)       +36: layers u32 (array layers; 6 = cube)
-#   +40: samples  u32                         +44: kind   u32 (WGPU_TEX_KIND_*)
+#   +40: samples  u16    +42: slices u16 (a 3D texture's at base_mip, 0 = not one; 4.6.0)
+#   +44: kind     u32 (WGPU_TEX_KIND_*)
 #   +48: msaa     WGPUTexture: a multisampled colour target's (rendered into; +0
 #                 is then its 1-sample resolve texture)   +56: msaa view
 #   +64: base_mip u32 (a VIEW: its first level of +0)
 #   +68: base_layer u32 (a VIEW: its first layer of +0)
 #   +72: usage    u32 (WGPUTextureUsage)       +76: view dimension u32
-# 4.6.0 hands out the upper half of two words, 0 in every record so far: the u16 at +42 to a 3D
-# texture's slices, the u16 at +78 to a view's aspect. Who writes one narrows its word to the u16
-# below it, in the readers too.
+# 4.6.0 hands out the upper half of the word at +76, 0 in every record so far: the u16 at +78 to a
+# view's aspect. Who writes it narrows the view dimension to the u16 below it, in the readers too.
+# Layers and slices are two things, though wgpu has one field for both: a texture's layers are the
+# same at every level, a 3D texture's slices halve with each. So a 3D texture has 1 layer here.
 # Before 4.3.1 the backend had three 32-byte layouts (plain, mipped, array/cube)
 # that disagreed on where the width, height and format lived: a readback of a
 # mipped texture read its width as its format.
@@ -521,11 +523,18 @@ fn _wgpu_tex_width(t): i64      { return load32(t + 24); }
 fn _wgpu_tex_height(t): i64     { return load32(t + 28); }
 fn _wgpu_tex_mips(t): i64       { return load32(t + 32); }
 fn _wgpu_tex_layers(t): i64     { return load32(t + 36); }
-fn _wgpu_tex_samples(t): i64    { return load32(t + 40); }
+fn _wgpu_tex_samples(t): i64    { return load16(t + 40); }
 fn _wgpu_tex_kind(t): i64       { return load32(t + 44); }
 fn _wgpu_tex_base_mip(t): i64   { return load32(t + 64); }
 fn _wgpu_tex_base_layer(t): i64 { return load32(t + 68); }
 fn _wgpu_tex_usage_of(t): i64   { return load32(t + 72); }
+fn _wgpu_tex_is_3d(t): bool     { return load16(t + _WGPU_TEX_OFF_SLICES) != 0; }
+# What bounds the third number of a region at `level` (it counts from the record's first one): a 3D
+# texture's slices there, every other texture's layers.
+fn _wgpu_tex_zsize(t, level): i64 {
+    if (_wgpu_tex_is_3d(t) == 1) { return mip_level_dim(load16(t + _WGPU_TEX_OFF_SLICES), level); }
+    return _wgpu_tex_layers(t);
+}
 
 # 4.5.2 (soorat's L41): records come from a pool (src/resource.cyr) and a released
 # texture, target or view goes back to it. A surface frame's record belongs to its
@@ -548,7 +557,7 @@ fn _wgpu_tex_new(handle, view, fmt, w, h, mips, layers, samples, kind, usage, vd
     store32(t + 28, h);
     store32(t + 32, mips);
     store32(t + 36, layers);
-    store32(t + 40, samples);
+    store16(t + 40, samples);   # +42 stays 0: a 3D texture's maker sets its slices
     store32(t + 44, kind);
     store32(t + 72, usage);
     store32(t + 76, vdim);
@@ -698,7 +707,12 @@ fn _backend_wgpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mip_count
 # v3.4 AA.3b — a 2D array: `layers` slices, one level, a 2DArray default view
 # (what a texture_2d_array WGSL declaration samples).
 fn _backend_wgpu_texture_create_2d_array(ctx, width, height, fmt, layers): i64 {
-    return _wgpu_tex_create(ctx, width, height, fmt, 1, layers,
+    return _backend_wgpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers, 1);
+}
+
+# 4.6.0 — the same with `mip_count` levels; the view spans them all.
+fn _backend_wgpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers, mip_count): i64 {
+    return _wgpu_tex_create(ctx, width, height, fmt, mip_count, layers,
       WGPU_TEXTURE_VIEW_DIMENSION_2D_ARRAY, 0);
 }
 
@@ -768,28 +782,21 @@ fn _wgpu_tex_fail(code, msg): i64 {
     return code;
 }
 
-# Upload `n` bytes into (layer, level) of `tex`, relative to a view's base level
-# and layer. Block-aware: RGBA8, the render formats and the compressed formats
-# share it (bytesPerRow / rowsPerImage from the block geometry). WebGPU's
-# writeTexture has no 256-byte row alignment rule, so rows are tight.
+# ---- writes: the refusals that every one shares, the whole level, and the one tail ----
+# 4.6.0: each refusal records its reason with the code, as the reads have since 4.5.3 (the codes
+# are unchanged). Ten of them were bare, so gpu_last_error_message() held an older error.
 #
-# 4.5.3 audit: the copy extent is the level in whole blocks (wgpu's physical size), as
-# bytesPerRow and rowsPerImage already were. wgpu refuses a compressed copy whose
-# extent is not a block multiple, and the logical size was sent: a level under one
-# block (a full chain's 2 x 2 and 1 x 1) or one off the block grid (level 1 of a
-# 100 x 100) was dropped while this returned 0, the refusal only in the uncaptured-
-# error record, so a DDS / KTX2 chain loaded with those levels zero. Uncompressed
-# blocks are 1 x 1: their extent is unchanged. A record with no texture (a surface
-# frame once presented) is refused before wgpu, which would dereference the NULL.
-fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
-    if (ctx == 0) { return GPU_ERR_OTHER; }
-    if (tex == 0) { return GPU_ERR_OTHER; }
-    if (src == 0) { return GPU_ERR_BUFFER; }
-    if (n <= 0)   { return GPU_ERR_BUFFER; }
-    if (layer < 0) { return GPU_ERR_TEXTURE; }
-    if (level < 0) { return GPU_ERR_TEXTURE; }
-    var fmt = _wgpu_tex_fmt(tex);
-    if (mabda_texfmt_is_depth(fmt) == 1) {
+# 0, or a GPU_ERR_*. `level` counts from a view's first one.
+fn _wgpu_tex_write_unfit(ctx, tex, level, src, n): i64 {
+    if (ctx == 0) { return _wgpu_tex_fail(GPU_ERR_OTHER, "texture write: null ctx"); }
+    if (tex == 0) { return _wgpu_tex_fail(GPU_ERR_OTHER, "texture write: null texture"); }
+    if (src == 0) { return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture write: null source"); }
+    if (n <= 0)   { return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture write: n must be positive"); }
+    if (level < 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: a negative level"); }
+    if (_wgpu_tex_width(tex) == 0) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the texture was released");
+    }
+    if (mabda_texfmt_is_depth(_wgpu_tex_fmt(tex)) == 1) {
         return _wgpu_tex_fail(GPU_ERR_TEXTURE,
           "texture write: depth is written by rendering (WebGPU has no depth32float upload)");
     }
@@ -797,21 +804,42 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
         return _wgpu_tex_fail(GPU_ERR_TEXTURE,
           "texture write: this texture is not a copy destination (a surface frame?)");
     }
-    if (level >= _wgpu_tex_mips(tex)) { return GPU_ERR_TEXTURE; }
-    if (layer >= _wgpu_tex_layers(tex)) { return GPU_ERR_TEXTURE; }
-    var lw = mip_level_dim(_wgpu_tex_width(tex), level);
-    var lh = mip_level_dim(_wgpu_tex_height(tex), level);
-    var expected = mabda_texfmt_data_size(fmt, lw, lh);
-    if (expected == 0) { return GPU_ERR_TEXTURE; }
-    if (n != expected) { return GPU_ERR_BUFFER; }
+    if (level >= _wgpu_tex_mips(tex)) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the level is past the texture's mip levels");
+    }
+    return 0;
+}
+
+# The tail of every write: hand wgpu a region that was checked, `w` x `h` texels at (x, y) of `d` layers
+# from `z` on of `level`, from tight rows at `src`, one layer after the other. Level and layer count
+# from a view's first ones.
+# Block-aware: RGBA8, the render formats and the compressed formats share it (bytesPerRow /
+# rowsPerImage from the block geometry). WebGPU's writeTexture has no 256-byte row alignment
+# rule, so rows are tight.
+#
+# 4.5.3 audit: the copy extent is the region in whole blocks (wgpu's physical size), as
+# bytesPerRow and rowsPerImage already were. wgpu refuses a compressed copy whose
+# extent is not a block multiple, and the logical size was sent: a level under one
+# block (a full chain's 2 x 2 and 1 x 1) or one off the block grid (level 1 of a
+# 100 x 100) was dropped while this returned 0, the refusal only in the uncaptured-
+# error record, so a DDS / KTX2 chain loaded with those levels zero. Uncompressed
+# blocks are 1 x 1: their extent is unchanged. A record with no texture (a surface
+# frame once presented) is refused before wgpu, which would dereference the NULL.
+#
+# 4.6.0: several layers go in one call, as many as 256 MiB hold (_BACKEND_WGPU_READ_CAP): wgpu copies
+# each call's bytes into a buffer of its own, and the pinned wgpu counts the offsets of unpadded
+# rows in 32 bits, so past 4 GiB it would take them from the wrong place. One layer is one call.
+fn _wgpu_tex_write_tail(ctx, tex, level, x, y, z, w, h, d, src): i64 {
     if (load64(tex) == 0) {
         return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: no texture (a surface frame already presented?)");
     }
+    var fmt = _wgpu_tex_fmt(tex);
     var bw = mabda_texfmt_block_width(fmt);
     var bh = mabda_texfmt_block_height(fmt);
-    var cols = mabda_texfmt_blocks_for_dim(lw, bw);
-    var rows = mabda_texfmt_blocks_for_dim(lh, bh);
+    var cols = mabda_texfmt_blocks_for_dim(w, bw);
+    var rows = mabda_texfmt_blocks_for_dim(h, bh);
     var bpr = cols * mabda_texfmt_block_bytes(fmt);
+    if (bpr * rows == 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the texture's format is invalid"); }
     # WGPUTexelCopyTextureInfo (32 B): texture +0, mipLevel +8, origin +12
     # (x, y, z = the array layer), aspect +24. WGPUTexelCopyBufferLayout (16 B):
     # offset +0, bytesPerRow +8, rowsPerImage +12. WGPUExtent3D (12 B).
@@ -819,7 +847,8 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     memset(&info, 0, 32);
     store64(&info, load64(tex));
     store32(&info + 8, _wgpu_tex_base_mip(tex) + level);
-    store32(&info + 20, _wgpu_tex_base_layer(tex) + layer);
+    store32(&info + 12, x);
+    store32(&info + 16, y);
     store32(&info + 24, WGPU_TEXTURE_ASPECT_ALL);
     var lay[16];
     store64(&lay, 0);
@@ -828,9 +857,46 @@ fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
     var ext[16];
     store32(&ext, cols * bw);
     store32(&ext + 4, rows * bh);
-    store32(&ext + 8, 1);
-    wgpu_queue_write_texture(gpu_ctx_queue(ctx), &info, src, n, &lay, &ext);
+    var step = _BACKEND_WGPU_READ_CAP / (((bpr + 255) & (0 - 256)) * rows);   # wgpu pads the rows it keeps
+    if (step < 1) { step = 1; }
+    for (var at = 0; at < d; at = at + step) {
+        var k = d - at;
+        if (k > step) { k = step; }
+        store32(&info + 20, _wgpu_tex_base_layer(tex) + z + at);
+        store32(&ext + 8, k);
+        wgpu_queue_write_texture(gpu_ctx_queue(ctx), &info, src + at * bpr * rows, k * bpr * rows, &lay, &ext);
+    }
     return 0;
+}
+
+# 4.6.0, BACKEND_SLOT_TEXTURE_WRITE_REGION: `rq` (_TEX_RQ_*) is a region that
+# _gpu_texture_write_region (src/texture.cyr) has checked against the texture.
+fn _backend_wgpu_texture_write_region(ctx, rq): i64 {
+    var tex = load64(rq + _TEX_RQ_TEX);
+    var level = load64(rq + _TEX_RQ_LEVEL);
+    var src = load64(rq + _TEX_RQ_SRC);
+    var rc = _wgpu_tex_write_unfit(ctx, tex, level, src, load64(rq + _TEX_RQ_N));
+    if (rc != 0) { return rc; }
+    return _wgpu_tex_write_tail(ctx, tex, level, load64(rq + _TEX_RQ_X), load64(rq + _TEX_RQ_Y), load64(rq + _TEX_RQ_Z),
+      load64(rq + _TEX_RQ_W), load64(rq + _TEX_RQ_H), load64(rq + _TEX_RQ_D), src);
+}
+
+# Upload `n` bytes, the tight size of all of (layer, level) of `tex`, relative to a view's first
+# level and layer.
+fn _wgpu_tex_write_sub(ctx, tex, layer, level, src, n): i64 {
+    var rc = _wgpu_tex_write_unfit(ctx, tex, level, src, n);
+    if (rc != 0) { return rc; }
+    if (layer < 0 || layer >= _wgpu_tex_layers(tex)) {
+        return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the layer is outside the texture's layers");
+    }
+    var w = mip_level_dim(_wgpu_tex_width(tex), level);
+    var h = mip_level_dim(_wgpu_tex_height(tex), level);
+    var size = mabda_texfmt_data_size(_wgpu_tex_fmt(tex), w, h);
+    if (size == 0) { return _wgpu_tex_fail(GPU_ERR_TEXTURE, "texture write: the texture's format is invalid"); }
+    if (n != size) {
+        return _wgpu_tex_fail(GPU_ERR_BUFFER, "texture write: n is not the level's tight size");
+    }
+    return _wgpu_tex_write_tail(ctx, tex, level, 0, 0, layer, w, h, 1, src);
 }
 
 fn _backend_wgpu_texture_write(ctx, tex, src, n): i64 {
@@ -1878,6 +1944,10 @@ fn backend_wgpu_new(): i64 {
     # v3.4 AA.3b — wgpu 2D array create + per-layer upload (cube create is AA.5c).
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY,
       &_backend_wgpu_texture_create_2d_array);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY_MIPPED,
+      &_backend_wgpu_texture_create_2d_array_mipped);   # 4.6.0
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION,
+      &_backend_wgpu_texture_write_region);   # 4.6.0
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_CUBE,
       &_backend_wgpu_texture_create_cube);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL,

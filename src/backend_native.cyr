@@ -3113,6 +3113,70 @@ fn _backend_native_texture_write_layer_level(ctx, tex, layer, level, src, n): i6
     return 0;
 }
 
+# 4.6.0, BACKEND_SLOT_TEXTURE_WRITE_REGION: `rq` (_TEX_RQ_*) is a region that _gpu_texture_write_region
+# (src/texture.cyr) has checked against the texture. A LINEAR surface takes it a row of blocks at a
+# time through the CPU mapping, once the context's queued GPU work is done, as every write here:
+#   level 0    rows native_tex_row_pitch apart (padded in what is sampled or drawn into), layer k
+#              k * pitch * height past the first
+#   level > 0  of a chain: at native_tex_level_offset, its rows tight
+# A compressed storage texture or chain is linear too, a row of blocks where the others have a row
+# of texels. What is between the rows is not touched.
+# A tiled surface (compressed and sampleable) is not a row of anything to the CPU. A region that is
+# one or more whole layers goes the way of write_layer_level, the copy engine; a part of one is
+# refused.
+fn _backend_native_texture_write_region(ctx, rq): i64 {
+    var tex = load64(rq + _TEX_RQ_TEX);
+    var level = load64(rq + _TEX_RQ_LEVEL);
+    var z = load64(rq + _TEX_RQ_Z);
+    var d = load64(rq + _TEX_RQ_D);
+    var src = load64(rq + _TEX_RQ_SRC);
+    var addr = load64(tex + NATIVE_TEX_FIELD_ADDR);
+    if (addr == 0) {
+        return _native_fail_with(GPU_ERR_TEXTURE, "texture write (native AMD): the texture has no mapping");
+    }
+    var fmt = native_tex_fmt(tex);
+    var width = load32(tex + NATIVE_TEX_FIELD_WIDTH);
+    var height = load32(tex + NATIVE_TEX_FIELD_HEIGHT);
+    var bw = mabda_texfmt_block_width(fmt);
+    var bh = mabda_texfmt_block_height(fmt);
+    var bytes = mabda_texfmt_block_bytes(fmt);
+    var cols = mabda_texfmt_blocks_for_dim(load64(rq + _TEX_RQ_W), bw);
+    var rows = mabda_texfmt_blocks_for_dim(load64(rq + _TEX_RQ_H), bh);
+    if (cols * rows * bytes == 0) {
+        return _native_fail_with(GPU_ERR_TEXTURE, "texture write (native AMD): the texture's format is invalid");
+    }
+    var tiled = native_tex_sw_mode(tex) != GFX9_SW_MODE_LINEAR;
+    if (tiled) {
+        var part = 0;
+        if (cols != mabda_texfmt_blocks_for_dim(width, bw)) { part = 1; }
+        if (rows != mabda_texfmt_blocks_for_dim(height, bh)) { part = 1; }
+        if (part == 1) {
+            return _native_fail_with(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+              "native AMD writes a tiled (compressed sampleable) layer whole, not a part of it");
+        }
+    }
+    var qr = _native_quiesce(ctx);
+    if (qr != 0) { return _native_tex_io_refuse_wait(qr); }
+    var row = cols * bytes;
+    if (tiled) {
+        for (var k = 0; k < d; k = k + 1) {
+            var rc = _native_texture_tiled_copy(ctx, tex, src + k * row * rows, row * rows, 0, z + k);
+            if (rc != 0) { return rc; }
+        }
+        return 0;
+    }
+    var pitch = native_tex_row_pitch(tex);
+    if (level > 0) {
+        pitch = mabda_texfmt_blocks_for_dim(mip_level_dim(width, level), bw) * bytes;
+        addr = addr + native_tex_level_offset(fmt, width, height, level);
+    }
+    addr = addr + load64(rq + _TEX_RQ_Y) / bh * pitch + load64(rq + _TEX_RQ_X) / bw * bytes;
+    for (var k = 0; k < d; k = k + 1) {
+        _native_copy_rows(addr + (z + k) * pitch * height, pitch, src + k * row * rows, row, row, rows);
+    }
+    return 0;
+}
+
 # ----------------------------------------------------------------
 # Render slot wrappers (v3 Step 6.8(c))
 # ----------------------------------------------------------------
@@ -4323,6 +4387,8 @@ fn backend_native_new(): i64 {
       &_backend_native_texture_create_cube);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL,
       &_backend_native_texture_write_layer_level);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION,
+      &_backend_native_texture_write_region);   # 4.6.0
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_READ,
       &_backend_native_texture_read);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_RELEASE,
