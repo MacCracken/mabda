@@ -68,6 +68,7 @@ all three, routed through an `@internal` `Backend` slot table).
 src/   (the domain modules + lib.cyr, annotated below; the filesystem is authoritative)
 ├── lib.cyr              — single include chain (stdlib + domain modules)
 ├── error.cyr, color.cyr, capabilities.cyr, profiler.cyr, resource.cyr, debug.cyr
+├── @internal kept.cyr   — memory that outlives alloc_reset() and every alloc_push scope (4.5.6)
 ├── the render tier (v4.3.0 MB1; v4.3.1 MB2-MB5) — what a geometry renderer draws through:
 │   gpu_types.cyr        — public names for the constants gpu_* calls take (WebGPU v29 values)
 │   error_scope.cyr      — error scopes + uncaptured-error takes (the error channel)
