@@ -53,6 +53,44 @@ fn _tf_ktx2(vk, w, h, lc, scheme, layers, faces): i64 {
     return at;
 }
 
+# A DDS file in g_file: a DX10 header (`dxgi`, the cube's mark in `misc`, an array's `images`), or with `dxgi` < 0
+# an older one with the FourCC `fourcc`. Then the levels, the largest first. Returns its length.
+fn _tf_dds(dxgi, fourcc, w, h, levels, misc, images): i64 {
+    var b = &g_file;
+    memset(b, 0, 148);
+    store32(b, _DDS_MAGIC);
+    store32(b + 4, 124);
+    store32(b + 12, h);
+    store32(b + 16, w);
+    store32(b + 28, levels);
+    store32(b + 80, _DDPF_FOURCC);
+    store32(b + 84, fourcc);
+    var at = 128;
+    var fmt = MABDA_TEXFMT_BC1;
+    if (fourcc == _DDS_FOURCC_DXT5) { fmt = MABDA_TEXFMT_BC3; }
+    if (dxgi >= 0) {
+        store32(b + 84, _DDS_FOURCC_DX10);
+        store32(b + 128, dxgi);
+        store32(b + 132, 3);                 # a 2D texture
+        store32(b + 136, misc);
+        store32(b + 140, images);
+        at = 148;
+        fmt = mabda_texfmt_from_dxgi_format(dxgi);
+    }
+    if (fmt < 0) { return at; }
+    if (levels < 1) { levels = 1; }
+    if (levels > 14) { return at; }
+    for (var l = 0; l < levels; l = l + 1) {
+        var n = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l));
+        for (var i = 0; i < n; i = i + 1) {
+            if (at + i < 32768) { store8(b + at + i, _tf_byte(l, i)); }
+        }
+        at = at + n;
+    }
+    return at;
+}
+var g_dds = 0;             # 1: the calls below are the ones for DDS
+
 # ---- a file's header ----
 var _tf_out: i64[10];      # GPU_TEXFILE_INFO_SIZE bytes, and a word behind it
 
@@ -60,6 +98,7 @@ var _tf_out: i64[10];      # GPU_TEXFILE_INFO_SIZE bytes, and a word behind it
 fn _tf_info(n): i64 {
     memset(&_tf_out, 0xEE, 80);
     gpu_error_clear();
+    if (g_dds == 1) { return gpu_dds_info(&g_file, n, &_tf_out); }
     return gpu_ktx2_info(&g_file, n, &_tf_out);
 }
 fn _tf_word(at): i64 { return load64(&_tf_out + at); }
@@ -135,9 +174,14 @@ fn test_ktx2_info_formats(): i64 {
 var _tf_why: i64[64];
 fn _tf_refused(n, code, name): i64 {
     gpu_error_clear();
-    var t, r = gpu_texture_load_ktx2_result(&g_ctx, &g_file, n);
     var lcode = 0;
-    if (is_err_result(t) == 1) { lcode = gpu_err_code(r); }
+    if (g_dds == 1) {
+        var td, rd = gpu_texture_load_dds_result(&g_ctx, &g_file, n);
+        if (is_err_result(td) == 1) { lcode = gpu_err_code(rd); }
+    } else {
+        var t, r = gpu_texture_load_ktx2_result(&g_ctx, &g_file, n);
+        if (is_err_result(t) == 1) { lcode = gpu_err_code(r); }
+    }
     var wn = strlen(gpu_last_error_message());
     if (wn > 511) { wn = 511; }
     memcpy(&_tf_why, gpu_last_error_message(), wn);
@@ -225,17 +269,22 @@ fn _tf_wrong(tex, layer): i64 {
     return wrong;
 }
 
-# A file with all levels of w x h in `vk` into each layer of `tex`, one after the other.
+# A file with all levels of w x h into each layer of `tex`, one after the other. `vk` is the format's number in
+# the kind of file that g_dds says; a negative one is a FourCC.
 fn _tf_into_each(tex, vk, w, h, name): i64 {
     var levels = gpu_texture_levels(&g_ctx, tex);
     var layers = gpu_texture_layers(&g_ctx, tex);
-    var n = _tf_ktx2(vk, w, h, levels, 0, 0, 1);
+    var n = 0;
+    if (g_dds == 0) { n = _tf_ktx2(vk, w, h, levels, 0, 0, 1); }
+    if (g_dds == 1) {
+        if (vk < 0) { n = _tf_dds(0 - 1, 0 - vk, w, h, levels, 0, 1); } else { n = _tf_dds(vk, 0, w, h, levels, 0, 1); }
+    }
     var failed = 0;
     var wrong = 0;
     var writes = 0;
     for (var z = 0; z < layers; z = z + 1) {
         _tf_mark_all(tex);
-        if (gpu_texture_load_ktx2_into(&g_ctx, tex, z, &g_file, n) != 0) { failed = failed + 1; }
+        if (_tf_load(tex, z, n) != 0) { failed = failed + 1; }
         wrong = wrong + _tf_wrong(tex, z);
         writes = writes + wf_writes();
     }
@@ -304,7 +353,10 @@ fn _tf_no(rc, code, why, name): i64 {
     wf_count_from_0();
     return 0;
 }
-fn _tf_load(tex, layer, n): i64 { return gpu_texture_load_ktx2_into(&g_ctx, tex, layer, &g_file, n); }
+fn _tf_load(tex, layer, n): i64 {
+    if (g_dds == 1) { return gpu_texture_load_dds_into(&g_ctx, tex, layer, &g_file, n); }
+    return gpu_texture_load_ktx2_into(&g_ctx, tex, layer, &g_file, n);
+}
 
 # A decoder that gives the bytes of _tf_byte and fails from its call number `_tf_dec_bad` on (-1: never).
 var _tf_dec_n = 0;
@@ -626,6 +678,123 @@ fn test_ktx2_into_write_fails(): i64 {
     return 0;
 }
 
+# ---- DDS ----
+fn test_dds_info(): i64 {
+    g_dds = 1;
+    var n = _tf_dds(98, 0, 64, 32, 7, 0, 1);
+    assert_eq(_tf_info(n), 0, "DDS: BC7 with all its levels");
+    _tf_info_is(64, 32, MABDA_TEXFMT_BC7, 7, 1, 1, 0, 0, "  width");
+    assert_eq(_tf_info(148), 0, "  cut after its header: the levels are not looked at");
+    n = _tf_dds(0 - 1, _DDS_FOURCC_DXT5, 20, 12, 5, 0, 1);
+    assert_eq(_tf_info(n), 0, "an older file: DXT5");
+    _tf_info_is(20, 12, MABDA_TEXFMT_BC3, 5, 1, 1, 0, 0, "  width");
+    n = _tf_dds(0 - 1, _DDS_FOURCC_DXT1, 8, 8, 0, 0, 1);
+    assert_eq(_tf_info(n), 0, "a level count of 0 is one level here, and nothing is to be made");
+    _tf_info_is(8, 8, MABDA_TEXFMT_BC1, 1, 1, 1, 0, 0, "  width");
+    _tf_dds(99, 0, 16, 16, 1, _DDS_MISC_CUBE, 1);
+    assert_eq(_tf_info(148), 0, "a cube");
+    _tf_info_is(16, 16, MABDA_TEXFMT_BC7_SRGB, 1, 1, 6, 0, 0, "  width");
+    _tf_dds(28, 0, 4, 4, 1, 0, 256);
+    assert_eq(_tf_info(148), 0, "256 layers of RGBA8");
+    _tf_info_is(4, 4, MABDA_TEXFMT_RGBA8, 1, 256, 1, 0, 0, "  width");
+    var wrong = 0;
+    var known = 0;
+    for (var dxgi = 0; dxgi <= 132; dxgi = dxgi + 1) {
+        _tf_dds(dxgi, 0, 8, 8, 1, 0, 1);
+        var want = mabda_texfmt_from_dxgi_format(dxgi);
+        var rc = _tf_info(148);
+        if (want >= 0) {
+            known = known + 1;
+            if (rc != 0 || _tf_word(GPU_TEXFILE_FORMAT) != want) { wrong = wrong + 1; }
+        } elif (rc != GPU_ERR_FORMAT_UNSUPPORTED) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "every DXGI format to 132: its id or its refusal");
+    assert_eq(known > 10, true, "  more than 10 of them are known");
+    g_dds = 0;
+    return 0;
+}
+
+fn test_dds_info_refusals(): i64 {
+    var cpe = GPU_ERR_CONTAINER_PARSE;
+    var fu = GPU_ERR_FORMAT_UNSUPPORTED;
+    wf_install(&g_table, &g_ctx);
+    g_dds = 1;
+    _tf_refused(_tf_dds(98, 0, 8193, 8, 1, 0, 1), GPU_ERR_TEXTURE, "DDS: a width of 8193");
+    _tf_refused(_tf_dds(98, 0, 8, 8193, 1, 0, 1), GPU_ERR_TEXTURE, "a height of 8193");
+    _tf_refused(_tf_dds(98, 0, 64, 32, 8, 0, 1), cpe, "one level more than the chain");
+    _tf_dds(98, 0, 64, 32, 0xFFFFFFFF, 0, 1);
+    _tf_refused(32768, cpe, "4,294,967,295 levels");
+    _tf_dds(98, 0, 8, 8, 1, 0, 1);
+    _tf_refused(147, cpe, "cut inside of the DX10 header");
+    _tf_refused(127, cpe, "127 bytes");
+    _tf_refused(0, cpe, "no bytes");
+    _tf_dds(98, 0, 8, 8, 1, 0, 1);
+    store32(&g_file + 80, 0x40);
+    _tf_refused(4096, cpe, "the older layout with bit masks");
+    _tf_dds(98, 0, 8, 8, 1, 0, 1);
+    store32(&g_file + 112, _DDSCAPS2_VOLUME);
+    _tf_refused(212, fu, "the volume's mark in a header that says 2D");
+    _tf_refused(_tf_dds(98, 0, 8, 8, 2, 0, 3), fu, "an array with levels");
+    _tf_refused(_tf_dds(98, 0, 8, 8, 1, 0, 257), fu, "257 layers");
+    _tf_refused(_tf_dds(98, 0, 8, 8, 1, _DDS_MISC_CUBE, 2), fu, "two cubes");
+    _tf_refused(_tf_dds(98, 0, 8, 4, 1, _DDS_MISC_CUBE, 1), cpe, "a cube that is not square");
+    _tf_refused(_tf_dds(0 - 1, _DDS_FOURCC_DXT3, 8, 8, 1, 0, 1), fu, "DXT3");
+    _tf_refused(_tf_dds(1, 0, 8, 8, 1, 0, 1), fu, "a format without an id");
+    gpu_error_clear();
+    assert_eq(gpu_dds_info(&g_file, 148, 0), GPU_ERR_OTHER, "no place for the answer");
+    assert_eq(gpu_last_error(), GPU_ERR_OTHER, "  recorded");
+    assert_eq(wf_textures(), 0, "no texture was made by any of it");
+    g_dds = 0;
+    wf_uninstall();
+    return 0;
+}
+
+fn test_dds_into_layers(): i64 {
+    wf_install(&g_table, &g_ctx);
+    g_dds = 1;
+    _tf_into_each(gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0), 98, 16, 16, "DDS: BC7, a cube of 5 levels");
+    _tf_into_each(gpu_texture_create_2d_array_mipped(&g_ctx, 20, 12, MABDA_TEXFMT_RGBA8_SRGB, 3, 0), 29, 20, 12,
+      "RGBA8 sRGB, 3 layers with 5 levels");
+    _tf_into_each(gpu_texture_create_2d_array_mipped(&g_ctx, 20, 12, MABDA_TEXFMT_BC1, 2, 0), 0 - _DDS_FOURCC_DXT1,
+      20, 12, "an older file: DXT1, cut blocks");
+    _tf_into_each(gpu_texture_create_2d_sampleable(&g_ctx, 5, 7, MABDA_TEXFMT_RGBA8), 28, 5, 7, "RGBA8, a 2D texture");
+    # what the two kinds share is refused the same way; what is DDS's own, here
+    g_cube = gpu_texture_create_cube(&g_ctx, 16, MABDA_TEXFMT_BC7, 0);
+    _tf_mark_all(g_cube);
+    gpu_error_clear();
+    var te = GPU_ERR_TEXTURE;
+    var cpe = GPU_ERR_CONTAINER_PARSE;
+    var n = _tf_dds(98, 0, 16, 16, 5, 0, 1);
+    _tf_no(gpu_texture_load_dds_into(0, g_cube, 1, &g_file, n), GPU_ERR_OTHER, "null ctx", "no context");
+    _tf_no(_tf_load(0, 1, n), GPU_ERR_OTHER, "null texture", "no texture");
+    _tf_no(_tf_load(g_cube, 6, n), te, "the layer is outside", "layer 6 of 6");
+    _tf_no(_tf_load(g_cube, 1, _tf_dds(99, 0, 16, 16, 5, 0, 1)), te, "format is not", "the sRGB twin");
+    _tf_no(_tf_load(g_cube, 1, _tf_dds(98, 0, 16, 8, 5, 0, 1)), te, "height is not", "8 of 16 high");
+    _tf_no(_tf_load(g_cube, 1, _tf_dds(98, 0, 16, 16, 1, 0, 1)), te, "another number of levels", "1 level for 5");
+    _tf_no(_tf_load(g_cube, 1, _tf_dds(98, 0, 16, 16, 1, _DDS_MISC_CUBE, 1)), te, "layers or faces of its own",
+      "a cube");
+    _tf_no(_tf_load(g_cube, 1, _tf_dds(98, 0, 16, 16, 1, 0, 6)), te, "layers or faces of its own", "an array");
+    n = _tf_dds(98, 0, 16, 16, 5, 0, 1);
+    for (var cut = 0; cut < n; cut = cut + 1) {
+        if (_tf_load(g_cube, 1, cut) != cpe || wf_writes() != 0) { n = 0 - 1; }
+    }
+    assert_eq(n > 0, true, "cut short at any byte: refused as damaged, and nothing written");
+    _tf_no(_tf_load(g_cube, 1, n - 1), cpe, "ends before its last level", "one byte short");
+    store32(&g_file + 80, 0x40);
+    _tf_no(_tf_load(g_cube, 1, n), cpe, "bitmask", "bit masks");
+    assert_eq(_tf_wrong(g_cube, 0 - 1), 0, "after all of that every face is as it was");
+    var before = alloc_used();
+    var failed = 0;
+    n = _tf_dds(98, 0, 16, 16, 5, 0, 1);
+    for (var i = 0; i < 1000; i = i + 1) { failed = failed | _tf_load(g_cube, i % 6, n); }
+    assert_eq(failed, 0, "a thousand loads");
+    assert_eq(alloc_used() - before, 0, "  0 bytes of the bump heap");
+    assert_eq(wf_bad(), 0, "wgpu has nothing to say");
+    g_dds = 0;
+    wf_uninstall();
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     test_ktx2_info();
@@ -638,6 +807,9 @@ fn main(): i64 {
     test_ktx2_into_heap();
     test_ktx2_into_native();
     test_ktx2_into_write_fails();
+    test_dds_info();
+    test_dds_info_refusals();
+    test_dds_into_layers();
     return assert_summary();
 }
 
