@@ -18,7 +18,7 @@ two SM75 rows.
 **Severity:** none on its own (each is loud or an optimization). **Affects:** native AMD
 (gfx90c, the Cezanne); the items marked *shared* are in the lowering, so native NVIDIA (SM75)
 refuses them too.
-**Scheduling:** in no release. They wait for a consumer's request or the maintainer's call.
+**Scheduling:** v4.6.0 (the maintainer, 2027-01-01: "all mabda filed issues"). The roadmap says what stays refused after it.
 
 ## Refused today
 

@@ -26,13 +26,43 @@ One item lost its blocker in December 2026, waits for no release and needs no GP
 `trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to do it, since v5.1
 may take the indirection out.
 
-Before it comes v4.5.9 (below), when cyrius 6.8.8 is tagged. After both comes v5.0.
+Before it comes v4.6.0 (below), which writes to the same tables of backend functions. After both comes v5.0.
 
-## v4.5.9 — the pin to cyrius 6.8.8, and the two requests of 2026-12-31
+## v4.6.0 — cyrius 6.8.8, and every issue that is filed
 
-Placed by the maintainer on 2026-12-31, in the fold wave of cyrius 6.8.9. Neither needs a card. Both were tried the same day
-at 4.5.8 with cyrius 6.8.7, and they hold.
+Placed by the maintainer: on 2026-12-31 in the fold wave of cyrius 6.8.9, as v4.5.9, and on 2027-01-01 with "all mabda filed
+issues"; the same day it became a minor, for it adds much public API. Nine issues. No new launcher slot, and what an existing
+caller sees stays as it is. Private names, sizes and numbers are handed out at the start, because three lanes work side by side.
 
+**First, alone:** the pin, and `src/resource.cyr`'s kept memory in a module of its own (the bundle below needs it).
+
+**Textures and the stencil** (each was tried on a fake wgpu; what closes them is a run on a card):
+
+- **[Arrays with smaller copies](issues/2027-01-01-arrays-with-smaller-copies.md)** on wgpu. Native AMD refuses more than one level
+  with its reason, as the issue allows. Loading such arrays from files stays below, under "Mipped array / cube loads".
+- **[Writing a part of a texture](issues/2027-01-01-write-part-of-a-texture.md)** on all three backends, with one way to name a region for
+  writes and copies. A part of a tiled compressed texture on native AMD ships only if its run on the Cezanne is right.
+- **[Blocks into a layer](issues/2027-01-01-compressed-blocks-into-a-layer.md)**: a KTX2 or DDS file into one layer of a texture, a call that
+  reads only a file's size, format and levels, and copies of blocks on wgpu. A file that does not fit changes nothing.
+- **[3D textures](issues/2026-12-31-no-3d-textures.md)** on wgpu: levels, slices, regions, reading back, files. Writing one from a compute
+  shader stays below. The native backends refuse them.
+- **[A stencil in depth buffers](issues/2027-01-01-a-stencil-in-depth-buffers.md)** on wgpu: two formats, the pass, the pipeline, a view of
+  the depth alone, and the number to compare with through the launcher's slot 80. The 32-bit format asks for a feature, so it
+  needs this release's launcher; the 24-bit one does not.
+
+**The native compilers:** [the tracker of 2026-12-07](issues/2026-12-07-native-gfx9-compiler-open-limits.md), both tables. First a
+simulator for each instruction set goes into the tree, with a make target: joining two halves of the trial gave wrong lanes with
+no error, and only the simulators saw it. Then the control flow (a divergent `break`, `continue`, `return`), bools as masks, vector
+operations, access chains of any depth, Private, Function and Workgroup memory with barriers, and the optimizations. Refused
+after it: a push-constant block and the later blocks of an array of blocks, which no mabda call can supply, and values of more than
+64 scalars. What the compilers lack beyond the tracker (the limit of 256 ids, `OpSwitch`, function calls, matrix products, atomics)
+goes into one new issue.
+
+**The compressors, and one notice:**
+
+- **[DirectXTex's notice](issues/2027-01-01-the-notice-of-directxtex.md)**: the whole license text with its copyright line stands in
+  `src/texture_bc7.cyr`, at the tables (the maintainer, 2027-01-01), so every bundle has it; also in a file, the README and the release. The
+  places that name Mesa are read in the same change, and a table that was taken over gets its notice the same way.
 - **[BC7 with an effort, and in several threads](issues/2026-12-31-bc7-with-an-effort-and-in-threads.md)**. Three runs of its
   program gave 3,276 to 3,359 other blocks of 4,096 with four threads, and 0 with its patch; texture_bc7 and texture_bcn pass.
   The patch is the start. What it leaves:
@@ -52,6 +82,10 @@ at 4.5.8 with cyrius 6.8.7, and they hold.
   - A program that gets both has one: where the whole of mabda comes in as the stdlib's, cyrius does not vendor the small
     bundle and says so (since 6.7.22). Still to try: a game whose other library pins `dist/mabda.cyr` by its tag.
   - CI checks the bundle's bytes and builds a program on it alone, for Linux and for Windows.
+
+**What only a card can prove**, in this order, each after the simulators are green on the same commit: on the Cezanne
+`test-native-spirv-control-flow-e2e`, the new region test, `test-native-all`, then `test-gpu` through wgpu; on the NVIDIA card
+`test-nvidia-spirv-compute-e2e`, `test-nvidia-all`, `test-gpu`. A wrong loop can hang a GPU, so somebody is near.
 
 ## The Long Arc
 
@@ -77,6 +111,8 @@ below).
 
 ```
   v2.0.0 → v4.5.8  ─▶  shipped — see CHANGELOG.md
+  v4.6.0           ─▶  cyrius 6.8.8, and every filed issue: textures, a stencil, the native
+                        compilers' tracker, the block compressors as a bundle
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -90,11 +126,7 @@ not dates. A release that finds it needs a new launcher slot asks first: every s
 every consumer to rebuild its launcher copy (84 slots since 4.5.2).
 
 Open but in no release: the texture-encoder follow-ons and everything else under "Awaiting
-placement" below, and the native SPIR-V compilers' open limits (each fails loud: a divergent
-`if (c) break;` as glslang writes it, vector compares and `OpSelect`, a bool `OpPhi` of integer
-compares, access chains past member 0's elements, ...), tracked in
-`issues/2026-12-07-native-gfx9-compiler-open-limits.md`. They wait for a consumer's request or
-the maintainer's call.
+placement" below. They wait for a consumer's request or the maintainer's call.
 
 ### wgpu retirement policy
 
@@ -300,12 +332,11 @@ at these names):
   upload (`_dds_parse`).
 - **Mipped array / cube loads**: a DDS or KTX2 array or cube with more than one level is refused
   (`GPU_ERR_FORMAT_UNSUPPORTED`). wgpu can hold a mipped cube (`gpu_texture_create_cube`'s
-  mip_count, 4.3.1); a mipped array needs a mip count on `gpu_texture_create_2d_array`, native
-  AMD a mipped cube create and layered writes past level 0, and the loader a per-level span
-  pre-pass (KTX2 is level-outer, DDS face-outer).
-- **3D textures**: there are none, and a 2D array of slices stands in. Asked for by kiran on
-  2026-12-31, for soorat's volumes and clouds
-  ([request](issues/2026-12-31-no-3d-textures.md)).
+  mip_count, 4.3.1), and a mipped array from v4.6.0 on. Left are the loader's per-level span
+  pre-pass (KTX2 is level-outer, DDS face-outer), and on native AMD a mipped create and layered
+  writes past level 0.
+- **Writing a 3D texture from a compute shader**: v4.6.0 makes 3D textures that are read. kiran's request
+  leaves this "only when somebody asks".
 - **wgpu block-compressed readback**: `gpu_texture_read` of a BC / ETC2 / ASTC texture on wgpu
   returns `GPU_ERR_NOT_IMPLEMENTED`; `_wgpu_tex_read_sub` needs a block-row un-pad (audit
   2026-06-15 T#1). The wgpu path leaves the tree at v5.1.
@@ -365,14 +396,14 @@ at these names):
 - **Native errno map** (audit #278, `src/backend_native_amdgpu.cyr`): whether a compute wait's
   timeout (ETIME / ETIMEDOUT, today `GPU_ERR_SURFACE_TIMEOUT`) and a missing syncobj (ENOENT,
   today `GPU_ERR_ADAPTER_NOT_FOUND`) get `GPU_ERR_*` codes of their own. New codes are additive
-  public API and need a minor.
+  public API and need a minor; v4.6.0 is one, and nobody has placed it there.
 - **Removals 4.5.3 deprecated** (a removal is breaking, so v5.0 at the earliest): the unused
   native primitives `native_cs_submit`, `native_bo_create_vram` and `native_probe_device` (audit
   #280), and `native_pm4_context_control` with `IT_CONTEXT_CONTROL`; and, internal, the
   vestigial MIR block record (audit #327 / #411: `mir_finalize_block0`, `mir_block_*`,
   `MIR_BLOCK_REC`, the MirMod +24 slot and `mir_mod_init`'s `blocks, blocks_len` arguments, about
   157 test and 20 program call sites) with the ptr record's unused `const_off` / `dynamic` fields,
-  unless the FLAT immediate offset lands first.
+  unless the FLAT immediate offset lands first (v4.6.0 takes it).
 
 ---
 
