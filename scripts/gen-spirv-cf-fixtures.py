@@ -19,6 +19,8 @@ and may override either for the NVIDIA (SM75) compiler, where the hardware diffe
 A body that needs a type, a constant, a variable or a decoration the head does not have brings it:
     ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
+    ; size: <x> <y> <z>                       (LocalSize, in place of the head's 64 1 1)
+    ; input: %<name>                          (an Input variable of its own, for the OpEntryPoint)
 Six kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
 the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), oob_label (if_div with its merge
 label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0),
@@ -286,6 +288,10 @@ def extras_of(body, what):
 def module_text(h, body):
     """The kernel's whole assembly: its head, what the body declares, the body."""
     head = head_text(h)
+    for size in extras_of(body, "size"):
+        head = head.replace("LocalSize 64 1 1", "LocalSize " + size)
+    for name in extras_of(body, "input"):
+        head = re.sub(r'(OpEntryPoint .*)', lambda m: m.group(1) + " " + name, head, count=1)
     for what, before in (("deco", r"^ *%void = "), ("decl", r"^ *%main = OpFunction ")):
         lines = extras_of(body, what)
         if lines:
@@ -305,7 +311,8 @@ def collect():
             body = open(os.path.join(SRC, fn)).read()
             h = head_of(body)
             # a kernel that brings its own declarations shares a shorter start with its like
-            g = h + ("+deco" if extras_of(body, "deco") else "+decl" if extras_of(body, "decl") else "")
+            early = any(extras_of(body, what) for what in ("deco", "size", "input"))
+            g = h + ("+deco" if early else "+decl" if extras_of(body, "decl") else "")
             kernels.append((fn[:-5], g, module_text(h, body), meta_of(body)))
             nv[fn[:-5]] = nv_meta_of(body)
     kernels.append(("if_nest8", "", head_text("") + nest_body(8), ("want", "D if i == 0 else min(i, 8)")))

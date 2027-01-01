@@ -136,7 +136,15 @@ def fixtures():
     return module
 
 
-A_WORDS, LOCAL_SIZE = 1024, (64, 1, 1)        # what the card gates give every kernel
+A_WORDS = 1024            # of each buffer, as the card gates seed them
+
+
+def local_size(words):
+    """The three words of OpExecutionMode LocalSize."""
+    at = 5
+    while words[at] & 0xFFFF != 16 or words[at + 2] != 17:
+        at += words[at] >> 16
+    return tuple(words[at + 3:at + 6])
 
 
 def corpus_memory(untouched):
@@ -149,12 +157,12 @@ def corpus_memory(untouched):
 
 def run_corpus_kernel(job):
     """'' when the lanes are right, else what is wrong."""
-    target, compiled, lanes, untouched = job
+    target, compiled, size, lanes, untouched = job
     mem, want = corpus_memory(untouched), corpus_memory(untouched)
     for i, x in enumerate(lanes):
         want.wr(1, 4 * i, x)
     try:
-        execute(target, compiled, mem, LOCAL_SIZE, (0, 0, 0), 1)
+        execute(target, compiled, mem, size, (0, 0, 0), 1)
     except Hazard as e:
         return str(e)
     return differences(want, mem)
@@ -176,7 +184,7 @@ def check_corpus(batch, targets, pool):
             elif rc != 0:
                 bad.append("%s on %s: refused with %s" % (name, target, names.get(-rc, rc)))
             else:
-                jobs.append((target, one[target], fx.lanes(value), fx.D))
+                jobs.append((target, one[target], local_size(words[name]), fx.lanes(value), fx.D))
                 who.append("%s on %s" % (name, target))
     for name, wrong in zip(who, pool.imap(run_corpus_kernel, jobs)):
         if wrong:
@@ -275,10 +283,11 @@ def self_test(batch):
         lanes = list(want[name])
         target = "gfx9" if what.startswith("gfx9") else "sm75"
         whole = compile_all(batch, [words[name]])[0][target]
-        right = run_corpus_kernel((target, whole, lanes, fx.D))
+        size = local_size(words[name])
+        right = run_corpus_kernel((target, whole, size, lanes, fx.D))
         if lane is not None:
             lanes[lane] ^= 1
-        seen = run_corpus_kernel((*breaks(name), lanes, fx.D))
+        seen = run_corpus_kernel((*breaks(name), size, lanes, fx.D))
         ok = right == "" and seen != ""
         failed += not ok
         print("self-test: %s: %s" % (what, "caught (%s)" % seen if ok else "NOT CAUGHT" if right == "" else "broken before: " + right))
