@@ -17,6 +17,7 @@
 #   make check-program-write-lengths — static gate: no hand-counted write lengths / pass tallies
 #   make check-count-script — self-test of scripts/count-test-assertions.sh
 #   make check-fixtures — generated test fixtures match their sources (ranga, f64, control flow)
+#   make check-spirv-sim — what both native SPIR-V compilers make, run on two simulated cards (+ self-test)
 #   make check-gate-rollups — every GPU gate target is in a roll-up below (+ the roll-up self-test)
 #   make check-doc-claims — the living docs repeat no claim the code has retired
 #   make check-workflows — CI workflow hygiene (pinned installer, read-only token, no persisted creds)
@@ -41,7 +42,8 @@
 #   make test-all       — version-check + doc claims + workflow hygiene + dangerous patterns + lint
 #                         + fmt-check + vet + static gates + build-rule check + deferral lint + dist
 #                         regen + DCE smoke build + CPU tests + self-tests + fuzz + fixture checks +
-#                         program compile check + example link: CI's gates but the bench (no GPU)
+#                         simulated kernels + program compile check + example link: CI's gates but
+#                         the bench (no GPU)
 #   make lint / fmt-check / vet  — quality gates (also in test-all)
 #   make clean          — scrub build/
 
@@ -441,8 +443,8 @@ check-workflows:
 test-all: version-check check-doc-claims check-workflows check-dangerous-patterns lint fmt-check vet \
           check-buffer-sizing check-stack-array-sizing check-program-write-lengths check-build-rules \
           lint-deferrals dist build test check-count-script check-fuzz-logs check-make-dry-run \
-          check-lib-wiring-guard check-kernel-log fuzz check-fixtures check-gate-rollups build-gpu-programs \
-          example-link
+          check-lib-wiring-guard check-kernel-log fuzz check-fixtures check-spirv-sim check-gate-rollups \
+          build-gpu-programs example-link
 
 # ---------------------------------------------------------------------------
 # GPU integration tests (require wgpu-native + deps/wgpu_main.c shim)
@@ -1109,6 +1111,20 @@ check-fixtures: check-ranga-fixtures check-f64-fixtures
 	else \
 		echo "check-cf-fixtures: SKIPPED (spirv-as / spirv-val not on PATH; install SPIRV-Tools)"; \
 	fi
+
+# What the two native compilers make of the control-flow corpus and of random kernels, run on a
+# simulated GFX9 and a simulated SM75 and compared lane by lane with the right answer
+# (scripts/check-spirv-sim.py, no GPU). Its self-test breaks a right program four times first. Run it
+# before a card program after any change of a compiler: a wrong loop can hang a GPU. Without llvm-mc or
+# SPIRV-Tools the part that needs them is reported SKIPPED by name; CI (CI=true) fails instead.
+build/spirv_batch: programs/diagnostics/spirv_batch.cyr $(PROG_DEPS)
+	@mkdir -p build
+	$(CYRIUS) build programs/diagnostics/spirv_batch.cyr $@
+
+.PHONY: check-spirv-sim
+check-spirv-sim: build/spirv_batch
+	@./scripts/check-spirv-sim.py --self-test $(if $(CI),--require-tools)
+	@./scripts/check-spirv-sim.py $(if $(CI),--require-tools)
 
 # The generated f64 oracle fixture must match its generator (python3 only).
 .PHONY: check-f64-fixtures

@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""check-spirv-sim.py — run what the two native SPIR-V compilers make, without a card.
+
+build/spirv_batch (programs/diagnostics/spirv_batch.cyr) compiles the kernels for native AMD (GFX9)
+and native NVIDIA (SM75); scripts/spirv_sim/ runs both programs on simulated hardware and compares
+every word of memory with the right answer:
+
+  corpus    tests/spirv/control_flow/: each kernel's `; want:` line, 64 lanes, and the exact code of
+            each `; refuse:` one. Nothing but the lanes' own words may have changed.
+  random    structured kernels from fixed seeds (spirv_sim/kernels.py) against a run of the same
+            program by SPIR-V's rules, for two workgroups of eight invocations. A refusal is right only
+            with a code of REFUSED below, and only few may be refused.
+
+The simulators also fail a program for what a card forgives now and then: a load read before it has
+arrived, a register nobody wrote, an empty EXEC (see the head of gfx9.py and sm75.py). They know what we
+believe about the hardware: they find wrong code, not a wrong belief. That is what the card gates
+(make test-native-spirv-control-flow-e2e, make test-nvidia-spirv-compute-e2e) are for, and a wrong loop
+can hang a GPU, so this check comes first.
+
+GFX9 needs llvm-mc (LLVM), the corpus spirv-as and spirv-val (SPIRV-Tools). Where one is missing, what
+needs it is reported SKIPPED with the tool's name; with --require-tools (CI) it fails.
+
+USAGE
+    scripts/check-spirv-sim.py                the whole check (make check-spirv-sim)
+    scripts/check-spirv-sim.py --self-test    break four programs and see that each is caught
+    scripts/check-spirv-sim.py --only corpus|random  --seeds LO:HI  --jobs N  --batch FILE
+"""
+import argparse
+import collections
+import importlib.util
+import multiprocessing
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(ROOT, "scripts", "spirv_sim"))
+import gfx9  # noqa: E402
+import kernels  # noqa: E402
+import sm75  # noqa: E402
+from spv import Hazard, Mem, set_flush  # noqa: E402
+
+TARGETS = ("gfx9", "sm75")
+SEEDS = (0, 600)          # the random kernels `make check-spirv-sim` runs
+CHUNK = 50                # kernels compiled and disassembled at once
+# What the random kernels may hold so far, and the codes a compiler may refuse one with.
+SHAPES = {}
+REFUSED = {
+    "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
+             "CMP_ERR_TABLE", "CMP_ERR_TWO_LITERALS"),      # a compare of two constants
+    "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE",
+             "SM75_ERR_BAD_OPERAND"),      # an f64(u32), and a branch on a bool phi
+}
+MAX_REFUSED = 0.05        # of the random kernels
+
+
+def error_names():
+    """{code: name} of every error constant of the compilers."""
+    out = {}
+    for name in sorted(os.listdir(os.path.join(ROOT, "src"))):
+        text = open(os.path.join(ROOT, "src", name)).read()
+        for m in re.finditer(r"^const ((?:MIR|LOWER|CMP|GISEL|RA|WC|ABI|SM75|SPIRV)_ERR_\w+)\s*=\s*(\d+);", text, re.M):
+            out[int(m.group(2))] = m.group(1)
+    return out
+
+
+class Compiled:
+    """One module's result for one target."""
+
+    def __init__(self, rc, code, four):
+        self.rc, self.code, self.four, self.program = rc, code, four, None
+
+
+def compile_all(batch, modules):
+    """[{target: Compiled}] for each module (a list of words). GFX9 code comes disassembled."""
+    with tempfile.TemporaryDirectory() as td:
+        src, out = os.path.join(td, "in"), os.path.join(td, "out")
+        with open(src, "wb") as f:
+            f.write(struct.pack("<I", len(modules)))
+            for w in modules:
+                f.write(struct.pack("<I%dI" % len(w), 4 * len(w), *w))
+        rc = subprocess.run([batch, src, out]).returncode
+        if rc != 0:
+            raise SystemExit("check-spirv-sim: %s exited with %d" % (batch, rc))
+        data = open(out, "rb").read()
+    p, results = 0, []
+    for _ in modules:
+        one = {}
+        for target in TARGETS:
+            rc, n, *four = struct.unpack_from("<iI4I", data, p)
+            one[target] = Compiled(rc, data[p + 24:p + 24 + n], four)
+            p += 24 + n
+        results.append(one)
+    if shutil.which("llvm-mc"):
+        good = [r["gfx9"] for r in results if r["gfx9"].rc == 0]
+        table = gfx9.disassemble(b"".join(c.code for c in good)) if good else {}
+        at = 0
+        for c in good:          # every program's own offsets, out of the one disassembly
+            c.program = {}
+            pc = 0
+            while pc < len(c.code):
+                c.program[pc] = table[at + pc]
+                pc += table[at + pc][1]
+            at += len(c.code)
+    return results
+
+
+def execute(target, compiled, mem, local_size, wgid, seed):
+    """Run one workgroup over `mem`; raises Hazard."""
+    if target == "gfx9":
+        rsrc1, rsrc2, user, _ = compiled.four
+        gfx9.run_group(compiled.program, (rsrc1, rsrc2, user), mem, local_size, wgid, seed)
+    else:
+        sm75.run_group(compiled.code, compiled.four[0], mem, local_size, wgid, seed)
+
+
+def differences(want, got, n=3):
+    """The first n words that differ: (binding, byte): got / want. '' when memory is the same."""
+    keys = sorted(k for k in set(want.d) | set(got.d) if want.d.get(k) != got.d.get(k))
+    show = ["%d+%d: %s, not %s" % (*k, *("unset" if m.d.get(k) is None else "0x%X" % m.d[k] for m in (got, want)))
+            for k in keys[:n]]
+    return "%d words wrong, %s" % (len(keys), "; ".join(show)) if keys else ""
+
+
+# ---- the corpus -------------------------------------------------------------------------------
+def fixtures():
+    spec = importlib.util.spec_from_file_location("fixtures", os.path.join(ROOT, "scripts", "gen-spirv-cf-fixtures.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+A_WORDS, LOCAL_SIZE = 64, (64, 1, 1)          # what the card gates give every kernel
+
+
+def corpus_memory(untouched):
+    mem = Mem()
+    for i in range(A_WORDS):
+        mem.wr(0, 4 * i, i)
+        mem.wr(1, 4 * i, untouched)
+    return mem
+
+
+def run_corpus_kernel(job):
+    """'' when the lanes are right, else what is wrong."""
+    target, compiled, lanes, untouched = job
+    mem, want = corpus_memory(untouched), corpus_memory(untouched)
+    for i, x in enumerate(lanes):
+        want.wr(1, 4 * i, x)
+    try:
+        execute(target, compiled, mem, LOCAL_SIZE, (0, 0, 0), 1)
+    except Hazard as e:
+        return str(e)
+    return differences(want, mem)
+
+
+def check_corpus(batch, targets, pool):
+    fx, names = fixtures(), error_names()
+    found, words, nv = fx.collect()
+    results = compile_all(batch, [words[name] for name, *_ in found])
+    jobs, who, bad, refused = [], [], [], 0
+    for (name, _, _, meta), one in zip(found, results):
+        for target in targets:
+            kind, value = (nv.get(name) or meta) if target == "sm75" else meta
+            rc = one[target].rc
+            if kind == "refuse":
+                refused += 1
+                if names.get(-rc) != value:
+                    bad.append("%s on %s: %s, not %s" % (name, target, names.get(-rc, "compiled"), value))
+            elif rc != 0:
+                bad.append("%s on %s: refused with %s" % (name, target, names.get(-rc, rc)))
+            else:
+                jobs.append((target, one[target], fx.lanes(value), fx.D))
+                who.append("%s on %s" % (name, target))
+    for name, wrong in zip(who, pool.imap(run_corpus_kernel, jobs)):
+        if wrong:
+            bad.append("%s: %s" % (name, wrong))
+    print("corpus: %d kernels, %d programs run, %d refusals checked, %d wrong" % (len(found), len(jobs), refused, len(bad)))
+    return bad, len(jobs)
+
+
+# ---- random kernels ---------------------------------------------------------------------------
+def run_random_chunk(job):
+    """Compile and run the kernels of seeds lo .. hi - 1. Returns (counts, what went wrong)."""
+    batch, targets, lo, hi = job
+    made = [kernels.Kernel(seed, kernels.shapes(seed, **SHAPES)) for seed in range(lo, hi)]
+    counts, bad = collections.Counter(), []
+    for seed, kernel, one in zip(range(lo, hi), made, compile_all(batch, [k.words for k in made])):
+        for target in targets:
+            if one[target].rc != 0:
+                counts[(target, -one[target].rc)] += 1
+                continue
+            counts[(target, 0)] += 1
+            set_flush(target == "gfx9")
+            for group in (0, 3):
+                mem, want = kernels.memory(seed), kernels.memory(seed)
+                for lane in range(kernels.LANES):
+                    kernel.reference(want, group * kernels.LANES + lane, group, lane)
+                try:
+                    execute(target, one[target], mem, (kernels.LANES, 1, 1), (group, 0, 0), seed)
+                    wrong = differences(want, mem)
+                except Hazard as e:
+                    wrong = str(e)
+                if wrong:
+                    bad.append("seed %d on %s, group %d: %s" % (seed, target, group, wrong))
+                    break
+    return counts, bad
+
+
+def check_random(batch, targets, pool, seeds):
+    names, counts, bad = error_names(), collections.Counter(), []
+    jobs = [(batch, targets, lo, min(lo + CHUNK, seeds[1])) for lo in range(seeds[0], seeds[1], CHUNK)]
+    for c, b in pool.imap(run_random_chunk, jobs):
+        counts += c
+        bad += b
+    total = seeds[1] - seeds[0]
+    for target in targets:
+        refused = {names.get(rc, rc): n for (t, rc), n in counts.items() if t == target and rc != 0}
+        for name, n in refused.items():
+            if name not in REFUSED[target]:
+                bad.append("%d random kernels refused on %s with %s" % (n, target, name))
+        if sum(refused.values()) > MAX_REFUSED * total:
+            bad.append("%s refused %d of %d random kernels" % (target, sum(refused.values()), total))
+        print("random: %s ran %d of %d kernels%s" % (target, counts[(target, 0)], total,
+                                                     "".join(", %d %s" % (n, name) for name, n in refused.items())))
+    return bad, total
+
+
+# ---- the self-test ----------------------------------------------------------------------------
+def self_test(batch):
+    """Each of these breaks a right program in the way a compiler fault would, and must be caught."""
+    fx = fixtures()
+    found, words, _ = fx.collect()
+    want = {name: fx.lanes(meta[1]) for name, _, _, meta in found if meta[0] == "want"}
+
+    def broken_gfx9(name, pattern):
+        """Kernel `name` with the first instruction that matches `pattern` made an s_nop."""
+        c = compile_all(batch, [words[name]])[0]["gfx9"]
+        at = next(pc for pc, (text, _) in sorted(c.program.items()) if re.match(pattern, text))
+        c.program[at] = ("s_nop 0", c.program[at][1])
+        return "gfx9", c
+
+    def broken_sm75(name):
+        """Kernel `name` with the first wait on a scoreboard taken out (bits 116..121)."""
+        c = compile_all(batch, [words[name]])[0]["sm75"]
+        code = [int.from_bytes(c.code[i:i + 16], "little") for i in range(0, len(c.code), 16)]
+        at = next(i for i, w in enumerate(code) if (w >> 116) & 63)
+        code[at] &= ~(63 << 116)
+        c.code = b"".join(w.to_bytes(16, "little") for w in code)
+        return "sm75", c
+
+    def wrong_answer(name):
+        c = compile_all(batch, [words[name]])[0]["sm75"]
+        return "sm75", c
+
+    tests = [("sm75: a wait taken out", "if_div", lambda n: broken_sm75(n), None),
+             ("sm75: another answer expected", "if_div", wrong_answer, 40)]
+    if shutil.which("llvm-mc"):
+        tests += [("gfx9: an EXEC restore taken out", "if_nest_shared", lambda n: broken_gfx9(n, r"s_or_b64 exec, exec"), None),
+                  ("gfx9: a wait taken out", "if_div", lambda n: broken_gfx9(n, r"s_waitcnt"), None)]
+    failed = 0
+    for what, name, breaks, lane in tests:
+        lanes = list(want[name])
+        target = "gfx9" if what.startswith("gfx9") else "sm75"
+        whole = compile_all(batch, [words[name]])[0][target]
+        right = run_corpus_kernel((target, whole, lanes, fx.D))
+        if lane is not None:
+            lanes[lane] ^= 1
+        seen = run_corpus_kernel((*breaks(name), lanes, fx.D))
+        ok = right == "" and seen != ""
+        failed += not ok
+        print("self-test: %s: %s" % (what, "caught (%s)" % seen if ok else "NOT CAUGHT" if right == "" else "broken before: " + right))
+    return failed
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--require-tools", action="store_true")
+    ap.add_argument("--only", choices=("corpus", "random"))
+    ap.add_argument("--seeds", default="%d:%d" % SEEDS)
+    ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    ap.add_argument("--batch", default=os.path.join(ROOT, "build", "spirv_batch"))
+    args = ap.parse_args()
+    if not os.access(args.batch, os.X_OK):
+        raise SystemExit("check-spirv-sim: %s is missing; `make build/spirv_batch` builds it" % args.batch)
+
+    missing = [t for t in ("llvm-mc", "spirv-as", "spirv-val") if not shutil.which(t)]
+    if missing and args.require_tools:
+        raise SystemExit("check-spirv-sim: %s not on PATH" % ", ".join(missing))
+    assembler = "spirv-as" not in missing and "spirv-val" not in missing
+    targets = TARGETS if "llvm-mc" not in missing else ("sm75",)
+    if "llvm-mc" in missing:
+        print("check-spirv-sim: GFX9 SKIPPED (llvm-mc not on PATH; install LLVM)")
+    if not assembler:
+        print("check-spirv-sim: the corpus SKIPPED (spirv-as / spirv-val not on PATH; install SPIRV-Tools)")
+    if args.self_test:
+        return self_test(args.batch) if assembler else 0
+
+    bad, ran = [], 0
+    with multiprocessing.Pool(args.jobs) as pool:
+        if args.only != "random" and assembler:
+            b, n = check_corpus(args.batch, targets, pool)
+            bad, ran = bad + b, ran + n
+        if args.only != "corpus":
+            lo, hi = (int(x) for x in args.seeds.split(":"))
+            b, n = check_random(args.batch, targets, pool, (lo, hi))
+            bad, ran = bad + b, ran + n
+    for line in bad[:20]:
+        print("FAIL " + line)
+    if len(bad) > 20:
+        print("FAIL ... and %d more" % (len(bad) - 20))
+    print("check-spirv-sim: %s" % ("%d FAILED" % len(bad) if bad else "ok" if ran else "nothing ran"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

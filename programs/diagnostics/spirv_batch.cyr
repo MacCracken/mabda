@@ -1,0 +1,102 @@
+# programs/diagnostics/spirv_batch.cyr — many SPIR-V modules through both native compilers.
+#
+# scripts/check-spirv-sim.py hands it a file of modules, and runs the machine code it writes in the two
+# simulators (scripts/spirv_sim/). CPU only: no device is opened.
+#
+# usage: spirv_batch <modules> <results>
+#   modules:  u32 count, then for each: u32 bytes, the SPIR-V
+#   results:  for each module two records, native AMD's and native NVIDIA's:
+#             i32 the compiler's code (0 compiled), u32 code bytes n, four u32, then the n bytes
+#             the four:  AMD     RSRC1, RSRC2, user SGPRs, bindings
+#                        NVIDIA  registers, bindings, 0, 0
+# exit: 0; 1 usage or the input cannot be read; 2 the input is cut short; 3 the results do not fit
+# or cannot be written
+
+include "src/lib.cyr"
+include "lib/args.cyr"
+
+const SB_IN_CAP  = 0x4000000;     # 64 MiB of modules
+const SB_OUT_CAP = 0x4000000;
+const SB_ISA_CAP = 65536;         # the larger code buffer, sm75_compile_spirv's
+const SB_REC     = 24;            # a result's head
+
+# A result's head: the code, the length, and the four words of `desc` at a, b, c, d (an offset of
+# -1 writes 0). Returns where the code goes.
+fn _sb_head(out, rc, len, desc, a, b, c, d): i64 {
+    store32(out + 0, rc);
+    store32(out + 4, len);
+    store32(out + 8, if (a < 0) { 0 } else { load64(desc + a) });
+    store32(out + 12, if (b < 0) { 0 } else { load64(desc + b) });
+    store32(out + 16, if (c < 0) { 0 } else { load64(desc + c) });
+    store32(out + 20, if (d < 0) { 0 } else { load64(desc + d) });
+    return out + SB_REC;
+}
+
+# Read the whole file at `path` into `buf` (`cap` bytes). Returns its length, or -1.
+fn _sb_read(path, buf, cap): i64 {
+    var fd = file_open(path, 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = 0;
+    while (n < cap) {
+        var r = file_read(fd, buf + n, cap - n);
+        if (r < 0) { file_close(fd); return 0 - 1; }
+        if (r == 0) { break; }
+        n = n + r;
+    }
+    file_close(fd);
+    return n;
+}
+
+fn _sb_write(path, buf, len): i64 {
+    var fd = file_open(path, 577, 420);      # create, truncate, write only; 0644
+    if (fd < 0) { return 0 - 1; }
+    var n = 0;
+    while (n < len) {
+        var w = file_write(fd, buf + n, len - n);
+        if (w <= 0) { file_close(fd); return 0 - 1; }
+        n = n + w;
+    }
+    file_close(fd);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    if (argc() != 3) { return 1; }
+    var mods = alloc(SB_IN_CAP);
+    var out = alloc(SB_OUT_CAP);
+    var isa = alloc(SB_ISA_CAP);
+    if (mods == 0 || out == 0 || isa == 0) { return 1; }
+    var n = _sb_read(argv(1), mods, SB_IN_CAP);
+    if (n < 4) { return 1; }
+    var count = load32(mods);
+    var p = 4;
+    var o = 0;
+    for (var i = 0; i < count; i = i + 1) {
+        if (p + 4 > n) { return 2; }
+        var len = load32(mods + p);
+        p = p + 4;
+        if (len > n - p) { return 2; }
+        if (o + 2 * (SB_REC + SB_ISA_CAP) > SB_OUT_CAP) { return 3; }
+        var desc[256];
+        memset(&desc, 0, 256);
+        var rc = _native_compile_spirv_isa(mods + p, len, isa, SB_ISA_CAP, &desc);
+        var size = if (rc == 0) { load64(&desc + DESC_ISA_LEN) } else { 0 };
+        var at = _sb_head(out + o, rc, size, &desc, DESC_RSRC1, DESC_RSRC2, DESC_USER_SGPR, DESC_NUM_BINDINGS);
+        memcpy(at, isa, size);
+        o = o + SB_REC + size;
+        memset(&desc, 0, 256);
+        rc = sm75_compile_spirv(mods + p, len, isa, SB_ISA_CAP, &desc);
+        size = if (rc == 0) { load64(&desc + SM75_DESC_LEN) } else { 0 };
+        at = _sb_head(out + o, rc, size, &desc, SM75_DESC_REGS, SM75_DESC_NBIND, 0 - 1, 0 - 1);
+        memcpy(at, isa, size);
+        o = o + SB_REC + size;
+        p = p + len;
+    }
+    if (_sb_write(argv(2), out, o) < 0) { return 3; }
+    return 0;
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

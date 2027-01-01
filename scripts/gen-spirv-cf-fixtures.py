@@ -151,9 +151,12 @@ def head_text(h):
     return open(os.path.join(SRC, "head_%s.spvasm" % h if h else "head.spvasm")).read()
 
 
-def build():
-    kernels = []   # (name, head group, assembled text, meta)
-    nv = {}        # name -> NVIDIA override (kind, val) or None
+def collect():
+    """Every kernel, assembled: kernels = [(name, head group, text, (kind, value))], words = {name:
+    the module}, nv = {name: the (kind, value) for NVIDIA where it differs, else None}. The fixture
+    is written from it, and scripts/check-spirv-sim.py runs the same kernels."""
+    kernels = []
+    nv = {}
     for fn in sorted(os.listdir(SRC)):
         if fn.endswith(".body"):
             body = open(os.path.join(SRC, fn)).read()
@@ -171,7 +174,17 @@ def build():
     base = words["if_div"]
     words["oob_label"] = renumber_label(base, labels_of(base)[-1], 5000)
     kernels.append(("oob_label", "", None, ("refuse", "MIR_ERR_ID_OOR")))
+    return kernels, words, nv
 
+
+def lanes(val):
+    """The `want` expression's value for each lane."""
+    return [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg}, {"i": i}) & 0xFFFFFFFF
+            for i in range(LANES)]
+
+
+def build():
+    kernels, words, nv = collect()
     # Per head group, the shared prefix (bound word zeroed) every kernel of the group starts with.
     names = [k[0] for k in kernels]
     groups = sorted(set(k[1] for k in kernels))
@@ -252,8 +265,7 @@ def build():
             kind, val = pick(name, meta)
             if kind != "want":
                 continue
-            vals = [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg}, {"i": i}) & 0xFFFFFFFF
-                    for i in range(LANES)]
+            vals = lanes(val)
             o.append(f"    if (k == {idx}) {{")
             o.extend(["    " + line for line in w4_lines("out", vals, 0)])
             o.append("        return 1;")
