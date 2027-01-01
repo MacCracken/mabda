@@ -1464,6 +1464,140 @@ fn test_wgpu_write_rect_calls() {
     return 0;
 }
 
+# Every block of a copy from `s` to `d` (fake textures' levels), put into the model by hand.
+fn _cb_put(sm, scols, dm, dcols, bytes, bw, bh, sx, sy, dx, dy, ew, eh): i64 {
+    for (var y = 0; y < eh; y = y + bh) {
+        for (var x = 0; x < ew; x = x + bw) {
+            var from = sm + ((sy + y) / bh * scols + (sx + x) / bw) * bytes;
+            var to = dm + ((dy + y) / bh * dcols + (dx + x) / bw) * bytes;
+            for (var i = 0; i < bytes; i = i + 1) { store8(to + i, load8(from + i)); }
+        }
+    }
+    return 0;
+}
+
+# Random copies between two arrays of `fmt` and of `twin`, each through a view of one level and layer: what the rule
+# by hand takes is copied, whole blocks and nothing beside them, and what it does not take is refused and copies
+# nothing. Some corners and sides are off the blocks, and some rectangles leave their level.
+fn _cb_format(fmt, twin, aw, ah, bw0, bh0, rounds) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var a = gpu_texture_create_2d_array_mipped(&ctx, aw, ah, fmt, 2, 0);
+    var b = gpu_texture_create_2d_array_mipped(&ctx, bw0, bh0, twin, 2, 0);
+    var bw = rm_bw(fmt);
+    var bh = rm_bh(fmt);
+    var bytes = rm_bytes(fmt);
+    rm_noise(wf_level(a, 0), wf_level_bytes(a, 0) + wf_level_bytes(a, 1) + wf_level_bytes(a, 2));
+    var room = wf_level_bytes(b, 0);
+    var model = alloc(room);
+    var taken = 0;
+    var wrong = 0;
+    for (var i = 0; i < rounds; i = i + 1) {
+        var sl = rm_rand(3);
+        var dl = rm_rand(3);
+        var sz = rm_rand(2);
+        var dz = rm_rand(2);
+        var s = gpu_texture_view_create(&ctx, a, GPU_VIEW_2D, sl, 1, sz, 1);
+        var d = gpu_texture_view_create(&ctx, b, GPU_VIEW_2D, dl, 1, dz, 1);
+        var sw = mip_level_dim(aw, sl);
+        var sh = mip_level_dim(ah, sl);
+        var dw = mip_level_dim(bw0, dl);
+        var dh = mip_level_dim(bh0, dl);
+        var sx = rm_rand(rm_blocks(sw, bw)) * bw;
+        var sy = rm_rand(rm_blocks(sh, bh)) * bh;
+        var dx = rm_rand(rm_blocks(dw, bw)) * bw;
+        var dy = rm_rand(rm_blocks(dh, bh)) * bh;
+        var w = (1 + rm_rand(3)) * bw;
+        var h = (1 + rm_rand(3)) * bh;
+        if (rm_rand(3) == 0) { w = sw - sx; h = sh - sy; }
+        if (rm_rand(4) == 0) { dx = dw - dw / bw * bw + sx; dy = dh - dh / bh * bh + sy; }
+        if (rm_rand(8) == 0) { sx = sx + rm_rand(3); }
+        if (rm_rand(8) == 0) { h = h + rm_rand(3); }
+        memcpy(model, wf_slice(b, dl, dz), wf_slice_bytes(b, dl));
+        var ew = rm_copy_side(sw, sx, dw, dx, w, bw);
+        var eh = rm_copy_side(sh, sy, dh, dy, h, bh);
+        var n = wf_copies();
+        var rc = gpu_texture_copy_rect(&ctx, s, sx, sy, d, dx, dy, w, h);
+        if (ew > 0 && eh > 0) {
+            taken = taken + 1;
+            if (rc != 0 || wf_copies() != n + 1) { wrong = wrong + 1; }
+            _cb_put(wf_slice(a, sl, sz), rm_blocks(sw, bw), model, rm_blocks(dw, bw), bytes, bw, bh, sx, sy, dx, dy,
+              ew, eh);
+        } else {
+            if (rc != GPU_ERR_TEXTURE || wf_copies() != n) { wrong = wrong + 1; }
+        }
+        if (memeq(model, wf_slice(b, dl, dz), wf_slice_bytes(b, dl)) == 0) { wrong = wrong + 1; }
+        gpu_texture_view_release(&ctx, s);
+        gpu_texture_view_release(&ctx, d);
+    }
+    assert_eq(wrong, 0, "random copies: the blocks that the rule takes, and nothing else");
+    assert(taken > 100, "  a good part of them taken");
+    assert(taken < rounds, "  and some refused");
+    assert_eq(wf_bad(), 0, "  nothing for wgpu or Vulkan to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# 4.6.0: gpu_texture_copy_rect takes compressed formats (the second of the two ways that the issue names).
+fn test_wgpu_block_copies() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    # A picture of 16 x 16 in BC7 with its chain, as the loader makes it, into layer 1 of an array, level by level.
+    var pic = gpu_texture_create_2d_fmt_mipped(&ctx, 16, 16, MABDA_TEXFMT_BC7, 0);
+    var arr = gpu_texture_create_2d_array_mipped(&ctx, 16, 16, MABDA_TEXFMT_BC7_SRGB, 3, 0);
+    _rm_seed = 77;
+    for (var l = 0; l < 5; l = l + 1) { rm_noise(wf_level(pic, l), wf_level_bytes(pic, l)); }
+    for (var l = 0; l < 5; l = l + 1) {
+        var s = gpu_texture_view_create(&ctx, pic, GPU_VIEW_2D, l, 1, 0, 1);
+        var d = gpu_texture_view_create(&ctx, arr, GPU_VIEW_2D, l, 1, 1, 1);
+        assert_eq(gpu_texture_copy(&ctx, s, d), 0, "a level of blocks copied, UNORM to its sRGB twin");
+        assert_eq(memeq(wf_slice(arr, l, 1), wf_level(pic, l), wf_slice_bytes(arr, l)), 1, "  into layer 1");
+        gpu_texture_view_release(&ctx, s);
+        gpu_texture_view_release(&ctx, d);
+    }
+    var rest = 0;
+    for (var l = 0; l < 5; l = l + 1) {
+        for (var i = 0; i < wf_slice_bytes(arr, l); i = i + 1) {
+            rest = rest | load8(wf_slice(arr, l, 0) + i) | load8(wf_slice(arr, l, 2) + i);
+        }
+    }
+    assert_eq(rest, 0, "  the other layers untouched");
+    assert_eq(wf_submits(), 5, "  five submits");
+    assert_eq(wf_bad(), 0, "  nothing for wgpu to refuse");
+    # Each refusal with its reason, and no copy.
+    var one = gpu_texture_create_2d(&ctx, 16, 16, MABDA_TEXFMT_BC7);
+    var small = gpu_texture_view_create(&ctx, pic, GPU_VIEW_2D, 3, 1, 0, 1);   # 2 x 2
+    var t = GPU_ERR_TEXTURE;
+    var blocks = "texture copy: a corner or a side is not on whole blocks";
+    var cut = "texture copy: a block that a level's edge cuts goes only to the same edge of the other level";
+    var n = wf_copies();
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 2, 0, one, 0, 0, 4, 4), t, blocks, "the source's corner off x");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 2, one, 0, 0, 4, 4), t, blocks, "  off y");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, one, 2, 0, 4, 4), t, blocks, "the destination's corner off x");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, one, 0, 2, 4, 4), t, blocks, "  off y");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, one, 0, 0, 6, 4), t, blocks, "a width off the blocks");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, one, 0, 0, 4, 6), t, blocks, "a height off the blocks");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 12, 0, one, 0, 0, 8, 4), t,
+      "texture copy: the rectangle leaves the source", "past the source");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, one, 12, 0, 8, 4), t,
+      "texture copy: the rectangle leaves the destination", "past the destination");
+    _mt_refused(gpu_texture_copy(&ctx, small, one), t, cut, "a level of 2 x 2 into the corner of a 16 x 16");
+    _mt_refused(gpu_texture_copy_rect(&ctx, pic, 0, 0, small, 0, 0, 4, 4), t, cut,
+      "a whole block into a level of 2 x 2");
+    _mt_refused(gpu_texture_copy(&ctx, pic, gpu_texture_create_2d(&ctx, 16, 16, MABDA_TEXFMT_BC3)), t,
+      "texture copy: the formats differ", "BC7 into BC3");
+    assert_eq(wf_copies(), n, "no refusal reached wgpu");
+    assert_eq(wf_bad(), 0, "  which had nothing to say");
+    wf_uninstall();
+    _cb_format(MABDA_TEXFMT_BC7, MABDA_TEXFMT_BC7_SRGB, 100, 60, 108, 44, 1500);
+    _cb_format(MABDA_TEXFMT_BC1, MABDA_TEXFMT_BC1, 36, 20, 36, 20, 1500);
+    _cb_format(MABDA_TEXFMT_ASTC_6X6, MABDA_TEXFMT_ASTC_6X6_SRGB, 66, 30, 54, 42, 1500);
+    _cb_format(MABDA_TEXFMT_RGBA8, MABDA_TEXFMT_RGBA8_SRGB, 13, 9, 11, 10, 1500);
+    return 0;
+}
+
 # The one table of codes for the new calls (each with its reason), on wgpu. None of them reaches wgpu.
 fn test_wgpu_write_region_refusals() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
@@ -5651,6 +5785,7 @@ fn main() {
     test_wgpu_write_regions();
     test_wgpu_write_rect_calls();
     test_wgpu_write_region_refusals();
+    test_wgpu_block_copies();
     test_wgpu_buffer_read_window();
     test_wgpu_mip_refusals();
     test_compute_desc_builder();
