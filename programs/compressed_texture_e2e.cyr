@@ -17,6 +17,11 @@
 # A level off the block grid is copied in whole blocks (its physical size); the logical
 # size was sent, and wgpu dropped the 5x3, 2x1 and 1x1 levels while the write returned 0.
 # The three tail levels are read back byte-exact, and nothing reached gpu_error_take.
+# 4.6.0: then a BC7 cube of 16 x 16 with all 5 levels, 30 parts, each marked with bytes of its own. A KTX2
+# file goes into one face, a DDS file into another, a file that is cut short is refused, and blocks are
+# copied with gpu_texture_copy_rect: every level of a loaded texture into a face, the levels of 2 x 2
+# and 1 x 1 texels too, a part of a level, and by way of the sRGB twin. After each all 30 parts are read
+# back: what was written, and nothing else.
 # Linked with deps/wgpu_main.c via the Makefile target.
 #
 # Skips cleanly if no GPU or the adapter lacks BC (gate via gpu_caps).
@@ -134,6 +139,214 @@ fn _check_bc1_chain(device, queue): i64 {
     return 0;
 }
 
+# ---- 4.6.0: files into a face, and copies of blocks ----
+const CUBE = 16;
+const CUBE_LEVELS = 5;
+const CUBE_BYTES = 2208;      # six faces of 368 bytes: 256 + 64 + 16 + 16 + 16
+const CUBE_ROWS = 54;         # rows of blocks of all 30 parts: six times 4 + 2 + 1 + 1 + 1
+
+var _cube_want = 0;
+var _cube_got = 0;
+fn _part_blocks(level): i64 { return if (level == 0) { 4 } else { if (level == 1) { 2 } else { 1 } }; }
+fn _part_at(face, level): i64 {
+    var at = face * 368;
+    for (var l = 0; l < level; l = l + 1) { at = at + _part_blocks(l) * _part_blocks(l) * 16; }
+    return at;
+}
+
+# Is the whole cube what `_cube_want` says? All 30 parts are copied into one buffer, a row of blocks every 256
+# bytes, and compared. Names the first part that is not.
+fn _cube_is(device, queue, tex): i64 {
+    var size = CUBE_ROWS * 256;
+    var usage = WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_COPY_DST;
+    var rb = wgpu_device_create_buffer(device, wgpu_buffer_descriptor("cube-readback", usage, size, 0));
+    if (rb == 0) { return 0; }
+    var enc = wgpu_device_create_command_encoder(device, "cube-enc");
+    if (enc == 0) { return 0; }
+    var row = 0;
+    for (var f = 0; f < 6; f = f + 1) {
+        for (var l = 0; l < CUBE_LEVELS; l = l + 1) {
+            var a[72];
+            memset(&a, 0, 72);
+            store64(&a, load64(tex));
+            store32(&a + 8, l);
+            store32(&a + 20, f);
+            store32(&a + 24, WGPU_TEXTURE_ASPECT_ALL);
+            store64(&a + 32, rb);
+            store64(&a + 40, row * 256);
+            store32(&a + 48, 256);
+            store32(&a + 52, _part_blocks(l));
+            store32(&a + 56, _part_blocks(l) * 4);
+            store32(&a + 60, _part_blocks(l) * 4);
+            store32(&a + 64, 1);
+            wgpu_command_encoder_copy_texture_to_buffer(enc, &a);
+            row = row + _part_blocks(l);
+        }
+    }
+    var cmd = wgpu_command_encoder_finish(enc, "cube-cmd");
+    if (cmd == 0) { return 0; }
+    wgpu_queue_submit_one(queue, cmd);
+    if (wgpu_buffer_map_sync(device, rb, WGPU_MAP_MODE_READ, 0, size) != WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS) {
+        return 0;
+    }
+    var mapped = wgpu_buffer_get_const_mapped_range(rb, 0, size);
+    if (mapped == 0) { return 0; }
+    row = 0;
+    for (var g = 0; g < 6; g = g + 1) {
+        for (var m = 0; m < CUBE_LEVELS; m = m + 1) {
+            for (var r = 0; r < _part_blocks(m); r = r + 1) {
+                memcpy(_cube_got + _part_at(g, m) + r * _part_blocks(m) * 16, mapped + row * 256, _part_blocks(m) * 16);
+                row = row + 1;
+            }
+        }
+    }
+    wgpu_buffer_unmap(rb);
+    wgpu_buffer_release(rb);
+    for (var i = 0; i < 30; i = i + 1) {
+        var at = _part_at(i / 5, i % 5);
+        var n = _part_blocks(i % 5) * _part_blocks(i % 5) * 16;
+        if (memeq(_cube_got + at, _cube_want + at, n) == 0) {
+            var nb[32];
+            memset(&nb, 0, 32);
+            fmt_int_buf(i / 5 * 10 + i % 5, &nb);
+            _e2e_line(1, "    face and level: ", &nb);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+# One byte of level `l` of a file of kind `k`: no two levels and no two files alike.
+fn _file_byte(k, l, i): i64 { return (k * 91 + l * 37 + i * 11 + 3) & 0xFF; }
+
+# The levels of a BC7 file of 16 x 16: as a KTX2 (k 0 and 2) or as a DX10 DDS (k 1). Returns its length.
+fn _cube_file(f, k): i64 {
+    memset(f, 0, 200);
+    var at = 148;
+    if (k == 1) {
+        store32(f, 0x20534444);
+        store32(f + 4, 124);
+        store32(f + 12, CUBE);
+        store32(f + 16, CUBE);
+        store32(f + 28, CUBE_LEVELS);
+        store32(f + 80, 4);
+        store32(f + 84, 0x30315844);   # DX10
+        store32(f + 128, 98);          # DXGI_FORMAT_BC7_UNORM
+        store32(f + 132, 3);
+        store32(f + 140, 1);
+    } else {
+        store32(f, 0x58544BAB);
+        store32(f + 4, 0xBB303220);
+        store32(f + 8, 0x0A1A0A0D);
+        store32(f + 12, 145);          # VK_FORMAT_BC7_UNORM_BLOCK
+        store32(f + 16, 1);
+        store32(f + 20, CUBE);
+        store32(f + 24, CUBE);
+        store32(f + 36, 1);
+        store32(f + 40, CUBE_LEVELS);
+        at = 80 + CUBE_LEVELS * 24;
+    }
+    for (var l = 0; l < CUBE_LEVELS; l = l + 1) {
+        var n = _part_blocks(l) * _part_blocks(l) * 16;
+        if (k != 1) {
+            store64(f + 80 + l * 24, at);
+            store64(f + 88 + l * 24, n);
+            store64(f + 96 + l * 24, n);
+        }
+        for (var i = 0; i < n; i = i + 1) { store8(f + at + i, _file_byte(k, l, i)); }
+        at = at + n;
+    }
+    return at;
+}
+
+fn _want_file(face, k): i64 {
+    for (var l = 0; l < CUBE_LEVELS; l = l + 1) {
+        for (var i = 0; i < _part_blocks(l) * _part_blocks(l) * 16; i = i + 1) {
+            store8(_cube_want + _part_at(face, l) + i, _file_byte(k, l, i));
+        }
+    }
+    return 0;
+}
+
+fn _check_cube(device, queue): i64 {
+    _cube_want = alloc(CUBE_BYTES);
+    _cube_got = alloc(CUBE_BYTES);
+    var f = alloc(1024);
+    gpu_error_take(_gpu_ctx);
+    gpu_error_clear();
+    var cube = gpu_texture_create_cube(_gpu_ctx, CUBE, MABDA_TEXFMT_BC7, 0);
+    if (cube == 0) { return _fail("cube: a BC7 cube of 16 x 16 with its levels"); }
+    for (var i = 0; i < 30; i = i + 1) {
+        var n0 = _part_blocks(i % 5) * _part_blocks(i % 5) * 16;
+        memset(_cube_want + _part_at(i / 5, i % 5), 0x80 + i, n0);
+        if (gpu_texture_write_layer_level(_gpu_ctx, cube, i / 5, i % 5, _cube_want + _part_at(i / 5, i % 5), n0) != 0) {
+            return _fail("cube: marking a part");
+        }
+    }
+    if (_cube_is(device, queue, cube) == 0) { return _fail("cube: the 30 marks"); }
+    # files
+    var n = _cube_file(f, 0);
+    if (gpu_texture_load_ktx2_into(_gpu_ctx, cube, 1, f, n) != 0) { return _fail("cube: a KTX2 file into face 1"); }
+    _want_file(1, 0);
+    if (_cube_is(device, queue, cube) == 0) { return _fail("cube: face 1 after the KTX2 file, or another part"); }
+    if (gpu_texture_load_ktx2_into(_gpu_ctx, cube, 2, f, n - 1) != GPU_ERR_CONTAINER_PARSE) {
+        return _fail("cube: a file that is cut short is not refused");
+    }
+    if (_cube_is(device, queue, cube) == 0) { return _fail("cube: the refused file changed something"); }
+    n = _cube_file(f, 1);
+    if (gpu_texture_load_dds_into(_gpu_ctx, cube, 3, f, n) != 0) { return _fail("cube: a DDS file into face 3"); }
+    _want_file(3, 1);
+    if (_cube_is(device, queue, cube) == 0) { return _fail("cube: face 3 after the DDS file, or another part"); }
+    _pass("files: a KTX2 and a DDS with 5 levels of BC7, each into its face; a cut one refused; 30 parts read");
+    # copies of blocks
+    n = _cube_file(f, 2);
+    var src = gpu_texture_load_ktx2(_gpu_ctx, f, n);
+    if (src == 0) { return _fail("copies: a file as a texture of its own"); }
+    for (var l = 0; l < CUBE_LEVELS; l = l + 1) {
+        var sv = gpu_texture_view_create(_gpu_ctx, src, GPU_VIEW_2D, l, 1, 0, 1);
+        var dv = gpu_texture_view_create(_gpu_ctx, cube, GPU_VIEW_2D, l, 1, 2, 1);
+        if (sv == 0 || dv == 0) { return _fail("copies: a view of one level"); }
+        var side = mip_level_dim(CUBE, l);
+        if (gpu_texture_copy_rect(_gpu_ctx, sv, 0, 0, dv, 0, 0, side, side) != 0) {
+            return _fail("copies: a level");
+        }
+        gpu_texture_view_release(_gpu_ctx, sv);
+        gpu_texture_view_release(_gpu_ctx, dv);
+    }
+    _want_file(2, 2);
+    if (_cube_is(device, queue, cube) == 0) { return _fail("copies: face 2, all levels to 1 x 1"); }
+    # 2 x 1 blocks from (4, 8) to (0, 4) of face 5
+    var five = gpu_texture_view_create(_gpu_ctx, cube, GPU_VIEW_2D, 0, 1, 5, 1);
+    if (gpu_texture_copy_rect(_gpu_ctx, src, 4, 8, five, 0, 4, 8, 4) != 0) {
+        return _fail("copies: a part of a level");
+    }
+    for (var b = 0; b < 32; b = b + 1) { store8(_cube_want + _part_at(5, 0) + 64 + b, _file_byte(2, 0, 144 + b)); }
+    if (_cube_is(device, queue, cube) == 0) { return _fail("copies: two blocks, or what is beside them"); }
+    # by way of the sRGB twin into face 0
+    var twin = gpu_texture_create_2d(_gpu_ctx, CUBE, CUBE, MABDA_TEXFMT_BC7_SRGB);
+    var zero = gpu_texture_view_create(_gpu_ctx, cube, GPU_VIEW_2D, 0, 1, 0, 1);
+    if (twin == 0 || zero == 0) { return _fail("copies: the sRGB twin"); }
+    if (gpu_texture_copy_rect(_gpu_ctx, src, 0, 0, twin, 0, 0, 16, 16) != 0) {
+        return _fail("copies: BC7 to BC7 sRGB");
+    }
+    if (gpu_texture_copy_rect(_gpu_ctx, twin, 0, 0, zero, 0, 0, 16, 16) != 0) { return _fail("copies: and back"); }
+    for (var t = 0; t < 256; t = t + 1) { store8(_cube_want + t, _file_byte(2, 0, t)); }
+    if (_cube_is(device, queue, cube) == 0) { return _fail("copies: face 0 by way of the sRGB twin"); }
+    _pass("copies: BC7 blocks level by level to 1 x 1, a part of a level, and by way of the sRGB twin; 30 parts read");
+    gpu_texture_view_release(_gpu_ctx, five);
+    gpu_texture_view_release(_gpu_ctx, zero);
+    gpu_texture_release(_gpu_ctx, twin);
+    gpu_texture_release(_gpu_ctx, src);
+    gpu_texture_release(_gpu_ctx, cube);
+    gpu_error_clear();
+    if (gpu_error_take(_gpu_ctx) != 0) {
+        _info(gpu_last_error_message());
+        return _fail("cube: wgpu had an error to report");
+    }
+    _pass("no file and no copy left an error with wgpu");
+    return 0;
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     color_init();
     wgpu_ffi_init_table(fn_table_ptr);
@@ -232,6 +445,9 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
 
     # --- 5. A full chain down to 1x1 (4.5.3, audit #74) ---
     if (_check_bc1_chain(device, queue) != 0) { return 1; }
+
+    # --- 6. Files into a face of a cube, and copies of blocks (4.6.0) ---
+    if (_check_cube(device, queue) != 0) { return 1; }
 
     _e2e_summary();
     return 0;

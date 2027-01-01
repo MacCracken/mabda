@@ -6,10 +6,13 @@
 # back, verify byte-identical. (GPU sampling via Turing TIC/TSC descriptors is
 # a later N6 bite; this is the CPU-side image lifecycle.)
 #
+# 4.6.0: then parts of it (gpu_texture_write_rect) and of a render target, whose rows are 128 bytes apart, and
+# an RGBA8 KTX2 file into it (gpu_texture_load_ktx2_into). After each the whole picture is read back.
+#
 # Not in CI (hardware-dependent). Run via `make test-nvidia-texture-e2e`.
 #
 # Exit codes:
-#   0 success   1 context   2 texture_create   3 write   4 read   5 mismatch
+#   0 success   1 context   2 texture_create   3 write   4 read   5 mismatch   6 a part   7 a file
 
 include "src/lib.cyr"
 
@@ -19,6 +22,67 @@ fn print_i64(n): i64 {
     memset(&b, 0, 32);
     var len = fmt_int_buf(n, &b);
     syscall(1, 1, &b, len);
+    return 0;
+}
+
+# Write parts into `tex` (w x h RGBA8) and into `model`, and compare the whole picture after each. 0, or 6.
+fn _parts(ctx, tex, model, w, h, name): i64 {
+    var back = alloc(w * h * 4);
+    var src = alloc(w * h * 4);
+    for (var p = 0; p < 7; p = p + 1) {
+        # all of it, each corner's texel, a column at the right edge, the middle
+        var x = 0;
+        var y = 0;
+        var pw = w;
+        var ph = h;
+        if (p > 0 && p < 5) { x = (p & 1) * (w - 1); y = (p >> 2) * (h - 1); pw = 1; ph = 1; }
+        if (p == 5) { x = w - 3; pw = 3; }
+        if (p == 6) { x = w / 4; y = h / 3; pw = w / 2; ph = h / 2; }
+        for (var i = 0; i < pw * ph; i = i + 1) { store32(src + i * 4, 0x01000193 * (i + 1 + p * 7919) & 0xFFFFFFFF); }
+        if (gpu_texture_write_rect(ctx, tex, 0, 0, x, y, pw, ph, src, pw * ph * 4) != 0) {
+            print_cstr("FAIL: a part of "); print_cstr(name); print_cstr(": ");
+            print_cstr(gpu_last_error_message()); print_cstr("\n");
+            return 6;
+        }
+        for (var r = 0; r < ph; r = r + 1) { memcpy(model + ((y + r) * w + x) * 4, src + r * pw * 4, pw * 4); }
+        if (gpu_texture_read(ctx, tex, back, w * h * 4) != 0) { print_cstr("FAIL: reading back\n"); return 4; }
+        if (memeq(back, model, w * h * 4) == 0) {
+            print_cstr("FAIL: part "); print_i64(p); print_cstr(" of "); print_cstr(name); print_cstr("\n");
+            return 6;
+        }
+    }
+    print_cstr("7 parts of "); print_cstr(name); print_cstr(": each in its place, the rest as it was\n");
+    return 0;
+}
+
+fn _file(ctx, tex): i64 {
+    var f = alloc(104 + 1024);
+    memset(f, 0, 104);
+    store32(f + 0, 0x58544BAB);
+    store32(f + 4, 0xBB303220);
+    store32(f + 8, 0x0A1A0A0D);
+    store32(f + 12, 37);              # VK_FORMAT_R8G8B8A8_UNORM
+    store32(f + 16, 1);
+    store32(f + 20, 16);
+    store32(f + 24, 16);
+    store32(f + 36, 1);
+    store32(f + 40, 1);
+    store64(f + 80, 104);
+    store64(f + 88, 1024);
+    store64(f + 96, 1024);
+    for (var i = 0; i < 1024; i = i + 1) { store8(f + 104 + i, (i * 5 + 77) & 0xFF); }
+    if (gpu_texture_load_ktx2_into(ctx, tex, 0, f, 1128) != 0) {
+        print_cstr("FAIL: a KTX2 file: "); print_cstr(gpu_last_error_message()); print_cstr("\n");
+        return 7;
+    }
+    var back = alloc(1024);
+    if (gpu_texture_read(ctx, tex, back, 1024) != 0) { print_cstr("FAIL: reading back\n"); return 4; }
+    if (memeq(back, f + 104, 1024) == 0) { print_cstr("FAIL: the file's texels\n"); return 7; }
+    if (gpu_texture_load_ktx2_into(ctx, tex, 0, f, 1127) != GPU_ERR_CONTAINER_PARSE) {
+        print_cstr("FAIL: a file that is cut short is not refused\n");
+        return 7;
+    }
+    print_cstr("an RGBA8 KTX2 file into the texture, byte-identical; one that is cut short refused\n");
     return 0;
 }
 
@@ -68,6 +132,16 @@ fn main(): i64 {
         j = j + 1;
     }
     print_cstr("readback byte-identical ("); print_i64(nbytes); print_cstr(" bytes)\n");
+
+    var rc = _parts(ctx, tex, &src, w, h, "a texture");
+    if (rc == 0) { rc = _file(ctx, tex); }
+    if (rc == 0) {
+        var rt = gpu_render_target_create_2d_rgba8(ctx, 20, 12);
+        if (rt == 0) { print_cstr("FAIL: a render target of 20 x 12\n"); gpu_context_release(ctx); return 2; }
+        rc = _parts(ctx, rt, alloc(960), 20, 12, "a render target (rows 128 bytes apart)");
+        gpu_render_target_release(ctx, rt);
+    }
+    if (rc != 0) { gpu_context_release(ctx); return rc; }
 
     gpu_texture_release(ctx, tex);
     gpu_context_release(ctx);
