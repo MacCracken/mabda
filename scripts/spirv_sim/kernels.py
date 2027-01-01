@@ -8,6 +8,7 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   ops, depth        instructions to spend, and how deep ifs and loops nest
   f64, vec, vn      an f64 buffer; a vecN buffer and N
   p_if, p_loop, p_store, p_div
+  p_vector          operations on whole vectors: conversions, compares, selects, GLSL's math, divisions
   p_bool            bool phis, OpLogical*, compares of constants, bool constants
   p_escape          an if whose last block leaves the loop or the switch, or goes on to the loop's next turn
   p_switch          an OpSwitch with a default alone around a few blocks, as a function with early returns
@@ -33,7 +34,7 @@ U32, I32, F32, F64 = "u32", "i32", "f32", "f64"
 def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
-             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_bool=0, p_escape=0,
+             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_bool=0, p_escape=0,
              p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
@@ -69,7 +70,8 @@ class Kernel:
         self.gx, self.wx, self.lx = [self.ins("Extract", U32, self.ins("Load", v3, v), 0) for v in (self.gid, self.wid, self.lid)]
         self.base = self.ins("IMul", U32, self.gx, m.const(U32, SLOTS))
         # the values an instruction may use here: a flag is a bool an integer compare made, a mask another bool
-        self.pool = {U32: [self.gx, self.wx, self.lx], I32: [], F32: [], F64: [], "flag": [], "mask": [], "vec": []}
+        self.pool = {U32: [self.gx, self.wx, self.lx], I32: [], F32: [], F64: [], "flag": [], "mask": [], "vec": [], "uvec": [],
+                     "bvec": []}
         for k in range(2):
             self.pool[U32].append(self.load(1, self.slot(k)))
         for k in range(2):
@@ -180,7 +182,9 @@ class Kernel:
     def operation(self):
         r, k = self.r, self.r.random()
         self.budget -= 1
-        if k < .42:
+        if self.shape["vec"] and self.chance(self.shape["p_vector"]):
+            self.vector_operation()
+        elif k < .42:
             self.integer_operation()
         elif k < .62:
             self.float_operation(F32)
@@ -214,6 +218,51 @@ class Kernel:
             self.compare()
         if self.chance(self.shape["p_store"]) and self.stored < SLOTS - 3:
             self.output()
+
+    def vector_operation(self):
+        """One operation on whole vectors. Their width is the kernel's vn; "uvec" and "bvec" are its u32 and
+        bool twins."""
+        r, pool, n = self.r, self.pool, self.vec_type[2]
+        uvec, bvec = ("vec", U32, n), ("vec", "bool", n)
+
+        def one(t, make):
+            return r.choice(pool[t][-6:]) if pool[t] and self.chance(.8) else self.ins("Construct", make, *[
+                self.integer() if t == "uvec" else self.any_bool() for _ in range(n)])
+
+        def splat(t, v):
+            c = self.m.const(t, v)
+            return self.ins("Construct", ("vec", t, n), *[c] * n)
+        q = r.random()
+        if q < .3:
+            name = r.choice(["FMin", "FMax", "FAbs", "Fma", "FClamp", "Floor", "Sqrt", "FDiv"])
+            args = [r.choice(pool["vec"]) for _ in range({"FAbs": 1, "Floor": 1, "Sqrt": 1, "FClamp": 1, "Fma": 3}.get(name, 2))]
+            args += [splat(F32, f2b(-3.5)), splat(F32, f2b(9.5))] if name == "FClamp" else []
+            pool["vec"].append(self.ins(name, self.vec_type, *args))
+        elif q < .5:
+            name, b = r.choice(["IAdd", "IMul", "And", "Shr", "UDiv", "UMod", "SDiv"]), one("uvec", uvec)
+            if name in ("UDiv", "UMod", "SDiv"):
+                self.budget -= 3
+                b = self.ins("Or", uvec, self.ins("And", uvec, b, splat(U32, 0x7FFFFFFF)), splat(U32, 1))
+            elif name == "Shr":
+                b = splat(U32, r.choice([0, 1, 7, 31]))
+            pool["uvec"].append(self.ins(name, uvec, one("uvec", uvec), b))
+        elif q < .6:
+            pool["uvec"].append(self.ins("FToU", uvec, r.choice(pool["vec"])))
+        elif q < .7:
+            pool["vec"].append(self.ins(r.choice(["UToF", "SToF"]), self.vec_type, one("uvec", uvec)))
+        elif q < .8:
+            if self.chance(.5):
+                pool["bvec"].append(self.ins(r.choice(COMPARES), bvec, one("uvec", uvec), one("uvec", uvec)))
+            else:
+                pool["bvec"].append(self.ins(r.choice(["FOLT", "FOE", "FOGE", "FUNE"]), bvec, r.choice(pool["vec"]), r.choice(pool["vec"])))
+        elif q < .9:
+            t = r.choice(["vec", "uvec"])
+            a, b = (r.choice(pool["vec"]), r.choice(pool["vec"])) if t == "vec" else (one("uvec", uvec), one("uvec", uvec))
+            pool[t].append(self.ins("Select", self.vec_type if t == "vec" else uvec, one("bvec", bvec), a, b))
+        elif self.chance(.5):
+            pool[U32].append(self.ins("Extract", U32, one("uvec", uvec), r.randrange(n)))
+        else:
+            pool["mask"].append(self.ins("Extract", "bool", one("bvec", bvec), r.randrange(n)))
 
     def integer_operation(self):
         r, const = self.r, self.m.const
@@ -584,7 +633,8 @@ FLOAT = {"FAdd": add, "FSub": sub, "FMul": mul, "FDiv": div, "FMin": fmin, "FMax
 def evaluate(name, t, v, first_type):
     """One instruction's result: t its type, v its operands' values, first_type operand 0's type."""
     if isinstance(t, tuple):
-        return tuple(evaluate(name, t[1], [x[k] for x in v], first_type) for k in range(t[2]))
+        elem = first_type[1] if isinstance(first_type, tuple) else first_type
+        return tuple(evaluate(name, t[1], [x[k] for x in v], elem) for k in range(t[2]))
     if name in ("IAdd", "ISub", "IMul", "And", "Or", "Xor"):
         a, b = v
         return {"IAdd": a + b, "ISub": a - b, "IMul": a * b, "And": a & b, "Or": a | b, "Xor": a ^ b}[name] & M32
@@ -604,10 +654,10 @@ def evaluate(name, t, v, first_type):
         a, b = (s32(x) for x in v) if name[0] == "S" else v
         kind = {"IEqual": "==", "INotEqual": "!="}.get(name, name[1:])
         return {"==": a == b, "!=": a != b, "GT": a > b, "GE": a >= b, "LT": a < b, "LE": a <= b}[kind]
-    if name.startswith("FO"):
-        a, b = b2d(v[0]), b2d(v[1])
+    if name.startswith(("FO", "FU")):
+        a, b = (b2d(x) if first_type == F64 else b2f(fl(x)) for x in v)
         if a != a or b != b:
-            return False
+            return name[1] == "U"
         return {"E": a == b, "NE": a != b, "LT": a < b, "GT": a > b, "LE": a <= b, "GE": a >= b}[name[2:]]
     if name == "Select":
         return v[1] if v[0] else v[2]

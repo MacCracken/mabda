@@ -182,13 +182,16 @@ def lcg(x, steps):
 
 
 def assemble(text):
+    """The module's words. A head says `; env: <target environment>` when it needs another than Vulkan 1.1."""
+    found = re.search(r"^; env: (\S+)", text, re.M)
+    env = found.group(1) if found else "vulkan1.1"
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "k.spvasm")
         out = os.path.join(td, "k.spv")
         open(src, "w").write(text)
         try:
-            subprocess.run(["spirv-as", "--target-env", "vulkan1.1", src, "-o", out], check=True)
-            subprocess.run(["spirv-val", "--target-env", "vulkan1.1", out], check=True)
+            subprocess.run(["spirv-as", "--target-env", env, src, "-o", out], check=True)
+            subprocess.run(["spirv-val", "--target-env", env, out], check=True)
         except FileNotFoundError as e:
             raise SystemExit(f"gen-spirv-cf-fixtures: {e.filename} not found — install SPIRV-Tools "
                              "(needed to regenerate and to --check)") from None
@@ -321,7 +324,7 @@ def collect():
 
 def lanes(val):
     """The `want` expression's value for each lane."""
-    names = {"D": D, "max": max, "min": min, "sum": sum, "range": range}
+    names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
                                                  ret_nested))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF

@@ -216,7 +216,7 @@ OPC = {
     "SDiv": 135, "FDiv": 136, "UMod": 137, "SRem": 138, "SMod": 139, "Shr": 194, "Shl": 196,
     "Or": 197, "Xor": 198, "And": 199, "IEqual": 170, "INotEqual": 171, "UGT": 172, "SGT": 173,
     "UGE": 174, "SGE": 175, "ULT": 176, "SLT": 177, "ULE": 178, "SLE": 179, "FOE": 180, "FONE": 182,
-    "FOLT": 184, "FOGT": 186, "FOLE": 188, "FOGE": 190, "Select": 169, "LEq": 164, "LNe": 165,
+    "FOLT": 184, "FUNE": 183, "FOGT": 186, "FOLE": 188, "FOGE": 190, "Select": 169, "LEq": 164, "LNe": 165,
     "LOr": 166, "LAnd": 167, "LNot": 168, "SToF": 111, "UToF": 112, "FToS": 110, "FToU": 109, "FConv": 115,
 }
 EXT = {"FAbs": 4, "Floor": 8, "Sqrt": 31, "FMin": 37, "FMax": 40, "FClamp": 43, "Fma": 50, "Ldexp": 53}
