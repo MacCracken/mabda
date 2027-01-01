@@ -676,6 +676,16 @@ build/wgpu_array_mips_e2e: build/wgpu_array_mips_e2e.o deps/wgpu_main.o
 test-wgpu-array-mips-e2e: build/wgpu_array_mips_e2e
 	./build/wgpu_array_mips_e2e
 
+# 4.6.0 — 3D textures on wgpu: levels, slices and boxes in three formats, read back and by a shader, a
+# repeating sampler on three axes and between levels, generated levels, copies of all slices, files.
+build/texture_3d_e2e: build/texture_3d_e2e.o deps/wgpu_main.o
+	$(GCC) deps/wgpu_main.o build/texture_3d_e2e.o \
+		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
+
+.PHONY: test-texture-3d-e2e
+test-texture-3d-e2e: build/texture_3d_e2e
+	./build/texture_3d_e2e
+
 # v3.4.1 AA.3c — wgpu draw-time layer selection: a FIXED array WGSL reads a
 # @binding(2) uniform; gpu_render_pass_bind_texture_layer picks the slice per draw.
 build/wgpu_array_layer_select_e2e: build/wgpu_array_layer_select_e2e.o deps/wgpu_main.o
@@ -2020,7 +2030,7 @@ WGPU_GATES = test-phase0 test-compute-e2e test-render-e2e test-render-graph-e2e 
              test-f64-compute-e2e \
              test-compressed-texture-e2e test-wgpu-transfer-copy-e2e test-wgpu-texture-sample-e2e \
              test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-mips-e2e \
-             test-wgpu-array-layer-select-e2e \
+             test-texture-3d-e2e test-wgpu-array-layer-select-e2e \
              test-wgpu-cube-sample-e2e
 
 # Developer gate: every headless wgpu integration program, tallied.
