@@ -26,7 +26,32 @@ One item lost its blocker in December 2026, waits for no release and needs no GP
 `trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to do it, since v5.1
 may take the indirection out.
 
-After it comes v5.0.
+Before it comes v4.5.9 (below), when cyrius 6.8.8 is tagged. After both comes v5.0.
+
+## v4.5.9 — the pin to cyrius 6.8.8, and the two requests of 2026-12-31
+
+Placed by the maintainer on 2026-12-31, in the fold wave of cyrius 6.8.9. Neither needs a card. Both were tried the same day
+at 4.5.8 with cyrius 6.8.7, and they hold.
+
+- **[BC7 with an effort, and in several threads](issues/2026-12-31-bc7-with-an-effort-and-in-threads.md)**. Three runs of its
+  program gave 3,276 to 3,359 other blocks of 4,096 with four threads, and 0 with its patch; texture_bc7 and texture_bcn pass.
+  The patch is the start. What it leaves:
+  - **The first use of the tables by two threads.** `_bc7_init` publishes its table with a plain store, and `_bcn_init` sets
+    `_bcn_enc_ready` with one, so on aarch64 and riscv64 another thread can see the mark before the values.
+    `_bcn_tab_publish` has the way (`atomic_cas`). Done when threads that start cold give one thread's blocks, for BC7 and for
+    BC1, BC3, BC4 and BC5, on a machine of each kind, and when the comments say what threads may share.
+  - Every effort in the tests: the whole search's bytes stay what 4.5.8 writes, the other two never fail a block and are
+    decoded again; a partial block, a transparent one, an effort that does not exist. A bench row for each.
+  - The limit at which the middle effort goes on to partitions stays mabda's own and is written down.
+- **[The block compressors as a bundle of their own](issues/2026-12-31-the-block-compressors-as-a-bundle.md)**, `[lib.blocks]`.
+  Its three open points, tried in a copy:
+  - The names without a definition go when the kept memory of `src/resource.cyr` (`_mabda_keep` to `_mabda_kept_lost`) is a
+    module of its own and `gpu_caps_supports_format` stands beside the other capability questions. The bundle is then
+    error, kept, wgpu_types, texture_format, texture_bcn and texture_bc7, 144 KB for 2,707, and builds without a warning.
+  - `cyrius distlib blocks` writes its `.deps` then. It took `lib/mabda.cyr` only to define those names.
+  - A program that gets both has one: where the whole of mabda comes in as the stdlib's, cyrius does not vendor the small
+    bundle and says so (since 6.7.22). Still to try: a game whose other library pins `dist/mabda.cyr` by its tag.
+  - CI checks the bundle's bytes and builds a program on it alone, for Linux and for Windows.
 
 ## The Long Arc
 
