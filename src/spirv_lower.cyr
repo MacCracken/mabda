@@ -888,6 +888,10 @@ fn _spirv_lower_load(ptr, off, wc, types, consts, m): i64 {
     var src = _spirv_operand(ptr, m, spirv_word(ptr, off + 3));
     if (src < 0) { return src; }
     var k = mir_val_kind(m, src);
+    var v[48];
+    var r = _spirv_variable_at(ptr, off, types, m, src, &v);
+    if (r < 0) { return r; }
+    if (r == 1) { return _spirv_variable_load(ptr, types, m, &v, spirv_word(ptr, off + 2)); }
     if (k == MIR_VK_BUILTIN) {
         if (mir_val_payload(m, src) == MIR_BI_LOCAL_INVOC_INDEX) {
             return _spirv_local_index(m, spirv_word(ptr, off + 2));
@@ -922,11 +926,15 @@ fn _spirv_lower_store(ptr, off, wc, types, m): i64 {
     if (wc < 3) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var pid = _spirv_operand(ptr, m, spirv_word(ptr, off + 1));   # 4.5.3: bounded by id_bound too
     if (pid < 0) { return pid; }
+    var value = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
+    if (value < 0) { return value; }
+    var v[48];
+    var r = _spirv_variable_at(ptr, off, types, m, pid, &v);
+    if (r < 0) { return r; }
+    if (r == 1) { return _spirv_variable_store(ptr, off, types, m, &v, value); }
     if (mir_val_kind(m, pid) != MIR_VK_PTR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
     var pidx = mir_val_payload(m, pid);
     if (mir_ptr_binding(m, pidx) == MIR_PTR_IN) { return 0 - MIR_ERR_UNSUPPORTED_OP; }      # Input is read only
-    var value = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
-    if (value < 0) { return value; }
     var elem = mir_ptr_elem_type(m, pidx);
     if (elem == MIR_T_UNSUPPORTED) { return _spirv_agg_memory(ptr, off, types, m, pidx, 0, value); }
     var ecount = mir_type_count(elem);
@@ -1205,6 +1213,9 @@ fn _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m): i64 {
     var base = load64(&basep);
     if (mir_val_kind(m, base) == MIR_VK_BUILTIN) {
         return _spirv_input_chain(types, consts, m, rid, rty, base, load64(&idx), n, idb);
+    }
+    if (mir_val_kind(m, base) == MIR_VK_REGVAR) {
+        return _spirv_variable_chain(ptr, off, types, consts, m, rid, rty, base, &idx, n);
     }
     if (mir_val_kind(m, base) != MIR_VK_BUFVAR) { return bad; }
     var binding = mir_val_payload(m, base);
@@ -1678,6 +1689,268 @@ fn _spirv_agg_memory(ptr, off, types, m, pidx, rid, value): i64 {
     }
     if (rid == 0) { return 0; }
     return _spirv_set_run(m, rid, t, MIR_T_UNSUPPORTED, first, n);
+}
+
+# ---- Private and Function variables (4.6.0) ---------------------------------------------------
+# glslang puts every local variable of a kernel in a Function one, so only hand-written SPIR-V and what
+# spirv-opt had been over compiled before. They live in registers: one MIR value for each scalar of the type,
+# its leaves, which a store copies into and a load copies out of, as the copies of a phi do. The <id>'s record is
+# MIR_VK_REGVAR: def = the variable's type <id>, payload = its first leaf's <id> | how many << 32. One that
+# cannot be had (a type that is not lowered, more than LOWER_LEAF_MAX scalars) has none, and the code to refuse
+# it with in their place: a variable that nothing uses does no harm.
+#
+# Each leaf gets a value where the entry function starts, its initializer or 0, for a register must be there
+# before some lanes write it. Not when the entry block stores the whole variable before it reads it, which is
+# what `uint a = x;` is.
+#
+# A pointer into one has a record of class MIR_PTR_REG (mir_add_ptr). What an index that is a value leaves open is
+# a number of leaves to go on: `step` at a time, `reach` at most. It is a compare and a select for each leaf that
+# could be meant, and one past the array reads the first element and writes none.
+const SPIRV_SC_PRIVATE = 6;
+
+# Mark each <id> that a chain, a load, a store or a copy between words `from` and `to` takes for its pointer.
+fn _spirv_mark_pointers(ptr, from, to): i64 {
+    if (_lower_lab_ptr == 0 || _lower_lab_ptr != ptr) { return 0; }
+    while (from < to) {
+        var w0 = spirv_word(ptr, from);
+        var wc = spirv_op_wordcount(w0);
+        if (wc == 0) { return 0; }
+        var op = spirv_op(w0);
+        var at = 0;
+        if (op == SPIRV_OP_STORE && wc >= 3) { at = 1; }
+        if (op == SPIRV_OP_LOAD || op == SPIRV_OP_COPY_OBJECT) { at = 3; }
+        if (op == SPIRV_OP_ACCESS_CHAIN || op == SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN) { at = 3; }
+        if (at > 0 && wc > at) {
+            var id = spirv_word(ptr, from + at);
+            if (id > 0 && id < _lower_lab_n) { store64(_lower_lab + (2 * MIR_MAX_CAP_IDS + id) * 8, 1); }
+        }
+        from = from + wc;
+    }
+    return 0;
+}
+fn _spirv_is_pointer_used(ptr, id): bool {
+    if (_lower_lab_ptr == 0 || _lower_lab_ptr != ptr) { return true; }
+    if (id <= 0 || id >= _lower_lab_n) { return false; }
+    return load64(_lower_lab + (2 * MIR_MAX_CAP_IDS + id) * 8) > 0;
+}
+
+# Is a store of a whole value the first thing that the block from word `from` on does with variable `vid`? Every
+# word is compared, so a literal that looks like it may say no where yes was right.
+fn _spirv_stored_first(ptr, from, vid): bool {
+    while (_lower_scan_work <= LOWER_SCAN_WORK_MAX) {
+        _lower_scan_work = _lower_scan_work + 1;
+        var w0 = spirv_word(ptr, from);
+        var wc = spirv_op_wordcount(w0);
+        var op = spirv_op(w0);
+        if (wc == 0) { return false; }
+        if (op == SPIRV_OP_LOOP_MERGE || op == SPIRV_OP_SELECTION_MERGE) { return false; }
+        if (op == SPIRV_OP_FUNCTION_END) { return false; }
+        if (op >= SPIRV_OP_BRANCH && op <= SPIRV_OP_UNREACHABLE) { return false; }
+        for (var i = 1; i < wc; i = i + 1) {
+            if (spirv_word(ptr, from + i) != vid) { continue; }
+            return op == SPIRV_OP_STORE && i == 1 && spirv_word(ptr, from + 2) != vid;
+        }
+        from = from + wc;
+    }
+    return false;
+}
+
+# Declare the variable of the OpVariable at `off` and give it its first value; `from` is where the rest of the
+# entry block starts.
+fn _spirv_declare_variable(ptr, off, types, m, from): i64 {
+    var idb = spirv_hdr_id_bound(ptr);
+    var wc = spirv_op_wordcount(spirv_word(ptr, off));
+    var vid = _spirv_operand(ptr, m, spirv_word(ptr, off + 2));
+    if (vid < 0) { return vid; }
+    var pt = spirv_word(ptr, off + 1);
+    if (pt == 0 || pt >= idb) { return 0 - MIR_ERR_ID_OOR; }
+    if (spirv_type_kind(types, pt) != SPIRV_TYK_POINTER) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    if (_spirv_is_pointer_used(ptr, vid) == false) { return 0; }
+    var t = spirv_type_p1(types, pt);
+    var ls[512];         # LOWER_LEAF_MAX i64
+    var lv[512];
+    var n = _spirv_leaf_list(ptr, off, types, t, LEAF_TYPES, 0, 0, &ls, 0, 0);
+    if (n < 0) { return _mir_set_val(m, vid, MIR_VK_REGVAR, MIR_T_VOID, MIR_UNIFORM, t, 0 - n); }
+    var first = _spirv_new_ids(m, n);
+    if (first < 0) { return first; }
+    var r = _mir_set_val(m, vid, MIR_VK_REGVAR, MIR_T_VOID, MIR_UNIFORM, t, first | (n << 32));
+    if (r < 0) { return r; }
+    for (var k = 0; k < n; k = k + 1) {
+        r = _mir_set_val(m, first + k, MIR_VK_SSA, load64(&ls + k * 8) & 0xFFFFFFFF, MIR_DIVERGENT, 0 - 1, 0);
+        if (r < 0) { return r; }
+    }
+    if (wc < 5) { if (_spirv_stored_first(ptr, from, vid) == true) { return 0; } } else {
+        var init = _spirv_operand(ptr, m, spirv_word(ptr, off + 4));  if (init < 0) { return init; }
+        r = _spirv_read_leaves(m, init, &ls, n, &lv);                 if (r < 0) { return r; }
+    }
+    for (var i = 0; i < n; i = i + 1) {
+        var ty = load64(&ls + i * 8) & 0xFFFFFFFF;
+        if (wc < 5) { r = _spirv_zero_scalar(m, first + i, ty); } else {
+            r = _spirv_copy_scalar(m, first + i, ty, load64(&lv + i * 8));
+        }
+        if (r < 0) { return r; }
+    }
+    return 0;
+}
+
+# 0 into register `rid`.
+fn _spirv_zero_scalar(m, rid, ty): i64 {
+    if (ty == MIR_T_F64) { return mir_emit(m, MIR_OP_F64_CONST, rid, ty, 0, 0, 0, MIR_FLAG_A_IMM | MIR_FLAG_B_IMM); }
+    return mir_emit(m, MIR_OP_VMOV, rid, ty, 0, 0, 0, MIR_FLAG_A_IMM);
+}
+
+# The Private variables that the entry function uses: declared behind its first label, whose words start at
+# `body`. ⚠ They stand ahead of the functions; in the seed pass there is no block yet to write them in.
+fn _spirv_declare_private(ptr, types, m, body): i64 {
+    var off = SPIRV_HEADER_WORDS;
+    while (off < body) {
+        var w0 = spirv_word(ptr, off);
+        if (spirv_op(w0) == SPIRV_OP_FUNCTION) { return 0; }
+        if (spirv_op(w0) == SPIRV_OP_VARIABLE && spirv_op_wordcount(w0) >= 4) {
+            if (spirv_word(ptr, off + 3) == SPIRV_SC_PRIVATE) {
+                var r = _spirv_declare_variable(ptr, off, types, m, body);
+                if (r < 0) { return r; }
+            }
+        }
+        off = off + spirv_op_wordcount(w0);
+    }
+    return 0;
+}
+
+fn _spirv_gcd(a, b): i64 {
+    while (b != 0) {
+        var t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+# A chain into register variable `base`, from _spirv_lower_access_chain with its n indices.
+fn _spirv_variable_chain(ptr, off, types, consts, m, rid, rty, base, idx, n): i64 {
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    var have = mir_val_payload(m, base);
+    if ((have >> 32) == 0) { return 0 - have; }
+    var idb = spirv_hdr_id_bound(ptr);
+    var t = mir_val_def(m, base);
+    var at = 0;          # leaves that constants step over
+    var on = 0;          # the value that says how many more, and
+    var step = 0;        # what those are multiples of
+    var reach = 0;       # the most they can be
+    var st[32];
+    for (var k = 0; k < n; k = k + 1) {
+        var ix = load64(idx + k * 8);
+        var fixed = spirv_const_type(consts, ix) != 0;
+        var r = _spirv_child(ptr, off, types, t, if (fixed) { spirv_const_value(consts, ix) } else { 0 }, &st);
+        if (r < 0) { return r; }
+        at = at + load64(&st + 8);
+        var one = load64(&st + 16);
+        if (fixed == false) {
+            if (one == 0) { return bad; }         # a struct's member must be a constant
+            var d = ix;
+            if (one > 1) { d = _udiv_op(m, MIR_OP_IMUL, MIR_T_U32, ix, one, 0, MIR_FLAG_B_IMM); }
+            if (d < 0) { return d; }
+            if (on != 0) { d = _udiv_op(m, MIR_OP_IADD, MIR_T_U32, on, d, 0, 0); }
+            if (d < 0) { return d; }
+            on = d;
+            step = _spirv_gcd(step, one);
+            reach = reach + (load64(&st + 24) - 1) * one;
+        }
+        t = load64(&st);
+    }
+    if (spirv_type_p1(types, rty) != t) { return bad; }
+    var elem = _mir_lower_type(types, t, idb) | ((step | (reach << 8)) << 32);
+    var pr = mir_add_ptr(m, rid, MIR_PTR_REG | (off << 32), elem, on, at, base);
+    if (pr < 0) { return pr; }
+    return 0;
+}
+
+# Pointer `p`, if it points into a register variable: writes out = [the type it points at, the first leaf's <id>,
+# how many leaves, the value that says how many to go on or 0, step, reach] and returns 1. Otherwise 0, or a
+# NEGATIVE error.
+fn _spirv_variable_at(ptr, off, types, m, p, out): i64 {
+    memset(out, 0, 48);
+    var base = p;
+    var at = 0;
+    var t = 0;
+    if (mir_val_kind(m, p) == MIR_VK_PTR) {
+        var x = mir_val_payload(m, p);
+        if (mir_ptr_binding(m, x) != MIR_PTR_REG) { return 0; }
+        base = mir_ptr_extra(m, x);
+        at = mir_ptr_const_off(m, x);
+        var chain = mir_ptr_word(m, x);
+        if (chain <= 0 || chain >= off) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }
+        t = spirv_type_p1(types, spirv_word(ptr, chain + 1));
+        store64(out + 24, mir_ptr_off_id(m, x));
+        store64(out + 32, mir_ptr_comp_step(m, x) & 0xFF);
+        store64(out + 40, mir_ptr_comp_step(m, x) >> 8);
+    }
+    if (mir_val_kind(m, base) != MIR_VK_REGVAR) { return 0; }
+    var have = mir_val_payload(m, base);
+    if ((have >> 32) == 0) { return 0 - have; }
+    if (t == 0) { t = mir_val_def(m, base); }
+    var n = _spirv_leaf_count(ptr, off, types, t);
+    if (n < 0) { return n; }
+    if (at + n + load64(out + 40) > (have >> 32)) { return 0 - MIR_ERR_BAD_ACCESS_CHAIN; }    # its <id> was given twice
+    store64(out, t);
+    store64(out + 8, (have & 0xFFFFFFFF) + at);
+    store64(out + 16, n);
+    return 1;
+}
+
+# Load what v[] (_spirv_variable_at's) names into `rid`.
+fn _spirv_variable_load(ptr, types, m, v, rid): i64 {
+    var n = load64(v + 16);
+    var on = load64(v + 24);
+    var mt = _mir_lower_type(types, load64(v), spirv_hdr_id_bound(ptr));
+    var into = rid;
+    if (mt == MIR_T_UNSUPPORTED || n > 1) { into = _spirv_new_ids(m, n); }
+    if (into < 0) { return into; }
+    for (var i = 0; i < n; i = i + 1) {
+        var leaf = load64(v + 8) + i;
+        var ty = mir_val_type(m, leaf);
+        var e = mir_emit(m, MIR_OP_VMOV, into + i, ty, leaf, 0, 0, 0);
+        if (e < 0) { return e; }
+        if (on == 0) { continue; }
+        for (var q = load64(v + 32); q <= load64(v + 40); q = q + load64(v + 32)) {
+            if (mir_val_type(m, leaf + q) != ty) { continue; }         # no number of elements leads there
+            var c = _udiv_op(m, MIR_OP_ICMP_EQ, MIR_T_U32, on, q, 0, MIR_FLAG_B_IMM);  if (c < 0) { return c; }
+            e = mir_emit(m, MIR_OP_ISELECT, into + i, ty, c, leaf + q, into + i, 0);   if (e < 0) { return e; }
+        }
+    }
+    if (into == rid) { return 0; }
+    return _spirv_set_run(m, rid, load64(v), mt, into, n);
+}
+
+# Store `value` into what v[] names.
+fn _spirv_variable_store(ptr, off, types, m, v, value): i64 {
+    var n = load64(v + 16);
+    var on = load64(v + 24);
+    var ls[512];         # LOWER_LEAF_MAX i64
+    var lv[512];
+    for (var k = 0; k < n; k = k + 1) { store64(&ls + k * 8, mir_val_type(m, load64(v + 8) + k)); }
+    var r = _spirv_read_leaves(m, value, &ls, n, &lv);
+    if (r < 0) { return r; }
+    for (var i = 0; i < n; i = i + 1) {
+        var leaf = load64(v + 8) + i;
+        var ty = mir_val_type(m, leaf);
+        var x = load64(&lv + i * 8);
+        if (on == 0) {
+            r = _spirv_copy_scalar(m, leaf, ty, x);
+            if (r < 0) { return r; }
+            continue;
+        }
+        if (ty == MIR_T_BOOL) { x = _spirv_bool_mask(m, x); }
+        if (x < 0) { return x; }
+        x = _spirv_f64_arg(m, x);
+        if (x < 0) { return x; }
+        for (var q = 0; q <= load64(v + 40); q = q + load64(v + 32)) {
+            if (mir_val_type(m, leaf + q) != ty) { continue; }
+            var c = _udiv_op(m, MIR_OP_ICMP_EQ, MIR_T_U32, on, q, 0, MIR_FLAG_B_IMM);  if (c < 0) { return c; }
+            r = mir_emit(m, MIR_OP_ISELECT, leaf + q, ty, c, x, leaf + q, 0);          if (r < 0) { return r; }
+        }
+    }
+    return 0;
 }
 
 # Expand GlobalInvocationId.comp into the standard compute index identity
@@ -2177,8 +2450,9 @@ var _lower_byte_len = 0;
 # compile after the program's alloc_reset(), or after the reset of the alloc_push scope the first one
 # ran in, wrote up to 8 KiB of label offsets over the program's data.
 # 4.6.0: an entry also carries what the lowering has seen of its block, above the offset's 32 bits.
-var _lower_lab = 0;       # MIR_MAX_CAP_IDS i64: label <id> -> word offset of its OpLabel | LAB_*, or -1;
-# then as many again: type <id> -> word offset of its OpType*, or -1 (4.6.0)
+# Three rows of MIR_MAX_CAP_IDS i64: a label <id>'s OpLabel (its word offset | LAB_*, or -1), a type <id>'s OpType*
+# (its word offset, or -1), and 1 for an <id> that the entry function uses as a pointer.
+var _lower_lab = 0;
 const LAB_LOWERED = 0x10000000000;     # the block's OpLabel has been lowered
 const LAB_LOOP    = 0x20000000000;     # the block has an OpLoopMerge: it is a loop's header
 var _lower_lab_resets = 0;   # _mabda_kept_lost's mark for it
@@ -2192,12 +2466,13 @@ fn _spirv_build_label_table(ptr, byte_len): i64 {
     if (idb <= 0) { return 0; }
     if (idb > MIR_MAX_CAP_IDS) { return 0; }
     if (_mabda_kept_lost(&_lower_lab_resets) == 1) { _lower_lab = 0; }
-    if (_lower_lab == 0) { _lower_lab = _mabda_keep(2 * MIR_MAX_CAP_IDS * 8); }
+    if (_lower_lab == 0) { _lower_lab = _mabda_keep(3 * MIR_MAX_CAP_IDS * 8); }
     if (_lower_lab == 0) { return 0; }
     var j = 0;
     while (j < idb) {
         store64(_lower_lab + j * 8, 0 - 1);
         store64(_lower_lab + (MIR_MAX_CAP_IDS + j) * 8, 0 - 1);
+        store64(_lower_lab + (2 * MIR_MAX_CAP_IDS + j) * 8, 0);
         j = j + 1;
     }
     var total = byte_len / 4;
@@ -3202,6 +3477,11 @@ fn _spirv_lower_one_instr(ptr, off, wc, op, types, consts, deco, m, lsz): i64 {
     if (op == SPIRV_OP_ACCESS_CHAIN || op == SPIRV_OP_IN_BOUNDS_ACCESS_CHAIN) {
         return _spirv_lower_access_chain(ptr, off, wc, types, consts, deco, m);
     }
+    if (op == SPIRV_OP_VARIABLE) {
+        if (wc < 4) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        if (spirv_word(ptr, off + 3) != SPIRV_SC_FUNCTION) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+        return _spirv_declare_variable(ptr, off, types, m, off + wc);
+    }
     if (op == SPIRV_OP_LOAD) { return _spirv_lower_load(ptr, off, wc, types, consts, m); }
     if (op == SPIRV_OP_STORE) { return _spirv_lower_store(ptr, off, wc, types, m); }
     return 0 - MIR_ERR_UNSUPPORTED_OP;
@@ -3373,6 +3653,9 @@ fn _spirv_lower_body(ptr, byte_len, types, consts, deco, m, entry_id, lsz): i64 
     if (first < 0) { return _spirv_lower_words(ptr, fo, end, types, consts, deco, m, lsz); }
     var body = first + spirv_op_wordcount(spirv_word(ptr, first));
     var r = _spirv_lower_words(ptr, fo, body, types, consts, deco, m, lsz);      # checks the label too
+    if (r < 0) { return r; }
+    _spirv_mark_pointers(ptr, body, end);
+    r = _spirv_declare_private(ptr, types, m, body);      # behind the label, ahead of all it does (4.6.0)
     if (r < 0) { return r; }
     var ord[8192];      # MIR_MAX_CAP_IDS labels
     var n = _spirv_block_order(ptr, first, end, &ord);

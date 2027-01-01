@@ -10,6 +10,7 @@ every word of memory with the right answer:
   random    structured kernels from fixed seeds (spirv_sim/kernels.py) against a run of the same
             program by SPIR-V's rules, for two workgroups of eight invocations. A refusal is right only
             with a code of REFUSED below, and only few may be refused.
+  glsl      random GLSL (spirv_sim/glsl.py) as glslang writes it and after spirv-opt -O, the same way
 
 The simulators also fail a program for what a card forgives now and then: a load read before it has
 arrived, a register nobody wrote, an empty EXEC (see the head of gfx9.py and sm75.py). They know what we
@@ -17,13 +18,13 @@ believe about the hardware: they find wrong code, not a wrong belief. That is wh
 (make test-native-spirv-control-flow-e2e, make test-nvidia-spirv-compute-e2e) are for, and a wrong loop
 can hang a GPU, so this check comes first.
 
-GFX9 needs llvm-mc (LLVM), the corpus spirv-as and spirv-val (SPIRV-Tools). Where one is missing, what
+GFX9 needs llvm-mc (LLVM), the corpus spirv-as and spirv-val, the GLSL glslangValidator and spirv-opt. Where one is missing, what
 needs it is reported SKIPPED with the tool's name; with --require-tools (CI) it fails.
 
 USAGE
     scripts/check-spirv-sim.py                the whole check (make check-spirv-sim)
     scripts/check-spirv-sim.py --self-test    break four programs and see that each is caught
-    scripts/check-spirv-sim.py --only corpus|random  --seeds LO:HI  --jobs N  --batch FILE
+    scripts/check-spirv-sim.py --only corpus|random|glsl  --seeds LO:HI  --jobs N  --batch FILE
 """
 import argparse
 import collections
@@ -41,23 +42,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(ROOT, "scripts", "spirv_sim"))
 import gfx9  # noqa: E402
+import glsl  # noqa: E402
 import kernels  # noqa: E402
 import sm75  # noqa: E402
 from spv import Hazard, Mem, set_flush  # noqa: E402
 
 TARGETS = ("gfx9", "sm75")
-SEEDS = (0, 600)          # the random kernels `make check-spirv-sim` runs
+SEEDS = {"random": (0, 600), "glsl": (0, 300)}          # what `make check-spirv-sim` runs
 CHUNK = 50                # kernels compiled and disassembled at once
 VALIDATE = 10             # every so many of them goes through spirv-val, so the generator writes real SPIR-V
 # What the random kernels may hold so far, and the codes a compiler may refuse one with.
-SHAPES = {"p_vector": .35, "p_unary": .2, "p_agg": .1, "p_bool": .35, "p_reorder": .3, "p_escape": .4,
-          "p_inverted": .3, "p_shared_merge": .35, "p_return": .12, "p_switch": .1}
+SHAPES = {"p_vector": .35, "p_unary": .2, "p_agg": .1, "p_var": .15, "p_bool": .35, "p_reorder": .3,
+          "p_escape": .4, "p_inverted": .3, "p_shared_merge": .35, "p_return": .12, "p_switch": .1}
 REFUSED = {
     "gfx9": ("RA_ERR_VGPR_OVERFLOW", "RA_ERR_SGPR_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR",
              "CMP_ERR_TABLE"),
     "sm75": ("SM75_ERR_REG_OVERFLOW", "MIR_ERR_CAP_EXCEEDED", "MIR_ERR_ID_OOR", "CMP_ERR_TABLE"),
 }
 MAX_REFUSED = 0.01        # of the random kernels
+MAX_IDS = 256             # the modules the compilers take; glslang's own output passes it soon
 
 
 def error_names():
@@ -194,6 +197,23 @@ def check_corpus(batch, targets, pool):
 
 
 # ---- random kernels ---------------------------------------------------------------------------
+def run_random(target, compiled, program, memory, seed, lanes):
+    """'' when two groups of a random program leave in memory what its reference leaves, else what is wrong."""
+    set_flush(target == "gfx9")
+    for group in (0, 3):
+        mem, want = memory(seed), memory(seed)
+        for lane in range(lanes):
+            program.reference(want, group * lanes + lane, group, lane)
+        try:
+            execute(target, compiled, mem, (lanes, 1, 1), (group, 0, 0), seed)
+            wrong = differences(want, mem)
+        except Hazard as e:
+            wrong = str(e)
+        if wrong:
+            return "group %d: %s" % (group, wrong)
+    return ""
+
+
 def run_random_chunk(job):
     """Compile and run the kernels of seeds lo .. hi - 1. Returns (counts, what went wrong)."""
     batch, targets, lo, hi = job
@@ -211,38 +231,69 @@ def run_random_chunk(job):
                 counts[(target, -one[target].rc)] += 1
                 continue
             counts[(target, 0)] += 1
-            set_flush(target == "gfx9")
-            for group in (0, 3):
-                mem, want = kernels.memory(seed), kernels.memory(seed)
-                for lane in range(kernels.LANES):
-                    kernel.reference(want, group * kernels.LANES + lane, group, lane)
-                try:
-                    execute(target, one[target], mem, (kernels.LANES, 1, 1), (group, 0, 0), seed)
-                    wrong = differences(want, mem)
-                except Hazard as e:
-                    wrong = str(e)
-                if wrong:
-                    bad.append("seed %d on %s, group %d: %s" % (seed, target, group, wrong))
-                    break
+            wrong = run_random(target, one[target], kernel, kernels.memory, seed, kernels.LANES)
+            if wrong:
+                bad.append("seed %d on %s, %s" % (seed, target, wrong))
+    counts["made"] = hi - lo
     return counts, bad
 
 
-def check_random(batch, targets, pool, seeds):
+def glslang(source):
+    """{"raw": words, "-O": words} of one GLSL kernel."""
+    with tempfile.TemporaryDirectory() as td:
+        comp, raw, best = (os.path.join(td, n) for n in ("k.comp", "k.spv", "k.opt"))
+        with open(comp, "w") as f:
+            f.write(source)
+        for tool in (["glslangValidator", "-V", comp, "-o", raw], ["spirv-opt", "-O", "--compact-ids", raw, "-o", best]):
+            said = subprocess.run(tool, capture_output=True, text=True)
+            if said.returncode != 0:
+                raise SystemExit("check-spirv-sim: %s: %s" % (tool[0], said.stdout + said.stderr))
+        out = {}
+        for what, path in (("raw", raw), ("-O", best)):
+            data = open(path, "rb").read()
+            out[what] = list(struct.unpack("<%dI" % (len(data) // 4), data))
+        return out
+
+
+def run_glsl_chunk(job):
+    batch, targets, lo, hi = job
+    counts, bad, made = collections.Counter(), [], []
+    for seed in range(lo, hi):
+        program = glsl.Program(seed)
+        for what, w in glslang(program.source).items():
+            if w[3] > MAX_IDS:
+                counts["ids"] += 1
+            else:
+                made.append((seed, what, program, w))
+    for (seed, what, program, _), one in zip(made, compile_all(batch, [x[3] for x in made])):
+        for target in targets:
+            counts[(target, -one[target].rc)] += 1
+            if one[target].rc == 0:
+                wrong = run_random(target, one[target], program, glsl.memory, seed, glsl.LANES)
+                if wrong:
+                    bad.append("GLSL seed %d (%s) on %s, %s" % (seed, what, target, wrong))
+    counts["made"] = len(made)
+    return counts, bad
+
+
+def check_random(batch, targets, pool, seeds, what, run):
     names, counts, bad = error_names(), collections.Counter(), []
     jobs = [(batch, targets, lo, min(lo + CHUNK, seeds[1])) for lo in range(seeds[0], seeds[1], CHUNK)]
-    for c, b in pool.imap(run_random_chunk, jobs):
+    for c, b in pool.imap(run, jobs):
         counts += c
         bad += b
-    total = seeds[1] - seeds[0]
+    total = counts["made"]
     for target in targets:
-        refused = {names.get(rc, rc): n for (t, rc), n in counts.items() if t == target and rc != 0}
+        refused = {names.get(k[1], k[1]): n for k, n in counts.items() if k[0] == target and k[1] != 0}
         for name, n in refused.items():
             if name not in REFUSED[target]:
-                bad.append("%d random kernels refused on %s with %s" % (n, target, name))
+                bad.append("%d %s kernels refused on %s with %s" % (n, what, target, name))
         if sum(refused.values()) > MAX_REFUSED * total:
-            bad.append("%s refused %d of %d random kernels" % (target, sum(refused.values()), total))
-        print("random: %s ran %d of %d kernels%s" % (target, counts[(target, 0)], total,
-                                                     "".join(", %d %s" % (n, name) for name, n in refused.items())))
+            bad.append("%s refused %d of %d %s kernels" % (target, sum(refused.values()), total, what))
+        print("%s: %s ran %d of %d kernels%s" % (what, target, counts[(target, 0)], total,
+                                                 "".join(", %d %s" % (n, name) for name, n in refused.items())))
+    if counts["ids"]:
+        print("%s: %d more modules have over %d ids, which neither compiler takes" % (what, counts["ids"], MAX_IDS))
     return bad, total
 
 
@@ -298,15 +349,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--require-tools", action="store_true")
-    ap.add_argument("--only", choices=("corpus", "random"))
-    ap.add_argument("--seeds", default="%d:%d" % SEEDS)
+    ap.add_argument("--only", choices=("corpus", "random", "glsl"))
+    ap.add_argument("--seeds")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--batch", default=os.path.join(ROOT, "build", "spirv_batch"))
     args = ap.parse_args()
     if not os.access(args.batch, os.X_OK):
         raise SystemExit("check-spirv-sim: %s is missing; `make build/spirv_batch` builds it" % args.batch)
 
-    missing = [t for t in ("llvm-mc", "spirv-as", "spirv-val") if not shutil.which(t)]
+    missing = [t for t in ("llvm-mc", "spirv-as", "spirv-val", "glslangValidator", "spirv-opt") if not shutil.which(t)]
     if missing and args.require_tools:
         raise SystemExit("check-spirv-sim: %s not on PATH" % ", ".join(missing))
     assembler = "spirv-as" not in missing and "spirv-val" not in missing
@@ -315,18 +366,22 @@ def main():
         print("check-spirv-sim: GFX9 SKIPPED (llvm-mc not on PATH; install LLVM)")
     if not assembler:
         print("check-spirv-sim: the corpus SKIPPED (spirv-as / spirv-val not on PATH; install SPIRV-Tools)")
+    compiler = "glslangValidator" not in missing and "spirv-opt" not in missing
+    if not compiler:
+        print("check-spirv-sim: the GLSL SKIPPED (glslangValidator / spirv-opt not on PATH; install glslang, SPIRV-Tools)")
     if args.self_test:
         return self_test(args.batch) if assembler else 0
 
     bad, ran = [], 0
     with multiprocessing.Pool(args.jobs) as pool:
-        if args.only != "random" and assembler:
+        if args.only in (None, "corpus") and assembler:
             b, n = check_corpus(args.batch, targets, pool)
             bad, ran = bad + b, ran + n
-        if args.only != "corpus":
-            lo, hi = (int(x) for x in args.seeds.split(":"))
-            b, n = check_random(args.batch, targets, pool, (lo, hi))
-            bad, ran = bad + b, ran + n
+        for what, run in (("random", run_random_chunk), ("glsl", run_glsl_chunk)):
+            if args.only in (None, what) and (what != "glsl" or compiler):
+                seeds = tuple(int(x) for x in args.seeds.split(":")) if args.seeds else SEEDS[what]
+                b, n = check_random(args.batch, targets, pool, seeds, what, run)
+                bad, ran = bad + b, ran + n
     for line in bad[:20]:
         print("FAIL " + line)
     if len(bad) > 20:

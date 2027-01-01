@@ -184,6 +184,10 @@ def un_ops(i):
     return x + (~-i & m) + 4 * i * i + 36
 
 
+def f64_hi(x):
+    return struct.unpack("<2I", struct.pack("<d", x))[1]
+
+
 def lcg(x, steps):
     """`steps` of x = x * 5 + 7 mod 2^32 (loop_lcg's chain)."""
     for _ in range(steps):
@@ -297,7 +301,12 @@ def module_text(h, body):
         if lines:
             at = re.search(before, head, re.M).start()
             head = head[:at] + "".join("               %s\n" % x for x in lines) + head[at:]
-    return head + body
+    # a function's variables are the first instructions of its first block, which the head begins
+    variable = re.compile(r"^ *%\w+ = OpVariable %\w+ Function.*\n", re.M)
+    lines = "".join(variable.findall(body))
+    if lines:
+        head = re.sub(r"(%entry = OpLabel\n)", lambda m: m.group(1) + lines, head, count=1)
+    return head + variable.sub("", body)
 
 
 def collect():
@@ -341,7 +350,7 @@ def lanes(val):
     """The `want` expression's value for each lane."""
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested, un_ops))
+                                                 ret_nested, un_ops, f64_hi))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
 

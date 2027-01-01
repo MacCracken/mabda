@@ -13,6 +13,8 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   p_agg             structs of a number, a bool, a vector, an array and a double: made, changed, read,
                     and carried by phis
   p_unary           ~x, -x, casts of the bits, copies
+  p_var             Function and Private variables of any of these types, written and read whole or in part, by
+                    indices that are constants or values
   p_bool            bool phis, OpLogical*, compares of constants, bool constants
   p_escape          an if whose last block leaves the loop or the switch, or goes on to the loop's next turn
   p_switch          an OpSwitch with a default alone around a few blocks, as a function with early returns
@@ -32,6 +34,7 @@ from spv import (EXT, M32, OPC, SC_BUFFER, Mem, Mod, add, b2d, b2f, cn32, cn64, 
 
 SLOTS = 12
 LANES = 8
+SC_PRIVATE, SC_FUNCTION = 6, 7
 COMPARES = ("IEqual", "INotEqual", "UGT", "SGT", "UGE", "SGE", "ULT", "SLT", "ULE", "SLE")
 U32, I32, F32, F64 = "u32", "i32", "f32", "f64"
 
@@ -39,7 +42,7 @@ U32, I32, F32, F64 = "u32", "i32", "f32", "f64"
 def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
-             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_agg=0, p_bool=0, p_escape=0,
+             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_agg=0, p_bool=0, p_var=0, p_escape=0,
              p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
@@ -79,6 +82,7 @@ class Kernel:
                      "bvec": [], "agg": []}
         # a struct of everything: a number, a bool, a vector, an array, and a double if there are any
         self.agg_type = ("agg", U32, "bool", self.vec_type, ("arr", U32, 3)) + ((F64,) if shape["f64"] else ())
+        self.make_variables()
         for k in range(2):
             self.pool[U32].append(self.load(1, self.slot(k)))
         for k in range(2):
@@ -189,7 +193,9 @@ class Kernel:
     def operation(self):
         r, k = self.r, self.r.random()
         self.budget -= 1
-        if self.chance(self.shape["p_agg"]):
+        if self.vars and self.chance(self.shape["p_var"]):
+            self.variable_operation()
+        elif self.chance(self.shape["p_agg"]):
             self.struct_operation()
         elif self.shape["vec"] and self.chance(self.shape["p_vector"]):
             self.vector_operation()
@@ -317,6 +323,69 @@ class Kernel:
         else:
             part = self.any_vector() if kind == "vec" else self.any_bool() if t == "bool" else self.value(t)
             self.pool["agg"].append(self.ins("Insert", self.agg_type, part, whole, *path))
+
+    def make_variables(self):
+        """Up to five variables: {id: (type, storage class, initializer or None)}. They come first in the entry
+        block, or ahead of the function."""
+        r, self.vars = self.r, {}
+        if not self.chance(min(1, self.shape["p_var"] * 5)):
+            return
+        pairs = ("arr", ("agg", U32, ("arr", F32, 2), "bool"), 2)
+        for _ in range(r.randrange(1, 6)):
+            t = r.choice([U32, F32, U32, "bool", self.vec_type, ("arr", U32, 4), ("arr", F32, 8), self.agg_type, pairs] +
+                         ([F64, ("arr", F64, 2)] if self.shape["f64"] else []))
+            where, init = r.choice([SC_FUNCTION, SC_FUNCTION, SC_PRIVATE]), None
+            if t in (U32, F32) and self.chance(.4):
+                init = self.constant(t)
+            self.m.ty(("ptr", where, t))
+            i = self.m.id()
+            self.vars[i] = (t, where, init)
+            if where == SC_PRIVATE:
+                self.m.types += words(59, self.m.ty(("ptr", where, t)), i, where, *([init] if init else []))
+
+    def value_of(self, t):
+        """A value of any type."""
+        if isinstance(t, str):
+            return self.any_bool() if t == "bool" else self.value(t)
+        if t[0] == "vec" and t[1] == F32:
+            return self.any_vector()
+        if t == self.agg_type:
+            return self.any_struct()
+        return self.ins("Construct", t, *[self.value_of(x) for x in (t[1:] if t[0] == "agg" else [t[1]] * t[2])])
+
+    def variable_operation(self):
+        """Write a variable, or a part of one, or read it."""
+        r, v = self.r, self.r.choice(list(self.vars))
+        t, where, _ = self.vars[v]
+        path, p = [], v
+        while not isinstance(t, str) and self.chance(.75):
+            n = len(t) - 1 if t[0] == "agg" else t[2]
+            k = r.randrange(n)
+            if t[0] != "agg" and self.chance(.5):
+                if n & (n - 1) == 0:
+                    path.append(self.ins("And", U32, self.integer(), self.m.const(U32, n - 1)))
+                else:
+                    path.append(self.ins("UMod", U32, self.integer(), self.m.const(U32, n)))
+            else:
+                path.append(self.m.const(U32, k))
+            t = t[1 + k] if t[0] == "agg" else t[1]
+            if self.chance(.2):        # a chain on a chain
+                p = self.ins("VChain", ("ptr", where, t), p, *path)
+                path = []
+        if path:
+            p = self.ins("VChain", ("ptr", where, t), p, *path)
+        if self.chance(.55):
+            self.ins("VStore", None, p, self.value_of(t))
+            return
+        x = self.ins("VLoad", t, p)
+        if t == self.agg_type:
+            self.pool["agg"].append(x)
+        elif isinstance(t, str):
+            self.pool["mask" if t == "bool" else t].append(x)
+        elif t == self.vec_type:
+            self.pool["vec"].append(x)
+        elif t[0] == "arr" and isinstance(t[1], str):
+            self.pool[t[1]].append(self.ins("Extract", t[1], x, r.randrange(t[2])))
 
     def integer_operation(self):
         r, const = self.r, self.m.const
@@ -628,6 +697,10 @@ class Kernel:
         m, w = self.m, []
         for b in self.blocks:
             w += words(248, b.label)
+            if b is self.blocks[0]:
+                for i, (t, where, init) in self.vars.items():
+                    if where == SC_FUNCTION:
+                        w += words(59, m.ty(("ptr", where, t)), i, where, *([init] if init else []))
             for name, i, t, a in b.ins:
                 ti = m.ty(t) if t else 0
                 if name == "Load":
@@ -636,6 +709,12 @@ class Kernel:
                     w += words(62, *a)
                 elif name == "Chain":
                     w += words(65, ti, i, a[0], m.const(I32, 0), a[1])
+                elif name == "VChain":
+                    w += words(65, ti, i, *a)
+                elif name == "VLoad":
+                    w += words(61, ti, i, a[0])
+                elif name == "VStore":
+                    w += words(62, *a)
                 elif name in ("Extract", "Construct", "Phi", "Insert", "Shuffle"):
                     w += words({"Extract": 81, "Construct": 80, "Phi": 245, "Insert": 82, "Shuffle": 79}[name], ti, i, *a)
                 elif name in EXT:
@@ -658,6 +737,8 @@ class Kernel:
         env, types = dict(self.m.const_val), {i: t for (t, _), i in self.m.const_id.items()}
         by_label = {b.label: b for b in self.blocks}
         b, came_from, steps = self.blocks[0], 0, 0
+        held = {i: env[init] if init else zero(t) for i, (t, _, init) in self.vars.items()}
+        env.update({i: (i, ()) for i in self.vars})        # a pointer: the variable and the way into it
         while True:
             steps += 1
             if steps > 5000:
@@ -676,6 +757,13 @@ class Kernel:
                     env[i] = (who[a[0]], 0, 0) if a[0] in who else self.fetch(mem, *env[a[0]])
                 elif name == "Store":
                     self.put(mem, *env[a[0]], env[a[1]])
+                elif name == "VChain":
+                    env[i] = (env[a[0]][0], env[a[0]][1] + tuple(env[x] for x in a[1:]))
+                elif name == "VLoad":
+                    env[i] = functools.reduce(lambda v, k: v[k], env[a[0]][1], held[env[a[0]][0]])
+                elif name == "VStore":
+                    v, path = env[a[0]]
+                    held[v] = put_at(held[v], path, env[a[1]])
                 elif name == "Extract":
                     env[i] = functools.reduce(lambda v, k: v[k], a[1:], env[a[0]])
                 elif name == "Construct":
@@ -712,6 +800,13 @@ class Kernel:
                 mem.wr(binding, (index * step & M32) + 4 * q, v[q])
         else:
             mem.wr(binding, index * 4 & M32, v)
+
+
+def zero(t):
+    """What a variable without an initializer holds: SPIR-V leaves it open, mabda makes it 0."""
+    if isinstance(t, str):
+        return False if t == "bool" else 0
+    return tuple(zero(x) for x in (t[1:] if t[0] == "agg" else [t[1]] * t[2]))
 
 
 def put_at(whole, path, part):
