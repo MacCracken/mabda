@@ -199,6 +199,209 @@ fn test_bound_as_texture_3d() {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# writing and reading back
+# ---------------------------------------------------------------------------
+# One box of `t` at `level` written, and put into the model `mem` (every level, one after the other).
+var _t3_no = 0;
+fn _t3_level(t, mem, level): i64 {
+    var at = mem;
+    for (var l = 0; l < level; l = l + 1) { at = at + wf_level_bytes(t, l); }
+    return at;
+}
+fn _t3_put(t, mem, fmt, level, x, y, z, w, h, d, src): i64 {
+    var lw = mip_level_dim(20, level);
+    var bytes = rm_bytes(fmt);
+    return rm_put(_t3_level(t, mem, level), lw * bytes, lw * mip_level_dim(12, level) * bytes, fmt, x, y, z, w, h, d,
+      src);
+}
+fn _t3_box(ctx, t, mem, fmt, level, x, y, z, w, h, d, src): i64 {
+    var n = w * h * d * rm_bytes(fmt);
+    rm_noise(src, n);
+    if (gpu_texture_write_box(ctx, t, level, x, y, z, w, h, d, src, n) != 0) { _t3_no = _t3_no + 1; }
+    return _t3_put(t, mem, fmt, level, x, y, z, w, h, d, src);
+}
+fn _t3_same(t, mem): i64 {
+    var all = 0;
+    for (var l = 0; l < 5; l = l + 1) { all = all + wf_level_bytes(t, l); }
+    return memeq(wf_level(t, 0), mem, all);
+}
+
+# Points 1 and 2 of the issue in `fmt`: 20 x 12 x 7 with five levels, written in each of the four ways, read back
+# through a view of each level, then a box in the middle and random ones.
+fn _t3_written(fmt) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var bytes = rm_bytes(fmt);
+    var t = gpu_texture_create_3d(&ctx, 20, 12, 7, fmt, 0);
+    var room = 20 * 12 * 7 * 8 * 2;
+    var src = alloc(room);
+    var got = alloc(room);
+    var mem = alloc(room);
+    memset(mem, 0, room);
+    _rm_seed = 3 + fmt;
+    # Level 0 in one call, level 1 slice by slice, level 2 in one call, the small ones as boxes.
+    var n0 = 20 * 12 * 7 * bytes;
+    rm_noise(src, n0);
+    assert_eq(gpu_texture_write(&ctx, t, src, n0), 0, "level 0, all 7 slices");
+    assert_eq(wf_writes(), 1, "  in one call");
+    assert_eq(wf_write_of(0, 6), 7, "  of 7 slices");
+    _t3_put(t, mem, fmt, 0, 0, 0, 0, 20, 12, 7, src);
+    for (var z = 0; z < 3; z = z + 1) {
+        rm_noise(src, 10 * 6 * bytes);
+        assert_eq(gpu_texture_write_layer_level(&ctx, t, z, 1, src, 10 * 6 * bytes), 0, "level 1, a slice");
+        _t3_put(t, mem, fmt, 1, 0, 0, z, 10, 6, 1, src);
+    }
+    rm_noise(src, 5 * 3 * bytes);
+    assert_eq(gpu_texture_write_level(&ctx, t, 2, src, 5 * 3 * bytes), 0, "level 2: its one slice");
+    _t3_put(t, mem, fmt, 2, 0, 0, 0, 5, 3, 1, src);
+    _t3_box(&ctx, t, mem, fmt, 3, 0, 0, 0, 2, 1, 1, src);
+    _t3_box(&ctx, t, mem, fmt, 4, 0, 0, 0, 1, 1, 1, src);
+    assert_eq(_t3_same(t, mem), 1, "every level holds what was written");
+    for (var l = 0; l < 5; l = l + 1) {
+        var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, l, 1, 0, 0);
+        memset(got, 0, room);
+        assert_eq(gpu_texture_read(&ctx, v, got, wf_level_bytes(t, l)), 0, "a level read back through its view");
+        assert_eq(memeq(got, _t3_level(t, mem, l), wf_level_bytes(t, l)), 1, "  all its slices");
+        gpu_texture_view_release(&ctx, v);
+    }
+    _t3_box(&ctx, t, mem, fmt, 0, 6, 5, 2, 5, 4, 3, src);
+    assert_eq(_t3_same(t, mem), 1, "a box in the middle, and every other texel as it was");
+    assert_eq(wf_write_of(wf_writes() - 1, 3) * 10 + wf_write_of(wf_writes() - 1, 6), 23,
+      "  slices 2 to 4 in one call");
+    rm_noise(src, 3 * 2 * bytes);
+    assert_eq(gpu_texture_write_rect(&ctx, t, 6, 0, 17, 10, 3, 2, src, 3 * 2 * bytes), 0,
+      "a rectangle of the last slice");
+    _t3_put(t, mem, fmt, 0, 17, 10, 6, 3, 2, 1, src);
+    assert_eq(_t3_same(t, mem), 1, "  in its corner");
+    var r: i64[6];
+    var wrong = 0;
+    for (var i = 0; i < 300; i = i + 1) {
+        var level = rm_rand(5);
+        rm_pick(&r, fmt, mip_level_dim(20, level), mip_level_dim(12, level), mip_level_dim(7, level));
+        _t3_box(&ctx, t, mem, fmt, level, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24), load64(&r + 32),
+          load64(&r + 40), src);
+        if (_t3_same(t, mem) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(_t3_no, 0, "every box taken");
+    assert_eq(wrong, 0, "after each of 300 random boxes: its texels, and every other one as it was");
+    assert_eq(gpu_texture_read(&ctx, t, got, n0), 0, "the texture itself reads its first level");
+    assert_eq(memeq(got, mem, n0), 1, "  all slices of it");
+    gpu_texture_release(&ctx, t);
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    assert_eq(wf_live(), 0, "nothing left");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_write_read_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var b[512];
+    memset(&b, 0, 512);
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 8, 8, 4, MABDA_TEXFMT_R8, 3);
+    var tex = GPU_ERR_TEXTURE;
+    var buf = GPU_ERR_BUFFER;
+    var size = "texture write: n is not the level's tight size";
+    _t3_refused(gpu_texture_write(&ctx, t, &b, 64), buf, buf, size, "one slice's size for the whole level");
+    _t3_refused(gpu_texture_write_level(&ctx, t, 1, &b, 16), buf, buf, size, "  for level 1");
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 0, 0, &b, 256), buf, buf, size, "the whole level's for a slice");
+    var slice = "texture write: the slice is outside the level's slices";
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 4, 0, &b, 64), tex, tex, slice, "slice 4 of 4");
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 2, 1, &b, 16), tex, tex, slice,
+      "slice 2 of level 1, which has 2");
+    var outside = "texture write: the region leaves the level";
+    _t3_refused(gpu_texture_write_rect(&ctx, t, 1, 2, 0, 0, 1, 1, &b, 1), tex, tex, outside, "slice 1 of level 2");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 3, 1, 1, 2, &b, 2), tex, tex, outside,
+      "two slices from the last");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0, 1, 1, 0, &b, 1), tex, tex,
+      "texture write: a side of the region is not positive", "no slice");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0, 2, 2, 2, &b, 4), buf, buf,
+      "texture write: n is not the region's tight size", "one slice's size for two");
+    assert_eq(wf_writes(), 0, "none of them reached wgpu");
+    var read = "texture read: n must be the level's width x height x slices x bytes per texel";
+    _t3_refused(gpu_texture_read(&ctx, t, &b, 64), buf, buf, read, "a read of one slice's size");
+    _t3_refused(_wgpu_tex_read_sub(&ctx, t, 1, 0, &b, 64), tex, tex,
+      "texture read: the layer is past the texture's layers", "a read of slice 1 alone: a level is read whole");
+    assert_eq(wf_submits(), 0, "no copy submitted");
+    wf_uninstall();
+    return 0;
+}
+
+# 1024 x 1024 x 600 texels of RGBA8 are 2.3 GiB, and wgpu 29 counts the offsets of unpadded rows in 32 bits: the write
+# goes in ten calls of at most 64 slices, 256 MiB. No byte of the source is read here.
+fn test_large_write() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 1024, 1024, 600, MABDA_TEXFMT_RGBA8, 1);
+    var slice = 1024 * 1024 * 4;
+    assert_eq(gpu_texture_write(&ctx, t, 0x10000, 600 * slice), 0, "2.3 GiB");
+    assert_eq(wf_writes(), 10, "  in ten calls");
+    var wrong = 0;
+    for (var i = 0; i < 10; i = i + 1) {
+        if (wf_write_of(i, 3) != i * 64) { wrong = wrong + 1; }
+        if (wf_write_of(i, 6) != if (i < 9) { 64 } else { 24 }) { wrong = wrong + 1; }
+        if (wf_write_of(i, 7) != 0x10000 + i * 64 * slice) { wrong = wrong + 1; }
+        if (wf_write_of(i, 8) != wf_write_of(i, 6) * slice) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "  each from its slice and its bytes");
+    assert_eq(gpu_texture_write_box(&ctx, t, 0, 0, 0, 100, 1024, 1024, 65, 0x10000, 65 * slice), 0,
+      "65 slices from 100");
+    assert_eq(wf_write_of(10, 3) * 1000 + wf_write_of(10, 6), 100064, "  64 of them from 100");
+    assert_eq(wf_write_of(11, 3) * 1000 + wf_write_of(11, 6), 164001, "  and the last from 164");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# A readback larger than the device's largest buffer. One texel a row makes it large only in the padding:
+# 1 x 2048 x 2048 of R8 is 4 MiB tight and 1 GiB in rows of 256 bytes, so it goes in four copies of 512 slices. The
+# fake copies only the first byte of each slice into the staging memory, for the rest of it is not looked at.
+var _lr_stage = 0;
+var _lr_n = 0;
+var _lr_size = 0;
+fn _lr_buffer(device, d): i64 { _lr_size = load64(d + 32); return 0xB7; }
+fn _lr_map(device, b, mode, off, size, status): i64 { store64(status, WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS); return 0; }
+fn _lr_range(b, off, size): i64 { return _lr_stage; }
+fn _lr_mark(z): i64 { return (z * 7 + z / 512 * 31 + 3) & 0xFF; }   # no two copies have the same
+fn _lr_copy(enc, a): i64 {
+    for (var k = 0; k < load32(a + 64); k = k + 1) {
+        store8(_lr_stage + k * load32(a + 52) * load32(a + 48), _lr_mark(load32(a + 20) + k));
+    }
+    _lr_n = _lr_n + 1;
+    return 0;
+}
+fn test_large_read() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    store64(&table + 8 * 8, &_lr_buffer);
+    store64(&table + 10 * 8, &_lr_map);
+    store64(&table + 11 * 8, &_lr_range);
+    store64(&table + 15 * 8, &_wf_noop1);
+    store64(&table + 64 * 8, &_lr_copy);
+    _lr_stage = alloc(268435456);
+    var t = gpu_texture_create_3d(&ctx, 1, 2048, 2048, MABDA_TEXFMT_R8, 1);
+    var got = alloc(2048 * 2048);
+    assert_eq(gpu_texture_read(&ctx, t, got, 2048 * 2048), 0, "1 x 2048 x 2048 read");
+    assert_eq(_lr_n, 4, "  in four copies");
+    assert(_lr_size <= 268435456, "  through a buffer of at most 256 MiB");
+    assert_eq(wf_submits(), 4, "  each submitted");
+    var wrong = 0;
+    for (var z = 0; z < 2048; z = z + 1) { if (load8(got + z * 2048) != _lr_mark(z)) { wrong = wrong + 1; } }
+    assert_eq(wrong, 0, "  every slice in its place");
+    # A copy that fails on the way ends the read with its reason, and the buffer and the encoders are given back.
+    wf_fail(26, 3);
+    _t3_refused(gpu_texture_read(&ctx, t, got, 2048 * 2048), GPU_ERR_OTHER, GPU_ERR_OTHER,
+      "texture read: no command encoder", "the third copy gets no encoder");
+    assert_eq(_lr_n, 6, "  after two");
+    wf_uninstall();
+    return 0;
+}
+
 # The records come from the pool and go back to it: a thousand textures with a view each take no memory.
 fn test_records_pooled() {
     var table[672];   # WGPU_FN_COUNT (84) x 8
@@ -231,6 +434,13 @@ fn main() {
     test_native_has_none();
     test_views_and_attachments();
     test_bound_as_texture_3d();
+    _t3_written(MABDA_TEXFMT_R8);
+    _t3_written(MABDA_TEXFMT_RGBA8);
+    _t3_written(MABDA_TEXFMT_RGBA16F);
+    _t3_written(MABDA_TEXFMT_R16F);
+    test_write_read_refusals();
+    test_large_write();
+    test_large_read();
     test_records_pooled();
     return assert_summary();
 }
