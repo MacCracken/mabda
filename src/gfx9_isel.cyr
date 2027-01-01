@@ -176,7 +176,7 @@ const GISEL_V_FLOOR_F64       = 122;
 # (MIR_OP_F32_DENORM_MODE). a = 1 keep / 0 flush (immediate, MIR_FLAG_A_IMM); dst 0.
 const GISEL_S_SETREG_FP32_DENORM = 123;
 # 4.6.0 hands out 124 .. 129 to the operations and 130 .. 137 to the control flow (p = the base of a
-# saved-EXEC pair, as above); the next free number is 138. Nothing but 135 is selected so far.
+# saved-EXEC pair, as above); the next free number is 138. 124, 133 and 134 have no use so far.
 const GISEL_V_CVT_U32_F64     = 124;   # (u32)f64, truncated toward zero (MIR_OP_CVT_U32_F64)
 const GISEL_S_EXEC_ZERO       = 130;   # s_mov_b64 exec, 0
 const GISEL_S_PARK_INIT       = 131;   # s_mov_b64 s[p], 0
@@ -203,7 +203,7 @@ const GISEL_ERR_RETURN_IN_SELECTION = 103;  # OpReturn inside a divergent if -> 
 const GISEL_ERR_UNCLOSED_SELECTION  = 104;  # a divergent if whose merge label never arrived
 # v4.4.0 — the divergent-CF rework. 105/106 reuse numbers that are also GISEL op tags; the two
 # never meet (errors are returned negated), and the 100s are the isel band consumers know.
-const GISEL_ERR_UNSTRUCTURED_CF   = 105;  # a branch leaves a divergent region, or a layout isel can't mask
+const GISEL_ERR_UNSTRUCTURED_CF   = 105;  # a branch structured SPIR-V does not have, or a layout isel can't mask
 const GISEL_ERR_COND_NOT_COMPARE  = 106;  # a branch / select condition isel cannot put in SCC / VCC
 # How deep divergent ifs and loops may nest: one saved-EXEC pair per level, s[86:101] at 8.
 const GISEL_CF_MAX_DEPTH          = 8;
@@ -950,6 +950,23 @@ fn _gisel_select(m, out, k, cap, dst, mask, tv, fv, flags): i64 {
 #                                            s_cbranch_execz EXIT
 #                 ...  s_branch HEADER
 #       EXIT:     s_mov_b64 exec, s[p]        (every lane that entered, whenever it left)
+#
+# Lanes may also leave from the inside of a region (4.6.0): a break or a `continue` in an if, however deep.
+# The pair of an open if or else holds no lane that is active: in the THEN part the lanes that did not take
+# it, in the ELSE part the lanes that are done. So lanes leave by switching themselves off:
+#
+#   break         s_mov_b64 exec, 0;  on to the end of the innermost region. Each region on the way out
+#                 brings back its own other lanes only, and the loop's EXIT every lane that entered.
+#   continue      the same, and the lanes first add themselves to a pair that is given back at the continue
+#                 target: s_or_b64 s[q], s[q], exec. That pair is a region of its own, a PARK, which opens
+#                 at the loop's header with s_mov_b64 s[q], 0, so each turn starts with nobody in it.
+#   EXEC may be   after the end of a region that lanes have left: s_cbranch_execz to the end of the next
+#   empty         region out. So no block runs for nobody (v_readfirstlane_b32 reads garbage then, and
+#                 a loop could turn for ever).
+#
+# Which loop must save EXEC though its own exits are uniform, and which label needs a PARK, is not known
+# until the branch that leaves is met. Then it is noted (`needs`) and the selection starts again
+# (gfx9_isel, _CF_AGAIN), so a kernel without such a branch pays nothing and keeps its code.
 # ⛔ What this replaces: one region, no nesting (GISEL_ERR_NESTED_SELECTION), and the FALSE target
 # taken to be the merge. That made an if/else silently skip its else block (the then-block's
 # s_branch MERGE carried the whole wave over it), and a loop with a divergent exit restored only
@@ -959,16 +976,18 @@ fn _gisel_select(m, out, k, cap, dst, mask, tv, fv, flags): i64 {
 # A restore is right only for a wave that saved its pair in this pass over the region. Two kinds of
 # branch reach a region's end without its header having run (4.5.5): one that targets the end
 # label itself lands past the restore (_cf_land_after), and a uniform one into the region's middle
-# saves EXEC first (_cf_enter_saves).
+# empties the pair first (_cf_enter_saves).
 #
-# Shapes isel cannot mask — a branch out of the middle of a divergent region, a then-block that
-# does not follow its header, a divergent loop with more than one exit target — fail with
-# GISEL_ERR_UNSTRUCTURED_CF rather than compile.
+# Shapes isel cannot mask — a then-block that does not follow its header, a divergent loop with more
+# than one exit target — fail with GISEL_ERR_UNSTRUCTURED_CF rather than compile.
 
 const _CF_IF = 1;    # in the THEN part of a divergent if
 const _CF_ELSE = 2;    # in the ELSE part
 const _CF_LOOP = 3;    # inside a loop with a divergent exit
-const _CF_REC  = 56;   # [kind, pair, end_label, aux_label, lo, hi, kopen]; inside = lo < pos < hi
+const _CF_PARK = 4;    # lanes wait in the pair for the end label (4.6.0)
+const _CF_REC  = 64;   # [kind, pair, end_label, aux_label, lo, hi, kopen, leave]; inside = lo < pos < hi
+const _CF_STAY = 99;   # `leave`: no lane has left the region for one further out than its neighbour
+const _CF_AGAIN = 999983;   # not an error: `needs` has grown, select again
 
 fn _cf_kind(stk, d): i64 { return load64(stk + d * _CF_REC + 0); }
 fn _cf_pair(stk, d): i64 { return load64(stk + d * _CF_REC + 8); }
@@ -976,6 +995,19 @@ fn _cf_end(stk, d): i64 { return load64(stk + d * _CF_REC + 16); }
 fn _cf_aux(stk, d): i64 { return load64(stk + d * _CF_REC + 24); }
 # The first selected record of region d: every branch before it was selected outside the region.
 fn _cf_kopen(stk, d): i64 { return load64(stk + d * _CF_REC + 48); }
+fn _cf_hi(stk, d): i64 { return load64(stk + d * _CF_REC + 40); }
+# The outermost region that lanes inside region d have left for (an index below d), _CF_STAY for none:
+# d's end may then find nobody to bring back. _cf_open sets it, _cf_set does not (an ELSE part goes on with
+# what its THEN part did).
+fn _cf_leave_of(stk, d): i64 { return load64(stk + d * _CF_REC + 56); }
+fn _cf_left_for(stk, d, r): i64 {
+    if (r < _cf_leave_of(stk, d)) { store64(stk + d * _CF_REC + 56, r); }
+    return 0;
+}
+fn _cf_open(stk, d): i64 {
+    store64(stk + d * _CF_REC + 56, _CF_STAY);
+    return 0;
+}
 fn _cf_set(stk, d, kind, pair, endl, aux, lo, hi, kopen): i64 {
     var r = stk + d * _CF_REC;
     store64(r + 0, kind);
@@ -986,6 +1018,103 @@ fn _cf_set(stk, d, kind, pair, endl, aux, lo, hi, kopen): i64 {
     store64(r + 40, hi);
     store64(r + 48, kopen);
     return 0;
+}
+
+# ---- lanes that leave a region from the inside (4.6.0) ----
+# `needs` holds a word for each label: bit 0, this loop saves EXEC though its exits are uniform; above it,
+# 1 + the MIR position where a PARK that ends at the label opens.
+
+# The header of the innermost loop around MIR position i, 0 for none.
+fn _cf_loop_at(lpos, lend, cap_ids, i): i64 {
+    var best = 0;
+    for (var h = 1; h < cap_ids; h = h + 1) {
+        if (load64(lend + h * 8) >= i && load64(lpos + h * 8) <= i) {
+            if (best == 0) { best = h; }
+            if (load64(lpos + h * 8) > load64(lpos + best * 8)) { best = h; }
+        }
+    }
+    return best;
+}
+
+# No open region brings back lanes that leave for label t from MIR position i: note what the next
+# selection must open. t behind the innermost loop's end is that loop's exit, so the loop saves EXEC;
+# any other t gets a PARK from the loop's header on. Returns -_CF_AGAIN, or -GISEL_ERR_UNSTRUCTURED_CF for
+# a branch that structured SPIR-V does not have, or whose need was noted before.
+fn _cf_need(needs, lpos, lend, lexit, ldiv, cap_ids, i, t): i64 {
+    var tp = _cf_pos(lpos, cap_ids, t);
+    if (tp <= i) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+    var h = _cf_loop_at(lpos, lend, cap_ids, i);
+    if (h > 0 && tp > load64(lend + h * 8)) {
+        if (load64(lexit + h * 8) != t) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+        if (load64(ldiv + h * 8) != 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+        store64(needs + h * 8, load64(needs + h * 8) | 1);
+        return 0 - _CF_AGAIN;
+    }
+    if (load64(needs + t * 8) > 1) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+    var opener = if (h > 0) { load64(lpos + h * 8) } else { 0 };
+    store64(needs + t * 8, load64(needs + t * 8) | ((opener + 1) << 1));
+    return 0 - _CF_AGAIN;
+}
+
+# The open region whose end label t brings back lanes that leave for it, -1 for none. An if whose ELSE part
+# is still to come does not: at its end label the two sides change places.
+fn _cf_home(stk, depth, t): i64 {
+    for (var r = depth - 1; r >= 0; r = r - 1) {
+        if (_cf_end(stk, r) == t) {
+            if (_cf_kind(stk, r) != _CF_IF) { return r; }
+            if (_cf_aux(stk, r) == 0) { return r; }
+        }
+    }
+    return 0 - 1;
+}
+
+# Every active lane leaves the innermost region for the end of region r. `fall` = 1 when the innermost
+# region's end label comes next. Returns the new k.
+fn _cf_leave(out, k, cap, stk, depth, r, fall): i64 {
+    if (k + 3 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+    var top = depth - 1;
+    if (r != top) {
+        # a loop's pair has held them since they entered
+        if (_cf_kind(stk, r) != _CF_LOOP) {
+            _gisel_emit(out, k, GISEL_S_PARK, 0, _cf_pair(stk, r), 0, 0, MIR_FLAG_A_IMM);
+            k = k + 1;
+        }
+        _gisel_emit(out, k, GISEL_S_EXEC_ZERO, 0, 0, 0, 0, 0);
+        k = k + 1;
+        _cf_left_for(stk, top, r);
+    }
+    if (fall == 0) {
+        _gisel_emit(out, k, GISEL_S_BRANCH, 0, _cf_end(stk, top), 0, 0, MIR_FLAG_A_IMM);
+        k = k + 1;
+    }
+    return k;
+}
+
+# Open the PARK regions that `needs` wants at MIR position `at`, the one that ends last first. Writes the new
+# depth to *dslot and returns the new k.
+fn _cf_open_parks(out, k, cap, stk, depth, lpos, needs, cap_ids, at, dslot): i64 {
+    var lim = 0x7FFFFFFF;
+    while (true) {
+        var best = 0;
+        for (var l = 1; l < cap_ids; l = l + 1) {
+            if ((load64(needs + l * 8) >> 1) == at + 1 && load64(lpos + l * 8) < lim) {
+                if (best == 0) { best = l; }
+                if (load64(lpos + l * 8) > load64(lpos + best * 8)) { best = l; }
+            }
+        }
+        if (best == 0) { break; }
+        lim = load64(lpos + best * 8);
+        if (depth >= GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
+        if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+        var pp = GISEL_CF_TOP_PAIR - 2 * depth;
+        _gisel_emit(out, k, GISEL_S_PARK_INIT, 0, pp, 0, 0, MIR_FLAG_A_IMM);
+        _cf_set(stk, depth, _CF_PARK, pp, best, 0, at, lim, k);
+        _cf_open(stk, depth);
+        depth = depth + 1;
+        k = k + 1;
+    }
+    store64(dslot, depth);
+    return k;
 }
 
 # The label a branch record targets, 0 for any other record.
@@ -1049,6 +1178,7 @@ fn _cf_target_ok(stk, depth, lpos, cap_ids, t): i64 {
     var endl = _cf_end(stk, d);
     if (kind == _CF_IF) { if (_cf_aux(stk, d) == 0) { if (t == endl) { return 1; } } }
     if (kind == _CF_ELSE) { if (t == endl) { return 1; } }
+    if (kind == _CF_PARK) { if (t == endl) { return 1; } }
     if (kind == _CF_LOOP) {
         if (t == endl) { return 1; }
         if (t == _cf_aux(stk, d)) { return 1; }
@@ -1195,6 +1325,40 @@ fn _cf_is_loop_exit(lpos, lend, lexit, ldiv, cap_ids, x, b, c): bool {
     return false;
 }
 
+# Where the if at MIR position x joins again when it has an ELSE block: the label its THEN part jumps to over
+# the FALSE block c. 0 when the THEN part ends at c, when it ends with no branch, or when the jump goes out of
+# the innermost loop, which is no join (4.6.0). Both the driver and _cf_regions_entered ask here.
+fn _cf_then_merge(m, lpos, lend, cap_ids, x, c): i64 {
+    var cp = _cf_pos(lpos, cap_ids, c);
+    if (mir_instr_op(m, cp - 1) != MIR_OP_BRANCH) { return 0; }
+    var t = mir_instr_a(m, cp - 1);
+    if (t == c) { return 0; }
+    var h = _cf_loop_at(lpos, lend, cap_ids, x);
+    if (h > 0 && _cf_pos(lpos, cap_ids, t) > load64(lend + h * 8)) { return 0; }
+    return t;
+}
+
+# May an if at MIR position i join at label t: does t lie in the innermost open region and in the innermost
+# loop?
+fn _cf_within(stk, depth, lpos, lend, cap_ids, i, t): bool {
+    var tp = _cf_pos(lpos, cap_ids, t);
+    var h = _cf_loop_at(lpos, lend, cap_ids, i);
+    if (h > 0 && tp > load64(lend + h * 8)) { return false; }
+    if (depth == 0) { return true; }
+    if (t == _cf_end(stk, depth - 1)) { return true; }
+    return tp < _cf_hi(stk, depth - 1);
+}
+
+# Does a branch strictly between MIR positions i and e target label t?
+fn _cf_reaches(m, i, e, t): bool {
+    for (var x = i + 1; x < e; x = x + 1) {
+        var op = mir_instr_op(m, x);
+        if (op == MIR_OP_BRANCH) { if (mir_instr_a(m, x) == t) { return true; } }
+        if (op == MIR_OP_COND_BRANCH) { if (mir_instr_b(m, x) == t || mir_instr_c(m, x) == t) { return true; } }
+    }
+    return false;
+}
+
 # How many divergent ifs that open after instruction i are still open at label t: the regions a
 # uniform branch at i to t enters past their header, so without saving their EXEC pairs. An
 # if whose then-block ends in a `continue` keeps its region open to the latch, and the merge block
@@ -1221,9 +1385,8 @@ fn _cf_regions_entered(m, i, t, lpos, lend, lexit, ldiv, cap_ids): i64 {
                 if (_cf_is_loop_exit(lpos, lend, lexit, ldiv, cap_ids, x, b, c) == false) {
                     # its end, as the driver finds it: the FALSE label, or past an else block the merge
                     var endp = cp;
-                    if (mir_instr_op(m, cp - 1) == MIR_OP_BRANCH) {
-                        if (mir_instr_a(m, cp - 1) != c) { endp = _cf_pos(lpos, cap_ids, mir_instr_a(m, cp - 1)); }
-                    }
+                    var join = _cf_then_merge(m, lpos, lend, cap_ids, x, c);
+                    if (join != 0) { endp = _cf_pos(lpos, cap_ids, join); }
                     if (tp < endp) {
                         if (t == c) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
                         cnt = cnt + 1;
@@ -1236,16 +1399,17 @@ fn _cf_regions_entered(m, i, t, lpos, lend, lexit, ldiv, cap_ids): i64 {
 }
 
 # Ahead of a uniform branch that enters `cnt` regions past their headers (_cf_regions_entered):
-# save EXEC into each one's pair (s_mov_b64 s[p], exec, which leaves SCC alone), as if every
-# active lane had taken the path it lands on. The region's restore then changes nothing. The pairs
-# are free here, on the branch's other path too: none of those regions is open yet. ⛔ 4.5.5: the
-# restore ran with whatever the pair held. Returns the new k.
+# empty each one's pair (s_mov_b64 s[p], 0, which leaves SCC alone), as if no lane had gone the
+# other way. The region's restore then changes nothing. The pairs are free here, on the branch's other
+# path too: none of those regions is open yet. ⛔ 4.5.5: the restore ran with whatever the pair held, and from
+# then until 4.6.0 the pair held EXEC, which gives the same as long as no lane leaves the region later;
+# one that does would come back to life at the region's end. Returns the new k.
 fn _cf_enter_saves(out, k, cap, depth, cnt): i64 {
     if (cnt < 0) { return cnt; }
     if (depth + cnt > GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
     if (k + cnt >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
     for (var j = 0; j < cnt; j = j + 1) {
-        _gisel_emit(out, k + j, GISEL_S_LOOP_SAVE, 0, GISEL_CF_TOP_PAIR - 2 * (depth + j), 0, 0, MIR_FLAG_A_IMM);
+        _gisel_emit(out, k + j, GISEL_S_PARK_INIT, 0, GISEL_CF_TOP_PAIR - 2 * (depth + j), 0, 0, MIR_FLAG_A_IMM);
     }
     return k + cnt;
 }
@@ -1257,7 +1421,27 @@ fn _cf_enter_saves(out, k, cap, depth, cnt): i64 {
 # `out_len` BYTES; it holds out_len / GISEL_REC records — the scratch-buffer contract, 4.4.0).
 # Most MIR instructions select one record; control flow and int-compare selects may emit
 # several (see above). Returns the count, or a NEGATIVE error.
+# 4.6.0: a branch that leaves a region nobody prepared for it notes what it needs, and the selection starts
+# again with that known (at most once for each label). The <id>s the first try made are given back.
 fn gfx9_isel(m, out, out_len): i64 {
+    var cap_ids = load64(m + 64);
+    if (cap_ids <= 0) { return 0 - GISEL_ERR_UNSUPPORTED_OP; }
+    if (cap_ids > MIR_MAX_CAP_IDS) { return 0 - GISEL_ERR_UNSUPPORTED_OP; }
+    var needs[8192];   # MIR_MAX_CAP_IDS (1024) i64, by label <id>: see _cf_need
+    memset(&needs, 0, cap_ids * 8);
+    var synth = load64(m + 72);
+    for (var t = 0; t < 2 * cap_ids; t = t + 1) {
+        var r = _gisel_run(m, out, out_len, &needs);
+        if (r != 0 - _CF_AGAIN) { return r; }
+        for (var v = synth; v < load64(m + 72); v = v + 1) { _mir_set_val(m, v, MIR_VK_NONE, 0, 0, 0, 0); }
+        store64(m + 72, synth);
+    }
+    return 0 - GISEL_ERR_UNSTRUCTURED_CF;
+}
+
+# One selection of the whole list, with the regions that `needs` names opened. Returns the count, a NEGATIVE
+# error, or -_CF_AGAIN when `needs` has grown.
+fn _gisel_run(m, out, out_len, needs): i64 {
     var cap = out_len / GISEL_REC;
     var n = mir_n_instrs(m);
     var cap_ids = load64(m + 64);
@@ -1269,13 +1453,19 @@ fn gfx9_isel(m, out, out_len): i64 {
     var ldiv[8192];
     var pr = _gisel_cf_prepass(m, n, cap_ids, &lpos, &lend, &lexit, &ldiv);
     if (pr < 0) { return pr; }
-    var stk[448];      # GISEL_CF_MAX_DEPTH (8) * _CF_REC (56)
+    for (var fh = 1; fh < cap_ids; fh = fh + 1) {
+        if ((load64(needs + fh * 8) & 1) != 0) { store64(&ldiv + fh * 8, 1); }
+    }
+    var stk[512];      # GISEL_CF_MAX_DEPTH (8) * _CF_REC (64)
+    var dsl[8];        # the depth after _cf_open_parks
     var sops[16];      # a SALU op's a / b after _gisel_salu_srcs (#1018), a FLAT access's offset / data
     var depth = 0;
     var fl_id = 0;     # the condition whose flag the record at fl_k set
     var fl_k = 0 - 1;
     var i = 0;
-    var k = 0;
+    var k = _cf_open_parks(out, 0, cap, &stk, 0, &lpos, needs, cap_ids, 0, &dsl);
+    if (k < 0) { return k; }
+    depth = load64(&dsl);
     while (i < n) {
         if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
         var op = mir_instr_op(m, i);
@@ -1300,8 +1490,11 @@ fn gfx9_isel(m, out, out_len): i64 {
                 _gisel_emit(out, k, GISEL_S_LOOP_SAVE, 0, lp, 0, 0, MIR_FLAG_A_IMM);
                 _gisel_emit(out, k + 1, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
                 _cf_set(&stk, depth, _CF_LOOP, lp, ex, a, i - 1, load64(&lend + a * 8) + 1, k);
-                depth = depth + 1;
-                k = k + 2;
+                _cf_open(&stk, depth);
+                # behind the LABEL, so that each turn of the loop starts with an empty PARK
+                k = _cf_open_parks(out, k + 2, cap, &stk, depth + 1, &lpos, needs, cap_ids, i, &dsl);
+                if (k < 0) { return k; }
+                depth = load64(&dsl);
                 i = i + 1;
                 continue;
             }
@@ -1346,6 +1539,18 @@ fn gfx9_isel(m, out, out_len): i64 {
                         var nl = _cf_land_after(m, out, k, cap, &stk, td, outl);
                         if (nl < 0) { return nl; }
                         if (nl != outl) { k = k + 1; outl = nl; }
+                        # Lanes left this region for one further out: EXEC may be empty now. A region that
+                        # ends here as well brings back its own; else skip to the next one's end.
+                        var lv = _cf_leave_of(&stk, td);
+                        if (lv != _CF_STAY && td > 0) {
+                            if (lv < td - 1) { _cf_left_for(&stk, td - 1, lv); }
+                            if (a != _cf_end(&stk, td - 1)) {
+                                if (k >= cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+                                var oute = _cf_end(&stk, td - 1);
+                                _gisel_emit(out, k, GISEL_S_CBRANCH_EXECZ, 0, 0, 0, oute, MIR_FLAG_C_IMM);
+                                k = k + 1;
+                            }
+                        }
                     }
                     var cd = 0;
                     while (cd < depth) {
@@ -1367,6 +1572,11 @@ fn gfx9_isel(m, out, out_len): i64 {
             }
             _gisel_emit(out, k, GISEL_LABEL, 0, a, 0, 0, MIR_FLAG_A_IMM);
             k = k + 1;
+            if (i > 0) {       # position 0's were opened ahead of the program
+                k = _cf_open_parks(out, k, cap, &stk, depth, &lpos, needs, cap_ids, i, &dsl);
+                if (k < 0) { return k; }
+                depth = load64(&dsl);
+            }
             i = i + 1;
             continue;
         }
@@ -1388,10 +1598,18 @@ fn gfx9_isel(m, out, out_len): i64 {
                         # block to the merge — that one is dropped so then falls into the ELSE flip.
                         if (a == be) { i = i + 1; continue; }
                         if (a == _cf_aux(&stk, bd)) { i = i + 1; continue; }
-                        return 0 - GISEL_ERR_UNSTRUCTURED_CF;
                     }
                 }
-                if (_cf_target_ok(&stk, depth, &lpos, cap_ids, a) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                if (_cf_target_ok(&stk, depth, &lpos, cap_ids, a) == 0) {
+                    # a break, or a `continue` in a nested if: the lanes here leave the region
+                    var hm = _cf_home(&stk, depth, a);
+                    if (hm < 0) { return _cf_need(needs, &lpos, &lend, &lexit, &ldiv, cap_ids, i, a); }
+                    var fall = if (_cf_is_label(m, n, i + 1, be) == 1) { 1 } else { 0 };
+                    k = _cf_leave(out, k, cap, &stk, depth, hm, fall);
+                    if (k < 0) { return k; }
+                    i = i + 1;
+                    continue;
+                }
             }
             var en = _cf_regions_entered(m, i, a, &lpos, &lend, &lexit, &ldiv, cap_ids);
             k = _cf_enter_saves(out, k, cap, depth, en);
@@ -1409,8 +1627,9 @@ fn gfx9_isel(m, out, out_len): i64 {
             if (_cf_is_div_loop_entry(&lpos, &lend, &ldiv, cap_ids, c, i) == 1) {
                 return 0 - GISEL_ERR_UNSTRUCTURED_CF;   # jumps past the loop's EXEC save
             }
-            if (_cf_target_ok(&stk, depth, &lpos, cap_ids, b) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-            if (_cf_target_ok(&stk, depth, &lpos, cap_ids, c) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+            # May the branch go to each target and stay in the innermost region? If not, lanes leave it.
+            var okb = _cf_target_ok(&stk, depth, &lpos, cap_ids, b);
+            var okc = _cf_target_ok(&stk, depth, &lpos, cap_ids, c);
             if (a <= 0) { return 0 - GISEL_ERR_COND_NOT_COMPARE; }
             if (a >= cap_ids) { return 0 - GISEL_ERR_COND_NOT_COMPARE; }
             var cu = mir_val_unif(m, a);
@@ -1442,6 +1661,36 @@ fn gfx9_isel(m, out, out_len): i64 {
                 k = _cf_enter_saves(out, k, cap, depth, if (ent > enf) { ent } else { enf });
                 if (k < 0) { return k; }
                 if (k + 2 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+                if (okb == 0 || okc == 0) {
+                    # Every active lane leaves, on one side or on both: jump over the leaving code on the other.
+                    if (nmv > 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                    var away = if (okb == 0) { b } else { c };
+                    var rest = if (okb == 0) { c } else { b };
+                    var h1 = _cf_home(&stk, depth, away);
+                    if (h1 < 0) { return _cf_need(needs, &lpos, &lend, &lexit, &ldiv, cap_ids, i, away); }
+                    var over = mir_alloc_synth_id(m);
+                    if (over < 0) { return over; }
+                    var skip = if (okb == 0) { GISEL_S_CBRANCH } else { GISEL_S_CBRANCH_SCC1 };
+                    _gisel_emit(out, k, skip, 0, 0, 0, over, MIR_FLAG_C_IMM);
+                    k = _cf_leave(out, k + 1, cap, &stk, depth, h1, 0);
+                    if (k < 0) { return k; }
+                    if (k + 2 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+                    _gisel_emit(out, k, GISEL_LABEL, 0, over, 0, 0, MIR_FLAG_A_IMM);
+                    k = k + 1;
+                    if (okb == 0 && okc == 0) {
+                        var h2 = _cf_home(&stk, depth, rest);
+                        if (h2 < 0) { return _cf_need(needs, &lpos, &lend, &lexit, &ldiv, cap_ids, i, rest); }
+                        k = _cf_leave(out, k, cap, &stk, depth, h2, 0);
+                        if (k < 0) { return k; }
+                    } else {
+                        if (_cf_is_label(m, n, i + 1, rest) == 0) {
+                            _gisel_emit(out, k, GISEL_S_BRANCH, 0, rest, 0, 0, MIR_FLAG_A_IMM);
+                            k = k + 1;
+                        }
+                    }
+                    i = i + 1;
+                    continue;
+                }
                 var other = b;
                 if (mv_t == c) {
                     if (nmv > 0) {
@@ -1496,6 +1745,48 @@ fn gfx9_isel(m, out, out_len): i64 {
             }
             # A divergent if takes no back-edge copies (both of its targets are forward).
             if (nmv > 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+            if (okb == 0 || okc == 0) {
+                # A condition that is itself a break or a `continue` inside a region: the lanes where it holds
+                # (or does not) leave, the others go on.
+                var gone = if (okb == 0) { b } else { c };
+                var on = if (okb == 0) { c } else { b };
+                var h3 = _cf_home(&stk, depth, gone);
+                if (h3 < 0) { return _cf_need(needs, &lpos, &lend, &lexit, &ldiv, cap_ids, i, gone); }
+                k = _gisel_cond_flag(m, out, k, cap, a, fresh);
+                if (k < 0) { return k; }
+                if (k + 5 > cap) { return 0 - GISEL_ERR_CAP_EXCEEDED; }
+                if (_cf_kind(&stk, h3) == _CF_LOOP) {
+                    var part = if (okb == 0) { GISEL_S_EXEC_ANDN2_VCC } else { GISEL_S_EXEC_AND_VCC };
+                    _gisel_emit(out, k, part, 0, 0, 0, 0, 0);
+                    k = k + 1;
+                } else {
+                    # EXEC = the lanes that leave, parked; then EXEC = the others. The pair of the next depth is
+                    # free for the three instructions.
+                    if (depth >= GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
+                    var tq = GISEL_CF_TOP_PAIR - 2 * depth;
+                    var take = if (okb == 0) { GISEL_S_SAVEEXEC } else { GISEL_S_SAVEEXEC_N };
+                    _gisel_emit(out, k, take, 0, tq, 0, 0, MIR_FLAG_A_IMM);
+                    _gisel_emit(out, k + 1, GISEL_S_PARK, 0, _cf_pair(&stk, h3), 0, 0, MIR_FLAG_A_IMM);
+                    _gisel_emit(out, k + 2, GISEL_S_EXEC_STAY, 0, tq, 0, 0, MIR_FLAG_A_IMM);
+                    k = k + 3;
+                }
+                _cf_left_for(&stk, depth - 1, h3);
+                if (okb == 0 && okc == 0) {
+                    var h4 = _cf_home(&stk, depth, on);
+                    if (h4 < 0) { return _cf_need(needs, &lpos, &lend, &lexit, &ldiv, cap_ids, i, on); }
+                    k = _cf_leave(out, k, cap, &stk, depth, h4, 0);
+                    if (k < 0) { return k; }
+                } else {
+                    _gisel_emit(out, k, GISEL_S_CBRANCH_EXECZ, 0, 0, 0, _cf_end(&stk, depth - 1), MIR_FLAG_C_IMM);
+                    k = k + 1;
+                    if (_cf_is_label(m, n, i + 1, on) == 0) {
+                        _gisel_emit(out, k, GISEL_S_BRANCH, 0, on, 0, 0, MIR_FLAG_A_IMM);
+                        k = k + 1;
+                    }
+                }
+                i = i + 1;
+                continue;
+            }
             # A divergent if: the THEN block must come next, the FALSE target after it.
             if (_cf_is_label(m, n, i + 1, b) == 0) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
             var cpos = _cf_pos(&lpos, cap_ids, c);
@@ -1504,12 +1795,18 @@ fn gfx9_isel(m, out, out_len): i64 {
             if (depth >= GISEL_CF_MAX_DEPTH) { return 0 - GISEL_ERR_NESTED_SELECTION; }
             # An ELSE block: the instruction before the FALSE label is the then-block's branch
             # to a merge that lies beyond it.
-            var mg = 0;
-            if (mir_instr_op(m, cpos - 1) == MIR_OP_BRANCH) {
-                var bx = mir_instr_a(m, cpos - 1);
-                if (bx != c) {
-                    if (_cf_pos(&lpos, cap_ids, bx) <= cpos) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
-                    mg = bx;
+            var mg = _cf_then_merge(m, &lpos, &lend, cap_ids, i, c);
+            if (mg != 0) {
+                if (_cf_pos(&lpos, cap_ids, mg) <= cpos) { return 0 - GISEL_ERR_UNSTRUCTURED_CF; }
+                if (_cf_within(&stk, depth, &lpos, &lend, cap_ids, i, mg) == false) { mg = 0; }
+            }
+            # 4.6.0: a then-block that leaves (a break) does not name the merge. The module's own merge block is
+            # the type of the COND_BRANCH; it counts where the THEN part has no other, or jumps to it from
+            # within.
+            var dm = mir_instr_type(m, i);
+            if (dm > 0 && dm != c && dm != b && dm != mg && _cf_pos(&lpos, cap_ids, dm) > cpos) {
+                if (_cf_within(&stk, depth, &lpos, &lend, cap_ids, i, dm) == true) {
+                    if (mg == 0 || _cf_reaches(m, i, cpos, dm) == true) { mg = dm; }
                 }
             }
             k = _gisel_cond_flag(m, out, k, cap, a, fresh);
@@ -1520,6 +1817,7 @@ fn gfx9_isel(m, out, out_len): i64 {
             _gisel_emit(out, k + 1, GISEL_S_EXEC_XOR_SAVE, 0, ip, 0, 0, MIR_FLAG_A_IMM);
             _gisel_emit(out, k + 2, GISEL_S_CBRANCH_EXECZ, 0, 0, 0, c, MIR_FLAG_C_IMM);
             _cf_set(&stk, depth, _CF_IF, ip, c, mg, i, cpos, k);
+            _cf_open(&stk, depth);
             depth = depth + 1;
             k = k + 3;
             i = i + 1;

@@ -5,6 +5,7 @@
 
 include "tests/tcyr/compiler_common.cyr"
 include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/compiler_mir.cyr"
 
 fn _fl_index(name): i64 {
     for (var k = 0; k < CFK_COUNT; k = k + 1) { if (streq(cfk_name(k), name) == 1) { return k; } }
@@ -115,10 +116,87 @@ fn test_back_edge_needs_loop_merge() {
     return 0;
 }
 
+# ---- lanes that leave a region (GFX9) ----
+# `if (j == n) break;`: the loop saves EXEC though its own exit is the only divergent one there is, the THEN
+# block switches its lanes off, and behind the if's restore the code skips to the exit when nobody is left.
+fn test_break_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("break_in_if", &m, mem, out);
+    assert_eq(k > 0, 1, "break_in_if selects");
+    var save = _lk_rec(out, k, GISEL_S_LOOP_SAVE, 0);
+    assert_eq(gisel_a(out, save), 100, "the loop's pair is s[100:101]");
+    var iff = _lk_rec(out, k, GISEL_S_SAVEEXEC, 0);
+    assert_eq(gisel_a(out, iff), 98, "the if's is s[98:99]");
+    var off = _lk_rec(out, k, GISEL_S_EXEC_ZERO, 0);
+    assert_eq(off > iff, 1, "the lanes that break switch themselves off");
+    assert_eq(_lk_rec(out, k, GISEL_S_EXEC_ZERO, 1), 0 - 1, "  once");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK, 0), 0 - 1, "  and wait in no pair: the loop's has them");
+    assert_eq(gisel_op(out, off + 1), GISEL_LABEL, "the if's end comes next");
+    assert_eq(gisel_op(out, off + 2), GISEL_S_OR_EXEC, "  which brings back the lanes that stay");
+    assert_eq(gisel_a(out, off + 2), 98, "  from the if's own pair");
+    assert_eq(gisel_op(out, off + 3), GISEL_S_CBRANCH_EXECZ, "  and skips when there are none");
+    var back = _lk_rec(out, k, GISEL_S_LOOP_RESTORE, 0);
+    assert_eq(gisel_c(out, off + 3), gisel_a(out, back - 1), "  to the loop's exit");
+    assert_eq(gisel_a(out, back), 100, "  which brings back every lane that entered");
+    return 0;
+}
+
+# A `continue` two ifs deep: one PARK, emptied behind the loop's label so that every turn starts with it empty.
+fn test_continue_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("continue_nested_if", &m, mem, out);
+    assert_eq(k > 0, 1, "continue_nested_if selects");
+    var init = _lk_rec(out, k, GISEL_S_PARK_INIT, 0);
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK_INIT, 1), 0 - 1, "one PARK opens");
+    assert_eq(gisel_op(out, init - 1), GISEL_LABEL, "  right behind a label");
+    var turns = 0;
+    for (var j = init; j < k; j = j + 1) {
+        if (gisel_op(out, j) == GISEL_S_BRANCH && gisel_a(out, j) == gisel_a(out, init - 1)) { turns = turns + 1; }
+    }
+    assert_eq(turns, 1, "  the one the back-edge takes");
+    var park = _lk_rec(out, k, GISEL_S_PARK, 0);
+    assert_eq(gisel_a(out, park), gisel_a(out, init), "the lanes that go on wait in its pair");
+    assert_eq(gisel_op(out, park + 1), GISEL_S_EXEC_ZERO, "  and switch themselves off");
+    var given = 0;
+    for (var i = park; i < k; i = i + 1) {
+        if (gisel_op(out, i) == GISEL_S_OR_EXEC) { if (gisel_a(out, i) == gisel_a(out, init)) { given = given + 1; } }
+    }
+    assert_eq(given, 1, "  until the continue target gives them back");
+    # a conditional branch that is the `continue` itself: the third pair is used for three instructions
+    k = _lk_isel("continue_nested_else", &m, mem, out);
+    assert_eq(k > 0, 1, "continue_nested_else selects");
+    var t = _lk_rec(out, k, GISEL_S_SAVEEXEC_N, 0);
+    assert_eq(t > 0, 1, "the lanes where the condition is false are taken");
+    assert_eq(gisel_op(out, t + 1), GISEL_S_PARK, "  parked");
+    assert_eq(gisel_op(out, t + 2), GISEL_S_EXEC_STAY, "  and the others go on");
+    assert_eq(gisel_a(out, t + 2), gisel_a(out, t), "  from the same pair");
+    assert_eq(gisel_op(out, t + 3), GISEL_S_CBRANCH_EXECZ, "  unless there are none");
+    return 0;
+}
+
+# A kernel without a break or a `continue` in an if opens nothing of this: the selection runs once.
+fn test_no_needs_no_cost() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("loop_div_if_inside", &m, mem, out);
+    assert_eq(k > 0, 1, "loop_div_if_inside selects");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK_INIT, 0), 0 - 1, "  with no PARK");
+    assert_eq(_lk_rec(out, k, GISEL_S_EXEC_ZERO, 0), 0 - 1, "  and no lane switched off");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     test_block_order();
     test_block_end();
     test_back_edge_needs_loop_merge();
+    test_break_records();
+    test_continue_records();
+    test_no_needs_no_cost();
     return assert_summary();
 }

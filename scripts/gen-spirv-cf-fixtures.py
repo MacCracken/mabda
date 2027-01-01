@@ -9,8 +9,8 @@ and the hardware gate (programs/native_spirv_control_flow_e2e.cyr) include.
 
 Each kernel is head.spvasm + <name>.body (or head_<h>.spvasm with a `; head: <h>` line). A
 body's first lines say what it must do:
-    ; want: <python expression over lane i>   (D = 0xDEADBEEF, the untouched seed; max, min
-                                              and lcg(x, steps) are available)
+    ; want: <python expression over lane i>   (D = 0xDEADBEEF, the untouched seed; max, min, sum,
+                                              range, lcg(x, steps) and the functions below)
     ; refuse: <mabda error constant>          (the compile must fail with exactly that code)
 and may override either for the NVIDIA (SM75) compiler, where the hardware differs:
     ; nv-want: <python expression over lane i>
@@ -111,6 +111,56 @@ def ns_imports_text():
                 OpReturn
                 OpFunctionEnd
 """
+
+
+# What the kernels with a break or a `continue` inside an if compute, as the loop their comment describes.
+def brk_nested(i):
+    s = 0
+    for j in range(6):
+        if j >= (i & 7):
+            s += 1
+            if not i & 8:
+                return s * 9 + j
+            s += 16 + 48
+        s += 1000
+    return s * 9 + 6
+
+
+def brk_after_cont(i):
+    s = 0
+    for j in range(9):
+        if (j ^ i) & 1 == 0:
+            continue
+        if j > (i & 7):
+            return s + j
+        s += 16
+    return s + 9
+
+
+def cont_nested(i):
+    s = 0
+    for j in range(6):
+        if j < (i & 7):
+            if (j ^ i) & 1 == 0:
+                s += 1
+                continue
+            s += 16
+        s += 1000
+    return s
+
+
+def cont_else(i):
+    s = 0
+    for j in range(6):
+        if j < (i & 7):
+            s += 1
+        else:
+            s += 16
+            if (j ^ i) & 1:
+                continue
+            s += 48
+        s += 1000
+    return s
 
 
 def lcg(x, steps):
@@ -247,7 +297,10 @@ def collect():
     nv["if_nest9"] = ("want", "D if i == 0 else min(i, 9)")
     words = {}
     for name, _, text, _ in kernels:
-        words[name] = assemble(text)
+        try:
+            words[name] = assemble(text)
+        except subprocess.CalledProcessError:
+            raise SystemExit(f"gen-spirv-cf-fixtures: {name} is not valid SPIR-V") from None
     # oob_label: if_div with its merge label renumbered to 5000 while the header still says id_bound.
     base = words["if_div"]
     words["oob_label"] = renumber_label(base, labels_of(base)[-1], 5000)
@@ -257,7 +310,9 @@ def collect():
 
 def lanes(val):
     """The `want` expression's value for each lane."""
-    return [eval(val, {"D": D, "max": max, "min": min, "lcg": lcg, "phi_65_want": phi_65_want}, {"i": i}) & 0xFFFFFFFF
+    names = {"D": D, "max": max, "min": min, "sum": sum, "range": range}
+    names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else))
+    return [eval(val, names, {"i": i}) & 0xFFFFFFFF
             for i in range(LANES)]
 
 
