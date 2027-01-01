@@ -239,7 +239,8 @@ def stride(elem):
 class Mod:
     """A compute module under construction: types, constants and variables on demand, the body
     given to `build`. Types are names ('u32', 'f64', 'bool') or tuples: ('vec', 'f32', 3),
-    ('ptr', storage class, type), ('rta', element), ('st', member...), ('fn',)."""
+    ('ptr', storage class, type), ('rta', element), ('arr', element, n), ('fn',); ('st', member...) is
+    a buffer's block and ('agg', member...) a struct that lies in no buffer."""
 
     def __init__(self, one_int=False):
         """one_int: i32 is u32. The compilers do not care, and the generator mixes the two freely, which
@@ -263,7 +264,9 @@ class Mod:
             return self.type_id[t]
         part = []
         if isinstance(t, tuple) and t[0] != "fn":
-            part = [self.ty(x) for x in (t[1:2] if t[0] in ("vec", "rta") else t[2:] if t[0] == "ptr" else t[1:])]
+            part = [self.ty(x) for x in (t[1:2] if t[0] in ("vec", "rta", "arr") else t[2:] if t[0] == "ptr" else t[1:])]
+            if t[0] == "arr":
+                self.const("u32", t[2])
         if t == ("fn",):
             part = [self.ty("void")]
         i = self.id()
@@ -280,6 +283,10 @@ class Mod:
         elif t[0] == "rta":
             self.types += words(29, i, part[0])
             self.deco += words(71, i, 6, stride(t[1]))
+        elif t[0] == "arr":
+            self.types += words(28, i, part[0], self.const("u32", t[2]))
+        elif t[0] == "agg":
+            self.types += words(30, i, *part)
         elif t[0] == "st":
             self.types += words(30, i, *part)
             self.deco += words(71, i, 2)

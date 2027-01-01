@@ -10,6 +10,8 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   p_if, p_loop, p_store, p_div
   p_vector          operations on whole vectors: conversions, compares, selects, GLSL's math, divisions,
                     what rearranges them, and vectors carried by phis
+  p_agg             structs of a number, a bool, a vector, an array and a double: made, changed, read,
+                    and carried by phis
   p_unary           ~x, -x, casts of the bits, copies
   p_bool            bool phis, OpLogical*, compares of constants, bool constants
   p_escape          an if whose last block leaves the loop or the switch, or goes on to the loop's next turn
@@ -22,6 +24,7 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
 Each invocation owns SLOTS words of the output buffers, so invocations never meet.
 """
 import math
+import functools
 import random
 
 from spv import (EXT, M32, OPC, SC_BUFFER, Mem, Mod, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor,
@@ -36,7 +39,7 @@ U32, I32, F32, F64 = "u32", "i32", "f32", "f64"
 def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
-             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_bool=0, p_escape=0,
+             depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_agg=0, p_bool=0, p_escape=0,
              p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
     s.update(more)
     return s
@@ -73,7 +76,9 @@ class Kernel:
         self.base = self.ins("IMul", U32, self.gx, m.const(U32, SLOTS))
         # the values an instruction may use here: a flag is a bool an integer compare made, a mask another bool
         self.pool = {U32: [self.gx, self.wx, self.lx], I32: [], F32: [], F64: [], "flag": [], "mask": [], "vec": [], "uvec": [],
-                     "bvec": []}
+                     "bvec": [], "agg": []}
+        # a struct of everything: a number, a bool, a vector, an array, and a double if there are any
+        self.agg_type = ("agg", U32, "bool", self.vec_type, ("arr", U32, 3)) + ((F64,) if shape["f64"] else ())
         for k in range(2):
             self.pool[U32].append(self.load(1, self.slot(k)))
         for k in range(2):
@@ -184,7 +189,9 @@ class Kernel:
     def operation(self):
         r, k = self.r, self.r.random()
         self.budget -= 1
-        if self.shape["vec"] and self.chance(self.shape["p_vector"]):
+        if self.chance(self.shape["p_agg"]):
+            self.struct_operation()
+        elif self.shape["vec"] and self.chance(self.shape["p_vector"]):
             self.vector_operation()
         elif k < .42:
             self.integer_operation()
@@ -282,6 +289,35 @@ class Kernel:
         else:
             pool["mask"].append(self.ins("Extract", "bool", one("bvec", bvec), r.randrange(n)))
 
+    def any_vector(self):
+        if self.pool["vec"]:
+            return self.r.choice(self.pool["vec"])
+        return self.ins("Construct", self.vec_type, *[self.value(F32) for _ in range(self.vec_type[2])])
+
+    def any_struct(self):
+        """One of the structs there are, or a new one put together from its members."""
+        if self.pool["agg"] and self.chance(.85):
+            return self.r.choice(self.pool["agg"][-4:])
+        array = self.ins("Construct", ("arr", U32, 3), *[self.integer() for _ in range(3)])
+        v = self.ins("Construct", self.agg_type, self.integer(), self.any_bool(), self.any_vector(), array,
+                     *([self.value(F64)] if self.shape["f64"] else []))
+        self.pool["agg"].append(v)
+        return v
+
+    def struct_operation(self):
+        """Put one part into a struct, or take one out."""
+        r, k = self.r, self.r.randrange(len(self.agg_type) - 1)
+        t, path = self.agg_type[1 + k], (k,)
+        if isinstance(t, tuple) and (t[0] == "arr" or self.chance(.5)):
+            t, path = t[1], (k, r.randrange(t[2]))
+        kind = "vec" if isinstance(t, tuple) else "mask" if t == "bool" else t
+        whole = self.any_struct()
+        if self.chance(.5):
+            self.pool[kind].append(self.ins("Extract", t, whole, *path))
+        else:
+            part = self.any_vector() if kind == "vec" else self.any_bool() if t == "bool" else self.value(t)
+            self.pool["agg"].append(self.ins("Insert", self.agg_type, part, whole, *path))
+
     def integer_operation(self):
         r, const = self.r, self.m.const
         if self.chance(self.shape["p_unary"]):
@@ -375,14 +411,16 @@ class Kernel:
 
     def type_of(self, t):
         n = self.vec_type[2]
-        return {"mask": "bool", "vec": self.vec_type, "uvec": ("vec", U32, n), "bvec": ("vec", "bool", n)}.get(t, t)
+        return {"mask": "bool", "vec": self.vec_type, "uvec": ("vec", U32, n), "bvec": ("vec", "bool", n),
+                "agg": self.agg_type}.get(t, t)
 
     def phis(self, edges):
         """Up to three phis at the top of the fresh block. edges: (predecessor, values of its own)."""
         r, bools, made = self.r, self.shape["p_bool"] > 0, []
         for _ in range(r.randrange(0, 4)):
             t = r.choice([U32, F32, I32] + ([F64] if self.shape["f64"] else []) + (["mask"] if self.pool["mask"] else []) +
-                         ([v for v in ("vec", "uvec", "bvec") if self.pool[v]] if self.shape["p_vector"] else []))
+                         ([v for v in ("vec", "uvec", "bvec") if self.pool[v]] if self.shape["p_vector"] else []) +
+                         (["agg"] if self.pool["agg"] else []))
             pairs = []
             for label, own in edges:
                 mine = (own.get(t) or []) + ((own.get("flag") or []) if t == "mask" and bools else [])
@@ -392,7 +430,7 @@ class Kernel:
                     v = r.choice(self.pool["mask"] + (self.pool["flag"] if bools else []))
                     if bools and self.chance(.1):
                         v = self.m.const("bool", self.chance(.5))
-                elif t in ("vec", "uvec", "bvec"):
+                elif t in ("vec", "uvec", "bvec", "agg"):
                     v = r.choice(self.pool[t])
                 else:
                     v = self.value(t)
@@ -494,6 +532,8 @@ class Kernel:
             for t in ("vec", "uvec"):
                 if self.pool[t] and self.chance(.5):
                     carried += [[t, m.id(), r.choice(self.pool[t])] for _ in range(r.randrange(1, 3))]
+        if self.pool["agg"] and self.chance(.5):
+            carried += [["agg", m.id(), r.choice(self.pool["agg"])] for _ in range(r.randrange(1, 3))]
         entries = [before]
         if fresh and not self.cur.ins and self.chance(shape["p_shared_merge"]):
             entries, head = self.cur.preds, self.cur.label
@@ -546,7 +586,7 @@ class Kernel:
             q = r.random()
             same = [x[1] for x in carried if x[0] == t]
             last = r.choice(self.pool[t][-6:])
-            pairs[0] = r.choice(same) if q < .3 else last if q < .9 or t in ("vec", "uvec") else self.value(t)
+            pairs[0] = r.choice(same) if q < .3 else last if q < .9 or t in ("vec", "uvec", "agg") else self.value(t)
         if counted:
             self.cur.term = ("br", head, None)
         else:
@@ -637,11 +677,11 @@ class Kernel:
                 elif name == "Store":
                     self.put(mem, *env[a[0]], env[a[1]])
                 elif name == "Extract":
-                    env[i] = env[a[0]][a[1]]
+                    env[i] = functools.reduce(lambda v, k: v[k], a[1:], env[a[0]])
                 elif name == "Construct":
                     env[i] = tuple(env[x] for x in a)
                 elif name == "Insert":
-                    env[i] = tuple(env[a[0]] if k == a[2] else x for k, x in enumerate(env[a[1]]))
+                    env[i] = put_at(env[a[1]], a[2:], env[a[0]])
                 elif name == "Shuffle":
                     env[i] = tuple((env[a[0]] + env[a[1]])[k] for k in a[2:])
                 elif name == "Times":
@@ -672,6 +712,13 @@ class Kernel:
                 mem.wr(binding, (index * step & M32) + 4 * q, v[q])
         else:
             mem.wr(binding, index * 4 & M32, v)
+
+
+def put_at(whole, path, part):
+    """The tuple `whole` with `part` at `path`."""
+    if not path:
+        return part
+    return tuple(put_at(x, path[1:], part) if k == path[0] else x for k, x in enumerate(whole))
 
 
 FLOAT = {"FAdd": add, "FSub": sub, "FMul": mul, "FDiv": div, "FMin": fmin, "FMax": fmax, "Fma": fma,
