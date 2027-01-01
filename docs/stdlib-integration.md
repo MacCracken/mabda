@@ -119,7 +119,7 @@ Then `cyrius deps` fetches the tag into the dep cache under
 A program that compresses textures on the CPU, and does nothing with a graphics card, takes the
 bundle `dist/mabda-blocks.cyr` (4.6.0). It has `mabda_bc1_encode` to `mabda_bc7_decode`,
 `mabda_bc_encode` / `mabda_bc_decode`, the `MABDA_TEXFMT_*` ids with the calls about sizes, and the
-`GPU_ERR_*` codes. It is some 150 KB of source, where `dist/mabda.cyr` has 2.7 MB, and it builds for
+`GPU_ERR_*` codes. It is some 160 KB of source, where `dist/mabda.cyr` has 2.8 MB, and it builds for
 Windows without a warning. Of the `[deps.mabda]` table above only the last line is another:
 
 ```cyml
