@@ -124,7 +124,7 @@ const CMP_PREFETCH_PAD_BYTES = 64;   # gfx9_emit_prefetch_pad: 16 x s_nop
 # SGPR value, a two-constant FMin, FAbs of a constant; audit #353 / #1019) first `v_mov_b32`
 # that operand into one spare VGPR (_cmp_mov_to_scratch):
 #   +0  CMP_SCRATCH_VGPR  that VGPR: one past every allocated VGPR, pair-wide (gfx9_hw_vgpr(hw))
-#   +8  CMP_SCRATCH_USED  the VGPR an emitter wrote into, or -1 — gfx9_compile's RSRC1 grant
+#   +8  CMP_SCRATCH_USED  the highest VGPR an emitter wrote into, or -1 — gfx9_compile's RSRC1 grant
 #                         covers it. 4.5.3 (audit): the grant was re-derived by a separate
 #                         predicate that knew v_mul_lo_u32 and the 32-bit store only.
 const CMP_SCRATCH_VGPR = 0;
@@ -176,7 +176,7 @@ const GFX9_EXEC_SAVE_COUNT = 102;   # general-SGPR count that covers s[100:101]
 # _emit_extract / _cmp_flat_saddr, never as an operand), the id-0 sentinel, or a
 # value with no register (CMP_ERR_UNALLOCATED_OPERAND).
 fn _cmp_resolve(m, alloc, isvgpr, field, is_imm): i64 {
-    if (is_imm != 0) { return gfx9_inline_int(field); }
+    if (is_imm != 0) { return gfx9_inline_i32(field); }
     if (field == 0) { return 0 - CMP_ERR_UNSUPPORTED_OPERAND; }
     var k = mir_val_kind(m, field);
     if (k == MIR_VK_CONST) {
@@ -188,7 +188,7 @@ fn _cmp_resolve(m, alloc, isvgpr, field, is_imm): i64 {
         # Fail loud if one reaches here unmaterialized rather than silently truncating to the low
         # dword (which is 0.0 for 0.5/1.0/1.5/... → silent corruption). (F.7f.9 review backstop.)
         if (mir_type_base(mir_val_type(m, field)) == MIR_T_F64) { return 0 - CMP_ERR_VOP3_LITERAL; }
-        return gfx9_inline_int(mir_val_payload(m, field));
+        return gfx9_inline_i32(mir_val_payload(m, field));
     }
     if (k == MIR_VK_SSA) {
         var r = gfx9_reg(alloc, field);
@@ -291,8 +291,22 @@ fn _cmp_mov_to_scratch(m, alloc, isvgpr, buf, pos, scr, field, is_imm): i64 {
     if (ms < 0) { return ms; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, sv, ms));
     if (ms == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, field, is_imm)); }
-    store64(scr + CMP_SCRATCH_USED, sv);
+    _cmp_use_scratch(scr, sv);
     return p;
+}
+
+# v_mov_b32 v<reg>, <literal>, into a VGPR that regalloc left free.
+fn _cmp_lit_to_vgpr(buf, pos, scr, reg, lit): i64 {
+    if (reg >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
+    var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, reg, GFX9_SRC_LITERAL));
+    _cmp_use_scratch(scr, reg);
+    return gfx9_emit32(buf, p, lit);
+}
+
+# Record that an emitter wrote VGPR `reg` past the allocated ones: the highest such one counts for the grant.
+fn _cmp_use_scratch(scr, reg): i64 {
+    if (reg > load64(scr + CMP_SCRATCH_USED)) { store64(scr + CMP_SCRATCH_USED, reg); }
+    return 0;
 }
 
 # GLSL FAbs(x) = clear the f32 sign bit: v_and_b32 dst, 0x7FFFFFFF, x (the mask rides
@@ -461,25 +475,19 @@ fn _emit_vop3_2src(m, isel, i, alloc, isvgpr, buf, pos, opc, scr): i64 {
     var scratch_vgpr = load64(scr + CMP_SCRATCH_VGPR);
     var p = pos;
     # VOP3a has no literal form, so a non-inline constant operand is first materialized
-    # into the scratch VGPR (the first free VGPR) via v_mov_b32. There is one scratch, so at
-    # most one operand may be a literal: lowering never hands this two (an integer op over two
-    # constants is const-folded, an f64 constant is put in a pair first), so two fail loud as
-    # a backstop. The scratch is recorded as used, so the RSRC1 grant covers it.
+    # into the scratch VGPR (the first free VGPR) via v_mov_b32, and a second one into the VGPR behind
+    # it (4.6.0; two were refused, CMP_ERR_VOP3_LITERAL). Both are recorded as used, so the RSRC1 grant
+    # covers them.
     if (src0 == GFX9_SRC_LITERAL) {
-        if (src1 == GFX9_SRC_LITERAL) { return 0 - CMP_ERR_VOP3_LITERAL; }
-        if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
-        p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
-        p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_a(isel, i), fl & MIR_FLAG_A_IMM));
+        p = _cmp_lit_to_vgpr(buf, p, scr, scratch_vgpr, _cmp_lit(m, gisel_a(isel, i), fl & MIR_FLAG_A_IMM));
+        if (p < 0) { return p; }
         src0 = gfx9_vgpr(scratch_vgpr);
-        store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
-    } else {
-        if (src1 == GFX9_SRC_LITERAL) {
-            if (scratch_vgpr >= GFX9_VGPR_CAP) { return 0 - RA_ERR_VGPR_OVERFLOW; }
-            p = gfx9_emit32(buf, p, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, GFX9_SRC_LITERAL));
-            p = gfx9_emit32(buf, p, _cmp_lit(m, gisel_b(isel, i), fl & MIR_FLAG_B_IMM));
-            src1 = gfx9_vgpr(scratch_vgpr);
-            store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
-        }
+        scratch_vgpr = scratch_vgpr + 1;
+    }
+    if (src1 == GFX9_SRC_LITERAL) {
+        p = _cmp_lit_to_vgpr(buf, p, scr, scratch_vgpr, _cmp_lit(m, gisel_b(isel, i), fl & MIR_FLAG_B_IMM));
+        if (p < 0) { return p; }
+        src1 = gfx9_vgpr(scratch_vgpr);
     }
     p = gfx9_emit32(buf, p, gfx9_enc_vop3a_lo(opc, vdst));
     return gfx9_emit32(buf, p, gfx9_enc_vop3a_hi(src0, src1, 0));
@@ -725,7 +733,7 @@ fn _emit_select(m, isel, i, alloc, isvgpr, buf, pos): i64 {
 # exponent wrote past the grant).
 fn _cmp_operand_is_literal(m, field, is_imm): bool {
     if (is_imm != 0) {
-        if (gfx9_inline_int(field) == GFX9_SRC_LITERAL) { return true; }
+        if (gfx9_inline_i32(field) == GFX9_SRC_LITERAL) { return true; }
         return false;
     }
     if (field == 0) { return false; }
@@ -815,7 +823,7 @@ fn _emit_store_data(m, isel, i, alloc, isvgpr, buf, pos, scr, wide, out): i64 {
     if (wide == 1) { return 0 - CMP_ERR_FLAT_NONVGPR; }
     var p = gfx9_emit32(buf, pos, gfx9_enc_vop1(GFX9_VOP1_V_MOV_B32, scratch_vgpr, v));
     if (v == GFX9_SRC_LITERAL) { p = gfx9_emit32(buf, p, _cmp_lit(m, cfield, c_imm)); }
-    store64(scr + CMP_SCRATCH_USED, scratch_vgpr);
+    _cmp_use_scratch(scr, scratch_vgpr);
     store64(out, scratch_vgpr);
     return p;
 }
