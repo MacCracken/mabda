@@ -7,17 +7,20 @@
 # GARBAGE memory — a silent data-corruption class, the top-tier correctness risk
 # of the compiler. This pass makes a use-before-wait IMPOSSIBLE BY CONSTRUCTION:
 # before the first instruction that consumes an outstanding load result it emits
-# s_waitcnt vmcnt(0), and before s_endpgm (if any memory op ran) it emits
+# an s_waitcnt, and before s_endpgm (if any memory op ran) it emits
 # s_waitcnt vmcnt(0) lgkmcnt(0) so the wave does not retire before its stores
 # (and any smem) complete. This is exactly the hand-authored downsample pattern
 # (0xBF8C0F70 after the loads, 0xBF8C0070 before the end), so the N.5 byte-match
 # oracle reproduces it.
 #
-# MVP policy = CONSERVATIVE vmcnt(0): a use of any outstanding load waits for ALL
-# outstanding vmem ops (never under-waits — correctness over a tighter count; a
-# per-load count is an optimization not taken, listed in docs/development/issues/
-# 2026-12-07-native-gfx9-compiler-open-limits.md). Tracks outstanding loads by result <id>. Runs on
-# the isel list independently of regalloc (waits carry no register, and the
+# How long a wait is (4.6.0): memory operations of one kind land in the order they were issued, loads and stores
+# alike, and a counter holds how many are in flight. Each one gets a number, and a use of a load's result waits until
+# only the operations YOUNGER than that load are left: vmcnt(n). That is what LLVM writes for this chip. Before, a use
+# waited for everything (vmcnt(0)), and one wait often covered several uses. ⚠ It changes the code of kernels that
+# compiled before, and more, shorter waits are not faster by themselves: `make bench-native-compute` says so or not.
+# GFX9_OPT_COUNTED_WAITS 0 waits for everything again. Never too short either way: that would be wrong data.
+#
+# Tracks loads by result <id>. Runs on the isel list independently of regalloc (waits carry no register, and the
 # regalloc reg-map is id-keyed so it is unaffected by the index shift). N.5 walks
 # this output and resolves regs via the regalloc map.
 #
@@ -31,7 +34,7 @@
 # scoreboard at a BRA). A fall-through keeps the linear state, which is exact for it.
 #
 # 4.6.0: LDS has a counter of its own, lgkmcnt: a read of Workgroup memory is outstanding there, and a use of it
-# waits for lgkmcnt(0) alone. At an OpControlBarrier everything must have landed, stores too, before s_barrier:
+# waits for that alone. At an OpControlBarrier everything must have landed, stores too, before s_barrier:
 # `s_waitcnt vmcnt(0) lgkmcnt(0)`, what LLVM puts there. Afterwards nothing: a workgroup runs on one CU.
 # An OpMemoryBarrier alone is that wait.
 #
@@ -46,9 +49,14 @@ const GFX9_WAITCNT_VM    = 3952;  # 0x0F70: vmcnt(0), lgkm/exp don't-care
 const GFX9_WAITCNT_VM_LGKM = 112;   # 0x0070: vmcnt(0) AND lgkmcnt(0), exp don't-care
 const GFX9_WAITCNT_LGKM  = 0xC07F;  # lgkmcnt(0), vm / exp don't-care (LDS, 4.6.0)
 
-# What an outstanding <id> waits for, and a wait clears: a set.
+const GFX9_OPT_COUNTED_WAITS = 1;
+
+# The two counters, as a set.
 const _WC_VM   = 1;
 const _WC_LGKM = 2;
+# The most that a wait leaves in flight. One more, the field's largest value, would be no wait at all.
+const _WC_VM_MOST   = 62;
+const _WC_LGKM_MOST = 14;
 
 # Error codes 60-61. Every stage's band, in one table: gpu_shader_error_name (src/compute.cyr).
 const WC_ERR_CAP        = 60;   # output buffer cap exceeded
@@ -63,45 +71,56 @@ fn _wc_copy(src, i, dst, k): i64 {
       gisel_a(src, i), gisel_b(src, i), gisel_c(src, i), gisel_flags(src, i));
 }
 
-# The counters (_WC_*) that instruction `i` must wait for: those of the outstanding (un-waited) load results it
-# reads, 0 for none. Immediate operands (flagged) and the load/store ptr
-# index are not register reads, so they never trigger a wait.
-fn _wc_uses_outstanding(src, i, outstanding, cap_ids): i64 {
-    var fl = gisel_flags(src, i);
-    var which = 0;
-    if ((fl & MIR_FLAG_A_IMM) == 0) { which = _wc_out(outstanding, cap_ids, gisel_a(src, i)); }
-    if ((fl & MIR_FLAG_B_IMM) == 0) { which = which | _wc_out(outstanding, cap_ids, gisel_b(src, i)); }
-    if ((fl & MIR_FLAG_C_IMM) == 0) { which = which | _wc_out(outstanding, cap_ids, gisel_c(src, i)); }
-    return which;
-}
+# What the pass knows while it walks: [vm issued, vm landed, vm's youngest load, then the same for lgkm]. Operations
+# of a kind count from 1; "landed" is the youngest that a wait has seen in.
+const _WC_STATE = 48;
+fn _wc_kind(st, counter): i64 { return st + if (counter == _WC_LGKM) { 24 } else { 0 }; }
 
-# outstanding[id] (the counter it waits on, or 0), bounded: an operand outside (0, cap_ids) is never an
-# outstanding load.
-fn _wc_out(outstanding, cap_ids, id): i64 {
+# numbers[id]: 0, or the number of the load that writes the value | its counter << 32. An operand outside (0, cap_ids)
+# is never a load's.
+fn _wc_out(numbers, cap_ids, id): i64 {
     if (id <= 0) { return 0; }
     if (id >= cap_ids) { return 0; }
-    return load64(outstanding + id * 8);
+    return load64(numbers + id * 8);
 }
 
-# Mark a load's result outstanding (a result outside (0, cap_ids) is not tracked: it has no
-# register to wait on).
-fn _wc_mark(outstanding, cap_ids, id, counter): i64 {
-    if (id <= 0) { return 0; }
-    if (id >= cap_ids) { return 0; }
-    store64(outstanding + id * 8, counter);
+# An operand in record field `id` (`imm`: a number, no register) must have landed: raise need[] = [vm, lgkm], the
+# youngest operation that has to be in, 0 for none.
+fn _wc_need(st, numbers, cap_ids, id, imm, need): i64 {
+    if (imm != 0) { return 0; }
+    var x = _wc_out(numbers, cap_ids, id);
+    var counter = x >> 32;
+    if (counter == 0) { return 0; }
+    var n = x & 0xFFFFFFFF;
+    if (n <= load64(_wc_kind(st, counter) + 8)) { return 0; }       # it is in
+    var slot = need + if (counter == _WC_LGKM) { 8 } else { 0 };
+    if (n > load64(slot)) { store64(slot, n); }
     return 0;
 }
 
-# The loads that wait on the counters in `which` have landed.
-fn _wc_clear(outstanding, cap_ids, which): i64 {
-    if (which == (_WC_VM | _WC_LGKM)) {
-        memset(outstanding, 0, cap_ids * 8);
-        return 0;
+# s_waitcnt's simm16 that leaves at most `vm` and `lgkm` operations in flight, -1 for a counter that is not waited
+# for: vmcnt is [3:0] + [15:14], lgkmcnt [11:8], expcnt [6:4] stays "don't care".
+fn _wc_simm(vm, lgkm): i64 {
+    if (vm > _WC_VM_MOST) { vm = _WC_VM_MOST; }
+    if (lgkm > _WC_LGKM_MOST) { lgkm = _WC_LGKM_MOST; }
+    if (vm < 0) { vm = 63; }
+    if (lgkm < 0) { lgkm = 15; }
+    return (vm & 15) | 0x70 | (lgkm << 8) | ((vm >> 4) << 14);
+}
+
+# The operations up to need[] = [vm, lgkm] are waited for; returns the simm16.
+fn _wc_wait_for(st, need): i64 {
+    var left[16];
+    for (var k = 0; k < 2; k = k + 1) {
+        var kind = st + k * 24;
+        var n = load64(need + k * 8);
+        store64(&left + k * 8, 0 - 1);
+        if (n <= load64(kind + 8)) { continue; }
+        if (GFX9_OPT_COUNTED_WAITS == 0) { n = load64(kind); }
+        store64(&left + k * 8, load64(kind) - n);
+        store64(kind + 8, n);
     }
-    for (var id = 0; id < cap_ids; id = id + 1) {
-        if (load64(outstanding + id * 8) == which) { store64(outstanding + id * 8, 0); }
-    }
-    return 0;
+    return _wc_simm(load64(&left), load64(&left + 8));
 }
 
 # 1 for a branch record: its target can be reached with whatever is in flight at the branch.
@@ -114,13 +133,10 @@ fn _wc_is_branch(op): bool {
     return false;
 }
 
-# Emit an s_waitcnt for the counters in `which` into `dst` slot `k` (a = simm, flagged
+# Emit an s_waitcnt of `simm` into `dst` slot `k` (a = simm, flagged
 # immediate so no later pass treats it as a register).
-fn _wc_emit_wait(dst, k, which): i64 {
-    var s = GFX9_WAITCNT_VM_LGKM;
-    if (which == _WC_VM) { s = GFX9_WAITCNT_VM; }
-    if (which == _WC_LGKM) { s = GFX9_WAITCNT_LGKM; }
-    return _gisel_emit(dst, k, GISEL_S_WAITCNT, 0, s, 0, 0, MIR_FLAG_A_IMM);
+fn _wc_emit_wait(dst, k, simm): i64 {
+    return _gisel_emit(dst, k, GISEL_S_WAITCNT, 0, simm, 0, 0, MIR_FLAG_A_IMM);
 }
 
 # ================================================================
@@ -133,50 +149,67 @@ fn gfx9_waitcnt(m, in_buf, n_in, out, out_len): i64 {
     var cap_out = out_len / GISEL_REC;
     var cap_ids = load64(m + 64);
     if (cap_ids > MIR_MAX_CAP_IDS) { return 0 - WC_ERR_TOO_MANY_IDS; }
-    var outstanding[8192];   # MIR_MAX_CAP_IDS (1024) i64: the counter (_WC_*) an un-waited load's <id> waits on
-    memset(&outstanding, 0, cap_ids * 8);
+    var numbers[8192];       # MIR_MAX_CAP_IDS (1024) i64: the load that writes each <id> (_wc_out)
+    memset(&numbers, 0, cap_ids * 8);
+    var st[48];              # _WC_STATE
+    memset(&st, 0, _WC_STATE);
     var any_mem = 0;
-    var owed = 0;            # the counters of the loads marked outstanding since their last wait
     var k = 0;
     var i = 0;
     while (i < n_in) {
         var op = gisel_op(in_buf, i);
-        var which = 0;       # what this instruction waits for
-        # Nothing may be in flight across a branch (HIGH-1 above).
-        if (_wc_is_branch(op) == 1) { which = owed; } else {
-            # Drain all memory before the wave retires or stops for its group (stores must land).
-            if (op == GISEL_S_ENDPGM || op == GISEL_S_BARRIER) {
-                if (any_mem == 1) { which = _WC_VM | _WC_LGKM; }
+        var fl = gisel_flags(in_buf, i);
+        var simm = 0 - 1;
+        # Drain all memory before the wave retires or stops for its group (stores must land).
+        if (op == GISEL_S_ENDPGM || op == GISEL_S_BARRIER) {
+            if (any_mem == 1) { simm = GFX9_WAITCNT_VM_LGKM; }
+            store64(&st + 8, load64(&st));
+            store64(&st + 32, load64(&st + 24));
+        } else {
+            var need[16];
+            memset(&need, 0, 16);
+            if (_wc_is_branch(op) == 1) {
+                # No load may be in flight across a branch (HIGH-1 above), nor then what is older.
+                if (load64(&st + 16) > load64(&st + 8)) { store64(&need, load64(&st)); }
+                if (load64(&st + 40) > load64(&st + 32)) { store64(&need + 8, load64(&st + 24)); }
             } else {
-                # Wait before consuming an outstanding load result. vmcnt(0) clears
-                # ALL outstanding loads, so one wait covers every prior load.
-                which = _wc_uses_outstanding(in_buf, i, &outstanding, cap_ids);
+                # Wait before consuming an outstanding load result. Immediate operands (flagged) and the
+                # constant part of an address are not register reads.
+                _wc_need(&st, &numbers, cap_ids, gisel_a(in_buf, i), fl & MIR_FLAG_A_IMM, &need);
+                _wc_need(&st, &numbers, cap_ids, gisel_b(in_buf, i), fl & MIR_FLAG_B_IMM, &need);
+                _wc_need(&st, &numbers, cap_ids, gisel_c(in_buf, i), fl & MIR_FLAG_C_IMM, &need);
             }
+            if (load64(&need) + load64(&need + 8) > 0) { simm = _wc_wait_for(&st, &need); }
         }
-        if (which != 0) {
+        if (simm >= 0) {
             if (k >= cap_out) { return 0 - WC_ERR_CAP; }
-            _wc_emit_wait(out, k, which);
+            _wc_emit_wait(out, k, simm);
             k = k + 1;
-            _wc_clear(&outstanding, cap_ids, which);
-            owed = owed & (3 - which);
         }
         # an OpMemoryBarrier is the wait alone
         if (op == GISEL_S_BARRIER && (gisel_a(in_buf, i) & 1) == 0) { i = i + 1; continue; }
         if (k >= cap_out) { return 0 - WC_ERR_CAP; }
         _wc_copy(in_buf, i, out, k);
         k = k + 1;
-        # v3.2 F.7d — a DWORDX2 (f64) load is one result <id> spanning a VGPR pair; track it
-        # exactly like a 32-bit load (the conservative vmcnt(0) waits for it before any use).
-        var counter = 0;
-        if (op == GISEL_GLOBAL_LOAD || op == GISEL_GLOBAL_LOAD_DWORDX2) { counter = _WC_VM; }
-        if (op == GISEL_DS_LOAD || op == GISEL_DS_LOAD_DWORDX2) { counter = _WC_LGKM; }
-        if (counter != 0) {
-            _wc_mark(&outstanding, cap_ids, gisel_dst(in_buf, i), counter);
-            owed = owed | counter;
+        # A DWORDX2 / _b64 (f64) load is one result <id> spanning a VGPR pair, and one operation.
+        var loads = 0;
+        var stores = 0;
+        if (op == GISEL_GLOBAL_LOAD || op == GISEL_GLOBAL_LOAD_DWORDX2) { loads = _WC_VM; }
+        if (op == GISEL_DS_LOAD || op == GISEL_DS_LOAD_DWORDX2) { loads = _WC_LGKM; }
+        if (op == GISEL_GLOBAL_STORE || op == GISEL_GLOBAL_STORE_DWORDX2) { stores = _WC_VM; }
+        if (op == GISEL_DS_STORE || op == GISEL_DS_STORE_DWORDX2) { stores = _WC_LGKM; }
+        if (loads + stores != 0) {
             any_mem = 1;
+            var kind = _wc_kind(&st, loads + stores);
+            var number = load64(kind) + 1;
+            store64(kind, number);
+            if (loads != 0) {
+                store64(kind + 16, number);
+                # a result outside (0, cap_ids) has no register to wait on
+                var dst = gisel_dst(in_buf, i);
+                if (dst > 0 && dst < cap_ids) { store64(&numbers + dst * 8, number | (loads << 32)); }
+            }
         }
-        if (op == GISEL_GLOBAL_STORE || op == GISEL_GLOBAL_STORE_DWORDX2) { any_mem = 1; }
-        if (op == GISEL_DS_STORE || op == GISEL_DS_STORE_DWORDX2) { any_mem = 1; }
         i = i + 1;
     }
     return k;

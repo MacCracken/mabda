@@ -1166,16 +1166,20 @@ test-native-ranga-kernels-e2e: build/ranga_kernels_e2e
 test-nvidia-ranga-kernels-e2e: build/ranga_kernels_e2e
 	./build/ranga_kernels_e2e nvidia
 
-# Wall-clock time of ranga's whole-image kernels compiled for SM75, 1024x1024 on the TU116
-# (the v2 scheduling measurement; run on the tree before and after a compiler change). Not a
-# gate. Masterless; runs over ssh on chew.
-build/nvidia_compute_bench: programs/nvidia_compute_bench.cyr $(PROG_DEPS) tests/tcyr/spirv_ranga_kernels.cyr tests/tcyr/spirv_cf_kernels.cyr
+# Wall-clock time of ranga's whole-image kernels and two loops, as the native compilers make them, 1024x1024. Run
+# it on the tree before and after a compiler change; on AMD also with each GFX9_OPT_* / LOWER_OPT_* constant at 0
+# (4.6.0; the program's head lists them). Not a gate. Masterless; the NVIDIA one runs over ssh on chew.
+build/compute_bench: programs/compute_bench.cyr $(PROG_DEPS) tests/tcyr/spirv_ranga_kernels.cyr tests/tcyr/spirv_cf_kernels.cyr
 	@mkdir -p build
-	$(CYRIUS) build programs/nvidia_compute_bench.cyr $@
+	$(CYRIUS) build programs/compute_bench.cyr $@
+
+.PHONY: bench-native-compute
+bench-native-compute: build/compute_bench
+	./build/compute_bench amd
 
 .PHONY: bench-nvidia-compute
-bench-nvidia-compute: build/nvidia_compute_bench
-	./build/nvidia_compute_bench
+bench-nvidia-compute: build/compute_bench
+	./build/compute_bench nvidia
 
 # v3.2 F.7e — the first COMPILED f64 on silicon: an f64 FMA SPIR-V kernel compiled in-tree
 # (gfx9_compile) + dispatched on Cezanne, bit-exact vs the fused-FMA reference.
