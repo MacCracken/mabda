@@ -602,6 +602,9 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
 # are refused with GPU_ERR_FORMAT_UNSUPPORTED and uploaded level by level. One
 # blit pipeline per format, created on first use and kept in the render state
 # with its shader module; one encoder and one submit per call.
+# 4.6.0: a 3D texture's levels are made slice by slice, a pass each (_WGPU_BLIT3D_WGSL, with a module and
+# pipelines of its own), in every format that gpu_texture_create_3d takes, R8, R16F and RGB10A2 too: a cloud
+# is R8. So 127 passes for 128 x 128 x 128, still one submit.
 var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> O {
     var o: O;
@@ -618,6 +621,28 @@ var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) 
 }
 ";
 
+# Slice k of level i, from level i - 1 read half way between its slices 2k and 2k + 1, at the centre of each 2 x 2
+# texels: the mean of eight texels when the sides are even. An odd side is stretched over the smaller one, as in
+# the 2D blit. The pass draws with first instance k, so the slice needs no uniform buffer.
+var _WGPU_BLIT3D_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) k: u32 };
+@vertex fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> O {
+    var o: O;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    o.k = k;
+    return o;
+}
+@group(0) @binding(0) var src_t: texture_3d<f32>;
+@group(0) @binding(1) var src_s: sampler;
+@fragment fn fs_main(v: O) -> @location(0) vec4<f32> {
+    let n = max(textureDimensions(src_t).z / 2u, 1u);
+    return textureSampleLevel(src_t, src_s, vec3<f32>(v.uv, (f32(v.k) + 0.5) / f32(n)), 0.0);
+}
+";
+
 # The blit pipeline cache index of `fmt`, or -1 for a format the blit does not
 # take (compressed, depth, and the RGB10A2 / R8 / R16F render formats).
 fn _wgpu_blit_index(fmt): i64 {
@@ -629,19 +654,34 @@ fn _wgpu_blit_index(fmt): i64 {
     return 0 - 1;
 }
 
+# The same for a 3D texture's blit: every uncompressed colour format has one.
+const _WGPU_BLIT_N   = 5;
+const _WGPU_BLIT3D_N = 8;
+fn _wgpu_blit3d_index(fmt): i64 {
+    if (fmt == MABDA_TEXFMT_R8) { return 5; }
+    if (fmt == MABDA_TEXFMT_R16F) { return 6; }
+    if (fmt == MABDA_TEXFMT_RGB10A2) { return 7; }
+    return _wgpu_blit_index(fmt);
+}
+
 # The blit pipeline for `fmt` (a pipeline record, handle at +0), creating it on
 # first use. 0 on failure (reason recorded).
 fn _wgpu_blit_pipeline(ctx, fmt): i64 {
-    var idx = _wgpu_blit_index(fmt);
+    return _wgpu_blit_cached(ctx, fmt, _wgpu_blit_index(fmt), _WGPU_RS_BLIT, _WGPU_BLIT_WGSL);
+}
+
+# Pipeline `idx`, for `fmt`, of the cache at `at` in the render state: the shader module made from
+# `wgsl`, then its pipelines.
+fn _wgpu_blit_cached(ctx, fmt, idx, at, wgsl): i64 {
     if (idx < 0) { return 0; }
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
-    var cache = rs + _WGPU_RS_BLIT;
+    var cache = rs + at;
     var pipe = load64(cache + 8 + idx * 8);
     if (pipe != 0) { return pipe; }
     var m = load64(cache);
     if (m == 0) {
-        m = _backend_wgpu_shader_module_create(ctx, _WGPU_BLIT_WGSL, strlen(_WGPU_BLIT_WGSL), SHADER_SRC_WGSL);
+        m = _backend_wgpu_shader_module_create(ctx, wgsl, strlen(wgsl), SHADER_SRC_WGSL);
         if (m == 0) { return 0; }
         store64(cache, m);
     }
@@ -669,12 +709,15 @@ fn _wgpu_blit_pipeline(ctx, fmt): i64 {
     return kept;
 }
 
-# Release the blit cache (from _wgpu_render_state_release). 4.5.3: each cached
+# Release both blit caches (from _wgpu_render_state_release). 4.5.3: each cached
 # pipeline's record goes back to the pipeline pool, as a released pipeline's does
 # (4.5.2 pooled the records but left these live).
 fn _wgpu_blit_release(rs): i64 {
-    var cache = rs + _WGPU_RS_BLIT;
-    for (var i = 0; i < 5; i = i + 1) {
+    _wgpu_blit_drop(rs + _WGPU_RS_BLIT, _WGPU_BLIT_N);
+    return _wgpu_blit_drop(rs + _WGPU_RS_BLIT3D, _WGPU_BLIT3D_N);
+}
+fn _wgpu_blit_drop(cache, n): i64 {
+    for (var i = 0; i < n; i = i + 1) {
         var p = load64(cache + 8 + i * 8);
         if (p != 0) {
             if (load64(p) != 0) { wgpu_render_pipeline_release(load64(p)); }
@@ -688,11 +731,61 @@ fn _wgpu_blit_release(rs): i64 {
     return 0;
 }
 
-# A single-level, single-layer 2D view of (layer, level) of the WGPUTexture `h`.
-fn _wgpu_level_view(h, wfmt, layer, level): i64 {
+# A single-level, single-layer view, seen as `vdim`, of (layer, level) of the WGPUTexture `h`.
+fn _wgpu_level_view(h, wfmt, vdim, layer, level): i64 {
     var vd[64];
-    _wgpu_view_desc_fill(&vd, wfmt, WGPU_TEXTURE_VIEW_DIMENSION_2D, level, 1, layer, 1);
+    _wgpu_view_desc_fill(&vd, wfmt, vdim, level, 1, layer, 1);
     return wgpu_texture_create_view(h, &vd);
+}
+
+# Record the blit of `level` of `layer` of the WGPUTexture `h` from the level below it: one pass, or one for each
+# of the `slices` of a 3D texture's level (0 = not a 3D texture). 0, or a GPU_ERR_* with the reason recorded.
+fn _wgpu_blit_level(ctx, encoder, pipe, bgl, sampler, h, wfmt, vdim, layer, level, slices): i64 {
+    var rs = _wgpu_render_state(ctx);
+    var rc = 0;
+    var sv = _wgpu_level_view(h, wfmt, vdim, layer, level - 1);
+    var dv = _wgpu_level_view(h, wfmt, vdim, layer, level);
+    if (sv == 0 || dv == 0) {
+        rc = _wgpu_target_fail(GPU_ERR_TEXTURE, "generate mipmaps: wgpu made no view of a level");
+    }
+    var bg = 0;
+    if (rc == 0) {
+        # The source level @0, the sampler @1 (bind_group.cyr's shared fill, 4.5.3).
+        var bgd = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, sv,
+          sampler, 2, 0, 0);
+        bg = wgpu_device_create_bind_group(gpu_ctx_device(ctx), bgd);
+        if (bg == 0) { rc = _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu made no bind group"); }
+    }
+    var passes = 1;
+    if (slices > 0) { passes = slices; }
+    for (var k = 0; k < passes; k = k + 1) {
+        if (rc != 0) { break; }
+        var a = rs + _WGPU_RS_COLOR_ATTS;
+        memset(a, 0, 72);
+        store64(a + 8, dv);
+        store32(a + 16, if (slices > 0) { k } else { 0xFFFFFFFF });   # depthSlice
+        store32(a + 32, WGPU_LOAD_OP_CLEAR);
+        store32(a + 36, WGPU_STORE_OP_STORE);
+        var args = rs + _WGPU_RS_BEGIN_ARGS;
+        memset(args, 0, 40);
+        store64(args, a);
+        store64(args + 8, 1);
+        var pe = wgpu_command_encoder_begin_render_pass(encoder, args);
+        if (pe == 0) {
+            rc = _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu began no pass");
+        } else {
+            wgpu_render_pass_encoder_set_pipeline(pe, pipe);
+            wgpu_render_pass_encoder_set_bind_group(pe, 0, bg, 0, 0);
+            wgpu_render_pass_encoder_draw(pe, 3, 1, 0, k);
+            wgpu_render_pass_encoder_end(pe);
+            wgpu_render_pass_encoder_release(pe);
+        }
+    }
+    # wgpu keeps what the recorded passes use alive until they execute.
+    if (bg != 0) { wgpu_bind_group_release(bg); }
+    if (sv != 0) { wgpu_texture_view_release(sv); }
+    if (dv != 0) { wgpu_texture_view_release(dv); }
+    return rc;
 }
 
 fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
@@ -707,11 +800,9 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
     if (kind == WGPU_TEX_KIND_SURFACE) {
         return _wgpu_target_fail(GPU_ERR_TEXTURE, "generate mipmaps: a surface frame has one level");
     }
-    if (_wgpu_tex_is_3d(tex) == 1) {
-        return _wgpu_target_fail(GPU_ERR_NOT_IMPLEMENTED, "generate mipmaps: a 3D texture has none yet");   #skip-lint
-    }
     var fmt = _wgpu_tex_fmt(tex);
-    if (_wgpu_blit_index(fmt) < 0) {
+    var is3d = _wgpu_tex_is_3d(tex);
+    if (is3d == 0 && _wgpu_blit_index(fmt) < 0) {
         # 4.5.3: the reason names the formats the blit takes. It said "an
         # uncompressed colour format is needed", which R8, R16F and RGB10A2 are.
         return _wgpu_target_fail(GPU_ERR_FORMAT_UNSUPPORTED,
@@ -724,62 +815,39 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
     var mips = _wgpu_tex_mips(tex);
     if (mips <= 1) { return 0; }
     var layers = _wgpu_tex_layers(tex);
-    var pipe = _wgpu_blit_pipeline(ctx, fmt);
-    if (pipe == 0) { return GPU_ERR_PIPELINE; }
+    var vdim = WGPU_TEXTURE_VIEW_DIMENSION_2D;
+    var pipe = 0;
+    if (is3d == 1) {
+        vdim = WGPU_TEXTURE_VIEW_DIMENSION_3D;
+        pipe = _wgpu_blit_cached(ctx, fmt, _wgpu_blit3d_index(fmt), _WGPU_RS_BLIT3D, _WGPU_BLIT3D_WGSL);
+    } else {
+        pipe = _wgpu_blit_pipeline(ctx, fmt);
+    }
+    if (pipe == 0) { return GPU_ERR_PIPELINE; }   # its reason is recorded
     var ph = load64(pipe);
     var device = gpu_ctx_device(ctx);
-    var rs = _wgpu_render_state(ctx);
     var bgl = wgpu_render_pipeline_get_bind_group_layout(ph, 0);
-    if (bgl == 0) { return GPU_ERR_PIPELINE; }
+    if (bgl == 0) { return _wgpu_target_fail(GPU_ERR_PIPELINE, "generate mipmaps: the blit has no bind group layout"); }
     # The cached bilinear clamp sampler, named by its intent (4.5.3: it was the bare
     # filter constant, right only because clamp packs as 0).
     var bilinear_clamp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_CLAMP);
     var sampler = _wgpu_cached_sampler(ctx, bilinear_clamp);
-    if (sampler == 0) { wgpu_bind_group_layout_release(bgl); return GPU_ERR_OTHER; }
+    if (sampler == 0) {
+        wgpu_bind_group_layout_release(bgl);
+        return _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu made no sampler");
+    }
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     var encoder = wgpu_device_create_command_encoder(device, 0);
-    if (encoder == 0) { wgpu_bind_group_layout_release(bgl); return GPU_ERR_OTHER; }
+    if (encoder == 0) {
+        wgpu_bind_group_layout_release(bgl);
+        return _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: no command encoder");
+    }
     var rc = 0;
     for (var layer = 0; layer < layers; layer = layer + 1) {
         for (var level = 1; level < mips; level = level + 1) {
-            var sv = _wgpu_level_view(handle, wfmt, layer, level - 1);
-            var dv = _wgpu_level_view(handle, wfmt, layer, level);
-            if (sv == 0) { rc = GPU_ERR_TEXTURE; }
-            if (dv == 0) { rc = GPU_ERR_TEXTURE; }
-            var bg = 0;
-            if (rc == 0) {
-                # The source level @0, the sampler @1 (bind_group.cyr's shared fill, 4.5.3).
-                var bgd = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, sv,
-                  sampler, 2, 0, 0);
-                bg = wgpu_device_create_bind_group(device, bgd);
-                if (bg == 0) { rc = GPU_ERR_OTHER; }
-            }
-            if (rc == 0) {
-                var a = rs + _WGPU_RS_COLOR_ATTS;
-                memset(a, 0, 72);
-                store64(a + 8, dv);
-                store32(a + 16, 0xFFFFFFFF);
-                store32(a + 32, WGPU_LOAD_OP_CLEAR);
-                store32(a + 36, WGPU_STORE_OP_STORE);
-                var args = rs + _WGPU_RS_BEGIN_ARGS;
-                memset(args, 0, 40);
-                store64(args, a);
-                store64(args + 8, 1);
-                var pe = wgpu_command_encoder_begin_render_pass(encoder, args);
-                if (pe == 0) {
-                    rc = GPU_ERR_OTHER;
-                } else {
-                    wgpu_render_pass_encoder_set_pipeline(pe, ph);
-                    wgpu_render_pass_encoder_set_bind_group(pe, 0, bg, 0, 0);
-                    wgpu_render_pass_encoder_draw(pe, 3, 1, 0, 0);
-                    wgpu_render_pass_encoder_end(pe);
-                    wgpu_render_pass_encoder_release(pe);
-                }
-            }
-            # wgpu keeps what the recorded passes use alive until they execute.
-            if (bg != 0) { wgpu_bind_group_release(bg); }
-            if (sv != 0) { wgpu_texture_view_release(sv); }
-            if (dv != 0) { wgpu_texture_view_release(dv); }
+            var slices = 0;
+            if (is3d == 1) { slices = _wgpu_tex_zsize(tex, level); }
+            rc = _wgpu_blit_level(ctx, encoder, ph, bgl, sampler, handle, wfmt, vdim, layer, level, slices);
             if (rc != 0) { break; }
         }
         if (rc != 0) { break; }
