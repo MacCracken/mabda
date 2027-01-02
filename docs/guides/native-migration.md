@@ -468,7 +468,7 @@ open.
 
 | | native AMD | native NVIDIA |
 |---|---|---|
-| `gpu_texture_write_rect`, `_write_box` (4.6.0) | every texture and target. A compressed texture that is sampled lies in tiles, so the copy engine writes the part there | RGBA8 textures and targets |
+| `gpu_texture_write_rect`, `_write_box` (4.6.0) | every texture and target but a stored `MABDA_TEXFMT_DEPTH32F` texture. A compressed texture that is sampled lies in tiles, so the copy engine writes the part there | RGBA8 textures and targets |
 | `gpu_texture_load_ktx2_into`, `_dds_into` (4.6.0) | a layer or a face of one level, compressed ones too; a render target; a 2D texture with its levels | RGBA8 textures and targets, a file of one level |
 | `gpu_texture_create_2d_array_mipped` (4.6.0) | with `mip_count` 1 | refused: no arrays |
 | `gpu_texture_create_3d` (4.6.0) | refused | refused |

@@ -33,8 +33,8 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   format; a `mip_count` of 0 is the full chain. On wgpu. Native AMD takes one level and refuses more, native NVIDIA has no arrays.
 - **A part of a texture** (soorat): `gpu_texture_write_rect(ctx, tex, layer, level, x, y, w, h, src, n)` writes a rectangle and leaves
   every other texel as it is. `gpu_texture_write_box` does it in several layers, faces or slices at once. Compressed formats go by whole
-  blocks, or blocks up to the level's edge. On wgpu every texture but a depth one; on native AMD every texture and
-  target; on native NVIDIA its RGBA8 textures and targets. The smaller copies are not made again.
+  blocks, or blocks up to the level's edge. On wgpu and on native AMD every texture and target but a depth one; on native NVIDIA its
+  RGBA8 textures and targets. The smaller copies are not made again.
 - **3D textures on wgpu** (kiran): `gpu_texture_create_3d(ctx, width, height, depth, fmt, mip_count)`, sides of 1 to 2,048 texels
   (`MABDA_MAX_TEXTURE_DIM_3D`), in every colour format that is not compressed. They bind as `texture_3d<f32>`, and `GPU_ADDRESS_REPEAT`
   repeats along all three axes. Writes, reads, copies, `gpu_texture_generate_mipmaps`, `gpu_texture_view_create` with `GPU_VIEW_3D`, and
@@ -161,7 +161,7 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   build (`CYRIUS_RELEASE=1`) 4.6.0 runs 28 to 69 % fewer instructions than 4.5.8, and its block compressors take 54 to 74 % of the time.
 
 ### Verified
-- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,346 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
+- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,349 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
   every gate of `make test-all`. In `make check-spirv-sim` 167 kernels, 600 random ones and some 900 GLSL modules gave no wrong value on either
   simulated card.
 - **Against 4.5.8**: over a million random calls of the older texture, pass, pipeline and file calls give the same codes and hand the same bytes to
