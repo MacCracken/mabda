@@ -9,11 +9,17 @@
 #   - loop_lcg_negative: the same loop with the factors -3 and -7;
 #   - loop_two_loads: 256 iterations of two loads each, out of one array of structs.
 #
-# It measures the compiler's output, not the driver: each kernel is compiled once, then
-# dispatched BENCH_WARM times untimed and BENCH_REPS times timed; gpu_compute_dispatch returns
-# when the work is done. Reported per kernel: the fastest and the mean dispatch, and Mpx/s at
-# the fastest. Every native NVIDIA buffer is GART (system memory), so a kernel with little
-# arithmetic per pixel is bound by PCIe there, not by its schedule.
+# It measures the compiler's output, not the driver: each kernel is compiled once, then dispatched a few
+# times untimed and for BENCH_NS timed; gpu_compute_dispatch returns when the work is done. Reported per
+# kernel: the fastest and the middle one of its dispatches, and Mpx/s at the fastest. Every native NVIDIA
+# buffer is GART (system memory), so a kernel with little arithmetic per pixel is bound by PCIe there, not
+# by its schedule.
+#
+# A card that nobody uses clocks down. A TU116 took twelve times as long for its first loop_lcg and three times
+# for its first invert (2027-01-01), so the two warm it up before the first time is taken, until neither gets
+# faster. And one run says little: every other run of the same build took 6 % longer for brightness_contrast
+# there. To compare two builds run them in turns, an even number of them, in alternating order (A B, B A), and
+# ask how far the turns of one build are apart before you ask which build is faster.
 #
 # Run it on the tree before and after a compiler change (it was nvidia_compute_bench.cyr until
 # 4.6.0). On AMD it is there for the code that 4.6.0 changed in kernels that compiled before: each
@@ -34,9 +40,17 @@ include "lib/args.cyr"
 include "tests/tcyr/spirv_ranga_kernels.cyr"
 include "tests/tcyr/spirv_cf_kernels.cyr"
 
-var BENCH_NPX = 1048576;    # 1024 x 1024
-var BENCH_WARM = 3;
-var BENCH_REPS = 20;
+const BENCH_NPX = 1048576;         # 1024 x 1024
+const BENCH_WARM = 3;              # untimed dispatches of a kernel before its timed ones,
+const BENCH_WARM_NS = 50000000;    # or so many as fit here, one at least
+const BENCH_NS = 80000000;         # a kernel is timed for so long,
+const BENCH_MIN = 3;               # but so often at least
+const BENCH_CAP = 400;             # and no oftener
+const BENCH_CALM = 4;              # the card is warm when it was not BENCH_GAIN % faster for so many rounds
+const BENCH_GAIN = 2;
+const BENCH_WARM_UP = 5000000000;  # and after this at the latest
+
+var _times = 0;       # BENCH_CAP i64: the last kernel's dispatches, in ns; sorted once _report has them
 
 fn out(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
 fn outn(n): i64 {
@@ -65,89 +79,153 @@ fn _fill(p, n, seed): i64 {
     return 0;
 }
 
-fn bench_one(ctx, k, src, dst, prm, sp, dp, pp): i64 {
+# ranga's kernel k as a module, its parameters in `prm`, its buffers in bp[9]. Returns 0 when it does not compile.
+fn _image_module(ctx, k, src, dst, prm, pp, bp): i64 {
     var spv[4352];      # >= RK_MAX_BYTES
     var n = rk_build(k, &spv);
-    var m = gpu_shader_module_create_spirv(ctx, &spv, n);
-    if (m == 0) { out("FAIL — create_spirv\n"); return 7; }
     rk_params(k, pp);
     store32(pp, BENCH_NPX);
-    var bp[72];
-    var nb = 3;
-    _pair(&bp + 8, src);
+    _pair(bp + 8, src);
     if (rk_shape(k) == RK_SHAPE_1BUF) {
-        _pair(&bp + 24, prm);
-        _pair(&bp + 40, prm);
+        store64(bp, 3);
+        _pair(bp + 24, prm);
+        _pair(bp + 40, prm);
     } else {
-        nb = 4;
-        _pair(&bp + 24, dst);
-        _pair(&bp + 40, prm);
-        _pair(&bp + 56, prm);
+        store64(bp, 4);
+        _pair(bp + 24, dst);
+        _pair(bp + 40, prm);
+        _pair(bp + 56, prm);
     }
-    store64(&bp, nb);
-    var groups = BENCH_NPX / 256;
-    var r = 0;
-    while (r < BENCH_WARM) {
-        if (gpu_compute_dispatch(ctx, m, groups, 1, 1, &bp) != 0) { out("FAIL — dispatch\n"); return 9; }
-        r = r + 1;
+    return gpu_shader_module_create_spirv(ctx, &spv, n);
+}
+
+# A control-flow kernel by name: a = src (binding 0), o = dst (binding 1); every workgroup works on lanes 0..63.
+fn _loop_module(ctx, name, src, dst, bp): i64 {
+    var spv[8192];
+    var n = 0;
+    for (var k = 0; k < CFK_COUNT; k = k + 1) {
+        if (streq(cfk_name(k), name) == 1) { n = cfk_build(k, &spv); }
     }
-    var best = 0x7FFFFFFFFFFFFFFF;
-    var sum = 0;
-    r = 0;
-    while (r < BENCH_REPS) {
-        _fill(sp, 64, 0x2545F491 + r);      # touch the input so no run is a pure repeat
-        var t0 = clock_now_ns();
-        var rc = gpu_compute_dispatch(ctx, m, groups, 1, 1, &bp);
-        var dt = clock_now_ns() - t0;
-        if (rc != 0) { out("FAIL — dispatch\n"); return 9; }
-        if (dt < best) { best = dt; }
-        sum = sum + dt;
-        r = r + 1;
+    if (n == 0) { return 0; }
+    store64(bp, 2);
+    _pair(bp + 8, src);
+    _pair(bp + 24, dst);
+    return gpu_shader_module_create_spirv(ctx, &spv, n);
+}
+
+# One dispatch, in ns, or -1. `sp`, unless 0, is the input: touched, so that no run is a pure repeat.
+fn _once(ctx, m, groups, bp, sp, r): i64 {
+    if (sp != 0) { _fill(sp, 64, 0x2545F491 + r); }
+    var t0 = clock_now_ns();
+    if (gpu_compute_dispatch(ctx, m, groups, 1, 1, bp) != 0) { return 0 - 1; }
+    return clock_now_ns() - t0;
+}
+
+# Time module m into _times. Returns how many dispatches that were, or 0 when one failed.
+fn _timed(ctx, m, groups, bp, sp): i64 {
+    var spent = 0;
+    for (var w = 0; w < BENCH_WARM && spent < BENCH_WARM_NS; w = w + 1) {
+        var dw = _once(ctx, m, groups, bp, sp, w);
+        if (dw < 0) { return 0; }
+        spent = spent + dw;
     }
-    out("  "); out(rk_name(k)); out(": best "); outn(best / 1000); out(" us, mean ");
-    outn(sum / BENCH_REPS / 1000); out(" us, "); outn(BENCH_NPX * 1000 / best); out(" Mpx/s\n");
-    gpu_shader_module_release(ctx, m);
+    spent = 0;
+    var n = 0;
+    while (n < BENCH_MIN || (spent < BENCH_NS && n < BENCH_CAP)) {
+        var dt = _once(ctx, m, groups, bp, sp, n);
+        if (dt < 0) { return 0; }
+        store64(_times + n * 8, dt);
+        spent = spent + dt;
+        n = n + 1;
+    }
+    return n;
+}
+
+# ns as microseconds with one decimal place
+fn _outus(ns): i64 { outn(ns / 1000); out("."); outn(ns % 1000 / 100); return 0; }
+
+# One kernel's line, from the n times in _times. A dispatch is `work` units of `what`; the line says how many a second.
+fn _report(name, n, work, what): i64 {
+    for (var i = 1; i < n; i = i + 1) {
+        var x = load64(_times + i * 8);
+        var j = i;
+        while (j > 0 && load64(_times + (j - 1) * 8) > x) {
+            store64(_times + j * 8, load64(_times + (j - 1) * 8));
+            j = j - 1;
+        }
+        store64(_times + j * 8, x);
+    }
+    var best = load64(_times);
+    out("  "); out(name); out(": best "); _outus(best); out(" us, median "); _outus(load64(_times + n / 2 * 8));
+    out(" us of "); outn(n); out(", "); outn(work * 1000 / best); out(" M"); out(what); out("/s\n");
     return 0;
 }
 
-# A control-flow kernel by name: a = src (binding 0), o = dst (binding 1); every workgroup works
-# on lanes 0..63. Each lane does `steps` of `what`.
-fn bench_loop(ctx, src, dst, name, steps, what): i64 {
-    var spv[8192];
-    var k = 0;
-    var n = 0;
-    while (k < CFK_COUNT) {
-        if (streq(cfk_name(k), name) == 1) { n = cfk_build(k, &spv); }
-        k = k + 1;
-    }
-    if (n == 0) { out("FAIL — no such fixture\n"); return 7; }
-    var m = gpu_shader_module_create_spirv(ctx, &spv, n);
+fn bench_image(ctx, k, src, dst, prm, sp, pp): i64 {
+    var bp[72];
+    var m = _image_module(ctx, k, src, dst, prm, pp, &bp);
     if (m == 0) { out("FAIL — create_spirv\n"); return 7; }
-    var bp[40];
-    store64(&bp, 2);
-    _pair(&bp + 8, src);
-    _pair(&bp + 24, dst);
-    var groups = 4096;
-    var r = 0;
-    while (r < BENCH_WARM) {
-        if (gpu_compute_dispatch(ctx, m, groups, 1, 1, &bp) != 0) { out("FAIL — dispatch\n"); return 9; }
-        r = r + 1;
-    }
-    var best = 0x7FFFFFFFFFFFFFFF;
-    var sum = 0;
-    r = 0;
-    while (r < BENCH_REPS) {
-        var t0 = clock_now_ns();
-        var rc = gpu_compute_dispatch(ctx, m, groups, 1, 1, &bp);
-        var dt = clock_now_ns() - t0;
-        if (rc != 0) { out("FAIL — dispatch\n"); return 9; }
-        if (dt < best) { best = dt; }
-        sum = sum + dt;
-        r = r + 1;
-    }
-    out("  "); out(name); out(": best "); outn(best / 1000); out(" us, mean "); outn(sum / BENCH_REPS / 1000);
-    out(" us, "); outn(groups * 64 * steps / best); out(" G "); out(what); out("/s\n");
+    var n = _timed(ctx, m, BENCH_NPX / 256, &bp, sp);
     gpu_shader_module_release(ctx, m);
+    if (n == 0) { out("FAIL — dispatch\n"); return 9; }
+    return _report(rk_name(k), n, BENCH_NPX, "px");
+}
+
+# 4096 workgroups of a control-flow kernel; each lane does `steps` of `what`.
+fn bench_loop(ctx, src, dst, name, steps, what): i64 {
+    var bp[40];
+    var m = _loop_module(ctx, name, src, dst, &bp);
+    if (m == 0) { out("FAIL — no such fixture, or create_spirv\n"); return 7; }
+    var n = _timed(ctx, m, 4096, &bp, 0);
+    gpu_shader_module_release(ctx, m);
+    if (n == 0) { out("FAIL — dispatch\n"); return 9; }
+    return _report(name, n, 4096 * 64 * steps, what);
+}
+
+# The fastest of module m's dispatches in 40 ms, or -1.
+fn _round(ctx, m, groups, bp): i64 {
+    var best = 0x7FFFFFFFFFFFFFFF;
+    var spent = 0;
+    while (spent < 40000000) {
+        var dt = _once(ctx, m, groups, bp, 0, 0);
+        if (dt < 0) { return 0 - 1; }
+        if (dt < best) { best = dt; }
+        spent = spent + dt;
+    }
+    return best;
+}
+
+# Keep the card busy until its clocks are up: invert for the memory and loop_lcg for the arithmetic, in turns.
+fn warm_up(ctx, src, dst, prm, pp): i64 {
+    var ibp[72];
+    var lbp[40];
+    var im = 0;
+    for (var k = 0; k < RK_COUNT; k = k + 1) {
+        if (streq(rk_name(k), "invert") == 1) { im = _image_module(ctx, k, src, dst, prm, pp, &ibp); }
+    }
+    var lm = _loop_module(ctx, "loop_lcg", src, dst, &lbp);
+    if (im == 0 || lm == 0) { out("FAIL — create_spirv\n"); return 7; }
+    var t0 = clock_now_ns();
+    var i0 = _round(ctx, im, BENCH_NPX / 256, &ibp);
+    var l0 = _round(ctx, lm, 4096, &lbp);
+    var ib = i0;
+    var lb = l0;
+    var calm = 0;
+    while (calm < BENCH_CALM && clock_now_ns() - t0 < BENCH_WARM_UP && ib > 0 && lb > 0) {
+        calm = calm + 1;
+        var i = _round(ctx, im, BENCH_NPX / 256, &ibp);
+        var l = _round(ctx, lm, 4096, &lbp);
+        if (i * 100 < ib * (100 - BENCH_GAIN) || l * 100 < lb * (100 - BENCH_GAIN)) { calm = 0; }
+        if (i < ib) { ib = i; }
+        if (l < lb) { lb = l; }
+    }
+    gpu_shader_module_release(ctx, im);
+    gpu_shader_module_release(ctx, lm);
+    if (ib < 0 || lb < 0) { out("FAIL — dispatch\n"); return 9; }
+    out("  warm after "); outn((clock_now_ns() - t0) / 1000000);
+    out(" ms: invert from "); _outus(i0); out(" to "); _outus(ib);
+    out(" us, loop_lcg from "); _outus(l0); out(" to "); _outus(lb); out(" us");
+    out(if (calm < BENCH_CALM) { ". ⚠ It still gets faster\n" } else { "\n" });
     return 0;
 }
 
@@ -164,26 +242,23 @@ fn bench_all(ctx): i64 {
     var pp = gpu_buffer_map(ctx, prm);
     _fill(sp, BENCH_NPX, 0x2545F491);
     _fill(dp, BENCH_NPX, 0x9E3779B9);
-    var k = 0;
-    while (k < RK_COUNT) {
-        var shape = rk_shape(k);
-        var run = 0;
-        if (shape == RK_SHAPE_1BUF) { run = 1; }
-        if (streq(rk_name(k), "dissolve") == 1) { run = 1; }
-        if (run == 1) {
-            var rc = bench_one(ctx, k, src, dst, prm, sp, dp, pp);
-            if (rc != 0) { return rc; }
-        }
-        k = k + 1;
+    _times = alloc(BENCH_CAP * 8);
+    if (_times == 0) { return 5; }
+    var wr = warm_up(ctx, src, dst, prm, pp);
+    if (wr != 0) { return wr; }
+    for (var k = 0; k < RK_COUNT; k = k + 1) {
+        if (rk_shape(k) != RK_SHAPE_1BUF && streq(rk_name(k), "dissolve") == 0) { continue; }
+        var rc = bench_image(ctx, k, src, dst, prm, sp, pp);
+        if (rc != 0) { return rc; }
     }
     _fill(sp, 64, 0x2545F491);
-    var lr = bench_loop(ctx, src, dst, "loop_lcg", 4 * 4096, "multiply-adds");
+    var lr = bench_loop(ctx, src, dst, "loop_lcg", 4 * 4096, " multiply-adds");
     if (lr != 0) { return lr; }
-    lr = bench_loop(ctx, src, dst, "if_then_lcg", 4 * 4096, "multiply-adds");
+    lr = bench_loop(ctx, src, dst, "if_then_lcg", 4 * 4096, " multiply-adds");
     if (lr != 0) { return lr; }
-    lr = bench_loop(ctx, src, dst, "loop_lcg_negative", 4 * 4096, "multiply-adds");
+    lr = bench_loop(ctx, src, dst, "loop_lcg_negative", 4 * 4096, " multiply-adds");
     if (lr != 0) { return lr; }
-    lr = bench_loop(ctx, src, dst, "loop_two_loads", 2 * 256, "loads");
+    lr = bench_loop(ctx, src, dst, "loop_two_loads", 2 * 256, " loads");
     if (lr != 0) { return lr; }
     gpu_buffer_release(ctx, prm);
     gpu_buffer_release(ctx, dst);
@@ -199,6 +274,7 @@ fn main(): i64 {
     var v = 0;
     if (streq(which, "nvidia") == 1) {
         out("mabda NVIDIA compute bench — ranga's whole-image kernels (1024x1024) and four loops, on the TU116\n");
+        out("offsets in the access "); outn(LOWER_OPT_OFFSET); out("\n");
         t, v = gpu_context_new_native_nvidia();
     } else {
         if (streq(which, "amd") == 0) { out("usage: compute_bench amd|nvidia\n"); return 2; }
