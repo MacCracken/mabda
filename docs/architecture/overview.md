@@ -73,15 +73,17 @@ src/   (the domain modules + lib.cyr, annotated below; the filesystem is authori
 │   gpu_types.cyr        — public names for the constants gpu_* calls take (WebGPU v29 values)
 │   error_scope.cyr      — error scopes + uncaptured-error takes (the error channel)
 │   gpu_bind.cyr         — bind group layouts, bind groups, sampler objects
-│   gpu_pipeline.cyr     — the render pipeline descriptor
+│   gpu_pipeline.cyr     — the render pipeline descriptor, with its depth and stencil state
 │   gpu_draw.cyr         — draw-time calls (buffers, bind groups, indexed draws, viewport, scissor)
 │   gpu_target.cyr       — render targets (depth, sRGB, BGRA, RGBA16F; MSAA), the pass descriptor,
-│                          texture views, texture copies, render-target readback (4.3.1)
+│                          texture views, texture copies, render-target readback (4.3.1); the stencil
+│                          of a pass, views of the depth or the stencil alone (4.6.0)
 │   gpu_compute_tier.cyr — compute pipelines from a descriptor, compute passes (4.3.1)
 │   surface_v3.cyr       — + Wayland window surfaces: capabilities, configure, frames, resize (4.3.1);
 │                          a surface of its own per window, alpha modes (4.5.1)
 │   @internal backend_wgpu_rtier.cyr — the wgpu slots, descriptors built in a per-context scratch block
-│   @internal backend_wgpu_target.cyr — wgpu targets, descriptor passes, views, copies, mip blits (4.3.1)
+│   @internal backend_wgpu_target.cyr — wgpu targets, descriptor passes, views, copies, mip blits (4.3.1),
+│                          the stencil's half of a pass (4.6.0)
 │   @internal backend_wgpu_ctier.cyr — wgpu compute tier + gpu_compute_dispatch (4.3.1)
 │   @internal backend_wgpu_surface.cyr — wgpu Wayland surfaces (4.3.1); window surfaces that own
 │                          their WGPUSurface, configure_of with an alpha mode (4.5.1)
@@ -92,13 +94,16 @@ src/   (the domain modules + lib.cyr, annotated below; the filesystem is authori
 ├── buffer.cyr, typed_buffer.cyr, gpu_timestamps.cyr, compute.cyr
 ├── shader_cache.cyr, pipeline_cache.cyr, bind_group_cache.cyr
 ├── vertex.cyr, blend.cyr, sampler.cyr, depth.cyr, bind_group.cyr
-├── texture.cyr, texture_format.cyr, render_target.cyr, render_pipeline.cyr
+├── texture.cyr          — textures: 2D, arrays, cubes, 3D (4.6.0); whole writes, a region (4.6.0), reads
+├── texture_format.cyr   — the MABDA_TEXFMT_* ids, their blocks and sizes; the rule for regions (4.6.0)
+├── render_target.cyr, render_pipeline.cyr
 ├── asset_format.cyr     — container format ids (VkFormat / DXGI) → MABDA_TEXFMT_*
 ├── texture_bc7.cyr      — BC7 block decode + the CPU reference encoder (4.5.0); its image
 │                          loops are texture_bcn.cyr's (4.5.3)
 ├── texture_bcn.cyr      — BC1 / BC3 / BC4 / BC5 decode + CPU reference encoders (4.5.2), and
 │                          the BC image loops BC7 shares (_bc_encode_image / _bc_decode_image, 4.5.3)
-├── asset_load.cyr       — DDS / KTX2 container loaders; PNG / JPEG via chitra
+├── asset_load.cyr       — DDS / KTX2 container loaders, a file's header, a file into a layer (4.6.0);
+│                          PNG / JPEG via chitra
 │                          (`-D MABDA_PNG` / `-D MABDA_JPEG`; untrusted input); KTX2
 │                          zstd / zlib levels via decoders the consumer registers
 ├── render_pass.cyr, render_graph.cyr, queue.cyr, surface.cyr, surface_v3.cyr, instancing.cyr
@@ -254,7 +259,9 @@ argument themselves:
   capabilities into a 168-byte block the caller owns, then frees wgpu's arrays
   (`wgpuSurfaceCapabilitiesFreeMembers` takes the struct by value).
 - `wgpu_shim_debug_op` (slot 80, 4.3.0) — the nine debug-group / marker calls
-  through one slot; each label goes as a `WGPUStringView` by value.
+  through one slot; each label goes as a `WGPUStringView` by value. Since 4.6.0 it
+  also sets the number of the stencil on a render pass (`op` 256 + number), so that
+  this call needs no slot of its own. An older launcher answers -1 to such an `op`.
 - `wgpu_shim_adapter_get_info` (slot 36, 4.5.3) — copies the adapter's four
   strings into launcher-owned buffers, then frees wgpu's
   (`wgpuAdapterInfoFreeMembers` takes the struct by value).
@@ -312,6 +319,34 @@ The v29 render-pipeline descriptor layout lives in the header
 comment of `src/render_pipeline.cyr` (168 bytes). The render-pass
 color-attachment layout is 72 bytes (v29 — adds `nextInChain` at
 offset 0; v2.4.3 fixed a pre-v29 layout bug).
+
+## Textures: one way to name a region (4.6.0)
+
+A write and a copy name what they touch in the same way: a level, then `x, y, w, h` in texels, then
+`z` and `d`, which count layers, faces or slices. `_tex_region_check` and `_tex_copy_axis` in
+`src/texture_format.cyr` are the whole rule, compressed blocks and cut edges included. They are arithmetic
+alone and know no backend.
+
+```
+1. gpu_texture_write_rect / _write_box (src/texture.cyr)   the public call
+2. _gpu_texture_info          size, format, levels, layers and slices from the texture (48 bytes)
+3. _tex_region_check          inside of the level, on whole blocks, n is the tight size
+4. slot 680, a region request the backend writes it, and refuses only what it alone cannot do
+```
+
+A file goes into a layer (`gpu_texture_load_ktx2_into`, `src/asset_load.cyr`) in this order: read the header,
+compare it with the texture, check and unpack every level, and only then write. So a file that is refused
+changes nothing.
+
+## The SPIR-V compilers and their simulators
+
+One front end (`spirv_parse`, `spirv_lower`) makes MIR from a module. Each card then has its own selection,
+register allocation, waits and encoder (`gfx9_*`, `sm75_*`). `make check-spirv-sim` (4.6.0) runs the programs of both on a
+simulated card without a GPU: every kernel in `tests/spirv/control_flow/`, and random ones in SPIR-V and GLSL.
+`scripts/spirv_sim/gfx9.py` and `sm75.py` also stop a program for what a card now and then forgives, for instance
+a load that is read before it has arrived. They know what mabda believes of the hardware. So they find wrong code
+and not a wrong belief, which is what the gates on the cards are for. A wrong loop can hang a GPU, so the
+simulators come first.
 
 ## Data Flow: Render Graph (v2.5.0)
 
