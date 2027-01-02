@@ -205,8 +205,24 @@ def is_open(f, lo, hi):
     return not lo - 1 < f < hi + 1
 
 
+_instead, _open = None, 0
+
+
+def open_answers(instead=None):
+    """What an open conversion gives from now on: the card's own answer, or the number `instead`. Returns how many
+    there were since the last call."""
+    global _instead, _open
+    seen, _instead, _open = _open, instead, 0
+    return seen
+
+
 def toi(f, lo, hi, nan):
     """A float to an integer, toward zero, held inside lo .. hi; a NaN is `nan`, which each card does in its own way."""
+    global _open
+    if is_open(f, lo, hi):
+        _open += 1
+        if _instead is not None:
+            return _instead
     if f != f:
         return nan
     if f <= lo:

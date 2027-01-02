@@ -6,7 +6,8 @@ and native NVIDIA (SM75); scripts/spirv_sim/ runs both programs on simulated har
 every word of memory with the right answer:
 
   corpus    tests/spirv/control_flow/: each kernel's `; want:` line, 64 lanes, and the exact code of
-            each `; refuse:` one. Nothing but the lanes' own words may have changed.
+            each `; refuse:` one. Nothing but the lanes' own words may have changed, and no word may hang on
+            what SPIR-V leaves open: the integer that a NaN, an infinity or a number that does not fit becomes.
   random    structured kernels from fixed seeds (spirv_sim/kernels.py) against a run of the same
             program by SPIR-V's rules, for two workgroups of eight invocations. A refusal is right only
             with a code of REFUSED below, and only few may be refused.
@@ -49,7 +50,7 @@ import gfx9  # noqa: E402
 import glsl  # noqa: E402
 import kernels  # noqa: E402
 import sm75  # noqa: E402
-from spv import Hazard, Mem, b2d, b2f, d2b, f2b, set_flush  # noqa: E402
+from spv import Hazard, Mem, b2d, b2f, d2b, f2b, open_answers, set_flush  # noqa: E402
 
 TARGETS = ("gfx9", "sm75")
 SEEDS = {"random": (0, 600), "glsl": (0, 300), "group": (0, 200)}          # what `make check-spirv-sim` runs
@@ -156,14 +157,25 @@ def corpus_memory(untouched):
 def run_corpus_kernel(job):
     """'' when the lanes are right, else what is wrong."""
     target, compiled, size, lanes, untouched = job
-    mem, want = corpus_memory(untouched), corpus_memory(untouched)
+    want = corpus_memory(untouched)
     for i, x in enumerate(lanes):
         want.wr(1, 4 * i, x)
-    try:
-        execute(target, compiled, mem, size, (0, 0, 0), 1)
-    except Hazard as e:
-        return str(e)
-    return differences(want, mem)
+
+    def run(instead):
+        """What is wrong, and how many conversions SPIR-V left open, when those give `instead`."""
+        mem, wrong = corpus_memory(untouched), ""
+        open_answers(instead)
+        try:
+            execute(target, compiled, mem, size, (0, 0, 0), 1)
+        except Hazard as e:
+            wrong = str(e)
+        return wrong or differences(want, mem), open_answers()
+    wrong, asked = run(None)
+    if wrong or asked == 0:
+        return wrong
+    # A NaN, an infinity or a number that does not fit became an integer: the kernel may not store what that gave.
+    wrong, _ = run(0x5AFE5AFE)
+    return wrong and "it asks for an integer that SPIR-V leaves open, %s" % wrong
 
 
 def check_corpus(batch, targets, pool):
@@ -371,6 +383,20 @@ def self_test(batch):
         ok = right == "" and seen != ""
         failed += not ok
         print("self-test: %s: %s" % (what, "caught (%s)" % seen if ok else "NOT CAUGHT" if right == "" else "broken before: " + right))
+
+    # A double that does not fit: both cards hold it inside of a u32, but no kernel of the corpus may ask for that.
+    w, top = list(words["cvt_f64_to_u"]), d2b(4294967327.5)
+    at = next(i for i in range(len(w)) if w[i] | w[i + 1] << 32 == top)
+    w[at + 1] = d2b(2.0**40) >> 32
+    w[at] = 0
+    one = compile_all(batch, [w])[0]
+    for target in TARGETS if shutil.which("llvm-mc") else ("sm75",):
+        lanes = [0xFFFFFFFF if 32 <= i < 48 else x for i, x in enumerate(want["cvt_f64_to_u"])]
+        seen = run_corpus_kernel((target, one[target], (64, 1, 1), lanes, fx.D))
+        ok = "SPIR-V leaves open" in seen and "0x5AFE5AFE" in seen
+        failed += not ok
+        print("self-test: %s: a kernel that asks for what SPIR-V leaves open: %s" % (
+            target, "caught (%s)" % seen if ok else "NOT CAUGHT"))
 
     # The simulated F2I against what the card gave.
     wrong = []
