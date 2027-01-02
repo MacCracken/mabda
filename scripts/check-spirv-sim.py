@@ -223,7 +223,9 @@ def run_random_chunk(job):
     made = [kernels.Kernel(seed, kernels.shapes(seed, **SHAPES)) for seed in range(lo, hi)]
     counts, bad = collections.Counter(), []
     for seed in range(lo, hi, VALIDATE) if shutil.which("spirv-val") else ():
-        w = kernels.Kernel(seed, kernels.shapes(seed, **SHAPES), one_int=True).words
+        # Without the blocks that nothing reaches: spirv-val of 2023 and 2024 wants such a block inside of the loop
+        # whose continue target it goes to. SPIR-V asks that only of blocks that can be reached.
+        w = kernels.Kernel(seed, kernels.shapes(seed, **{**SHAPES, "p_dead": 0}), one_int=True).words
         said = subprocess.run(["spirv-val", "--target-env", "vulkan1.1", "-"], input=struct.pack("<%dI" % len(w), *w),
                               capture_output=True)
         if said.returncode != 0:
