@@ -67,7 +67,8 @@ fn _gpu_target_slot(ctx, off): i64 {
 # A `width` x `height` render target of `fmt` with `samples` samples (1, or 4 for
 # MSAA). `fmt` is a colour format (MABDA_TEXFMT_RGBA8, _RGBA8_SRGB, _BGRA8,
 # _BGRA8_SRGB, _RGBA16F, _RGB10A2, and since 4.5.2 the single-channel _R8 and _R16F)
-# or MABDA_TEXFMT_DEPTH32F. A multisampled colour target
+# or a depth format: MABDA_TEXFMT_DEPTH32F, and with a stencil (4.6.0) _DEPTH24PLUS_STENCIL8 and, where
+# gpu_ctx_supports_depth_format says so, _DEPTH32F_STENCIL8. A multisampled colour target
 # resolves at the end of every pass that renders into it; binding, copying or
 # reading it uses the resolved image. Release with gpu_render_target_release.
 # Returns the target, or 0 (reason in gpu_last_error_message()).
@@ -100,10 +101,23 @@ fn gpu_render_target_create(ctx, width, height, fmt, samples): i64 {
     return fncall5(slot, ctx, width, height, fmt, samples);
 }
 
+# 4.6.0: 1 when `ctx` makes render targets, pipelines and passes of the depth format `fmt`, else 0. On wgpu
+# MABDA_TEXFMT_DEPTH32F and _DEPTH24PLUS_STENCIL8 always, _DEPTH32F_STENCIL8 when the device has the feature for it
+# (the adapter offers it, and the launcher is 4.6.0's or newer, which asks for it). The native backends have no depth:
+# 0. 0 also for a format that is no depth format and for a null context. # @public
+fn gpu_ctx_supports_depth_format(ctx, fmt): i64 {
+    if (ctx == 0) { return 0; }
+    if (mabda_texfmt_is_depth(fmt) == 0) { return 0; }
+    if (backend_kind(gpu_ctx_backend(ctx)) != BACKEND_KIND_WGPU) { return 0; }
+    if (_wgpu_has_depth_fmt(ctx, fmt)) { return 1; }
+    return 0;
+}
+
 # Read a single-sample (or a resolved multisampled colour) target back: `n` is
 # width x height x bytes per texel (4; 8 for RGBA16F; 1 for R8, 2 for R16F; a depth
 # target reads f32 depths). Waits for the GPU. Returns 0 or a GPU_ERR_* (4.5.3: the
-# refusals made here record their reason; they recorded none before).
+# refusals made here record their reason; they recorded none before). 4.6.0: WebGPU gives no 24-bit
+# depths back (GPU_ERR_TEXTURE); a stencil is read through its view, one byte a texel.
 fn gpu_render_target_read(ctx, rt, dst, n): i64 {
     if (ctx == 0) { return _gpu_target_fail(GPU_ERR_OTHER, "render target read: null ctx"); }
     if (rt == 0) { return _gpu_target_fail(GPU_ERR_TEXTURE, "render target read: null target"); }
@@ -122,13 +136,14 @@ fn gpu_render_target_read(ctx, rt, dst, n): i64 {
 # ================================================================
 # GPU_PASS_DESC_SIZE (576) bytes, built on the CPU and reusable across frames:
 #   +0:  colour attachment count     +8:  depth target (0 = none)
-#   +16: depth load op               +24: depth store op
+#   +16: depth load op (u32)         +24: depth store op (u32)
+#   +20: stencil load op (u16, 0 = nothing was said of the stencil)   +22: stencil read-only (u16, 0 / 1)
+#   +28: stencil store op (u16)      +30: stencil clear value (u16, 0 .. 255)
 #   +32: depth clear value (f64)     +40: depth read-only (u32, 0 / 1)
 #   +44: timestamp pair (u32)        +48: label (cstr or 0)
 #   +56: GpuTimestamps the pass writes its pair of (0 = none; 4.5.8, reserved before)
-# 4.6.0 hands out the upper halves of the load and the store op, 0 in every descriptor so far, to
-# the stencil (_GPU_PASS_OFF_STENCIL_*, a u16 each; a load of 0 = nothing said of it). Who writes
-# one narrows its word to the u32 below it, in the readers too.
+# The stencil's four came in 4.6.0, into the upper halves of the two words of the depth ops, which
+# every older descriptor has at 0: nothing said.
 #   +64: 8 x colour attachment, GPU_PASS_COLOR_SIZE (64) bytes each:
 #        +0 target   +8 load op   +16 store op   +24 resolve target (0 = the
 #        target's own, for a multisampled target)   +32 clear r, g, b, a (f64)
@@ -270,11 +285,13 @@ fn gpu_pass_desc_color_resolve(pd, index, target): i64 {
     return 0;
 }
 
-# The depth attachment: `target` is a MABDA_TEXFMT_DEPTH32F target (or a view of
+# The depth attachment: `target` is a target of a depth format (or a view of
 # a depth texture). GPU_LOAD_CLEAR clears to `clear_depth` (an f64 in [0, 1];
 # 1.0 for a GPU_COMPARE_LESS test); GPU_LOAD_LOAD keeps it. Stored by default.
 # A NaN `clear_depth` is refused with either op (4.5.3: it passed both range
 # checks, f64_lt / f64_gt being 0 on a NaN, and wgpu dropped the frame).
+# It begins the attachment anew: what was said of its read-only and of its stencil is gone. A stencil
+# of which nothing is said (gpu_pass_desc_stencil) is read-only in the pass (4.6.0).
 fn gpu_pass_desc_depth(pd, target, load_op, clear_depth): i64 {
     if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
     if (target == 0) { return _gpu_pass_fail("pass desc: null depth target"); }
@@ -285,7 +302,7 @@ fn gpu_pass_desc_depth(pd, target, load_op, clear_depth): i64 {
     if (f64_lt(clear_depth, F64_0) == 1) { return _gpu_pass_fail("pass desc: clear depth below 0"); }
     if (f64_gt(clear_depth, F64_1) == 1) { return _gpu_pass_fail("pass desc: clear depth above 1"); }
     store64(pd + 8, target);
-    store64(pd + 16, load_op);
+    store64(pd + 16, load_op);           # 8 bytes each: the stencil's halves go to 0
     store64(pd + 24, GPU_STORE_STORE);
     store64(pd + 32, clear_depth);
     store32(pd + 40, 0);
@@ -298,13 +315,62 @@ fn gpu_pass_desc_depth_store(pd, store_op): i64 {
     if (_gpu_pass_store_ok(store_op) == 0) {
         return _gpu_pass_fail("pass desc: store op must be GPU_STORE_STORE or GPU_STORE_DISCARD");
     }
-    store64(pd + 24, store_op);
+    store32(pd + 24, store_op);   # 4.6.0: 4 bytes, the stencil's store op is beside it
+    return 0;
+}
+
+# 4.6.0 — what the pass does with the stencil of its depth attachment, whose format must have one
+# (mabda_texfmt_has_stencil). Call it after gpu_pass_desc_depth. GPU_LOAD_CLEAR sets every texel's stencil
+# to `clear_value` (0 .. 255) first; GPU_LOAD_LOAD keeps what an earlier pass left (`clear_value` is not used).
+# Stored by default. A pass that says nothing of the stencil leaves it read-only: pipelines can
+# compare with it, and one that would change it is refused when the pass ends. # @public
+fn gpu_pass_desc_stencil(pd, load_op, clear_value): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load64(pd + 8) == 0) { return _gpu_pass_fail("pass desc: no depth attachment"); }
+    if (_gpu_pass_load_ok(load_op) == 0) {
+        return _gpu_pass_fail("pass desc: load op must be GPU_LOAD_LOAD or GPU_LOAD_CLEAR");
+    }
+    if (clear_value < 0 || clear_value > 255) {
+        return _gpu_pass_fail("pass desc: a stencil clear value is 0 .. 255");
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_LOAD, load_op);
+    store16(pd + _GPU_PASS_OFF_STENCIL_READ_ONLY, 0);
+    store16(pd + _GPU_PASS_OFF_STENCIL_STORE, GPU_STORE_STORE);
+    store16(pd + _GPU_PASS_OFF_STENCIL_CLEAR, clear_value);
+    return 0;
+}
+
+# GPU_STORE_STORE (the default) or GPU_STORE_DISCARD for the stencil, after gpu_pass_desc_stencil:
+# nobody asks for the marks once the pass is over. # @public
+fn gpu_pass_desc_stencil_store(pd, store_op): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load16(pd + _GPU_PASS_OFF_STENCIL_LOAD) == 0) {
+        return _gpu_pass_fail("pass desc: nothing said of the stencil (gpu_pass_desc_stencil first)");
+    }
+    if (_gpu_pass_store_ok(store_op) == 0) {
+        return _gpu_pass_fail("pass desc: store op must be GPU_STORE_STORE or GPU_STORE_DISCARD");
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_STORE, store_op);
+    return 0;
+}
+
+# 1: pipelines compare with the stencil, and nothing changes it (it is neither loaded, cleared nor
+# stored). That is also what a pass does that says nothing of it. To sample the attachment's depth in the
+# pass, the depth and the stencil must both be read-only: the pinned wgpu counts them as one texture. # @public
+fn gpu_pass_desc_stencil_read_only(pd, read_only): i64 {
+    if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
+    if (load64(pd + 8) == 0) { return _gpu_pass_fail("pass desc: no depth attachment"); }
+    if (read_only != 0) {
+        if (read_only != 1) { return _gpu_pass_fail("pass desc: read-only is 0 or 1"); }
+    }
+    store16(pd + _GPU_PASS_OFF_STENCIL_READ_ONLY, read_only);
     return 0;
 }
 
 # 1: the pass tests against the depth attachment but writes nothing to it (the
 # depth is neither loaded, cleared nor stored; a pipeline that writes depth is
-# refused at draw). The attachment can be bound for sampling in the same pass.
+# refused at draw). The attachment can be bound for sampling in the same pass (one with a stencil
+# through gpu_texture_view_depth_only, its stencil read-only as well: 4.6.0).
 fn gpu_pass_desc_depth_read_only(pd, read_only): i64 {
     if (pd == 0) { return _gpu_pass_fail("pass desc: null"); }
     if (load64(pd + 8) == 0) { return _gpu_pass_fail("pass desc: no depth attachment"); }
@@ -367,7 +433,8 @@ fn gpu_render_pass_begin_desc(ctx, pd): i64 {
 # ================================================================
 # A view of part of a texture or target: levels [base_mip, base_mip + mip_count)
 # and layers [base_layer, base_layer + layer_count) seen as `dim` (GPU_VIEW_2D,
-# _2D_ARRAY, _CUBE, _CUBE_ARRAY). 0 for a count means "to the last". A view is a
+# _2D_ARRAY, _CUBE, _CUBE_ARRAY; for a 3D texture GPU_VIEW_3D and nothing else, with base_layer 0
+# and all its slices, 4.6.0). 0 for a count means "to the last". A view is a
 # texture object of its own: bind it (a texture_2d of one cube face, a mip),
 # attach it (a single-level, single-layer 2D view: render into a face or level),
 # read it back (its first level and layer) or copy from / to it. It does not own
@@ -375,16 +442,42 @@ fn gpu_render_pass_begin_desc(ctx, pd): i64 {
 # A count past any texture's (32 levels, MABDA_MAX_TEXTURE_ARRAY_LAYERS layers) is
 # refused here (4.5.3: one near 2^63 wrapped the wgpu backend's range sum and
 # reached wgpu as "all the remaining" levels or layers).
+# It shows every aspect that `tex` shows. A texture with depth and stencil is attached so, but a shader
+# sees one aspect at a time: gpu_texture_view_depth_only, or gpu_texture_view_create_aspect (4.6.0).
 fn gpu_texture_view_create(ctx, tex, dim, base_mip, mip_count, base_layer, layer_count): i64 {
+    return gpu_texture_view_create_aspect(ctx, tex, GPU_ASPECT_ALL, dim, base_mip, mip_count, base_layer, layer_count);
+}
+
+# 4.6.0 — the depth alone of `tex`, its first layer with all its levels: what a shader samples as
+# texture_depth_2d (GPU_SAMPLE_DEPTH, GPU_VIEW_2D). For every depth format, so a program need not ask which
+# one it has; a format without a stencil binds as it is too. A pass that samples the depth of its own
+# attachment keeps both the depth and the stencil read-only (gpu_pass_desc_stencil_read_only). Release
+# it as every view. Returns the view, or 0 with the reason recorded. # @public
+fn gpu_texture_view_depth_only(ctx, tex): i64 {
+    return gpu_texture_view_create_aspect(ctx, tex, GPU_ASPECT_DEPTH_ONLY, GPU_VIEW_2D, 0, 0, 0, 1);
+}
+
+# 4.6.0 — gpu_texture_view_create for one aspect: `aspect` GPU_ASPECT_DEPTH_ONLY, GPU_ASPECT_STENCIL_ONLY or
+# GPU_ASPECT_ALL (every one that `tex` shows). For the depths of an array (shadow cascades), or for the
+# stencil, which a shader reads as texture_2d<u32> (GPU_SAMPLE_UINT) and gpu_texture_read gives back
+# as one byte a texel. A view of one aspect of a format that has both is no attachment.
+# gpu_texture_format answers the texture's format. # @public
+fn gpu_texture_view_create_aspect(ctx, tex, aspect, dim, base_mip, mip_count, base_layer, layer_count): i64 {
     if (ctx == 0) { _gpu_target_fail(GPU_ERR_OTHER, "texture view: null ctx"); return 0; }
     if (tex == 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: null texture"); return 0; }
+    if (aspect < GPU_ASPECT_ALL || aspect > GPU_ASPECT_DEPTH_ONLY) {
+        _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: aspect must be GPU_ASPECT_ALL, _STENCIL_ONLY or _DEPTH_ONLY");
+        return 0;
+    }
     var dim_ok = 0;
     if (dim == GPU_VIEW_2D) { dim_ok = 1; }
     if (dim == GPU_VIEW_2D_ARRAY) { dim_ok = 1; }
     if (dim == GPU_VIEW_CUBE) { dim_ok = 1; }
     if (dim == GPU_VIEW_CUBE_ARRAY) { dim_ok = 1; }
+    if (dim == GPU_VIEW_3D) { dim_ok = 1; }
     if (dim_ok == 0) {
-        _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: dim must be GPU_VIEW_2D, _2D_ARRAY, _CUBE or _CUBE_ARRAY");
+        _gpu_target_fail(GPU_ERR_TEXTURE,
+          "texture view: dim must be GPU_VIEW_2D, _2D_ARRAY, _CUBE, _CUBE_ARRAY or _3D");
         return 0;
     }
     if (base_mip < 0) { _gpu_target_fail(GPU_ERR_TEXTURE, "texture view: negative base level"); return 0; }
@@ -406,11 +499,11 @@ fn gpu_texture_view_create(ctx, tex, dim, base_mip, mip_count, base_layer, layer
         _gpu_target_fail(GPU_ERR_NOT_IMPLEMENTED, "texture view: this backend has no views");   #skip-lint
         return 0;
     }
-    # View request (40 B): dim +0, base_mip +8, mip_count +16, base_layer +24,
-    # layer_count +32. 4.6.0 hands out the u32 at +4 to the aspect (0 = all of them), so dim
-    # is the u32 below it.
+    # View request (40 B): dim +0 (u32), aspect +4 (u32, 4.6.0; 0 = every one that the texture
+    # shows), base_mip +8, mip_count +16, base_layer +24, layer_count +32.
     var vr[40];
     store64(&vr, dim);
+    if (aspect != GPU_ASPECT_ALL) { store32(&vr + 4, aspect); }
     store64(&vr + 8, base_mip);
     store64(&vr + 16, mip_count);
     store64(&vr + 24, base_layer);
@@ -441,6 +534,13 @@ fn gpu_texture_view_release(ctx, view): i64 {
 # w = h = 0 copies the source's whole size. Recorded and submitted now, in order
 # with passes already ended. Returns 0 or a GPU_ERR_* (4.5.3: a null ctx and a
 # backend without copies, the native ones, now record their reason too).
+# 4.6.0: compressed formats too, in whole blocks. Both corners lie on a block, and w and h are whole
+# blocks or end exactly at the source's edge. A level counts in whole blocks: one of 2 x 2 texels is a
+# block of 4 x 4. A block that an edge cuts goes only to the same edge of the other level: the last
+# column of a level 50 texels wide has 2 texels, as that of a level of 54 has, and that of 52 has 4.
+# What a card makes of any other such copy is not defined, so it is refused.
+# Between two 3D textures it copies the rectangle in all slices of their first levels, which must be as
+# many in both. A 3D texture is not copied to a 2D one, nor the other way round.
 fn gpu_texture_copy_rect(ctx, src, sx, sy, dst, dx, dy, w, h): i64 {
     if (ctx == 0) { return _gpu_target_fail(GPU_ERR_OTHER, "texture copy: null ctx"); }
     if (src == 0) { return _gpu_target_fail(GPU_ERR_TEXTURE, "texture copy: null source"); }

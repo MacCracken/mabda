@@ -8,6 +8,7 @@
 # the device-touching paths live in programs/nvidia_device_enum.cyr.
 include "src/lib.cyr"
 include "lib/assert.cyr"
+include "tests/tcyr/region_model.cyr"
 
 fn test_nv_getparam_ioctl_encoding() {
     # _IOWR('d', DRM_COMMAND_BASE + 0x00, struct drm_nouveau_getparam[16]).
@@ -2341,6 +2342,96 @@ fn _nv_t_refused(rc, code, msg, what): i64 {
     return 0;
 }
 
+# 4.6.0 — gpu_texture_write_rect on NVIDIA: `rounds` random regions of a w x h image whose rows are `pitch` bytes apart,
+# all of its memory compared with the model after each. The first six are a whole image, a texel in each corner and one
+# in the middle.
+fn _nv_t_regions(t, mem, size, w, h, pitch, rounds, what) {
+    var ctx[216];
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    store64(&ctx + 32, backend_nvidia_new());
+    var model = alloc(size);
+    var src = alloc(w * h * 4);
+    rm_noise(mem, size);
+    memcpy(model, mem, size);
+    var r: i64[6];
+    var wrong = 0;
+    var refused = 0;
+    for (var i = 0; i < rounds; i = i + 1) {
+        rm_pick(&r, MABDA_TEXFMT_RGBA8, w, h, 1);
+        if (i == 0) {
+            store64(&r, 0);
+            store64(&r + 8, 0);
+            store64(&r + 24, w);
+            store64(&r + 32, h);
+        } elif (i < 6) {
+            store64(&r, if (i == 5) { w / 2 } else { (i & 1) * (w - 1) });
+            store64(&r + 8, if (i == 5) { h / 2 } else { (i >> 1 & 1) * (h - 1) });
+            store64(&r + 24, 1);
+            store64(&r + 32, 1);
+        }
+        var n = load64(&r + 24) * load64(&r + 32) * 4;
+        rm_noise(src, n);
+        if (gpu_texture_write_rect(&ctx, t, 0, 0, load64(&r), load64(&r + 8), load64(&r + 24), load64(&r + 32),
+            src, n) != 0) { refused = refused + 1; }
+        rm_put(model, pitch, 0, MABDA_TEXFMT_RGBA8, load64(&r), load64(&r + 8), 0, load64(&r + 24), load64(&r + 32),
+          1, src);
+        if (memeq(model, mem, size) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(refused, 0, what);
+    assert_eq(wrong, 0, "  after each region: its texels, and every other byte as it was");
+    return 0;
+}
+
+fn test_nv_texture_write_region() {
+    var size = 8192;
+    var mem = alloc(size);
+    _rm_seed = 116;
+    var t[72];   # the 56-byte record and the pool trailer
+    memset(&t, 0, 72);
+    store64(&t + NV_TEX_HANDLE, 3);
+    store64(&t + NV_TEX_ADDR, mem);
+    store64(&t + NV_TEX_SIZE, 37 * 13 * 4);
+    store32(&t + NV_TEX_WIDTH, 37);
+    store32(&t + NV_TEX_HEIGHT, 13);
+    _nv_t_regions(&t, mem, size, 37, 13, 148, 400, "a texture: tight rows");
+    _nv_t_rt(&t, mem, 20, 30);
+    _nv_t_regions(&t, mem, size, 20, 30, 128, 400, "a target: rows 128 bytes apart");
+    # What NVIDIA alone refuses, and that a refusal writes nothing. The shared refusals are target_tier's.
+    var ctx[216];
+    var other[216];
+    var src[16];
+    memset(&src, 0x5A, 16);
+    _nv_test_ctx(&ctx, 0 - 1, 0, 0, 0);
+    _nv_test_ctx(&other, 0 - 1, 0, 0, 0);
+    store64(&ctx + 32, backend_nvidia_new());
+    store64(&other + 32, backend_nvidia_new());
+    memset(mem, 0x11, size);
+    gpu_error_clear();
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 0, 1, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the level is outside the texture's mip levels", "level 1: NVIDIA has one");
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 1, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the region leaves the level", "layer 1: NVIDIA has one");
+    store64(&t + NV_TEX_OWNER, &other);
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_OTHER,
+      "native NVIDIA: the texture or render target is another context's", "another context's target");
+    store64(&t + NV_TEX_OWNER, 0);
+    store64(&t + NV_TEX_ADDR, 0);
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write (native NVIDIA): the texture has no mapping", "no mapping");
+    store64(&t + NV_TEX_ADDR, mem);
+    store64(&t + NV_TEX_SIZE, 77);
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture copy (native NVIDIA): the record holds no RGBA8 image (its format or size is invalid)", "no layout");
+    store64(&ctx + NV_CTX_PENDING_SYNC, 7);   # a job whose wait fails (fd -1)
+    store64(&t + NV_TEX_SIZE, 20 * 30 * 4);
+    assert_neq(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), 0, "a pending job may still run: refused");
+    store64(&t + NV_TEX_HANDLE, 0);
+    _nv_t_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the texture was released (or is a surface frame already shown)", "a released one");
+    assert_eq(_nv_t_not(mem, size, 0x11), 0, "no refusal wrote a byte");
+    return 0;
+}
+
 # Bytes of the `n` at `p` that are not `b`.
 fn _nv_t_not(p, n, b): i64 {
     var bad = 0;
@@ -2811,6 +2902,7 @@ fn main() {
     test_nv_draw_counts_v2();
     test_nv_dispatch_bind_forms();
     test_nv_texture_io_contract();
+    test_nv_texture_write_region();
     test_nv_slot_input_guards();
     test_nv_create_reasons();
     test_nv_surface_record_pool();

@@ -4,6 +4,7 @@
 # (a few small helpers are shared across domains by design).
 include "src/lib.cyr"
 include "lib/assert.cyr"
+include "tests/tcyr/region_model.cyr"
 
 # --- shared test helpers / mocks ---
 # ================================================================
@@ -490,10 +491,43 @@ fn test_texfmt_r8_r16f() {
     return 0;
 }
 
+# 4.6.0: the two depth formats with a stencil, appended after R16F. The wgpu values are webgpu.h v29's
+# Depth24PlusStencil8 (0x2F) and Depth32FloatStencil8 (0x31), both ways.
+fn test_texfmt_depth_stencil() {
+    assert_eq(MABDA_TEXFMT_DEPTH24PLUS_STENCIL8, 28, "DEPTH24PLUS_STENCIL8 is id 28, appended");
+    assert_eq(MABDA_TEXFMT_DEPTH32F_STENCIL8, 29, "DEPTH32F_STENCIL8 is id 29, appended");
+    assert_eq(mabda_texfmt_to_wgpu(28), 0x2F, "28 = Depth24PlusStencil8 0x2F");
+    assert_eq(mabda_texfmt_to_wgpu(29), 0x31, "29 = Depth32FloatStencil8 0x31");
+    assert_eq(mabda_texfmt_from_wgpu(0x2F), 28, "0x2F -> 28");
+    assert_eq(mabda_texfmt_from_wgpu(0x31), 29, "0x31 -> 29");
+    for (var f = 28; f < 30; f = f + 1) {
+        _assert_texfmt(f, 1, 1, 4, 0, "1x1, 4 B (one depth), uncompressed");
+        assert_eq(mabda_texfmt_has_stencil(f), 1, "it has a stencil");
+        assert_eq(mabda_texfmt_is_depth(f), 1, "  and is a depth format");
+        assert_eq(mabda_texfmt_is_render_format(f), 1, "  a render format");
+        assert_eq(mabda_texfmt_is_color_target(f), 0, "  not a colour target");
+        assert_eq(mabda_texfmt_texture_ready(f), 1, "  creatable");
+        assert_eq(mabda_texfmt_srgb_of(f), 0 - 1, "  without an sRGB twin");
+        assert_eq(mabda_texfmt_unorm_of(f), f, "  its own UNORM twin");
+        assert_eq(mabda_texfmt_compression_family(f), 0, "  in no compression family");
+        assert_eq(native_gfx9_texfmt_to_img_format(f), 0 - 1, "  native AMD has no T# for it");
+        assert_eq(native_texfmt_sampleable(f), 0, "  nor samples it");
+        assert_eq(_wgpu_blit_index(f), 0 - 1, "  no 2D mip blit");
+        assert_eq(_wgpu_blit3d_index(f), 0 - 1, "  nor a 3D one");
+        assert_eq(_wgpu_tex_usage(f), _wgpu_tex_usage(MABDA_TEXFMT_DEPTH32F), "  DEPTH32F's usage");
+        assert_eq(_wgpu_copy_fmt_ok(f, MABDA_TEXFMT_DEPTH32F), 0, "  not copied to DEPTH32F");
+    }
+    var with = 0;
+    for (var f = 0 - 1; f <= MABDA_TEXFMT_COUNT; f = f + 1) { with = with + mabda_texfmt_has_stencil(f); }
+    assert_eq(with, 2, "no other id has a stencil, DEPTH32F neither");
+    return 0;
+}
+
 fn test_texfmt_ids_distinct_and_bounded() {
     assert_eq(MABDA_TEXFMT_RGBA8, 0, "RGBA8 is the zero (default) id");
-    assert_eq(MABDA_TEXFMT_COUNT, 28,
-      "28 formats (4.3.0 appended 5 render formats, 4.5.0 8 compressed sRGB, 4.5.1 RGB10A2, 4.5.2 R8 + R16F)");
+    # 4.3.0 appended 5 render formats, 4.5.0 8 compressed sRGB, 4.5.1 RGB10A2, 4.5.2 R8 and R16F,
+    # 4.6.0 two with a stencil.
+    assert_eq(MABDA_TEXFMT_COUNT, 30, "30 formats");
     # Spot-check the families land at distinct, ordered ids.
     assert(MABDA_TEXFMT_BC1 < MABDA_TEXFMT_BC7, "BC1 before BC7");
     assert(MABDA_TEXFMT_BC7 < MABDA_TEXFMT_ETC2_RGB8, "BC before ETC2");
@@ -1024,6 +1058,163 @@ fn test_image_loaders_without_chitra_say_why() {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# 4.6.0: the one rule for regions, and the one for copies
+# ---------------------------------------------------------------------------
+# The model says the same without the rule's arithmetic: it counts the texels that the side names and
+# asks of each block of the level whether the region takes it whole. 0 = the rule must take it.
+fn _rg_model(l, b, at, len): i64 {
+    if (len <= 0) { return _TEX_AXIS_EMPTY; }
+    if (at < 0 || at >= l) { return _TEX_AXIS_OUTSIDE; }
+    var end = at;                              # one past the last texel that is named, counted
+    for (var i = 0; i < len; i = i + 1) { end = end + 1; }
+    var phys = 0;                              # the level in whole blocks, counted
+    while (phys < l) { phys = phys + b; }
+    if (end > phys) { return _TEX_AXIS_OUTSIDE; }
+    for (var k = 0; k < phys; k = k + b) {
+        var has = 0;
+        var of = 0;
+        for (var t = k; t < k + b; t = t + 1) {
+            if (t < l) { of = of + 1; if (t >= at && t < end) { has = has + 1; } }
+        }
+        if (has != 0 && has != of) { return _TEX_AXIS_BLOCKS; }    # a part of a block
+        # Past the edge, but not to the last block's end.
+        if (has != 0 && end > l && end != phys) { return _TEX_AXIS_BLOCKS; }
+    }
+    return 0;
+}
+
+fn test_tex_region_axis() {
+    var wrong = 0;
+    var taken = 0;
+    var bs: i64[5];
+    store64(&bs, 1);
+    store64(&bs + 8, 2);
+    store64(&bs + 16, 4);
+    store64(&bs + 24, 6);
+    store64(&bs + 32, 8);
+    for (var bi = 0; bi < 5; bi = bi + 1) {
+        var b = load64(&bs + bi * 8);
+        for (var l = 1; l <= 26; l = l + 1) {
+            for (var at = 0 - 2; at <= 28; at = at + 1) {
+                for (var len = 0 - 1; len <= 34; len = len + 1) {
+                    var want = _rg_model(l, b, at, len);
+                    var got = _tex_region_axis(l, b, at, len);
+                    if (want == 0) { taken = taken + 1; }
+                    if ((want == 0) != (got == 0)) { wrong = wrong + 1; }
+                    if (want == _TEX_AXIS_OUTSIDE && got != want) { wrong = wrong + 1; }
+                }
+            }
+        }
+    }
+    assert_eq(wrong, 0, "a side: the rule and the model agree on 145,080 cases");
+    assert_eq(taken, 4994, "  and take 4,994 of them");
+    assert_eq(_tex_region_axis(50, 4, 0, 50), 0, "50 of a level 50 wide");
+    assert_eq(_tex_region_axis(50, 4, 0, 52), 0, "52 of it: the same blocks");
+    assert_eq(_tex_region_axis(50, 4, 0, 51), _TEX_AXIS_BLOCKS, "51: neither");
+    assert_eq(_tex_region_axis(50, 4, 0, 53), _TEX_AXIS_OUTSIDE, "53: outside");
+    assert_eq(_tex_region_axis(50, 4, 48, 2), 0, "the cut block at its edge");
+    assert_eq(_tex_region_axis(2, 4, 0, 4), 0, "a level of 2 is one block of 4");
+    # Near 2^63 nothing wraps into the level.
+    var big = 0x7FFFFFFFFFFFFFFF;
+    var low = 0 - big - 1;
+    assert_eq(_tex_region_axis(64, 4, 0, big), _TEX_AXIS_OUTSIDE, "a length of 2^63 - 1");
+    assert_eq(_tex_region_axis(64, 4, 4, big - 3), _TEX_AXIS_OUTSIDE, "a corner plus a length past 2^63");
+    assert_eq(_tex_region_axis(64, 1, big, big), _TEX_AXIS_OUTSIDE, "both at 2^63 - 1");
+    assert_eq(_tex_region_axis(64, 1, low, big), _TEX_AXIS_OUTSIDE, "a corner at -2^63");
+    assert_eq(_tex_region_axis(64, 1, 0, low), _TEX_AXIS_EMPTY, "a length of -2^63");
+    assert_eq(_tex_region_axis(64, 0, 0, 8), _TEX_AXIS_BLOCKS, "no block size: refused, not divided by");
+    return 0;
+}
+
+fn _rg_why(rc, out, code, want, what): i64 {
+    assert_eq(rc, code, what);
+    assert_streq(load64(out + _TEX_PART_WHY), want, "  its reason");
+    return 0;
+}
+
+fn test_tex_region_check() {
+    var o[48];
+    var bc7 = MABDA_TEXFMT_BC7;
+    # A level of 50 x 30 texels with 3 layers in BC7: 13 x 8 blocks of 16 bytes.
+    assert_eq(_tex_region_check(bc7, 50, 30, 3, 8, 12, 1, 42, 18, 2, 11 * 5 * 16 * 2, &o), 0, "BC7 to both edges");
+    assert_eq(load64(&o + _TEX_PART_COL), 2, "  from block column 2");
+    assert_eq(load64(&o + _TEX_PART_ROW), 3, "  and block row 3");
+    assert_eq(load64(&o + _TEX_PART_COLS), 11, "  11 blocks wide");
+    assert_eq(load64(&o + _TEX_PART_ROWS), 5, "  5 blocks high");
+    assert_eq(load64(&o + _TEX_PART_PITCH), 176, "  176 bytes a row");
+    assert_eq(load64(&o + _TEX_PART_WHY), 0, "  and no reason");
+    assert_eq(_tex_region_check(MABDA_TEXFMT_ASTC_6X6, 20, 20, 1, 6, 12, 0, 14, 8, 1, 3 * 2 * 16, &o), 0, "ASTC 6 x 6");
+    assert_eq(_tex_region_check(MABDA_TEXFMT_RGBA16F, 20, 20, 1, 7, 3, 0, 5, 2, 1, 80, &o), 0, "RGBA16F");
+    assert_eq(load64(&o + _TEX_PART_COL), 7, "  texels are blocks of 1 x 1");
+    var outside = "texture write: the region leaves the level";
+    var blocks = "texture write: a corner or a side of the region is not on whole blocks";
+    var empty = "texture write: a side of the region is not positive";
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 3, 4, 4, 1, 16, &o), &o, GPU_ERR_TEXTURE, outside, "layer 3 of 3");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 2, 4, 4, 2, 32, &o), &o, GPU_ERR_TEXTURE, outside, "2 from 2");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0 - 4, 0, 4, 4, 1, 16, &o), &o, GPU_ERR_TEXTURE, outside, "above");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 2, 0, 0, 4, 4, 1, 16, &o), &o, GPU_ERR_TEXTURE, blocks, "x = 2");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 4, 6, 1, 32, &o), &o, GPU_ERR_TEXTURE, blocks, "h = 6");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 4, 4, 0, 0, &o), &o, GPU_ERR_TEXTURE, empty, "d = 0");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 0, 4, 1, 0, &o), &o, GPU_ERR_TEXTURE, empty, "w = 0");
+    var n = "texture write: n is not the region's tight size";
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 8, 8, 1, 63, &o), &o, GPU_ERR_BUFFER, n, "a byte short");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 8, 8, 2, 64, &o), &o, GPU_ERR_BUFFER, n, "one layer's for two");
+    _rg_why(_tex_region_check(bc7, 50, 30, 3, 0, 0, 0, 8, 8, 1, 0 - 64, &o), &o, GPU_ERR_BUFFER, n, "a negative n");
+    _rg_why(_tex_region_check(99, 50, 30, 3, 0, 0, 0, 8, 8, 1, 64, &o), &o, GPU_ERR_TEXTURE,
+      "texture write: the texture's format is invalid", "no such format");
+    # The largest region there is: 2048 slices of 2048 x 2048 in RGBA16F, 64 GiB.
+    assert_eq(_tex_region_check(MABDA_TEXFMT_RGBA16F, 2048, 2048, 2048, 0, 0, 0, 2048, 2048, 2048, 1 << 36, &o), 0,
+      "64 GiB named without a wrap");
+    # And an ASTC level of 8192: its whole blocks reach 8196.
+    assert_eq(_tex_region_check(MABDA_TEXFMT_ASTC_6X6, 8192, 6, 1, 0, 0, 0, 8196, 6, 1, 21856, &o), 0, "8196 of 8192");
+    return 0;
+}
+
+fn test_tex_copy_axis() {
+    var wrong = 0;
+    var taken = 0;
+    for (var b = 1; b <= 6; b = b + 1) {
+        for (var sl = 1; sl <= 13; sl = sl + 2) {
+            for (var dl = 1; dl <= 13; dl = dl + 1) {
+                for (var so = 0 - 1; so <= sl; so = so + 1) {
+                    for (var dp = 0 - 1; dp <= dl; dp = dp + 1) {
+                        for (var n = 0; n <= 15; n = n + 1) {
+                            var want = rm_copy_side(sl, so, dl, dp, n, b);
+                            var got = _tex_copy_axis(sl, so, dl, dp, n, b);
+                            if (want > 0) { taken = taken + 1; }
+                            if (want > 0 && got != want) { wrong = wrong + 1; }
+                            if (want == 0 && got >= 0) { wrong = wrong + 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq(wrong, 0, "a copy's side: the rule and the model agree on 707,616 cases");
+    assert_eq(taken, 17581, "  and take 17,581 of them");
+    assert_eq(_tex_copy_axis(2, 0, 2, 0, 2, 4), 4, "2 x 2 to 2 x 2: one block");
+    assert_eq(_tex_copy_axis(2, 0, 2, 0, 4, 4), 4, "4 of a level of 2: the same block");
+    assert_eq(_tex_copy_axis(50, 4, 54, 8, 46, 4), 48, "to the edge of 50 and of 54");
+    assert_eq(_tex_copy_axis(50, 0, 50, 0, 50, 4), 52, "50 to 50 asks for 52");
+    assert_eq(_tex_copy_axis(2, 0, 16, 4, 2, 4), 0 - _TEX_COPY_CUT, "a cut block into the middle");
+    assert_eq(_tex_copy_axis(16, 0, 2, 0, 4, 4), 0 - _TEX_COPY_CUT, "a whole block into a cut one");
+    assert_eq(_tex_copy_axis(50, 0, 52, 0, 50, 4), 0 - _TEX_COPY_CUT, "50 to 52: the last block is cut on one side");
+    assert_eq(_tex_copy_axis(50, 0, 52, 0, 48, 4), 48, "  without it: whole blocks");
+    assert_eq(_tex_copy_axis(16, 2, 16, 0, 4, 4), 0 - _TEX_COPY_BLOCKS, "a corner off the blocks");
+    assert_eq(_tex_copy_axis(16, 0, 16, 2, 4, 4), 0 - _TEX_COPY_BLOCKS, "the other corner off the blocks");
+    assert_eq(_tex_copy_axis(16, 0, 16, 0, 6, 4), 0 - _TEX_COPY_BLOCKS, "a length off the blocks");
+    assert_eq(_tex_copy_axis(16, 13, 16, 0, 4, 1), 0 - _TEX_COPY_SRC, "past the source");
+    assert_eq(_tex_copy_axis(16, 0, 16, 13, 4, 1), 0 - _TEX_COPY_DST, "past the destination");
+    assert_eq(_tex_copy_axis(16, 0, 16, 0, 0, 1), 0 - _TEX_COPY_EMPTY, "nothing");
+    var big = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(_tex_copy_axis(16, 8, 16, 0, big, 1), 0 - _TEX_COPY_SRC, "a length of 2^63 - 1");
+    assert_eq(_tex_copy_axis(16, big, 16, 0, 1, 1), 0 - _TEX_COPY_SRC, "a corner there");
+    assert_eq(_tex_copy_axis(16, 0, 16, big, 1, 1), 0 - _TEX_COPY_DST, "the other corner there");
+    assert_eq(_tex_copy_axis(16, 0, 16, 0, 1, 0), 0 - _TEX_COPY_BLOCKS, "no block size");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     color_init();
@@ -1036,6 +1227,7 @@ fn main() {
     test_texfmt_ids_distinct_and_bounded();
     test_texfmt_rgb10a2();
     test_texfmt_r8_r16f();
+    test_texfmt_depth_stencil();
     test_texfmt_render_formats();
     test_texfmt_compressed_srgb();
     test_texfmt_block_geometry();
@@ -1044,6 +1236,9 @@ fn main() {
     test_texfmt_blocks_for_dim();
     test_texfmt_data_size();
     test_texfmt_data_size_overflow_bound();
+    test_tex_region_axis();
+    test_tex_region_check();
+    test_tex_copy_axis();
     test_texfmt_compression_family();
     test_caps_compression_bitset_round_trip();
     test_caps_supports_format();

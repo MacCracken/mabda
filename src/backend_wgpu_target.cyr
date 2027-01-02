@@ -37,6 +37,7 @@ fn _backend_wgpu_render_target_create(ctx, w, h, fmt, samples): i64 {
     }
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     if (wfmt == 0) { return 0; }
+    if (_wgpu_depth_fmt_refused(ctx, fmt) != 0) { return 0; }   # 4.6.0
     var v2d = WGPU_TEXTURE_VIEW_DIMENSION_2D;
     var usage = _wgpu_tex_usage(fmt);
     var hv[16];
@@ -96,16 +97,21 @@ fn _backend_wgpu_render_target_read(ctx, rt, dst, n): i64 {
 # f64). WGPURenderPassDepthStencilAttachment (48 B): view +8, depthLoadOp +16,
 # depthStoreOp +20, depthClearValue +24 (f32), depthReadOnly +28, stencilLoadOp
 # +32, stencilStoreOp +36, stencilClearValue +40, stencilReadOnly +44. Depth32F
-# has no stencil, so the stencil ops stay Undefined (0), as WebGPU requires.
+# has no stencil, so the stencil ops stay Undefined (0), as WebGPU requires. A format with one has
+# both ops or is read-only (4.6.0): read-only when the descriptor says so, or says nothing.
 
 # Why `t` cannot be attached, or 0. An attachment is one level and one layer of
-# a live texture object of a render format.
+# a live texture object of a render format. 4.6.0: not a 3D texture, whose view of one level and one
+# layer has all its slices; wgpu wants the slice named, and refused the pass only at its end.
 fn _wgpu_att_unfit(t, want_depth): i64 {
     if (load64(t) == 0) { return "render pass: an attachment was released"; }
     if (load64(t + 8) == 0) { return "render pass: an attachment was released"; }
     var fmt = _wgpu_tex_fmt(t);
     if (want_depth == 1) {
         if (mabda_texfmt_is_depth(fmt) == 0) { return "render pass: the depth attachment is not a depth format"; }
+        if (mabda_texfmt_has_stencil(fmt) == 1 && _wgpu_tex_aspect(t) != 0) {   # 4.6.0
+            return "render pass: depth and stencil are attached together, not a view of one of them";
+        }
     } else {
         if (mabda_texfmt_is_color_target(fmt) == 0) {
             return "render pass: a colour attachment is not a colour render format";
@@ -114,6 +120,7 @@ fn _wgpu_att_unfit(t, want_depth): i64 {
     if ((_wgpu_tex_usage_of(t) & WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT) == 0) {
         return "render pass: an attachment was not created to be rendered into";
     }
+    if (_wgpu_tex_is_3d(t) == 1) { return "render pass: a 3D texture is not an attachment"; }
     if (_wgpu_tex_mips(t) != 1) {
         return "render pass: an attachment view must span one level (gpu_texture_view_attachment)";
     }
@@ -223,6 +230,7 @@ fn _wgpu_resolve_unfit(ro, t): i64 {
     if ((_wgpu_tex_usage_of(ro) & WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT) == 0) {
         return "render pass: the resolve target was not created to be rendered into";
     }
+    if (_wgpu_tex_is_3d(ro) == 1) { return "render pass: a 3D texture is not a resolve target"; }   # 4.6.0
     if (_wgpu_tex_mips(ro) != 1) {
         return "render pass: a resolve target view must span one level (gpu_texture_view_attachment)";
     }
@@ -335,9 +343,23 @@ fn _backend_wgpu_render_pass_begin_desc(ctx, pd): i64 {
         if (load32(pd + 40) == 1) {
             store32(datt + 28, 1);     # depthReadOnly: load / store stay Undefined
         } else {
-            store32(datt + 16, load64(pd + 16));
-            store32(datt + 20, load64(pd + 24));
+            store32(datt + 16, load32(pd + 16));
+            store32(datt + 20, load32(pd + 24));
             store32(datt + 24, f64_to_f32(load64(pd + 32)));
+        }
+        var sl = load16(pd + _GPU_PASS_OFF_STENCIL_LOAD);
+        if (mabda_texfmt_has_stencil(_wgpu_tex_fmt(dt)) == 0) {
+            if (sl != 0) {
+                _wgpu_target_fail(GPU_ERR_TEXTURE,
+                  "render pass: stencil operations, and the depth format has no stencil");
+                return 0;
+            }
+        } elif (sl == 0 || load16(pd + _GPU_PASS_OFF_STENCIL_READ_ONLY) == 1) {
+            store32(datt + 44, 1);     # stencilReadOnly: load / store stay Undefined
+        } else {
+            store32(datt + 32, sl);
+            store32(datt + 36, load16(pd + _GPU_PASS_OFF_STENCIL_STORE));
+            store32(datt + 40, load16(pd + _GPU_PASS_OFF_STENCIL_CLEAR));
         }
     }
     var tw[24];
@@ -366,16 +388,17 @@ fn _backend_wgpu_render_pass_begin(ctx, rt, clear_color_ptr): i64 {
 # ================================================================
 # Texture views
 # ================================================================
-# `vr` is gpu_texture_view_create's request: dim +0, base_mip +8, mip_count +16,
-# base_layer +24, layer_count +32 (0 count = to the last), relative to `tex`
-# (itself possibly a view). The record's base level / layer are absolute.
+# `vr` is gpu_texture_view_create's request: dim +0 (u32), aspect +4 (u32, 4.6.0), base_mip +8,
+# mip_count +16, base_layer +24, layer_count +32 (0 count = to the last), relative to `tex`
+# (itself possibly a view). The record's base level / layer are absolute. 4.6.0: a 3D texture is seen
+# as one (GPU_VIEW_3D, one layer, the slices of its first level), every other texture as 2D or a cube.
 fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     if (ctx == 0) { return 0; }
     if (tex == 0) { return 0; }
     if (vr == 0) { return 0; }
     var handle = load64(tex);
     if (handle == 0) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the texture was released"); return 0; }
-    var dim = load64(vr);
+    var dim = load32(vr);
     var bm = load64(vr + 8);
     var mc = load64(vr + 16);
     var bl = load64(vr + 24);
@@ -409,6 +432,15 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
         _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: layer range past the texture's layers");
         return 0;
     }
+    if (_wgpu_tex_is_3d(tex) == 1) {
+        if (dim != GPU_VIEW_3D) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: a 3D texture is seen as GPU_VIEW_3D only");
+            return 0;
+        }
+    } elif (dim == GPU_VIEW_3D) {
+        _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: GPU_VIEW_3D needs a 3D texture (gpu_texture_create_3d)");
+        return 0;
+    }
     if (dim == GPU_VIEW_2D) {
         if (lc != 1) { _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: a 2D view spans one layer"); return 0; }
     }
@@ -424,6 +456,31 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     var fmt = _wgpu_tex_fmt(tex);
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     if (wfmt == 0) { return 0; }
+    # 4.6.0: one aspect. A view of a view keeps the aspect of the first, and cannot ask for the other.
+    # WebGPU wants the aspect's own format with it: the view of a depth is Depth24Plus or Depth32Float, that
+    # of a stencil Stencil8.
+    var aspect = load32(vr + 4);
+    var shown = _wgpu_tex_aspect(tex);
+    if (aspect == 0) { aspect = shown; }
+    if (shown != 0 && aspect != shown) {
+        _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the view it is made from shows the other aspect");
+        return 0;
+    }
+    if (aspect == GPU_ASPECT_DEPTH_ONLY) {
+        if (mabda_texfmt_is_depth(fmt) == 0) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the format has no depth");
+            return 0;
+        }
+        wfmt = WGPU_TEXTURE_FORMAT_DEPTH32_FLOAT;
+        if (fmt == MABDA_TEXFMT_DEPTH24PLUS_STENCIL8) { wfmt = WGPU_TEXTURE_FORMAT_DEPTH24_PLUS; }
+    }
+    if (aspect == GPU_ASPECT_STENCIL_ONLY) {
+        if (mabda_texfmt_has_stencil(fmt) == 0) {
+            _wgpu_target_fail(GPU_ERR_TEXTURE, "texture view: the format has no stencil");
+            return 0;
+        }
+        wfmt = WGPU_TEXTURE_FORMAT_STENCIL8;
+    }
     var abm = _wgpu_tex_base_mip(tex) + bm;
     var abl = _wgpu_tex_base_layer(tex) + bl;
     # A view of a multisampled colour target sees its resolve texture (+0).
@@ -432,6 +489,7 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     var device = gpu_ctx_device(ctx);
     var vd[64];
     _wgpu_view_desc_fill(&vd, wfmt, dim, abm, mc, abl, lc);
+    if (aspect != 0) { store32(&vd + 48, aspect); }   # GPU_ASPECT_* are WGPUTextureAspect's numbers
     var scoped = _wgpu_scope_open(device);
     var view = wgpu_texture_create_view(handle, &vd);
     if (scoped == 0) {
@@ -450,6 +508,8 @@ fn _backend_wgpu_texture_view_create(ctx, tex, vr): i64 {
     }
     store32(t + 64, abm);
     store32(t + 68, abl);
+    store16(t + _WGPU_TEX_OFF_ASPECT, aspect);
+    if (dim == GPU_VIEW_3D) { store16(t + _WGPU_TEX_OFF_SLICES, _wgpu_tex_zsize(tex, bm)); }
     return t;
 }
 
@@ -468,7 +528,7 @@ fn _backend_wgpu_texture_view_release(ctx, view): i64 {
 # ================================================================
 # 1 when a copy may go from `a` to `b`: the same format, or a format and its
 # sRGB twin (WebGPU: copy-compatible). 4.5.0: through mabda_texfmt_unorm_of, so
-# the compressed twins pass here too (the compressed refusal below still applies).
+# the compressed twins pass here too.
 fn _wgpu_copy_fmt_ok(a, b): i64 {
     if (a == b) { return 1; }
     var ua = mabda_texfmt_unorm_of(a);
@@ -488,8 +548,26 @@ fn _wgpu_copy_info(info, t, x, y): i64 {
     return info;
 }
 
+# What to say of two refused or taken sides of a copy (_tex_copy_axis), or 0 when both are taken. The
+# smaller number is told first: the source, then the destination, then the blocks.
+fn _wgpu_copy_why(ew, eh): i64 {
+    var bad = 0;
+    if (ew < 0) { bad = 0 - ew; }
+    if (eh < 0) {
+        if (bad == 0 || 0 - eh < bad) { bad = 0 - eh; }
+    }
+    if (bad == 0) { return 0; }
+    if (bad == _TEX_COPY_SRC) { return "texture copy: the rectangle leaves the source"; }
+    if (bad == _TEX_COPY_DST) { return "texture copy: the rectangle leaves the destination"; }
+    if (bad == _TEX_COPY_EMPTY) { return "texture copy: a side is not positive"; }
+    if (bad == _TEX_COPY_BLOCKS) { return "texture copy: a corner or a side is not on whole blocks"; }
+    return "texture copy: a block that a level's edge cuts goes only to the same edge of the other level";
+}
+
 # `cr` is gpu_texture_copy_rect's request: src +0, sx +8, sy +16, dst +24,
 # dx +32, dy +40, w +48, h +56 (w = h = 0: the source's size).
+# 4.6.0: compressed formats too, by the one rule for copies (_tex_copy_axis, src/texture_format.cyr):
+# wgpu is asked for whole blocks, 4 x 4 texels for a level of 2 x 2.
 fn _backend_wgpu_texture_copy(ctx, cr): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (cr == 0) { return GPU_ERR_OTHER; }
@@ -506,10 +584,14 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
     if (_wgpu_copy_fmt_ok(_wgpu_tex_fmt(src), _wgpu_tex_fmt(dst)) == 0) {
         return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: the formats differ");
     }
-    if (mabda_texfmt_is_compressed(_wgpu_tex_fmt(src)) == 1) {
+    # 4.6.0: what a 3D texture (or a view of one) has at its first level, all slices, goes to another one.
+    # A copy of slice 0 alone into a 2D texture would look like a copy of the whole.
+    if (load16(src + _WGPU_TEX_OFF_SLICES) != load16(dst + _WGPU_TEX_OFF_SLICES)) {
         return _wgpu_target_fail(GPU_ERR_TEXTURE,
-          "texture copy: block-compressed copies are not taken (copy the blocks' buffer)");
+          "texture copy: a 3D texture goes to a 3D texture with as many slices, and nothing else does");
     }
+    var slices = 1;
+    if (_wgpu_tex_is_3d(src) == 1) { slices = _wgpu_tex_zsize(src, 0); }
     if (_wgpu_tex_samples(src) > 1) {
         if (load64(src + 48) == 0) {
             return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: a multisampled depth target is not copied");
@@ -529,33 +611,26 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
     if (w == 0) { if (h == 0) { w = _wgpu_tex_width(src); h = _wgpu_tex_height(src); } }
     if (w == 0) { return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: zero width"); }
     if (h == 0) { return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: zero height"); }
-    if (sx + w > _wgpu_tex_width(src)) {
-        return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: the rectangle leaves the source");
-    }
-    if (sy + h > _wgpu_tex_height(src)) {
-        return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: the rectangle leaves the source");
-    }
-    if (dx + w > _wgpu_tex_width(dst)) {
-        return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: the rectangle leaves the destination");
-    }
-    if (dy + h > _wgpu_tex_height(dst)) {
-        return _wgpu_target_fail(GPU_ERR_TEXTURE, "texture copy: the rectangle leaves the destination");
-    }
+    var fmt = _wgpu_tex_fmt(src);
+    var ew = _tex_copy_axis(_wgpu_tex_width(src), sx, _wgpu_tex_width(dst), dx, w, mabda_texfmt_block_width(fmt));
+    var eh = _tex_copy_axis(_wgpu_tex_height(src), sy, _wgpu_tex_height(dst), dy, h, mabda_texfmt_block_height(fmt));
+    var why = _wgpu_copy_why(ew, eh);
+    if (why != 0) { return _wgpu_target_fail(GPU_ERR_TEXTURE, why); }
     var si[32];
     var di[32];
     var ext[16];
     _wgpu_copy_info(&si, src, sx, sy);
     _wgpu_copy_info(&di, dst, dx, dy);
-    store32(&ext, w);
-    store32(&ext + 4, h);
-    store32(&ext + 8, 1);
+    store32(&ext, ew);
+    store32(&ext + 4, eh);
+    store32(&ext + 8, slices);
     var device = gpu_ctx_device(ctx);
     var encoder = wgpu_device_create_command_encoder(device, 0);
-    if (encoder == 0) { return GPU_ERR_OTHER; }
+    if (encoder == 0) { return _wgpu_target_fail(GPU_ERR_OTHER, "texture copy: no command encoder"); }
     var rc = wgpu_command_encoder_copy_texture_to_texture(encoder, &si, &di, &ext);
     if (rc != 0) {
         wgpu_command_encoder_release(encoder);
-        return rc;
+        return _wgpu_target_fail(rc, "texture copy: the launcher predates 4.3.0 (no slot 77)");
     }
     return _wgpu_finish_submit(ctx, encoder);   # 4.5.3: the shared tail (src/backend_wgpu.cyr)
 }
@@ -572,6 +647,9 @@ fn _backend_wgpu_texture_copy(ctx, cr): i64 {
 # are refused with GPU_ERR_FORMAT_UNSUPPORTED and uploaded level by level. One
 # blit pipeline per format, created on first use and kept in the render state
 # with its shader module; one encoder and one submit per call.
+# 4.6.0: a 3D texture's levels are made slice by slice, a pass each (_WGPU_BLIT3D_WGSL, with a module and
+# pipelines of its own), in every format that gpu_texture_create_3d takes, R8, R16F and RGB10A2 too: a cloud
+# is R8. So 127 passes for 128 x 128 x 128, still one submit.
 var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> O {
     var o: O;
@@ -588,6 +666,28 @@ var _WGPU_BLIT_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) 
 }
 ";
 
+# Slice k of level i, from level i - 1 read half way between its slices 2k and 2k + 1, at the centre of each 2 x 2
+# texels: the mean of eight texels when the sides are even. An odd side is stretched over the smaller one, as in
+# the 2D blit. The pass draws with first instance k, so the slice needs no uniform buffer.
+var _WGPU_BLIT3D_WGSL = "struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) k: u32 };
+@vertex fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> O {
+    var o: O;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    o.k = k;
+    return o;
+}
+@group(0) @binding(0) var src_t: texture_3d<f32>;
+@group(0) @binding(1) var src_s: sampler;
+@fragment fn fs_main(v: O) -> @location(0) vec4<f32> {
+    let n = max(textureDimensions(src_t).z / 2u, 1u);
+    return textureSampleLevel(src_t, src_s, vec3<f32>(v.uv, (f32(v.k) + 0.5) / f32(n)), 0.0);
+}
+";
+
 # The blit pipeline cache index of `fmt`, or -1 for a format the blit does not
 # take (compressed, depth, and the RGB10A2 / R8 / R16F render formats).
 fn _wgpu_blit_index(fmt): i64 {
@@ -599,19 +699,34 @@ fn _wgpu_blit_index(fmt): i64 {
     return 0 - 1;
 }
 
+# The same for a 3D texture's blit: every uncompressed colour format has one.
+const _WGPU_BLIT_N   = 5;
+const _WGPU_BLIT3D_N = 8;
+fn _wgpu_blit3d_index(fmt): i64 {
+    if (fmt == MABDA_TEXFMT_R8) { return 5; }
+    if (fmt == MABDA_TEXFMT_R16F) { return 6; }
+    if (fmt == MABDA_TEXFMT_RGB10A2) { return 7; }
+    return _wgpu_blit_index(fmt);
+}
+
 # The blit pipeline for `fmt` (a pipeline record, handle at +0), creating it on
 # first use. 0 on failure (reason recorded).
 fn _wgpu_blit_pipeline(ctx, fmt): i64 {
-    var idx = _wgpu_blit_index(fmt);
+    return _wgpu_blit_cached(ctx, fmt, _wgpu_blit_index(fmt), _WGPU_RS_BLIT, _WGPU_BLIT_WGSL);
+}
+
+# Pipeline `idx`, for `fmt`, of the cache at `at` in the render state: the shader module made from
+# `wgsl`, then its pipelines.
+fn _wgpu_blit_cached(ctx, fmt, idx, at, wgsl): i64 {
     if (idx < 0) { return 0; }
     var rs = _wgpu_render_state(ctx);
     if (rs == 0) { return 0; }
-    var cache = rs + _WGPU_RS_BLIT;
+    var cache = rs + at;
     var pipe = load64(cache + 8 + idx * 8);
     if (pipe != 0) { return pipe; }
     var m = load64(cache);
     if (m == 0) {
-        m = _backend_wgpu_shader_module_create(ctx, _WGPU_BLIT_WGSL, strlen(_WGPU_BLIT_WGSL), SHADER_SRC_WGSL);
+        m = _backend_wgpu_shader_module_create(ctx, wgsl, strlen(wgsl), SHADER_SRC_WGSL);
         if (m == 0) { return 0; }
         store64(cache, m);
     }
@@ -639,12 +754,15 @@ fn _wgpu_blit_pipeline(ctx, fmt): i64 {
     return kept;
 }
 
-# Release the blit cache (from _wgpu_render_state_release). 4.5.3: each cached
+# Release both blit caches (from _wgpu_render_state_release). 4.5.3: each cached
 # pipeline's record goes back to the pipeline pool, as a released pipeline's does
 # (4.5.2 pooled the records but left these live).
 fn _wgpu_blit_release(rs): i64 {
-    var cache = rs + _WGPU_RS_BLIT;
-    for (var i = 0; i < 5; i = i + 1) {
+    _wgpu_blit_drop(rs + _WGPU_RS_BLIT, _WGPU_BLIT_N);
+    return _wgpu_blit_drop(rs + _WGPU_RS_BLIT3D, _WGPU_BLIT3D_N);
+}
+fn _wgpu_blit_drop(cache, n): i64 {
+    for (var i = 0; i < n; i = i + 1) {
         var p = load64(cache + 8 + i * 8);
         if (p != 0) {
             if (load64(p) != 0) { wgpu_render_pipeline_release(load64(p)); }
@@ -658,11 +776,61 @@ fn _wgpu_blit_release(rs): i64 {
     return 0;
 }
 
-# A single-level, single-layer 2D view of (layer, level) of the WGPUTexture `h`.
-fn _wgpu_level_view(h, wfmt, layer, level): i64 {
+# A single-level, single-layer view, seen as `vdim`, of (layer, level) of the WGPUTexture `h`.
+fn _wgpu_level_view(h, wfmt, vdim, layer, level): i64 {
     var vd[64];
-    _wgpu_view_desc_fill(&vd, wfmt, WGPU_TEXTURE_VIEW_DIMENSION_2D, level, 1, layer, 1);
+    _wgpu_view_desc_fill(&vd, wfmt, vdim, level, 1, layer, 1);
     return wgpu_texture_create_view(h, &vd);
+}
+
+# Record the blit of `level` of `layer` of the WGPUTexture `h` from the level below it: one pass, or one for each
+# of the `slices` of a 3D texture's level (0 = not a 3D texture). 0, or a GPU_ERR_* with the reason recorded.
+fn _wgpu_blit_level(ctx, encoder, pipe, bgl, sampler, h, wfmt, vdim, layer, level, slices): i64 {
+    var rs = _wgpu_render_state(ctx);
+    var rc = 0;
+    var sv = _wgpu_level_view(h, wfmt, vdim, layer, level - 1);
+    var dv = _wgpu_level_view(h, wfmt, vdim, layer, level);
+    if (sv == 0 || dv == 0) {
+        rc = _wgpu_target_fail(GPU_ERR_TEXTURE, "generate mipmaps: wgpu made no view of a level");
+    }
+    var bg = 0;
+    if (rc == 0) {
+        # The source level @0, the sampler @1 (bind_group.cyr's shared fill, 4.5.3).
+        var bgd = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, sv,
+          sampler, 2, 0, 0);
+        bg = wgpu_device_create_bind_group(gpu_ctx_device(ctx), bgd);
+        if (bg == 0) { rc = _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu made no bind group"); }
+    }
+    var passes = 1;
+    if (slices > 0) { passes = slices; }
+    for (var k = 0; k < passes; k = k + 1) {
+        if (rc != 0) { break; }
+        var a = rs + _WGPU_RS_COLOR_ATTS;
+        memset(a, 0, 72);
+        store64(a + 8, dv);
+        store32(a + 16, if (slices > 0) { k } else { 0xFFFFFFFF });   # depthSlice
+        store32(a + 32, WGPU_LOAD_OP_CLEAR);
+        store32(a + 36, WGPU_STORE_OP_STORE);
+        var args = rs + _WGPU_RS_BEGIN_ARGS;
+        memset(args, 0, 40);
+        store64(args, a);
+        store64(args + 8, 1);
+        var pe = wgpu_command_encoder_begin_render_pass(encoder, args);
+        if (pe == 0) {
+            rc = _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu began no pass");
+        } else {
+            wgpu_render_pass_encoder_set_pipeline(pe, pipe);
+            wgpu_render_pass_encoder_set_bind_group(pe, 0, bg, 0, 0);
+            wgpu_render_pass_encoder_draw(pe, 3, 1, 0, k);
+            wgpu_render_pass_encoder_end(pe);
+            wgpu_render_pass_encoder_release(pe);
+        }
+    }
+    # wgpu keeps what the recorded passes use alive until they execute.
+    if (bg != 0) { wgpu_bind_group_release(bg); }
+    if (sv != 0) { wgpu_texture_view_release(sv); }
+    if (dv != 0) { wgpu_texture_view_release(dv); }
+    return rc;
 }
 
 fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
@@ -678,7 +846,8 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
         return _wgpu_target_fail(GPU_ERR_TEXTURE, "generate mipmaps: a surface frame has one level");
     }
     var fmt = _wgpu_tex_fmt(tex);
-    if (_wgpu_blit_index(fmt) < 0) {
+    var is3d = _wgpu_tex_is_3d(tex);
+    if (is3d == 0 && _wgpu_blit_index(fmt) < 0) {
         # 4.5.3: the reason names the formats the blit takes. It said "an
         # uncompressed colour format is needed", which R8, R16F and RGB10A2 are.
         return _wgpu_target_fail(GPU_ERR_FORMAT_UNSUPPORTED,
@@ -691,62 +860,39 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
     var mips = _wgpu_tex_mips(tex);
     if (mips <= 1) { return 0; }
     var layers = _wgpu_tex_layers(tex);
-    var pipe = _wgpu_blit_pipeline(ctx, fmt);
-    if (pipe == 0) { return GPU_ERR_PIPELINE; }
+    var vdim = WGPU_TEXTURE_VIEW_DIMENSION_2D;
+    var pipe = 0;
+    if (is3d == 1) {
+        vdim = WGPU_TEXTURE_VIEW_DIMENSION_3D;
+        pipe = _wgpu_blit_cached(ctx, fmt, _wgpu_blit3d_index(fmt), _WGPU_RS_BLIT3D, _WGPU_BLIT3D_WGSL);
+    } else {
+        pipe = _wgpu_blit_pipeline(ctx, fmt);
+    }
+    if (pipe == 0) { return GPU_ERR_PIPELINE; }   # its reason is recorded
     var ph = load64(pipe);
     var device = gpu_ctx_device(ctx);
-    var rs = _wgpu_render_state(ctx);
     var bgl = wgpu_render_pipeline_get_bind_group_layout(ph, 0);
-    if (bgl == 0) { return GPU_ERR_PIPELINE; }
+    if (bgl == 0) { return _wgpu_target_fail(GPU_ERR_PIPELINE, "generate mipmaps: the blit has no bind group layout"); }
     # The cached bilinear clamp sampler, named by its intent (4.5.3: it was the bare
     # filter constant, right only because clamp packs as 0).
     var bilinear_clamp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_BILINEAR, NATIVE_SAMP_ADDR_CLAMP);
     var sampler = _wgpu_cached_sampler(ctx, bilinear_clamp);
-    if (sampler == 0) { wgpu_bind_group_layout_release(bgl); return GPU_ERR_OTHER; }
+    if (sampler == 0) {
+        wgpu_bind_group_layout_release(bgl);
+        return _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: wgpu made no sampler");
+    }
     var wfmt = mabda_texfmt_to_wgpu(fmt);
     var encoder = wgpu_device_create_command_encoder(device, 0);
-    if (encoder == 0) { wgpu_bind_group_layout_release(bgl); return GPU_ERR_OTHER; }
+    if (encoder == 0) {
+        wgpu_bind_group_layout_release(bgl);
+        return _wgpu_target_fail(GPU_ERR_OTHER, "generate mipmaps: no command encoder");
+    }
     var rc = 0;
     for (var layer = 0; layer < layers; layer = layer + 1) {
         for (var level = 1; level < mips; level = level + 1) {
-            var sv = _wgpu_level_view(handle, wfmt, layer, level - 1);
-            var dv = _wgpu_level_view(handle, wfmt, layer, level);
-            if (sv == 0) { rc = GPU_ERR_TEXTURE; }
-            if (dv == 0) { rc = GPU_ERR_TEXTURE; }
-            var bg = 0;
-            if (rc == 0) {
-                # The source level @0, the sampler @1 (bind_group.cyr's shared fill, 4.5.3).
-                var bgd = _wgpu_texture_bind_group_fill(rs + _WGPU_RS_BG_ENTRIES, rs + _WGPU_RS_DESC, bgl, sv,
-                  sampler, 2, 0, 0);
-                bg = wgpu_device_create_bind_group(device, bgd);
-                if (bg == 0) { rc = GPU_ERR_OTHER; }
-            }
-            if (rc == 0) {
-                var a = rs + _WGPU_RS_COLOR_ATTS;
-                memset(a, 0, 72);
-                store64(a + 8, dv);
-                store32(a + 16, 0xFFFFFFFF);
-                store32(a + 32, WGPU_LOAD_OP_CLEAR);
-                store32(a + 36, WGPU_STORE_OP_STORE);
-                var args = rs + _WGPU_RS_BEGIN_ARGS;
-                memset(args, 0, 40);
-                store64(args, a);
-                store64(args + 8, 1);
-                var pe = wgpu_command_encoder_begin_render_pass(encoder, args);
-                if (pe == 0) {
-                    rc = GPU_ERR_OTHER;
-                } else {
-                    wgpu_render_pass_encoder_set_pipeline(pe, ph);
-                    wgpu_render_pass_encoder_set_bind_group(pe, 0, bg, 0, 0);
-                    wgpu_render_pass_encoder_draw(pe, 3, 1, 0, 0);
-                    wgpu_render_pass_encoder_end(pe);
-                    wgpu_render_pass_encoder_release(pe);
-                }
-            }
-            # wgpu keeps what the recorded passes use alive until they execute.
-            if (bg != 0) { wgpu_bind_group_release(bg); }
-            if (sv != 0) { wgpu_texture_view_release(sv); }
-            if (dv != 0) { wgpu_texture_view_release(dv); }
+            var slices = 0;
+            if (is3d == 1) { slices = _wgpu_tex_zsize(tex, level); }
+            rc = _wgpu_blit_level(ctx, encoder, ph, bgl, sampler, handle, wfmt, vdim, layer, level, slices);
             if (rc != 0) { break; }
         }
         if (rc != 0) { break; }
@@ -771,7 +917,8 @@ fn _backend_wgpu_texture_generate_mipmaps(ctx, tex): i64 {
 # no texture (+0 = 0), native's rule: a surface frame answers between
 # gpu_surface_acquire_target and gpu_surface_present only. Present, resize and
 # configure_of drop the frame's texture but leave its last size (and configure_of
-# its new format), which this reported as the size of a frame no one held.
+# its new format), which this reported as the size of a frame no one held. 4.6.0: the levels and
+# the layers that the record spans (a view: its own), and a 3D texture's slices.
 fn _backend_wgpu_texture_info(ctx, t, out): i64 {
     if (ctx == 0) { return GPU_ERR_OTHER; }
     if (out == 0) { return GPU_ERR_OTHER; }
@@ -779,9 +926,12 @@ fn _backend_wgpu_texture_info(ctx, t, out): i64 {
     if (load64(t) == 0) { return GPU_ERR_TEXTURE; }
     var w = _wgpu_tex_width(t);
     if (w == 0) { return GPU_ERR_TEXTURE; }
-    store64(out, w);
-    store64(out + 8, _wgpu_tex_height(t));
-    store64(out + 16, _wgpu_tex_fmt(t));
+    store64(out + _TEX_INFO_WIDTH, w);
+    store64(out + _TEX_INFO_HEIGHT, _wgpu_tex_height(t));
+    store64(out + _TEX_INFO_FORMAT, _wgpu_tex_fmt(t));
+    store64(out + _TEX_INFO_LEVELS, _wgpu_tex_mips(t));
+    store64(out + _TEX_INFO_LAYERS, _wgpu_tex_layers(t));
+    store64(out + _TEX_INFO_DEPTH, load16(t + _WGPU_TEX_OFF_SLICES));
     return 0;
 }
 

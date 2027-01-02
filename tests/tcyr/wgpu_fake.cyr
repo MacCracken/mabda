@@ -1,0 +1,924 @@
+# tests/tcyr/wgpu_fake.cyr — a wgpu that stores texels, for the CPU suites (4.6.0)
+#
+# The other fakes of these suites record the last descriptor. This one keeps what a texture holds: a
+# write, a copy and a readback move bytes, so a test compares contents, not the numbers of one call. It
+# checks what WebGPU checks (corners and sizes on whole blocks, inside of the level, enough bytes, the
+# right usage, a view that fits its texture, attachments that fit their pass) and answers as wgpu-native
+# does: a handle all the same, the error in the open scope or in the launcher's record, and no command
+# buffer for an encoder that recorded something wrong. Copies run at the submit, as on a card.
+#
+# NOT a .tcyr, so `make test` does not run it. A suite includes src/lib.cyr and lib/assert.cyr, then this.
+#
+#   var table[672]; var ctx[216];
+#   wf_install(&table, &ctx);     a context on the full wgpu backend, everything counted from 0
+#   ...                           any gpu_* call on &ctx
+#   wf_bad() == 0                 wgpu had nothing to say; wf_why() is the last thing it said
+#   wf_uninstall();
+#
+# Its arithmetic for blocks and levels is its own, not mabda's: a fault in src/texture_format.cyr must
+# not be in the thing that looks for it.
+
+const WF_MAX_TEX = 64;
+const WF_MAX_VIEW = 512;
+const WF_MAX_BUF = 16;
+const WF_MAX_OP = 64;
+const WF_LOG = 256;
+const WF_MAX_LAYOUT = 16;
+const _WF_H_LAYOUT = 0xB60000;
+const _WF_ARENA = 0x2000000;       # 32 MiB of texels. A texture that does not fit has no store: it only counts.
+const _WF_H_TEX = 0x7E0000;        # a handle is its kind plus the index, so a wrong one is seen
+const _WF_H_VIEW = 0x770000;
+const _WF_H_BUF = 0xB00000;
+const _WF_H_ENC = 0xE00000;
+const _WF_H_CMD = 0xC00000;
+
+# 64 x 12: live, dim (2 / 3), w, h, z (layers or slices), format, levels, samples, usage, store (0 = none), bytes
+# of all colour or depth texels, bytes of the stencil's.
+var _wf_tex: i64[768];
+var _wf_view: i64[4608];   # 512 x 9: live, texture, format, dim, base level, levels, base layer, layers, aspect
+var _wf_buf: i64[64];      # 16 x 4: live, bytes, usage, store
+var _wf_op: i64[1024];     # 64 x 16: encoder, kind (1 texture to texture, 2 texture to buffer), then 13 numbers
+var _wf_log: i64[2304];    # 256 x 9: each texture write's level, x, y, z, w, h, d, source, bytes
+var _wf_pass: i64[2048];   # 256 x 8: each render pass's encoder, view, depthSlice, load, store, pipeline, group, draws
+var _wf_draw: i64[1024];   # 256 x 4: each draw's pass, vertices, instances, first instance
+var _wf_layout: i64[272];  # 16 x 17: each bind group layout's entry count, then binding and view dimension of 8
+var _wf_datt: i64[6];      # the last pass's depth attachment (48 B), 0 when it had none
+var _wf_samp: i64[8];      # the last sampler descriptor (64 B)
+var _wf_tdesc: i64[10];    # the last texture descriptor (80 B)
+var _wf_vdesc: i64[8];     # the last view descriptor (64 B)
+var _wf_mem = 0;
+var _wf_mem_at = 0;
+var _wf_ntex = 0;
+var _wf_nview = 0;
+var _wf_nbuf = 0;
+var _wf_nop = 0;
+var _wf_nwrite = 0;
+var _wf_npass = 0;
+var _wf_ndraw = 0;
+var _wf_nenc = 0;
+var _wf_ncopy = 0;
+var _wf_nsubmit = 0;
+var _wf_ngroup = 0;
+var _wf_nlayout = 0;
+var _wf_npipe = 0;
+var _wf_nmodule = 0;
+var _wf_live = 0;          # objects made and not released
+var _wf_bad = 0;
+var _wf_why = "";
+var _wf_scope = 0;         # open error scopes, and whether the innermost caught something
+var _wf_caught = 0;
+var _wf_stray = 0;         # errors outside of any scope, until the take
+var _wf_enc_bad = 0;       # the encoder that recorded something wrong, 0 = none
+var _wf_feat = 0;          # bit n: the adapter and the device have WGPUFeatureName n
+var _wf_fail_slot = 0 - 1; # the slot whose _wf_fail_nth next call makes nothing (wf_fail)
+var _wf_fail_nth = 0;
+
+fn wf_bad(): i64 { return _wf_bad; }
+fn wf_why(): i64 { return _wf_why; }
+fn wf_live(): i64 { return _wf_live; }
+fn wf_writes(): i64 { return _wf_nwrite; }
+fn wf_copies(): i64 { return _wf_ncopy; }
+fn wf_submits(): i64 { return _wf_nsubmit; }
+fn wf_passes(): i64 { return _wf_npass; }
+fn wf_draws(): i64 { return _wf_ndraw; }
+fn wf_textures(): i64 { return _wf_ntex; }
+# Field `f` of texture write `i` (0 level, 1 x, 2 y, 3 z, 4 w, 5 h, 6 d, 7 source, 8 bytes).
+fn wf_write_of(i, f): i64 { return load64(&_wf_log + (i * 9 + f) * 8); }
+fn wf_pass_of(i, f): i64 { return load64(&_wf_pass + (i * 8 + f) * 8); }
+fn wf_draw_of(i, f): i64 { return load64(&_wf_draw + (i * 4 + f) * 8); }
+# The `nth` next call of launcher slot `slot` (1 = the next one) makes nothing and reports nothing.
+fn wf_fail(slot, nth): i64 { _wf_fail_slot = slot; _wf_fail_nth = nth; return 0; }
+# Has the adapter, and the device, WGPUFeatureName `f`?
+fn wf_feature(f, on): i64 {
+    _wf_feat = _wf_feat & (0 - 1 ^ (1 << f));
+    if (on == 1) { _wf_feat = _wf_feat | (1 << f); }
+    return 0;
+}
+
+fn _wf_fault(why): i64 {
+    _wf_bad = _wf_bad + 1;
+    _wf_why = why;
+    if (_wf_scope > 0) { _wf_caught = 1; } else { _wf_stray = _wf_stray + 1; }
+    return 0;
+}
+fn _wf_fails(slot): i64 {
+    if (slot != _wf_fail_slot) { return 0; }
+    _wf_fail_nth = _wf_fail_nth - 1;
+    if (_wf_fail_nth != 0) { return 0; }
+    _wf_fail_slot = 0 - 1;
+    return 1;
+}
+fn _wf_trap(a, b, c, d, e, f): i64 { return _wf_fault("a launcher slot that this fake does not have"); }
+
+# ---- geometry, apart from mabda's ----
+# A WGPUTextureFormat's block: width | height << 8 | bytes << 16; 0 = a format the fake does not know.
+# Depth and stencil together: the depth's 4 bytes (the stencil has a store of its own, one byte a texel).
+fn _wf_geom(f): i64 {
+    if (f == 0x01) { return 0x010101; }                                     # R8
+    if (f == 0x09) { return 0x020101; }                                     # R16F
+    if (f == 0x28) { return 0x080101; }                                     # RGBA16F
+    if (f == 0x2C) { return 0x010101; }                                     # Stencil8
+    if (f == 0x16 || f == 0x17 || f == 0x1B || f == 0x1C || f == 0x1E) { return 0x040101; }
+    if (f >= 0x2E && f <= 0x31) { return 0x040101; }                        # the depth formats
+    if (f == 0x32 || f == 0x33 || f == 0x38 || f == 0x40 || f == 0x41) { return 0x080404; }   # BC1, BC4, ETC2 RGB8
+    if (f >= 0x36 && f <= 0x3F) { return 0x100404; }                        # BC3, BC5, BC6H, BC7
+    if (f == 0x44 || f == 0x45 || f == 0x4A || f == 0x4B) { return 0x100404; }   # ETC2 RGBA8, ASTC 4x4
+    if (f == 0x52 || f == 0x53) { return 0x100606; }                        # ASTC 6x6
+    if (f == 0x58 || f == 0x59) { return 0x100808; }                        # ASTC 8x8
+    return 0;
+}
+fn _wf_has_stencil(f): i64 { if (f == 0x2F || f == 0x31) { return 1; } return 0; }
+fn _wf_has_depth(f): i64 { if (f >= 0x2E && f <= 0x31) { return 1; } return 0; }
+fn _wf_compressed(f): i64 { if (f >= 0x32) { return 1; } return 0; }
+# A format and its sRGB twin: BC3, BC7, ETC2 and ASTC have the twin one above, RGBA8 and BGRA8 too.
+fn _wf_unorm(f): i64 {
+    if (f == 0x17 || f == 0x1C || f == 0x33 || f == 0x37 || f == 0x3F || f == 0x41 || f == 0x45) { return f - 1; }
+    if (f == 0x4B || f == 0x53 || f == 0x59) { return f - 1; }
+    return f;
+}
+fn _wf_dim(v, level): i64 { var d = v >> level; if (d == 0) { return 1; } return d; }
+fn _wf_blocks(v, b): i64 { var n = v / b; if (n * b < v) { return n + 1; } return n; }
+
+fn _wf_t(h): i64 {
+    var i = h - _WF_H_TEX;
+    if (i < 0 || i >= WF_MAX_TEX) { return 0; }
+    var t = &_wf_tex + i * 96;
+    if (load64(t) == 0) { return 0; }
+    return t;
+}
+fn _wf_v(h): i64 {
+    var i = h - _WF_H_VIEW;
+    if (i < 0 || i >= WF_MAX_VIEW) { return 0; }
+    var v = &_wf_view + i * 72;
+    if (load64(v) == 0) { return 0; }
+    return v;
+}
+fn _wf_b(h): i64 {
+    var i = h - _WF_H_BUF;
+    if (i < 0 || i >= WF_MAX_BUF) { return 0; }
+    var b = &_wf_buf + i * 32;
+    if (load64(b) == 0) { return 0; }
+    return b;
+}
+# Layers of an array or slices of a 3D texture at `level`.
+fn _wf_z(t, level): i64 {
+    if (load64(t + 8) == 3) { return _wf_dim(load64(t + 32), level); }
+    return load64(t + 32);
+}
+fn _wf_cols(t, level): i64 { return _wf_blocks(_wf_dim(load64(t + 16), level), _wf_geom(load64(t + 40)) & 0xFF); }
+fn _wf_rows(t, level): i64 {
+    return _wf_blocks(_wf_dim(load64(t + 24), level), (_wf_geom(load64(t + 40)) >> 8) & 0xFF);
+}
+fn _wf_slice_bytes(t, level): i64 {
+    return _wf_cols(t, level) * _wf_rows(t, level) * (_wf_geom(load64(t + 40)) >> 16);
+}
+# The store of block (bx, by) of layer or slice z at `level`, or 0 (no store).
+fn _wf_at(t, level, z, bx, by): i64 {
+    if (load64(t + 72) == 0) { return 0; }
+    var p = load64(t + 72);
+    for (var l = 0; l < level; l = l + 1) { p = p + _wf_slice_bytes(t, l) * _wf_z(t, l); }
+    return p + _wf_slice_bytes(t, level) * z + (by * _wf_cols(t, level) + bx) * (_wf_geom(load64(t + 40)) >> 16);
+}
+# The same for a texel's stencil.
+fn _wf_sat(t, level, z, x, y): i64 {
+    var p = load64(t + 72) + load64(t + 80);
+    for (var l = 0; l < level; l = l + 1) { p = p + _wf_slice_bytes(t, l) / 4 * _wf_z(t, l); }
+    return p + _wf_slice_bytes(t, level) / 4 * z + y * _wf_cols(t, level) + x;
+}
+
+# ---- what a test looks at ----
+# The fake's texture behind a mabda record (a texture, a target or a view).
+fn wf_tex(rec): i64 { return _wf_t(load64(rec)); }
+# All of `level`, layer after layer (or slice after slice), tight rows of blocks.
+fn wf_level(rec, level): i64 { return _wf_at(wf_tex(rec), level, 0, 0, 0); }
+fn wf_level_bytes(rec, level): i64 { return _wf_slice_bytes(wf_tex(rec), level) * _wf_z(wf_tex(rec), level); }
+# One layer, face or slice of `level`.
+fn wf_slice(rec, level, z): i64 { return _wf_at(wf_tex(rec), level, z, 0, 0); }
+fn wf_slice_bytes(rec, level): i64 { return _wf_slice_bytes(wf_tex(rec), level); }
+# The stencil of `level`'s first layer, one byte a texel.
+fn wf_stencil(rec, level): i64 { return _wf_sat(wf_tex(rec), level, 0, 0, 0); }
+
+# ---- textures and views ----
+fn _wf_create_texture(device, d): i64 {
+    if (_wf_fails(45) == 1) { return 0; }
+    if (device != 0xD0) { _wf_fault("create texture: not the device"); }
+    memcpy(&_wf_tdesc, d, 80);
+    if (_wf_ntex >= WF_MAX_TEX) { _wf_fault("the fake is out of textures"); return 0; }
+    var t = &_wf_tex + _wf_ntex * 96;
+    var fmt = load32(d + 48);
+    var g = _wf_geom(fmt);
+    store64(t, 1);
+    store64(t + 8, if (load32(d + 32) == WGPU_TEXTURE_DIMENSION_3D) { 3 } else { 2 });
+    store64(t + 16, load32(d + 36));
+    store64(t + 24, load32(d + 40));
+    store64(t + 32, load32(d + 44));
+    store64(t + 40, fmt);
+    store64(t + 48, load32(d + 52));
+    store64(t + 56, load32(d + 56));
+    store64(t + 64, load64(d + 24));
+    store64(t + 72, 0);
+    store64(t + 80, 0);
+    store64(t + 88, 0);
+    _wf_ntex = _wf_ntex + 1;
+    _wf_live = _wf_live + 1;
+    var w = load64(t + 16);
+    var h = load64(t + 24);
+    var z = load64(t + 32);
+    var mips = load64(t + 48);
+    var is3 = 0;
+    var side = 8192;
+    if (load64(t + 8) == 3) { is3 = 1; side = 2048; }
+    if (g == 0) { _wf_fault("create texture: a format the fake does not know"); return _WF_H_TEX + _wf_ntex - 1; }
+    if (w < 1 || h < 1 || z < 1 || w > side || h > side) { _wf_fault("create texture: a side is out of range"); }
+    if (is3 == 1 && z > 2048) { _wf_fault("create texture: a side is out of range"); }
+    if (is3 == 0 && z > 256) { _wf_fault("create texture: more than 256 layers"); }
+    var longest = if (w > h) { w } else { h };
+    if (is3 == 1 && z > longest) { longest = z; }
+    var full = 1;
+    while ((longest >> full) != 0) { full = full + 1; }
+    if (mips < 1 || mips > full) { _wf_fault("create texture: levels past the natural chain"); }
+    if (is3 == 1 && (_wf_compressed(fmt) == 1 || _wf_has_depth(fmt) == 1)) {
+        _wf_fault("create texture: a 3D texture needs a plain colour format");
+    }
+    if ((w % (g & 0xFF)) != 0 || (h % ((g >> 8) & 0xFF)) != 0) { _wf_fault("create texture: not whole blocks"); }
+    if (fmt == 0x31 && (_wf_feat & 8) == 0) { _wf_fault("create texture: depth32float-stencil8 is not enabled"); }
+    var n = 0;
+    for (var l = 0; l < mips; l = l + 1) { n = n + _wf_slice_bytes(t, l) * _wf_z(t, l); }
+    store64(t + 80, n);
+    if (_wf_has_stencil(fmt) == 1) { store64(t + 88, n / 4); }
+    n = n + load64(t + 88);
+    if (_wf_mem_at + n <= _WF_ARENA) {
+        store64(t + 72, _wf_mem + _wf_mem_at);
+        memset(_wf_mem + _wf_mem_at, 0, n);
+        _wf_mem_at = (_wf_mem_at + n + 15) & (0 - 16);
+    }
+    return _WF_H_TEX + _wf_ntex - 1;
+}
+
+fn _wf_release_texture(h): i64 {
+    var t = _wf_t(h);
+    if (t == 0) { return _wf_fault("release texture: not a live texture"); }
+    store64(t, 0);
+    _wf_live = _wf_live - 1;
+    # Give the index and the store back once nothing is alive, so a loop of a thousand textures fits.
+    for (var i = 0; i < _wf_ntex; i = i + 1) { if (load64(&_wf_tex + i * 96) != 0) { return 0; } }
+    for (var k = 0; k < _wf_nbuf; k = k + 1) { if (load64(&_wf_buf + k * 32) != 0) { return 0; } }
+    _wf_ntex = 0;
+    _wf_nbuf = 0;
+    _wf_mem_at = 0;
+    return 0;
+}
+
+fn _wf_create_view(h, d): i64 {
+    if (_wf_fails(46) == 1) { return 0; }
+    memcpy(&_wf_vdesc, d, 64);
+    var at = 0 - 1;
+    for (var i = 0; i < _wf_nview; i = i + 1) {
+        if (load64(&_wf_view + i * 72) == 0) { if (at < 0) { at = i; } }
+    }
+    if (at < 0) { at = _wf_nview; _wf_nview = _wf_nview + 1; }
+    if (at >= WF_MAX_VIEW) { _wf_fault("the fake is out of views"); return 0; }
+    var v = &_wf_view + at * 72;
+    store64(v, 1);
+    store64(v + 8, h);
+    store64(v + 16, load32(d + 24));
+    store64(v + 24, load32(d + 28));
+    store64(v + 32, load32(d + 32));
+    store64(v + 40, load32(d + 36));
+    store64(v + 48, load32(d + 40));
+    store64(v + 56, load32(d + 44));
+    store64(v + 64, load32(d + 48));
+    _wf_live = _wf_live + 1;
+    var t = _wf_t(h);
+    if (t == 0) { _wf_fault("create view: not a live texture"); return _WF_H_VIEW + at; }
+    var why = _wf_view_unfit(t, v);
+    if (why != 0) { _wf_fault(why); }
+    return _WF_H_VIEW + at;
+}
+# WebGPU's checks of a view descriptor (GPUTexture.createView).
+fn _wf_view_unfit(t, v): i64 {
+    var dim = load64(v + 24);
+    var aspect = load64(v + 64);
+    var fmt = load64(t + 40);
+    var layers = load64(t + 32);
+    if (load64(t + 8) == 3) {
+        layers = 1;
+        if (dim != WGPU_TEXTURE_VIEW_DIMENSION_3D) { return "create view: a 3D texture needs a 3D view"; }
+    } elif (dim == WGPU_TEXTURE_VIEW_DIMENSION_3D) {
+        return "create view: a 3D view needs a 3D texture";
+    }
+    if (load64(v + 40) < 1 || load64(v + 32) + load64(v + 40) > load64(t + 48)) { return "create view: levels"; }
+    if (load64(v + 56) < 1 || load64(v + 48) + load64(v + 56) > layers) { return "create view: layers"; }
+    if (dim == WGPU_TEXTURE_VIEW_DIMENSION_2D && load64(v + 56) != 1) { return "create view: a 2D view has one layer"; }
+    if (dim == WGPU_TEXTURE_VIEW_DIMENSION_CUBE && load64(v + 56) != 6) { return "create view: a cube has six layers"; }
+    if (aspect == WGPU_TEXTURE_ASPECT_STENCIL_ONLY) {
+        if (_wf_has_stencil(fmt) == 0) { return "create view: no stencil aspect"; }
+        if (load64(v + 16) != 0x2C) { return "create view: the stencil's view format is stencil8"; }
+        return 0;
+    }
+    if (aspect == WGPU_TEXTURE_ASPECT_DEPTH_ONLY) {
+        if (_wf_has_depth(fmt) == 0) { return "create view: no depth aspect"; }
+        if (fmt == 0x2F && load64(v + 16) != 0x2E) { return "create view: the depth's view format is depth24plus"; }
+        if (fmt == 0x31 && load64(v + 16) != 0x30) { return "create view: the depth's view format is depth32float"; }
+        if (fmt == 0x30 && load64(v + 16) != 0x30) { return "create view: the depth's view format is depth32float"; }
+        return 0;
+    }
+    if (aspect != WGPU_TEXTURE_ASPECT_ALL) { return "create view: no such aspect"; }
+    if (load64(v + 16) != fmt) { return "create view: another format than the texture's"; }
+    return 0;
+}
+fn _wf_release_view(h): i64 {
+    var v = _wf_v(h);
+    if (v == 0) { return _wf_fault("release view: not a live view"); }
+    store64(v, 0);
+    _wf_live = _wf_live - 1;
+    return 0;
+}
+
+# ---- writes and copies ----
+# Why a copy's box does not fit `level` of `t` (WebGPU: validating texture copy range; wgpu-core 29.0.3,
+# validate_texture_copy_range), or 0. Depth, stencil and samples are copied a whole level at a time.
+fn _wf_box_unfit(t, level, x, y, z, w, h, d): i64 {
+    if (level >= load64(t + 48)) { return "copy: the level is past the texture's"; }
+    var g = _wf_geom(load64(t + 40));
+    var bw = g & 0xFF;
+    var bh = (g >> 8) & 0xFF;
+    if ((x % bw) != 0 || (y % bh) != 0) { return "copy: an origin off the blocks"; }
+    if ((w % bw) != 0 || (h % bh) != 0) { return "copy: an extent off the blocks"; }
+    if (x + w > _wf_cols(t, level) * bw || y + h > _wf_rows(t, level) * bh) { return "copy: outside of the level"; }
+    if (z + d > _wf_z(t, level)) { return "copy: outside of the layers or slices"; }
+    if (_wf_has_depth(load64(t + 40)) == 1 || load64(t + 56) > 1) {
+        if (w != _wf_dim(load64(t + 16), level) || h != _wf_dim(load64(t + 24), level)) {
+            return "copy: depth, stencil and samples are copied whole";
+        }
+    }
+    return 0;
+}
+
+fn _wf_write(queue, info, data, size, lay, ext): i64 {
+    if (queue != 0xD1) { _wf_fault("write texture: not the queue"); }
+    var level = load32(info + 8);
+    var x = load32(info + 12);
+    var y = load32(info + 16);
+    var z = load32(info + 20);
+    var w = load32(ext);
+    var h = load32(ext + 4);
+    var d = load32(ext + 8);
+    if (_wf_nwrite < WF_LOG) {
+        var q = &_wf_log + _wf_nwrite * 72;
+        store64(q, level);
+        store64(q + 8, x);
+        store64(q + 16, y);
+        store64(q + 24, z);
+        store64(q + 32, w);
+        store64(q + 40, h);
+        store64(q + 48, d);
+        store64(q + 56, data);
+        store64(q + 64, size);
+    }
+    _wf_nwrite = _wf_nwrite + 1;
+    var t = _wf_t(load64(info));
+    if (t == 0) { return _wf_fault("write texture: not a live texture"); }
+    if ((load64(t + 64) & WGPU_TEXTURE_USAGE_COPY_DST) == 0) { return _wf_fault("write texture: no COPY_DST usage"); }
+    if (load64(t + 56) != 1) { return _wf_fault("write texture: a multisampled texture"); }
+    if (_wf_has_depth(load64(t + 40)) == 1) { return _wf_fault("write texture: a depth aspect"); }
+    if (load32(info + 24) != WGPU_TEXTURE_ASPECT_ALL) { return _wf_fault("write texture: not every aspect"); }
+    var why = _wf_box_unfit(t, level, x, y, z, w, h, d);
+    if (why != 0) { return _wf_fault(why); }
+    var g = _wf_geom(load64(t + 40));
+    var bw = g & 0xFF;
+    var bh = (g >> 8) & 0xFF;
+    var bytes = g >> 16;
+    var cols = w / bw;
+    var rows = h / bh;
+    var bpr = load32(lay + 8);
+    var rpi = load32(lay + 12);
+    if (bpr < cols * bytes) { return _wf_fault("write texture: bytesPerRow is less than a row"); }
+    if (rpi < rows) { return _wf_fault("write texture: rowsPerImage is less than the rows"); }
+    if (load64(lay) + ((d - 1) * rpi + rows - 1) * bpr + cols * bytes > size) {
+        return _wf_fault("write texture: too few bytes");
+    }
+    if (load64(t + 72) == 0) { return 0; }
+    for (var k = 0; k < d; k = k + 1) { for (var r = 0; r < rows; r = r + 1) {
+            memcpy(_wf_at(t, level, z + k, x / bw, y / bh + r), data + load64(lay) + (k * rpi + r) * bpr, cols * bytes);
+        } }
+    return 0;
+}
+
+# A copy is checked when it is recorded; what it does happens at the submit.
+fn _wf_record(enc, kind): i64 {
+    if (_wf_nop >= WF_MAX_OP) { _wf_fault("the fake is out of copies"); return 0; }
+    var o = &_wf_op + _wf_nop * 128;
+    store64(o, enc);
+    store64(o + 8, kind);
+    _wf_nop = _wf_nop + 1;
+    return o + 16;
+}
+fn _wf_enc_fault(enc, why): i64 { _wf_enc_bad = enc; _wf_enc_why = why; return 0; }
+var _wf_enc_why = 0;
+
+fn _wf_t2t(enc, si, di, ext): i64 {
+    _wf_ncopy = _wf_ncopy + 1;
+    var s = _wf_t(load64(si));
+    var d = _wf_t(load64(di));
+    if (s == 0 || d == 0) { return _wf_enc_fault(enc, "copy: not a live texture"); }
+    if ((load64(s + 64) & WGPU_TEXTURE_USAGE_COPY_SRC) == 0) { return _wf_enc_fault(enc, "copy: no COPY_SRC usage"); }
+    if ((load64(d + 64) & WGPU_TEXTURE_USAGE_COPY_DST) == 0) { return _wf_enc_fault(enc, "copy: no COPY_DST usage"); }
+    if (_wf_unorm(load64(s + 40)) != _wf_unorm(load64(d + 40))) { return _wf_enc_fault(enc, "copy: formats"); }
+    if (load64(s + 56) != load64(d + 56)) { return _wf_enc_fault(enc, "copy: sample counts"); }
+    var w = load32(ext);
+    var h = load32(ext + 4);
+    var n = load32(ext + 8);
+    var why = _wf_box_unfit(s, load32(si + 8), load32(si + 12), load32(si + 16), load32(si + 20), w, h, n);
+    if (why == 0) {
+        why = _wf_box_unfit(d, load32(di + 8), load32(di + 12), load32(di + 16), load32(di + 20), w, h, n);
+    }
+    if (why != 0) { return _wf_enc_fault(enc, why); }
+    if (s == d && load32(si + 8) == load32(di + 8)) {
+        if (load32(si + 20) < load32(di + 20) + n && load32(di + 20) < load32(si + 20) + n) {
+            return _wf_enc_fault(enc, "copy: source and destination overlap in one texture");
+        }
+    }
+    # Past wgpu's own checks: it cuts the copy to the smaller of both levels (wgpu-hal 29.0.3, max_copy_size),
+    # and Vulkan then wants each side of the cut box to be whole blocks or to end at its level's edge, on both.
+    _wf_cut(s, d, load32(si + 8), load32(di + 8), load32(si + 12), load32(di + 12), w, 16, 0);
+    _wf_cut(s, d, load32(si + 8), load32(di + 8), load32(si + 16), load32(di + 16), h, 24, 8);
+    var o = _wf_record(enc, 1);
+    if (o == 0) { return 0; }
+    store64(o, load64(si));
+    store64(o + 8, load32(si + 8));
+    store64(o + 16, load32(si + 12));
+    store64(o + 24, load32(si + 16));
+    store64(o + 32, load32(si + 20));
+    store64(o + 40, load64(di));
+    store64(o + 48, load32(di + 8));
+    store64(o + 56, load32(di + 12));
+    store64(o + 64, load32(di + 16));
+    store64(o + 72, load32(di + 20));
+    store64(o + 80, w);
+    store64(o + 88, h);
+    store64(o + 96, n);
+    return 0;
+}
+fn _wf_cut(s, d, sl, dl, so, dp, n, off, shift): i64 {
+    var b = (_wf_geom(load64(s + 40)) >> shift) & 0xFF;
+    var sw = _wf_dim(load64(s + off), sl) - so;
+    var dw = _wf_dim(load64(d + off), dl) - dp;
+    var c = n;
+    if (c > sw) { c = sw; }
+    if (c > dw) { c = dw; }
+    if ((c % b) == 0) { return 0; }
+    if (c != sw || c != dw) { _wf_fault("copy: a cut block goes to a place where the level does not end (Vulkan)"); }
+    return 0;
+}
+
+fn _wf_t2b(enc, a): i64 {
+    _wf_ncopy = _wf_ncopy + 1;
+    var t = _wf_t(load64(a));
+    var b = _wf_b(load64(a + 32));
+    if (t == 0) { return _wf_enc_fault(enc, "copy: not a live texture"); }
+    if (b == 0) { return _wf_enc_fault(enc, "copy: not a live buffer"); }
+    if ((load64(t + 64) & WGPU_TEXTURE_USAGE_COPY_SRC) == 0) { return _wf_enc_fault(enc, "copy: no COPY_SRC usage"); }
+    if (load64(t + 56) != 1) { return _wf_enc_fault(enc, "copy: a multisampled texture"); }
+    var aspect = load32(a + 24);
+    var fmt = load64(t + 40);
+    var bytes = _wf_geom(fmt) >> 16;
+    if (_wf_has_depth(fmt) == 1) {
+        if (aspect == WGPU_TEXTURE_ASPECT_STENCIL_ONLY) {
+            if (_wf_has_stencil(fmt) == 0) { return _wf_enc_fault(enc, "copy: no stencil aspect"); }
+            bytes = 1;
+        } else {
+            if (fmt == 0x2E || fmt == 0x2F) { return _wf_enc_fault(enc, "copy: depth24plus depths are not copied"); }
+            if (_wf_has_stencil(fmt) == 1 && aspect != WGPU_TEXTURE_ASPECT_DEPTH_ONLY) {
+                return _wf_enc_fault(enc, "copy: one aspect at a time");
+            }
+        }
+    } elif (aspect != WGPU_TEXTURE_ASPECT_ALL) {
+        return _wf_enc_fault(enc, "copy: a colour texture has every aspect");
+    }
+    var w = load32(a + 56);
+    var h = load32(a + 60);
+    var d = load32(a + 64);
+    var level = load32(a + 8);
+    var why = _wf_box_unfit(t, level, load32(a + 12), load32(a + 16), load32(a + 20), w, h, d);
+    if (why != 0) { return _wf_enc_fault(enc, why); }
+    var bpr = load32(a + 48);
+    var rpi = load32(a + 52);
+    var g = _wf_geom(fmt);
+    var cols = w / (g & 0xFF);
+    var rows = h / ((g >> 8) & 0xFF);
+    if ((bpr & 255) != 0) { return _wf_enc_fault(enc, "copy: bytesPerRow is not a multiple of 256"); }
+    if (bpr < cols * bytes || rpi < rows) { return _wf_enc_fault(enc, "copy: bytesPerRow or rowsPerImage too small"); }
+    if (load64(a + 40) + ((d - 1) * rpi + rows - 1) * bpr + cols * bytes > load64(b + 8)) {
+        return _wf_enc_fault(enc, "copy: past the buffer's end");
+    }
+    var o = _wf_record(enc, 2);
+    if (o == 0) { return 0; }
+    store64(o, load64(a));
+    store64(o + 8, level);
+    store64(o + 16, load32(a + 12));
+    store64(o + 24, load32(a + 16));
+    store64(o + 32, load32(a + 20));
+    store64(o + 40, load64(a + 32));
+    store64(o + 48, load64(a + 40));
+    store64(o + 56, bpr);
+    store64(o + 64, rpi);
+    store64(o + 72, if (bytes == 1 && _wf_has_stencil(fmt) == 1) { 1 } else { 0 });
+    store64(o + 80, w);
+    store64(o + 88, h);
+    store64(o + 96, d);
+    return 0;
+}
+
+fn _wf_run(o, kind): i64 {
+    var s = _wf_t(load64(o));
+    if (s == 0) { return _wf_fault("submit: a texture was released"); }
+    var g = _wf_geom(load64(s + 40));
+    var bw = g & 0xFF;
+    var bh = (g >> 8) & 0xFF;
+    var bytes = g >> 16;
+    var cols = load64(o + 80) / bw;
+    var rows = load64(o + 88) / bh;
+    for (var k = 0; k < load64(o + 96); k = k + 1) { for (var r = 0; r < rows; r = r + 1) {
+            var from = _wf_at(s, load64(o + 8), load64(o + 32) + k, load64(o + 16) / bw, load64(o + 24) / bh + r);
+            if (kind == 1) {
+                var d = _wf_t(load64(o + 40));
+                if (d == 0) { return _wf_fault("submit: a texture was released"); }
+                var to = _wf_at(d, load64(o + 48), load64(o + 72) + k, load64(o + 56) / bw, load64(o + 64) / bh + r);
+                if (from != 0 && to != 0) { memcpy(to, from, cols * bytes); }
+            } else {
+                var b = _wf_b(load64(o + 40));
+                if (b == 0) { return _wf_fault("submit: a buffer was released"); }
+                var at = load64(b + 24) + load64(o + 48) + (k * load64(o + 64) + r) * load64(o + 56);
+                if (load64(o + 72) == 1) {
+                    memcpy(at, _wf_sat(s, load64(o + 8), load64(o + 32) + k, load64(o + 16), load64(o + 24) + r), cols);
+                } elif (from != 0) {
+                    memcpy(at, from, cols * bytes);
+                }
+            }
+        } }
+    return 0;
+}
+
+# ---- buffers, for a readback's staging ----
+fn _wf_create_buffer(device, d): i64 {
+    if (_wf_fails(8) == 1) { return 0; }
+    var at = 0 - 1;
+    for (var i = 0; i < _wf_nbuf; i = i + 1) { if (load64(&_wf_buf + i * 32) == 0) { if (at < 0) { at = i; } } }
+    if (at < 0) { at = _wf_nbuf; _wf_nbuf = _wf_nbuf + 1; }
+    if (at >= WF_MAX_BUF) { _wf_fault("the fake is out of buffers"); return 0; }
+    var n = load64(d + 32);
+    if (n > 268435456) { _wf_fault("create buffer: past 256 MiB"); return 0; }
+    if (_wf_mem_at + n > _WF_ARENA) { _wf_fault("the fake is out of memory"); return 0; }
+    var b = &_wf_buf + at * 32;
+    store64(b, 1);
+    store64(b + 8, n);
+    store64(b + 16, load64(d + 24));
+    store64(b + 24, _wf_mem + _wf_mem_at);
+    memset(_wf_mem + _wf_mem_at, 0xDB, n);   # what a copy leaves out must not look right
+    _wf_mem_at = (_wf_mem_at + n + 15) & (0 - 16);
+    _wf_live = _wf_live + 1;
+    return _WF_H_BUF + at;
+}
+fn _wf_release_buffer(h): i64 {
+    var b = _wf_b(h);
+    if (b == 0) { return _wf_fault("release buffer: not a live buffer"); }
+    store64(b, 0);
+    _wf_live = _wf_live - 1;
+    # The last store taken goes back at once: a readback's staging buffer lives for one call.
+    var end = load64(b + 24) + ((load64(b + 8) + 15) & (0 - 16));
+    if (end == _wf_mem + _wf_mem_at) { _wf_mem_at = load64(b + 24) - _wf_mem; }
+    return 0;
+}
+fn _wf_map(device, h, mode, off, size, status): i64 {
+    if (_wf_fails(10) == 1) { store64(status, 3); return 0; }
+    var b = _wf_b(h);
+    if (b == 0) { _wf_fault("map: not a live buffer"); return 0; }
+    if ((size & 3) != 0) { _wf_fault("map: a size off 4 bytes"); }
+    store64(status, WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS);
+    return 0;
+}
+fn _wf_mapped(h, off, size): i64 {
+    if (_wf_fails(11) == 1) { return 0; }
+    var b = _wf_b(h);
+    if (b == 0) { _wf_fault("mapped range: not a live buffer"); return 0; }
+    return load64(b + 24) + off;
+}
+
+# ---- encoders, passes, the queue ----
+fn _wf_encoder(device, label): i64 {
+    if (_wf_fails(26) == 1) { return 0; }
+    _wf_nenc = _wf_nenc + 1;
+    _wf_live = _wf_live + 1;
+    return _WF_H_ENC + _wf_nenc;
+}
+fn _wf_release_encoder(e): i64 { _wf_live = _wf_live - 1; return 0; }
+fn _wf_finish(enc, label): i64 {
+    if (_wf_fails(29) == 1) { return 0; }
+    if (enc == _wf_enc_bad) { _wf_fault(_wf_enc_why); _wf_enc_bad = 0; return 0; }
+    _wf_live = _wf_live + 1;
+    return _WF_H_CMD + (enc - _WF_H_ENC);
+}
+fn _wf_submit(queue, cmd): i64 {
+    if (queue != 0xD1) { _wf_fault("submit: not the queue"); }
+    _wf_nsubmit = _wf_nsubmit + 1;
+    _wf_live = _wf_live - 1;   # the launcher's shim releases what it submits
+    var enc = _WF_H_ENC + (cmd - _WF_H_CMD);
+    var kept = 0;
+    for (var i = 0; i < _wf_nop; i = i + 1) {
+        var o = &_wf_op + i * 128;
+        if (load64(o) == enc) {
+            _wf_run(o + 16, load64(o + 8));
+        } else {
+            if (kept != i) { memcpy(&_wf_op + kept * 128, o, 128); }
+            kept = kept + 1;
+        }
+    }
+    _wf_nop = kept;
+    return 0;
+}
+fn _wf_drop_cmd(cmd): i64 { _wf_live = _wf_live - 1; return 0; }
+
+# Why colour attachment `a` (WGPURenderPassColorAttachment, 72 B) is refused, or 0.
+fn _wf_color_unfit(a): i64 {
+    var v = _wf_v(load64(a + 8));
+    if (v == 0) { return "render pass: not a live view"; }
+    var t = _wf_t(load64(v + 8));
+    if (t == 0) { return "render pass: a view of a released texture"; }
+    if ((load64(t + 64) & WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT) == 0) { return "render pass: the texture's usage"; }
+    if (load64(v + 40) != 1 || load64(v + 56) != 1) { return "render pass: a view of one level and one layer"; }
+    if (load64(v + 24) == WGPU_TEXTURE_VIEW_DIMENSION_3D) {
+        if (load32(a + 16) >= _wf_z(t, load64(v + 32))) { return "render pass: depthSlice is past the level's slices"; }
+    } elif (load32(a + 16) != 0xFFFFFFFF) {
+        return "render pass: depthSlice without a 3D view";
+    }
+    if (load32(a + 32) == 0 || load32(a + 36) == 0) { return "render pass: a colour attachment loads and stores"; }
+    return 0;
+}
+# Why depth attachment `a` (48 B) is refused, or 0. Each aspect that the format has is either read-only or loads
+# and stores; one that it has not does neither.
+fn _wf_depth_unfit(a): i64 {
+    var v = _wf_v(load64(a + 8));
+    if (v == 0) { return "render pass: not a live depth view"; }
+    var t = _wf_t(load64(v + 8));
+    if (t == 0) { return "render pass: a depth view of a released texture"; }
+    var fmt = load64(t + 40);
+    if (_wf_has_depth(fmt) == 0) { return "render pass: the depth attachment has no depth"; }
+    if (load64(v + 64) != WGPU_TEXTURE_ASPECT_ALL && _wf_has_stencil(fmt) == 1) {
+        return "render pass: a view of one aspect is no attachment";
+    }
+    if (load32(a + 28) == 1) {
+        if (load32(a + 16) != 0 || load32(a + 20) != 0) { return "render pass: a read-only depth with operations"; }
+    } elif (load32(a + 16) == 0 || load32(a + 20) == 0) {
+        return "render pass: depth loads and stores, or is read-only";
+    }
+    if (_wf_has_stencil(fmt) == 0) {
+        if (load32(a + 32) != 0 || load32(a + 36) != 0) { return "render pass: stencil operations without a stencil"; }
+        return 0;
+    }
+    if (load32(a + 44) == 1) {
+        if (load32(a + 32) != 0 || load32(a + 36) != 0) { return "render pass: a read-only stencil with operations"; }
+    } elif (load32(a + 32) == 0 || load32(a + 36) == 0) {
+        return "render pass: the stencil loads and stores, or is read-only";
+    }
+    return 0;
+}
+fn _wf_begin(enc, args): i64 {
+    if (_wf_fails(58) == 1) { return 0; }
+    var a = load64(args);
+    var p = &_wf_pass + (_wf_npass & 255) * 64;
+    memset(p, 0, 64);
+    store64(p, enc);
+    for (var i = 0; i < load64(args + 8); i = i + 1) {
+        var why = _wf_color_unfit(a + i * 72);
+        if (why != 0) { _wf_enc_fault(enc, why); }
+    }
+    if (load64(args + 8) > 0) {
+        store64(p + 8, load64(a + 8));
+        store64(p + 16, load32(a + 16));
+        store64(p + 24, load32(a + 32));
+        store64(p + 32, load32(a + 36));
+    }
+    memset(&_wf_datt, 0, 48);
+    if (load64(args + 16) != 0) {
+        memcpy(&_wf_datt, load64(args + 16), 48);
+        var dwhy = _wf_depth_unfit(&_wf_datt);
+        if (dwhy != 0) { _wf_enc_fault(enc, dwhy); }
+    }
+    _wf_npass = _wf_npass + 1;
+    _wf_live = _wf_live + 1;
+    return 0xBE0000 + _wf_npass;
+}
+fn _wf_pass_rec(p): i64 { return &_wf_pass + ((p - 0xBE0001) & 255) * 64; }
+fn _wf_set_pipeline(p, pipe): i64 { store64(_wf_pass_rec(p) + 40, pipe); return 0; }
+fn _wf_set_group(p, i, g, n, offs): i64 { store64(_wf_pass_rec(p) + 48, g); return 0; }
+fn _wf_draw_fn(p, vc, ic, fv, fi): i64 {
+    store64(_wf_pass_rec(p) + 56, load64(_wf_pass_rec(p) + 56) + 1);
+    var d = &_wf_draw + (_wf_ndraw & 255) * 32;
+    store64(d, p - 0xBE0001);
+    store64(d + 8, vc);
+    store64(d + 16, ic);
+    store64(d + 24, fi);
+    _wf_ndraw = _wf_ndraw + 1;
+    return 0;
+}
+fn _wf_pass_release(p): i64 { _wf_live = _wf_live - 1; return 0; }
+
+# ---- bind groups, and what the blits need around them ----
+# A layout of texture, buffer and sampler entries (WGPUBindGroupLayoutEntry, 120 B: binding +8, the texture's view
+# dimension +84). Entries past the eighth are not kept.
+fn _wf_create_layout(device, d): i64 {
+    if (_wf_fails(18) == 1) { return 0; }
+    if (_wf_nlayout >= WF_MAX_LAYOUT) { _wf_fault("the fake is out of bind group layouts"); return 0; }
+    var l = &_wf_layout + _wf_nlayout * 136;
+    memset(l, 0, 136);
+    for (var i = 0; i < load64(d + 24); i = i + 1) {
+        if (i < 8) {
+            store64(l, i + 1);
+            store64(l + 8 + i * 16, load32(load64(d + 32) + i * 120 + 8));
+            store64(l + 16 + i * 16, load32(load64(d + 32) + i * 120 + 84));
+        }
+    }
+    _wf_nlayout = _wf_nlayout + 1;
+    _wf_live = _wf_live + 1;
+    return _WF_H_LAYOUT + _wf_nlayout - 1;
+}
+# The view dimension that layout `h` wants at `binding`, or 0 (no texture there, or a pipeline's own layout).
+fn _wf_wants_dim(h, binding): i64 {
+    var i = h - _WF_H_LAYOUT;
+    if (i < 0 || i >= _wf_nlayout) { return 0; }
+    var l = &_wf_layout + i * 136;
+    for (var k = 0; k < load64(l); k = k + 1) {
+        if (load64(l + 8 + k * 16) == binding) { return load64(l + 16 + k * 16); }
+    }
+    return 0;
+}
+fn _wf_create_group(device, d): i64 {
+    if (_wf_fails(20) == 1) { return 0; }
+    var e = load64(d + 40);
+    for (var i = 0; i < load64(d + 32); i = i + 1) {
+        var h = load64(e + i * 56 + 48);
+        if (h != 0) {
+            var v = _wf_v(h);
+            var t = 0;
+            var want = _wf_wants_dim(load64(d + 24), load32(e + i * 56 + 8));
+            if (v != 0) { t = _wf_t(load64(v + 8)); }
+            if (v == 0) {
+                _wf_fault("bind group: not a live view");
+            } elif (t == 0) {
+                _wf_fault("bind group: a view of a released texture");
+            } elif (_wf_has_stencil(load64(t + 40)) == 1 && load64(v + 64) == WGPU_TEXTURE_ASPECT_ALL) {
+                _wf_fault("bind group: a view of depth and stencil together");
+            } elif (want != 0 && want != load64(v + 24)) {
+                _wf_fault("bind group: the view's dimension is not the layout's");
+            }
+        }
+    }
+    _wf_ngroup = _wf_ngroup + 1;
+    _wf_live = _wf_live + 1;
+    return 0xBB0000 + _wf_ngroup;
+}
+fn _wf_create_module(device, d): i64 {
+    if (_wf_fails(16) == 1) { return 0; }
+    _wf_nmodule = _wf_nmodule + 1;
+    _wf_live = _wf_live + 1;
+    return 0x5D0000 + _wf_nmodule;
+}
+fn _wf_create_pipeline(device, d): i64 {
+    if (_wf_fails(52) == 1) { return 0; }
+    _wf_npipe = _wf_npipe + 1;
+    _wf_live = _wf_live + 1;
+    return 0x910000 + _wf_npipe;
+}
+fn _wf_get_layout(p, i): i64 { _wf_live = _wf_live + 1; return 0xB70000; }
+fn _wf_create_sampler(device, d): i64 {
+    memcpy(&_wf_samp, d, 64);
+    _wf_live = _wf_live + 1;
+    return 0x5A0000;
+}
+fn _wf_drop1(h): i64 { _wf_live = _wf_live - 1; return 0; }
+fn _wf_noop1(h): i64 { return 0; }
+fn _wf_has_feature(h, f): i64 {
+    if (f < 0 || f > 31) { return 0; }
+    return (_wf_feat >> f) & 1;
+}
+fn _wf_push(device, filter): i64 { _wf_scope = _wf_scope + 1; _wf_caught = 0; return 0; }
+fn _wf_say(buf, cap): i64 {
+    if (buf == 0) { return 0; }
+    var n = strlen(_wf_why);
+    if (n > cap - 1) { n = cap - 1; }
+    memcpy(buf, _wf_why, n);
+    store8(buf + n, 0);
+    return 0;
+}
+fn _wf_pop(device, buf, cap): i64 {
+    _wf_scope = _wf_scope - 1;
+    if (buf != 0) { store8(buf, 0); }
+    if (_wf_caught == 0) { return 1; }
+    _wf_caught = 0;
+    _wf_say(buf, cap);
+    return 2;
+}
+fn _wf_take(buf, cap, count): i64 {
+    if (count != 0) { store64(count, _wf_stray); }
+    if (buf != 0) { store8(buf, 0); }
+    if (_wf_stray == 0) { return 0; }
+    _wf_stray = 0;
+    _wf_say(buf, cap);
+    return 2;
+}
+
+# A zeroed context on the full wgpu backend with this table (WGPU_FN_COUNT x 8 bytes) behind it. BC, ETC2 and ASTC
+# are on, depth32float-stencil8 is off.
+fn wf_install(table, ctx): i64 {
+    if (_wf_mem == 0) { _wf_mem = alloc(_WF_ARENA); }
+    for (var i = 0; i < WGPU_FN_COUNT; i = i + 1) { store64(table + i * 8, &_wf_trap); }
+    store64(table + 8 * 8, &_wf_create_buffer);
+    store64(table + 10 * 8, &_wf_map);
+    store64(table + 11 * 8, &_wf_mapped);
+    store64(table + 12 * 8, &_wf_noop1);
+    store64(table + 15 * 8, &_wf_release_buffer);
+    store64(table + 16 * 8, &_wf_create_module);
+    store64(table + 18 * 8, &_wf_create_layout);
+    store64(table + 20 * 8, &_wf_create_group);
+    store64(table + 21 * 8, &_wf_drop1);
+    store64(table + 23 * 8, &_wf_drop1);
+    store64(table + 24 * 8, &_wf_drop1);
+    store64(table + 26 * 8, &_wf_encoder);
+    store64(table + 29 * 8, &_wf_finish);
+    store64(table + 34 * 8, &_wf_release_encoder);
+    store64(table + 35 * 8, &_wf_submit);
+    store64(table + 38 * 8, &_wf_has_feature);
+    store64(table + 44 * 8, &_wf_has_feature);
+    store64(table + 45 * 8, &_wf_create_texture);
+    store64(table + 46 * 8, &_wf_create_view);
+    store64(table + 47 * 8, &_wf_create_sampler);
+    store64(table + 48 * 8, &_wf_write);
+    store64(table + 49 * 8, &_wf_release_texture);
+    store64(table + 50 * 8, &_wf_release_view);
+    store64(table + 51 * 8, &_wf_drop1);
+    store64(table + 52 * 8, &_wf_create_pipeline);
+    store64(table + 53 * 8, &_wf_drop1);
+    store64(table + 58 * 8, &_wf_begin);
+    store64(table + 59 * 8, &_wf_set_pipeline);
+    store64(table + 60 * 8, &_wf_set_group);
+    store64(table + 61 * 8, &_wf_draw_fn);
+    store64(table + 62 * 8, &_wf_noop1);
+    store64(table + 63 * 8, &_wf_pass_release);
+    store64(table + 64 * 8, &_wf_t2b);
+    store64(table + 65 * 8, &_wf_get_layout);
+    store64(table + 73 * 8, &_wf_push);
+    store64(table + 74 * 8, &_wf_pop);
+    store64(table + 75 * 8, &_wf_take);
+    store64(table + 76 * 8, &_wf_drop_cmd);
+    store64(table + 77 * 8, &_wf_t2t);
+    memset(&_wf_tex, 0, WF_MAX_TEX * 96);
+    memset(&_wf_view, 0, WF_MAX_VIEW * 72);
+    memset(&_wf_buf, 0, WF_MAX_BUF * 32);
+    _wf_mem_at = 0;
+    _wf_ntex = 0;
+    _wf_nview = 0;
+    _wf_nbuf = 0;
+    _wf_nop = 0;
+    _wf_nenc = 0;
+    _wf_ngroup = 0;
+    _wf_nlayout = 0;
+    _wf_npipe = 0;
+    _wf_nmodule = 0;
+    _wf_live = 0;
+    _wf_scope = 0;
+    _wf_caught = 0;
+    _wf_enc_bad = 0;
+    _wf_fail_slot = 0 - 1;
+    _wf_feat = (1 << 4) | (1 << 6) | (1 << 7);
+    wf_count_from_0();
+    wgpu_ffi_init_table(table);
+    mabda_wgpu_launcher_slots(WGPU_FN_COUNT);
+    gpu_error_clear();
+    memset(ctx, 0, GPU_CONTEXT_SIZE);
+    store64(ctx + 8, 0xAD);
+    store64(ctx + 16, 0xD0);
+    store64(ctx + 24, 0xD1);
+    store64(ctx + 32, backend_wgpu_new());
+    return 0;
+}
+
+# Forget what was counted and logged so far. What exists stays.
+fn wf_count_from_0(): i64 {
+    _wf_nwrite = 0;
+    _wf_ncopy = 0;
+    _wf_nsubmit = 0;
+    _wf_npass = 0;
+    _wf_ndraw = 0;
+    _wf_bad = 0;
+    _wf_why = "";
+    _wf_stray = 0;
+    return 0;
+}
+
+fn wf_uninstall(): i64 {
+    wgpu_ffi_init_table(0);
+    mabda_wgpu_launcher_slots(0);
+    gpu_error_clear();
+    return 0;
+}

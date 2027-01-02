@@ -1,0 +1,625 @@
+# tests/tcyr/texture_3d.tcyr — 3D textures (4.6.0)
+#
+# gpu_texture_create_3d and what every other texture call does with one, on the wgpu that stores texels
+# (tests/tcyr/wgpu_fake.cyr): what is made, what is refused and why, and that the texels lie where a shader looks for
+# them. HW: programs/texture_3d_e2e.cyr.
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/tcyr/wgpu_fake.cyr"
+include "tests/tcyr/region_model.cyr"
+
+# A call that returned `rc` refused with `code` and `msg`; 0 for what a create returns.
+fn _t3_refused(rc, want, code, msg, what): i64 {
+    assert_eq(rc, want, what);
+    assert_eq(gpu_last_error(), code, "  its code");
+    assert_streq(gpu_last_error_message(), msg, "  its reason");
+    gpu_error_clear();
+    return 0;
+}
+# A pass on one colour target with a resolve target, 0 = none. Returns the pass.
+fn _t3_pass(ctx, target, resolve): i64 {
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, target, GPU_LOAD_LOAD, 0);
+    if (resolve != 0) { gpu_pass_desc_color_resolve(pd, 0, resolve); }
+    var p = gpu_render_pass_begin_desc(ctx, pd);
+    gpu_pass_desc_free(pd);
+    return p;
+}
+
+fn test_mip_level_count_3d() {
+    assert_eq(mip_level_count_3d(128, 128, 128), 8, "128 a side: 8 levels");
+    assert_eq(mip_level_count_3d(20, 12, 7), 5, "the longest side counts: the width");
+    assert_eq(mip_level_count_3d(5, 20, 7), 5, "  the height");
+    assert_eq(mip_level_count_3d(1, 1, 300), 9, "  the slices");
+    assert_eq(mip_level_count_3d(1, 1, 1), 1, "one texel: 1");
+    assert_eq(mip_level_count_3d(2048, 1, 2048), 12, "2048: 12");
+    return 0;
+}
+
+# What reaches wgpu for a texture of 20 x 12 x 7 with its whole chain, and what it says of itself.
+fn _t3_made(fmt, wfmt) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 20, 12, 7, fmt, 0);
+    assert_nonnull(t, "20 x 12 x 7 with its whole chain");
+    assert_eq(load32(&_wf_tdesc + 32), 3, "  a 3D texture");
+    assert_eq(load32(&_wf_tdesc + 44), 7, "  of 7 slices");
+    assert_eq(load32(&_wf_tdesc + 48), wfmt, "  in its format");
+    assert_eq(load32(&_wf_tdesc + 52), 5, "  with 5 levels");
+    assert_eq(load32(&_wf_vdesc + 28), 6, "  its view: 3D");
+    assert_eq(load32(&_wf_vdesc + 36), 5, "  over every level");
+    assert_eq(load32(&_wf_vdesc + 40), 0, "  from layer 0");
+    assert_eq(load32(&_wf_vdesc + 44), 1, "  one layer, for wgpu counts no slices there");
+    assert_eq(gpu_texture_width(&ctx, t), 20, "it says its width");
+    assert_eq(gpu_texture_height(&ctx, t), 12, "  its height");
+    assert_eq(gpu_texture_depth(&ctx, t), 7, "  its slices");
+    assert_eq(gpu_texture_levels(&ctx, t), 5, "  its levels");
+    assert_eq(gpu_texture_layers(&ctx, t), 1, "  and one layer");
+    assert_eq(gpu_texture_format(&ctx, t), fmt, "  and its format");
+    var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 1, 2, 0, 0);
+    assert_nonnull(v, "a view of levels 1 and 2");
+    assert_eq(gpu_texture_depth(&ctx, v), 3, "  3 slices at its first one");
+    assert_eq(gpu_texture_width(&ctx, v), 10, "  10 wide");
+    assert_eq(load32(&_wf_vdesc + 32), 1, "  from level 1");
+    assert_eq(load32(&_wf_vdesc + 44), 1, "  one layer");
+    var w = gpu_texture_view_create(&ctx, v, GPU_VIEW_3D, 1, 0, 0, 1);
+    assert_eq(gpu_texture_depth(&ctx, w), 1, "a view of the view: 1 slice at level 2");
+    assert_eq(load32(&_wf_vdesc + 32), 2, "  which is level 2 of the texture");
+    gpu_texture_view_release(&ctx, w);
+    gpu_texture_view_release(&ctx, v);
+    gpu_texture_release(&ctx, t);
+    assert_eq(gpu_texture_depth(&ctx, t), 0, "released: 0 slices");
+    assert_eq(gpu_texture_width(&ctx, t), 0, "  and no width");
+    # One slice is a 3D texture all the same.
+    var one = gpu_texture_create_3d(&ctx, 8, 8, 1, fmt, 1);
+    assert_eq(load32(&_wf_tdesc + 32), 3, "one slice: a 3D texture");
+    assert_eq(gpu_texture_depth(&ctx, one), 1, "  of depth 1");
+    assert_eq(gpu_texture_view_create(&ctx, one, GPU_VIEW_2D, 0, 1, 0, 1), 0, "  which is not seen as a 2D one");
+    gpu_texture_release(&ctx, one);
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    assert_eq(wf_live(), 0, "nothing left");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_create_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var tex = GPU_ERR_TEXTURE;
+    var fmt = GPU_ERR_FORMAT_UNSUPPORTED;
+    var r8 = MABDA_TEXFMT_R8;
+    _t3_refused(gpu_texture_create_3d(0, 8, 8, 8, r8, 1), 0, GPU_ERR_OTHER, "3D texture: null ctx", "null ctx");
+    _t3_refused(gpu_texture_create_3d(&ctx, 0, 8, 8, r8, 1), 0, tex, "3D texture: a side is not positive", "width 0");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 0 - 1, 8, r8, 1), 0, tex, "3D texture: a side is not positive",
+      "-1 high");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 0, r8, 1), 0, tex, "3D texture: a side is not positive", "no slice");
+    var past = "3D texture: a side is past MABDA_MAX_TEXTURE_DIM_3D (2048)";
+    _t3_refused(gpu_texture_create_3d(&ctx, 2049, 8, 8, r8, 1), 0, tex, past, "2049 wide");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 2049, 8, r8, 1), 0, tex, past, "2049 high");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 0x7FFFFFFFFFFFFFFF, r8, 1), 0, tex, past, "2^63 - 1 slices");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, 99, 1), 0, fmt, "texture: unknown format id", "format 99");
+    var plain = "3D texture: an uncompressed colour format is needed (no compressed and no depth format)";
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, MABDA_TEXFMT_BC7, 1), 0, fmt, plain, "BC7");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, MABDA_TEXFMT_DEPTH32F, 1), 0, fmt, plain, "a depth format");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, r8, 0 - 1), 0, tex, "3D texture: a negative mip_count",
+      "-1 levels");
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 16, r8, 6), 0, tex, "3D texture: mip_count is past the natural chain",
+      "6 levels of 8 x 8 x 16");
+    assert_eq(wf_textures(), 0, "none of them reached wgpu");
+    assert_nonnull(gpu_texture_create_3d(&ctx, 8, 8, 16, r8, 5), "5 levels: taken");
+    # wgpu's own refusal: its reason, and nothing left behind.
+    var live = wf_live();
+    wf_fail(46, 1);
+    assert_eq(gpu_texture_create_3d(&ctx, 8, 8, 8, r8, 1), 0, "wgpu makes no view");
+    assert_eq(wf_live(), live, "  the texture is released again");
+    assert_eq(_backend_wgpu_texture_create_3d(&ctx, 8, 8, 2049, r8, 1), 0, "a direct call past 2048 slices");
+    assert_eq(_backend_wgpu_texture_create_3d(&ctx, 8, 8, 8, r8, 9), 0, "a direct call past the chain");
+    assert_streq(gpu_last_error_message(), "create texture: levels past the natural chain", "  refused by wgpu itself");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_native_has_none() {
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    gpu_error_clear();
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    store64(&ctx + 32, backend_native_new());
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, MABDA_TEXFMT_RGBA8, 1), 0, ni, "3D texture: this backend has none",
+      "native AMD");
+    store64(&ctx + 32, backend_nvidia_new());
+    _t3_refused(gpu_texture_create_3d(&ctx, 8, 8, 8, MABDA_TEXFMT_RGBA8, 1), 0, ni, "3D texture: this backend has none",
+      "native NVIDIA");
+    return 0;
+}
+
+# What takes a 3D texture for a 2D one, or the other way round, is refused before wgpu, which would drop the pass or the
+# frame at its end.
+fn test_views_and_attachments() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 16, 16, 8, MABDA_TEXFMT_RGBA8, 1);
+    var flat = gpu_texture_create_2d_array(&ctx, 16, 16, MABDA_TEXFMT_RGBA8, 8);
+    var tex = GPU_ERR_TEXTURE;
+    var only = "texture view: a 3D texture is seen as GPU_VIEW_3D only";
+    _t3_refused(gpu_texture_view_create(&ctx, t, GPU_VIEW_2D, 0, 1, 0, 1), 0, tex, only, "a 2D view of a 3D texture");
+    _t3_refused(gpu_texture_view_create(&ctx, t, GPU_VIEW_2D_ARRAY, 0, 1, 0, 1), 0, tex, only, "a 2D array of it");
+    _t3_refused(gpu_texture_view_attachment(&ctx, t, 0, 0), 0, tex, only, "an attachment view of it");
+    _t3_refused(gpu_texture_view_create(&ctx, flat, GPU_VIEW_3D, 0, 1, 0, 1), 0, tex,
+      "texture view: GPU_VIEW_3D needs a 3D texture (gpu_texture_create_3d)", "a 3D view of an array");
+    _t3_refused(gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 0, 1, 0, 2), 0, tex,
+      "texture view: layer range past the texture's layers", "a 3D view of 2 layers");
+    _t3_refused(gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 0, 1, 3, 1), 0, tex,
+      "texture view: base layer past the texture's layers", "a 3D view from slice 3 on");
+    _t3_refused(_t3_pass(&ctx, t, 0), 0, tex, "render pass: a 3D texture is not an attachment", "a pass on one");
+    var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 0, 1, 0, 1);
+    _t3_refused(_t3_pass(&ctx, v, 0), 0, tex, "render pass: a 3D texture is not an attachment", "a pass on its view");
+    var ms = gpu_render_target_create(&ctx, 16, 16, MABDA_TEXFMT_RGBA8, 4);
+    _t3_refused(_t3_pass(&ctx, ms, v), 0, tex, "render pass: a 3D texture is not a resolve target",
+      "a resolve into it");
+    assert_eq(wf_passes(), 0, "no pass began");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# Point 3 of the issue: bound as texture_3d<f32>, with a sampler that repeats along all three axes.
+fn test_bound_as_texture_3d() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 16, 16, 16, MABDA_TEXFMT_R8, 0);
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_3D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    var layout = gpu_bind_group_layout_create(&ctx, l);
+    assert_nonnull(layout, "a layout with a texture_3d<f32>");
+    var s = gpu_sampler_object_create(&ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+    assert_nonnull(s, "a linear sampler that repeats");
+    assert_eq(load32(&_wf_samp + 24), 2, "  along x");
+    assert_eq(load32(&_wf_samp + 28), 2, "  along y");
+    assert_eq(load32(&_wf_samp + 32), 2, "  and along z");
+    assert_eq(load32(&_wf_samp + 44), 2, "  linear between the levels too");
+    var g = gpu_bind_group_new(layout);
+    gpu_bg_texture(g, 0, t);
+    gpu_bg_sampler(g, 1, s);
+    assert_nonnull(gpu_bind_group_create(&ctx, g), "the texture bound as it is");
+    assert_eq(wf_bad(), 0, "  which wgpu takes");
+    # The wrong kind is wgpu's to refuse, and its reason reaches the program.
+    var g2 = gpu_bind_group_new(layout);
+    gpu_bg_texture(g2, 0, gpu_texture_create_2d(&ctx, 16, 16, MABDA_TEXFMT_R8));
+    gpu_bg_sampler(g2, 1, s);
+    _t3_refused(gpu_bind_group_create(&ctx, g2), 0, GPU_ERR_VALIDATION,
+      "bind group: the view's dimension is not the layout's", "a 2D texture in the 3D layout");
+    wf_uninstall();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# writing and reading back
+# ---------------------------------------------------------------------------
+# One box of `t` at `level` written, and put into the model `mem` (every level, one after the other).
+var _t3_no = 0;
+fn _t3_level(t, mem, level): i64 {
+    var at = mem;
+    for (var l = 0; l < level; l = l + 1) { at = at + wf_level_bytes(t, l); }
+    return at;
+}
+fn _t3_put(t, mem, fmt, level, x, y, z, w, h, d, src): i64 {
+    var lw = mip_level_dim(20, level);
+    var bytes = rm_bytes(fmt);
+    return rm_put(_t3_level(t, mem, level), lw * bytes, lw * mip_level_dim(12, level) * bytes, fmt, x, y, z, w, h, d,
+      src);
+}
+fn _t3_box(ctx, t, mem, fmt, level, x, y, z, w, h, d, src): i64 {
+    var n = w * h * d * rm_bytes(fmt);
+    rm_noise(src, n);
+    if (gpu_texture_write_box(ctx, t, level, x, y, z, w, h, d, src, n) != 0) { _t3_no = _t3_no + 1; }
+    return _t3_put(t, mem, fmt, level, x, y, z, w, h, d, src);
+}
+fn _t3_same(t, mem): i64 {
+    var all = 0;
+    for (var l = 0; l < 5; l = l + 1) { all = all + wf_level_bytes(t, l); }
+    return memeq(wf_level(t, 0), mem, all);
+}
+
+# Points 1 and 2 of the issue in `fmt`: 20 x 12 x 7 with five levels, written in each of the four ways, read back
+# through a view of each level, then a box in the middle and random ones.
+fn _t3_written(fmt) {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var bytes = rm_bytes(fmt);
+    var t = gpu_texture_create_3d(&ctx, 20, 12, 7, fmt, 0);
+    var room = 20 * 12 * 7 * 8 * 2;
+    var src = alloc(room);
+    var got = alloc(room);
+    var mem = alloc(room);
+    memset(mem, 0, room);
+    _rm_seed = 3 + fmt;
+    # Level 0 in one call, level 1 slice by slice, level 2 in one call, the small ones as boxes.
+    var n0 = 20 * 12 * 7 * bytes;
+    rm_noise(src, n0);
+    assert_eq(gpu_texture_write(&ctx, t, src, n0), 0, "level 0, all 7 slices");
+    assert_eq(wf_writes(), 1, "  in one call");
+    assert_eq(wf_write_of(0, 6), 7, "  of 7 slices");
+    _t3_put(t, mem, fmt, 0, 0, 0, 0, 20, 12, 7, src);
+    for (var z = 0; z < 3; z = z + 1) {
+        rm_noise(src, 10 * 6 * bytes);
+        assert_eq(gpu_texture_write_layer_level(&ctx, t, z, 1, src, 10 * 6 * bytes), 0, "level 1, a slice");
+        _t3_put(t, mem, fmt, 1, 0, 0, z, 10, 6, 1, src);
+    }
+    rm_noise(src, 5 * 3 * bytes);
+    assert_eq(gpu_texture_write_level(&ctx, t, 2, src, 5 * 3 * bytes), 0, "level 2: its one slice");
+    _t3_put(t, mem, fmt, 2, 0, 0, 0, 5, 3, 1, src);
+    _t3_box(&ctx, t, mem, fmt, 3, 0, 0, 0, 2, 1, 1, src);
+    _t3_box(&ctx, t, mem, fmt, 4, 0, 0, 0, 1, 1, 1, src);
+    assert_eq(_t3_same(t, mem), 1, "every level holds what was written");
+    for (var l = 0; l < 5; l = l + 1) {
+        var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, l, 1, 0, 0);
+        memset(got, 0, room);
+        assert_eq(gpu_texture_read(&ctx, v, got, wf_level_bytes(t, l)), 0, "a level read back through its view");
+        assert_eq(memeq(got, _t3_level(t, mem, l), wf_level_bytes(t, l)), 1, "  all its slices");
+        gpu_texture_view_release(&ctx, v);
+    }
+    _t3_box(&ctx, t, mem, fmt, 0, 6, 5, 2, 5, 4, 3, src);
+    assert_eq(_t3_same(t, mem), 1, "a box in the middle, and every other texel as it was");
+    assert_eq(wf_write_of(wf_writes() - 1, 3) * 10 + wf_write_of(wf_writes() - 1, 6), 23,
+      "  slices 2 to 4 in one call");
+    rm_noise(src, 3 * 2 * bytes);
+    assert_eq(gpu_texture_write_rect(&ctx, t, 6, 0, 17, 10, 3, 2, src, 3 * 2 * bytes), 0,
+      "a rectangle of the last slice");
+    _t3_put(t, mem, fmt, 0, 17, 10, 6, 3, 2, 1, src);
+    assert_eq(_t3_same(t, mem), 1, "  in its corner");
+    var r: i64[6];
+    var wrong = 0;
+    for (var i = 0; i < 300; i = i + 1) {
+        var level = rm_rand(5);
+        rm_pick(&r, fmt, mip_level_dim(20, level), mip_level_dim(12, level), mip_level_dim(7, level));
+        _t3_box(&ctx, t, mem, fmt, level, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24), load64(&r + 32),
+          load64(&r + 40), src);
+        if (_t3_same(t, mem) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(_t3_no, 0, "every box taken");
+    assert_eq(wrong, 0, "after each of 300 random boxes: its texels, and every other one as it was");
+    assert_eq(gpu_texture_read(&ctx, t, got, n0), 0, "the texture itself reads its first level");
+    assert_eq(memeq(got, mem, n0), 1, "  all slices of it");
+    gpu_texture_release(&ctx, t);
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    assert_eq(wf_live(), 0, "nothing left");
+    wf_uninstall();
+    return 0;
+}
+
+fn test_write_read_refusals() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var b[512];
+    memset(&b, 0, 512);
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 8, 8, 4, MABDA_TEXFMT_R8, 3);
+    var tex = GPU_ERR_TEXTURE;
+    var buf = GPU_ERR_BUFFER;
+    var size = "texture write: n is not the level's tight size";
+    _t3_refused(gpu_texture_write(&ctx, t, &b, 64), buf, buf, size, "one slice's size for the whole level");
+    _t3_refused(gpu_texture_write_level(&ctx, t, 1, &b, 16), buf, buf, size, "  for level 1");
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 0, 0, &b, 256), buf, buf, size, "the whole level's for a slice");
+    var slice = "texture write: the slice is outside the level's slices";
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 4, 0, &b, 64), tex, tex, slice, "slice 4 of 4");
+    _t3_refused(gpu_texture_write_layer_level(&ctx, t, 2, 1, &b, 16), tex, tex, slice,
+      "slice 2 of level 1, which has 2");
+    var outside = "texture write: the region leaves the level";
+    _t3_refused(gpu_texture_write_rect(&ctx, t, 1, 2, 0, 0, 1, 1, &b, 1), tex, tex, outside, "slice 1 of level 2");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 3, 1, 1, 2, &b, 2), tex, tex, outside,
+      "two slices from the last");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0, 1, 1, 0, &b, 1), tex, tex,
+      "texture write: a side of the region is not positive", "no slice");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0, 2, 2, 2, &b, 4), buf, buf,
+      "texture write: n is not the region's tight size", "one slice's size for two");
+    assert_eq(wf_writes(), 0, "none of them reached wgpu");
+    var read = "texture read: n must be the level's width x height x slices x bytes per texel";
+    _t3_refused(gpu_texture_read(&ctx, t, &b, 64), buf, buf, read, "a read of one slice's size");
+    _t3_refused(_wgpu_tex_read_sub(&ctx, t, 1, 0, &b, 64), tex, tex,
+      "texture read: the layer is past the texture's layers", "a read of slice 1 alone: a level is read whole");
+    assert_eq(wf_submits(), 0, "no copy submitted");
+    wf_uninstall();
+    return 0;
+}
+
+# 1024 x 1024 x 600 texels of RGBA8 are 2.3 GiB, and wgpu 29 counts the offsets of unpadded rows in 32 bits: the write
+# goes in ten calls of at most 64 slices, 256 MiB. No byte of the source is read here.
+fn test_large_write() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 1024, 1024, 600, MABDA_TEXFMT_RGBA8, 1);
+    var slice = 1024 * 1024 * 4;
+    assert_eq(gpu_texture_write(&ctx, t, 0x10000, 600 * slice), 0, "2.3 GiB");
+    assert_eq(wf_writes(), 10, "  in ten calls");
+    var wrong = 0;
+    for (var i = 0; i < 10; i = i + 1) {
+        if (wf_write_of(i, 3) != i * 64) { wrong = wrong + 1; }
+        if (wf_write_of(i, 6) != if (i < 9) { 64 } else { 24 }) { wrong = wrong + 1; }
+        if (wf_write_of(i, 7) != 0x10000 + i * 64 * slice) { wrong = wrong + 1; }
+        if (wf_write_of(i, 8) != wf_write_of(i, 6) * slice) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "  each from its slice and its bytes");
+    assert_eq(gpu_texture_write_box(&ctx, t, 0, 0, 0, 100, 1024, 1024, 65, 0x10000, 65 * slice), 0,
+      "65 slices from 100");
+    assert_eq(wf_write_of(10, 3) * 1000 + wf_write_of(10, 6), 100064, "  64 of them from 100");
+    assert_eq(wf_write_of(11, 3) * 1000 + wf_write_of(11, 6), 164001, "  and the last from 164");
+    # wgpu keeps each row in 256 bytes at the least, so that is what counts: one texel a row makes 2 KiB a slice here
+    # and 512 KiB there.
+    var thin = gpu_texture_create_3d(&ctx, 1, 2048, 2048, MABDA_TEXFMT_R8, 1);
+    wf_count_from_0();
+    assert_eq(gpu_texture_write(&ctx, thin, alloc(4194304), 4194304), 0, "1 x 2048 x 2048 of one byte");
+    assert_eq(wf_writes(), 4, "  in four calls");
+    assert_eq(wf_write_of(3, 3) * 10000 + wf_write_of(3, 6), 15360512, "  of 512 slices, the last from 1536");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# A readback larger than the device's largest buffer. One texel a row makes it large only in the padding:
+# 1 x 2048 x 2048 of R8 is 4 MiB tight and 1 GiB in rows of 256 bytes, so it goes in four copies of 512 slices. The
+# fake copies only the first byte of each slice into the staging memory, for the rest of it is not looked at.
+var _lr_stage = 0;
+var _lr_n = 0;
+var _lr_size = 0;
+fn _lr_buffer(device, d): i64 { _lr_size = load64(d + 32); return 0xB7; }
+fn _lr_map(device, b, mode, off, size, status): i64 { store64(status, WGPU_BUFFER_MAP_ASYNC_STATUS_SUCCESS); return 0; }
+fn _lr_range(b, off, size): i64 { return _lr_stage; }
+fn _lr_mark(z): i64 { return (z * 7 + z / 512 * 31 + 3) & 0xFF; }   # no two copies have the same
+fn _lr_copy(enc, a): i64 {
+    for (var k = 0; k < load32(a + 64); k = k + 1) {
+        store8(_lr_stage + k * load32(a + 52) * load32(a + 48), _lr_mark(load32(a + 20) + k));
+    }
+    _lr_n = _lr_n + 1;
+    return 0;
+}
+fn test_large_read() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    store64(&table + 8 * 8, &_lr_buffer);
+    store64(&table + 10 * 8, &_lr_map);
+    store64(&table + 11 * 8, &_lr_range);
+    store64(&table + 15 * 8, &_wf_noop1);
+    store64(&table + 64 * 8, &_lr_copy);
+    _lr_stage = alloc(268435456);
+    var t = gpu_texture_create_3d(&ctx, 1, 2048, 2048, MABDA_TEXFMT_R8, 1);
+    var got = alloc(2048 * 2048);
+    assert_eq(gpu_texture_read(&ctx, t, got, 2048 * 2048), 0, "1 x 2048 x 2048 read");
+    assert_eq(_lr_n, 4, "  in four copies");
+    assert(_lr_size <= 268435456, "  through a buffer of at most 256 MiB");
+    assert_eq(wf_submits(), 4, "  each submitted");
+    var wrong = 0;
+    for (var z = 0; z < 2048; z = z + 1) { if (load8(got + z * 2048) != _lr_mark(z)) { wrong = wrong + 1; } }
+    assert_eq(wrong, 0, "  every slice in its place");
+    # A copy that fails on the way ends the read with its reason, and the buffer and the encoders are given back.
+    wf_fail(26, 3);
+    _t3_refused(gpu_texture_read(&ctx, t, got, 2048 * 2048), GPU_ERR_OTHER, GPU_ERR_OTHER,
+      "texture read: no command encoder", "the third copy gets no encoder");
+    assert_eq(_lr_n, 6, "  after two");
+    wf_uninstall();
+    return 0;
+}
+
+# A copy takes all slices, between two levels that have as many.
+fn test_copies() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    _rm_seed = 11;
+    var a = gpu_texture_create_3d(&ctx, 20, 12, 14, MABDA_TEXFMT_RGBA8, 3);
+    var b = gpu_texture_create_3d(&ctx, 10, 6, 7, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    rm_noise(wf_level(a, 0), wf_level_bytes(a, 0) + wf_level_bytes(a, 1));
+    var v = gpu_texture_view_create(&ctx, a, GPU_VIEW_3D, 1, 1, 0, 0);
+    assert_eq(gpu_texture_copy(&ctx, v, b), 0, "level 1 (10 x 6 x 7) into a texture of that size");
+    assert_eq(wf_copies(), 1, "  in one copy");
+    assert_eq(memeq(wf_level(b, 0), wf_level(a, 1), 10 * 6 * 7 * 4), 1, "  all 7 slices");
+    var c = gpu_texture_create_3d(&ctx, 20, 12, 14, MABDA_TEXFMT_RGBA8, 1);
+    assert_eq(gpu_texture_copy_rect(&ctx, a, 3, 2, c, 5, 6, 4, 3), 0, "a rectangle of every slice");
+    var wrong = 0;
+    for (var z = 0; z < 14; z = z + 1) {
+        for (var y = 0; y < 12; y = y + 1) {
+            for (var x = 0; x < 20; x = x + 1) {
+                var want = 0;
+                if (x >= 5 && x < 9 && y >= 6 && y < 9) {
+                    want = load32(wf_slice(a, 0, z) + ((y - 4) * 20 + x - 2) * 4);
+                }
+                if (load32(wf_slice(c, 0, z) + (y * 20 + x) * 4) != want) { wrong = wrong + 1; }
+            }
+        }
+    }
+    assert_eq(wrong, 0, "  each in its own slice, and nothing beside it");
+    var tex = GPU_ERR_TEXTURE;
+    var other = "texture copy: a 3D texture goes to a 3D texture with as many slices, and nothing else does";
+    var n = wf_copies();
+    var flat = gpu_texture_create_2d_array(&ctx, 20, 12, MABDA_TEXFMT_RGBA8, 14);
+    _t3_refused(gpu_texture_copy(&ctx, a, b), tex, tex, other, "14 slices to 7");
+    _t3_refused(gpu_texture_copy(&ctx, a, flat), tex, tex, other, "a 3D texture to an array");
+    _t3_refused(gpu_texture_copy(&ctx, flat, c), tex, tex, other, "an array to a 3D texture");
+    var one = gpu_texture_create_3d(&ctx, 20, 12, 1, MABDA_TEXFMT_RGBA8, 1);
+    _t3_refused(gpu_texture_copy(&ctx, one, flat), tex, tex, other, "a 3D texture of one slice to an array");
+    _t3_refused(gpu_texture_copy_rect(&ctx, a, 18, 0, c, 0, 0, 3, 1), tex, tex,
+      "texture copy: the rectangle leaves the source", "past the source");
+    assert_eq(wf_copies(), n, "no refusal reached wgpu");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+# Generated levels: a pass for each slice of each smaller level, drawn with its number as the first instance. What
+# the passes draw only a card can show (programs/texture_3d_e2e.cyr).
+fn test_generated_levels() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var t = gpu_texture_create_3d(&ctx, 20, 12, 15, MABDA_TEXFMT_R8, 0);
+    var live = wf_live();
+    assert_eq(gpu_texture_generate_mipmaps(&ctx, t), 0, "20 x 12 x 15: 4 smaller levels");
+    assert_eq(wf_passes(), 7 + 3 + 1 + 1, "  a pass a slice: 7, 3, 1 and 1");
+    assert_eq(wf_submits(), 1, "  in one submit");
+    assert_eq(wf_draws(), 12, "  a draw each");
+    var wrong = 0;
+    var i = 0;
+    for (var level = 1; level < 5; level = level + 1) {
+        for (var k = 0; k < mip_level_dim(15, level); k = k + 1) {
+            if (wf_pass_of(i, 2) != k) { wrong = wrong + 1; }        # depthSlice
+            if (wf_draw_of(i, 3) != k) { wrong = wrong + 1; }        # first instance
+            if (wf_draw_of(i, 0) != i) { wrong = wrong + 1; }
+            if (wf_draw_of(i, 1) != 3) { wrong = wrong + 1; }
+            if (wf_pass_of(i, 3) != WGPU_LOAD_OP_CLEAR) { wrong = wrong + 1; }
+            if (k > 0 && wf_pass_of(i, 1) != wf_pass_of(i - 1, 1)) { wrong = wrong + 1; }   # one view a level
+            if (k > 0 && wf_pass_of(i, 6) != wf_pass_of(i - 1, 6)) { wrong = wrong + 1; }   # one bind group a level
+            i = i + 1;
+        }
+    }
+    assert_eq(wrong, 0, "  each into its slice, which the draw names");
+    assert_eq(_wf_ngroup, 4, "  a bind group a level");
+    assert_eq(load32(&_wf_vdesc + 28), WGPU_TEXTURE_VIEW_DIMENSION_3D, "  through 3D views");
+    assert_eq(load32(&_wf_vdesc + 32), 4, "  the last of them of level 4");
+    assert_eq(load32(&_wf_vdesc + 36), 1, "  and of no other");
+    assert_eq(wf_bad(), 0, "  which wgpu takes");
+    assert_eq(_wf_nmodule, 1, "  one shader module");
+    assert_eq(_wf_npipe, 1, "  and one pipeline");
+    assert_eq(wf_live(), live + 3, "  what is kept: the module, the pipeline and the sampler");
+    gpu_texture_generate_mipmaps(&ctx, t);
+    assert_eq(wf_live(), live + 3, "a second call makes nothing new");
+    # Every format that a 3D texture takes, where the 2D blit takes five of them.
+    for (var f = 0; f < MABDA_TEXFMT_COUNT; f = f + 1) {
+        if (mabda_texfmt_is_color_target(f)) {
+            var v = gpu_texture_create_3d(&ctx, 4, 4, 4, f, 0);
+            assert_eq(gpu_texture_generate_mipmaps(&ctx, v), 0, "a format's levels");
+            gpu_texture_release(&ctx, v);
+        }
+    }
+    assert_eq(_wf_npipe, 8, "a pipeline for each of the 8 formats");
+    assert_eq(_wf_nmodule, 1, "  from one module");
+    var flat = gpu_texture_create_2d_rgba8_mipped(&ctx, 8, 8, 0);
+    assert_eq(gpu_texture_generate_mipmaps(&ctx, flat), 0, "a 2D texture beside them");
+    assert_eq(wf_pass_of(wf_passes() - 1, 2), 0xFFFFFFFF, "  names no slice");
+    assert_eq(_wf_nmodule * 10 + _wf_npipe, 29, "  and has a module and a pipeline of its own");
+    gpu_texture_release(&ctx, flat);
+    # A step that wgpu refuses ends the call with its reason; nothing is submitted, and everything is given back.
+    live = wf_live();
+    var n = wf_submits();
+    wf_fail(46, 3);
+    _t3_refused(gpu_texture_generate_mipmaps(&ctx, t), GPU_ERR_TEXTURE, GPU_ERR_TEXTURE,
+      "generate mipmaps: wgpu made no view of a level", "no view for level 2");
+    wf_fail(20, 2);
+    _t3_refused(gpu_texture_generate_mipmaps(&ctx, t), GPU_ERR_OTHER, GPU_ERR_OTHER,
+      "generate mipmaps: wgpu made no bind group", "no bind group");
+    wf_fail(58, 4);
+    _t3_refused(gpu_texture_generate_mipmaps(&ctx, t), GPU_ERR_OTHER, GPU_ERR_OTHER,
+      "generate mipmaps: wgpu began no pass", "no pass for the fourth slice");
+    wf_fail(26, 1);
+    _t3_refused(gpu_texture_generate_mipmaps(&ctx, t), GPU_ERR_OTHER, GPU_ERR_OTHER,
+      "generate mipmaps: no command encoder", "no encoder");
+    assert_eq(wf_submits(), n, "  none of them submitted");
+    assert_eq(wf_live(), live, "  nor left anything");
+    var view = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 0, 2, 0, 0);
+    _t3_refused(gpu_texture_generate_mipmaps(&ctx, view), GPU_ERR_TEXTURE, GPU_ERR_TEXTURE,
+      "generate mipmaps: pass the texture, not a view", "a view");
+    gpu_texture_view_release(&ctx, view);
+    gpu_texture_release(&ctx, t);
+    _wgpu_render_state_release(&ctx);
+    assert_eq(wf_live(), 0, "the context gone: both modules, nine pipelines and the sampler too");
+    wf_uninstall();
+    return 0;
+}
+
+# The third number is a layer, a face or a slice, and "depth" a number of slices or a depth value: each call keeps
+# them apart, and a number that is far too large, or below 0, is none of them.
+fn test_seams() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    var b[256];
+    memset(&b, 0, 256);
+    wf_install(&table, &ctx);
+    wf_feature(3, 1);
+    var tex = GPU_ERR_TEXTURE;
+    var big = 0x7FFFFFFFFFFFFFFF;
+    var outside = "texture write: the region leaves the level";
+    var level = "texture write: the level is outside the texture's mip levels";
+    var t = gpu_texture_create_3d(&ctx, 16, 16, 16, MABDA_TEXFMT_RGBA8, 0);
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0, 4, 4, big, &b, 64), tex, tex, outside, "2^63 - 1 slices");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, big, 4, 4, 2, &b, 64), tex, tex, outside,
+      "from slice 2^63 - 1");
+    _t3_refused(gpu_texture_write_box(&ctx, t, 0, 0, 0, 0 - 1, 4, 4, 1, &b, 64), tex, tex, outside, "slice -1");
+    _t3_refused(gpu_texture_write_rect(&ctx, t, 0, 0x100000000, 0, 0, 4, 4, &b, 64), tex, tex, level, "level 2^32");
+    _t3_refused(gpu_texture_write_rect(&ctx, t, 0x100000000, 0, 0, 0, 4, 4, &b, 64), tex, tex, outside, "slice 2^32");
+    var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 1, 2, 0, 0);
+    _t3_refused(gpu_texture_write_rect(&ctx, v, 8, 0, 0, 0, 4, 4, &b, 64), tex, tex, outside, "slice 8 of a view's 8");
+    _t3_refused(gpu_texture_write_rect(&ctx, v, 4, 1, 0, 0, 4, 4, &b, 64), tex, tex, outside,
+      "  and 4 of 4 a level on");
+    _t3_refused(gpu_texture_view_create_aspect(&ctx, t, GPU_ASPECT_DEPTH_ONLY, GPU_VIEW_3D, 0, 0, 0, 0), 0, tex,
+      "texture view: the format has no depth", "the depth values of a colour texture that has slices");
+    var fmt = GPU_ERR_FORMAT_UNSUPPORTED;
+    _t3_refused(gpu_texture_create_3d(&ctx, 16, 16, 16, MABDA_TEXFMT_DEPTH32F_STENCIL8, 1), 0, fmt,
+      "3D texture: an uncompressed colour format is needed (no compressed and no depth format)", "a 3D depth buffer");
+    var ds = gpu_render_target_create(&ctx, 16, 16, MABDA_TEXFMT_DEPTH24PLUS_STENCIL8, 1);
+    var dv = gpu_texture_view_depth_only(&ctx, ds);
+    assert_eq(gpu_texture_depth(&ctx, dv), 1, "gpu_texture_depth of a view of depths: 1 slice");
+    assert_eq(_wgpu_tex_is_3d(dv), 0, "  which is no 3D texture");
+    assert_eq(_wgpu_tex_aspect(v), 0, "a 3D view shows every aspect");
+    var flat = gpu_texture_create_2d_array(&ctx, 16, 16, MABDA_TEXFMT_RGBA8, 16);
+    _t3_refused(gpu_texture_write_level(&ctx, flat, 0, &b, 16 * 1024), GPU_ERR_BUFFER, GPU_ERR_BUFFER,
+      "texture write: n is not the level's tight size", "an array's level 0 is its layer 0, not all 16 layers");
+    gpu_texture_release(&ctx, t);
+    _t3_refused(gpu_texture_write_rect(&ctx, t, 0, 0, 0, 0, 4, 4, &b, 64), tex, tex,
+      "texture write: the texture was released (or is a surface frame already shown)", "a released 3D texture");
+    assert_eq(wf_writes() + wf_bad(), 0, "nothing reached wgpu");
+    wf_uninstall();
+    return 0;
+}
+
+# The records come from the pool and go back to it: a thousand textures with a view each take no memory.
+fn test_records_pooled() {
+    var table[672];   # WGPU_FN_COUNT (84) x 8
+    var ctx[216];
+    wf_install(&table, &ctx);
+    var first = 0;
+    for (var i = 0; i < 1100; i = i + 1) {
+        if (i == 100) { first = _mabda_used(); }
+        var t = gpu_texture_create_3d(&ctx, 4, 4, 4, MABDA_TEXFMT_R8, 0);
+        var v = gpu_texture_view_create(&ctx, t, GPU_VIEW_3D, 1, 1, 0, 0);
+        gpu_texture_view_release(&ctx, v);
+        gpu_texture_release(&ctx, t);
+    }
+    assert_eq(_mabda_used() - first, 0, "1,000 more textures and views: 0 bytes");
+    var flat = gpu_texture_create_2d(&ctx, 4, 4, MABDA_TEXFMT_R8);
+    assert_eq(gpu_texture_depth(&ctx, flat), 1, "a 2D texture in a record that was a 3D one's: depth 1");
+    assert_nonnull(gpu_texture_view_create(&ctx, flat, GPU_VIEW_2D, 0, 1, 0, 1), "  and it is seen as 2D");
+    assert_eq(wf_bad(), 0, "nothing for wgpu to refuse");
+    wf_uninstall();
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_mip_level_count_3d();
+    _t3_made(MABDA_TEXFMT_R8, 0x01);
+    _t3_made(MABDA_TEXFMT_RGBA8, 0x16);
+    _t3_made(MABDA_TEXFMT_RGBA16F, 0x28);
+    test_create_refusals();
+    test_native_has_none();
+    test_views_and_attachments();
+    test_bound_as_texture_3d();
+    _t3_written(MABDA_TEXFMT_R8);
+    _t3_written(MABDA_TEXFMT_RGBA8);
+    _t3_written(MABDA_TEXFMT_RGBA16F);
+    _t3_written(MABDA_TEXFMT_R16F);
+    test_write_read_refusals();
+    test_large_write();
+    test_large_read();
+    test_copies();
+    test_generated_levels();
+    test_seams();
+    test_records_pooled();
+    return assert_summary();
+}

@@ -841,6 +841,9 @@ fn test_backend_is_complete_detects_missing_slot() {
     assert_eq(backend_is_complete(b), 0,
       "v0..328 filled but texture_info (656) still zero");
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_INFO, &_backend_smoke_sentinel);
+    assert_eq(backend_is_complete(b), 0,
+      "texture_write_region (680) still zero");   # 4.6.0
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION, &_backend_smoke_sentinel);
     assert_eq(backend_is_complete(b), 1,
       "every walked slot set -> complete");
     # Wiping write_level, bind_for_sample_layer or texture_info drops completeness.
@@ -2199,6 +2202,82 @@ fn test_gpu_texture_create_2d_array_dispatch() {
     return 0;
 }
 
+# 4.6.0: a create that refuses returns 0 and records its code and reason.
+fn _bk_refused(tex, code, msg, what): i64 {
+    assert_eq(tex, 0, what);
+    assert_eq(gpu_last_error(), code, "  its code");
+    assert_streq(gpu_last_error_message(), msg, "  its reason");
+    gpu_error_clear();
+    return 0;
+}
+
+var _am_count = 0;
+var _am_got: i64[6];
+fn _am_cap(ctx, w, h, fmt, layers, mips) {
+    _am_count = _am_count + 1;
+    store64(&_am_got, w);
+    store64(&_am_got + 8, h);
+    store64(&_am_got + 16, fmt);
+    store64(&_am_got + 24, layers);
+    store64(&_am_got + 32, mips);
+    return 0xA2;
+}
+
+# 4.6.0: an array with levels. One level goes to the slot that made arrays before, more to the new one.
+fn test_gpu_texture_create_2d_array_mipped_dispatch() {
+    var b = backend_new();
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY, &_aa_ar_cap);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY_MIPPED, &_am_cap);
+    var ctx[216];
+    memset(&ctx, 0, GPU_CONTEXT_SIZE);
+    store64(&ctx + 32, b);
+    _am_count = 0;
+    _aa_ar_count = 0;
+    assert_eq(gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_BC7, 3, 5), 0xA2, "5 levels: new slot");
+    assert_eq(load64(&_am_got), 64, "  width");
+    assert_eq(load64(&_am_got + 8), 32, "  height");
+    assert_eq(load64(&_am_got + 16), MABDA_TEXFMT_BC7, "  format");
+    assert_eq(load64(&_am_got + 24), 3, "  layers");
+    assert_eq(load64(&_am_got + 32), 5, "  levels");
+    gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_RGBA8, 3, 0);
+    assert_eq(load64(&_am_got + 32), 7, "0 levels: the whole chain of 64 x 32");
+    assert_eq(_aa_ar_count, 0, "the old slot not asked so far");
+    assert_eq(gpu_texture_create_2d_array_mipped(&ctx, 64, 32, MABDA_TEXFMT_RGBA8, 8, 1), 0xA1, "1 level: old slot");
+    assert_eq(_aa_ar_layers, 8, "  with the layers");
+    assert_eq(gpu_texture_create_2d_array_mipped(&ctx, 1, 1, MABDA_TEXFMT_RGBA8, 2, 0), 0xA1, "1 x 1: 1 level");
+    _am_count = 0;
+    _aa_ar_count = 0;
+    gpu_error_clear();
+    _bk_refused(gpu_texture_create_2d_array_mipped(0, 64, 64, MABDA_TEXFMT_RGBA8, 4, 2), GPU_ERR_OTHER,
+      "texture: null ctx", "null ctx");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 0, 64, MABDA_TEXFMT_RGBA8, 4, 2), GPU_ERR_TEXTURE,
+      "texture: a dimension is not positive", "width 0");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 8193, MABDA_TEXFMT_RGBA8, 4, 2), GPU_ERR_TEXTURE,
+      "texture: a dimension is past 8192", "height 8193");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 0, 2), GPU_ERR_TEXTURE,
+      "texture: an array needs at least 1 layer", "no layer");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 257, 2), GPU_ERR_TEXTURE,
+      "texture: layers is past MABDA_MAX_TEXTURE_ARRAY_LAYERS (256)", "257 layers");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, 99, 4, 2), GPU_ERR_FORMAT_UNSUPPORTED,
+      "texture: unknown format id", "format 99");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 4, 0 - 1), GPU_ERR_TEXTURE,
+      "texture: a negative mip_count", "-1 levels");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 4, 8), GPU_ERR_TEXTURE,
+      "texture: mip_count is past the natural chain", "8 levels of 64 x 64");
+    assert_eq(_am_count + _aa_ar_count, 0, "no refusal reached a slot");
+    # The native backends as they are: AMD's arrays have one level, NVIDIA has none.
+    var ni = GPU_ERR_NOT_IMPLEMENTED;   #skip-lint
+    store64(&ctx + 32, backend_native_new());
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 4, 2), ni,
+      "texture: this backend's arrays have one level (pass mip_count 1)", "native AMD, 2 levels");
+    store64(&ctx + 32, backend_nvidia_new());
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 4, 2), ni,
+      "texture: this backend has no array create", "native NVIDIA, 2 levels");
+    _bk_refused(gpu_texture_create_2d_array_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 4, 1), ni,
+      "texture: this backend has no array create", "native NVIDIA, 1 level");
+    return 0;
+}
+
 fn test_gpu_texture_create_cube_dispatch() {
     _aa_cu_count = 0;
     var b = backend_new();
@@ -2674,6 +2753,7 @@ fn main() {
     test_gpu_texture_write_level_dispatch();
     test_gpu_texture_create_2d_fmt_mipped_dispatch();
     test_gpu_texture_create_2d_array_dispatch();
+    test_gpu_texture_create_2d_array_mipped_dispatch();
     test_gpu_texture_create_cube_dispatch();
     test_gpu_texture_write_layer_level_dispatch();
     test_gpu_caps_native_texture_array_cube();

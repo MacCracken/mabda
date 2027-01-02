@@ -2024,6 +2024,14 @@ fn _backend_native_queue_barrier(ctx, src_queue, dst_queue): i64 {
     return 0;
 }
 
+# 4.6.0: the storage creates take every format that mabda knows, a row of blocks after the other. A depth format with
+# a stencil has two things a texel, and its block is the depth alone, so a texture of it would lose the stencil
+# without a word. (The sampleable creates refuse it for want of a T#, the targets for want of any depth.)
+fn _native_refuse_stencil(): i64 {
+    return _native_create_refuse(GPU_ERR_FORMAT_UNSUPPORTED,
+      "native AMD has no depth or stencil: a depth-stencil format is not stored");
+}
+
 # Texture slots — real impls (Step 5.6). Wraps the Step 5.1 + 5.2
 # primitives. Linear-layout GTT textures are CPU-accessible via the
 # mmap'd address — write/read of a linear one collapse to a host copy
@@ -2060,6 +2068,7 @@ fn _backend_native_texture_create_2d_fmt(ctx, width, height, fmt): i64 {
     }
     var logical = mabda_texfmt_data_size(fmt, width, height);
     if (logical == 0) { return 0; }                    # unknown format id
+    if (mabda_texfmt_has_stencil(fmt) == 1) { return _native_refuse_stencil(); }   # 4.6.0
     var fd = native_ctx_fd(ctx);
     # v3.1 M.1(c): a unique VA range for this texture from the per-context region.
     var bo_size = _native_align_up(logical, _NATIVE_TEXTURE_VA_ALIGN);   # v3.4.3: 64 KiB GEM_VA span
@@ -2502,6 +2511,7 @@ fn _backend_native_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mip_cou
     if (height <= 0) { return 0; }
     if (mip_count < 1) { return 0; }
     if (mabda_texfmt_block_bytes(fmt) == 0) { return 0; }   # unknown format id
+    if (mabda_texfmt_has_stencil(fmt) == 1) { return _native_refuse_stencil(); }   # 4.6.0
     if (validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0) {
         return 0;
     }
@@ -2794,6 +2804,13 @@ fn _native_dma_submit_oneshot(ctx, slot, h_lin, h_tiled, sdma_bytes): i64 {
 # failure records its reason (_native_fail_with; the codes are unchanged). They were
 # bare codes, so a loader passing one through left an older error on the channel.
 fn _native_texture_tiled_copy(ctx, tex, host, n, detile, slice): i64 {
+    return _native_texture_tiled_part_copy(ctx, tex, host, n, detile, slice, 0, 0, 0, 0);
+}
+
+# 4.6.0: the same for `cols` x `rows` blocks at block (col, row) of the slice; 0 x 0 is all of it. The staging BO
+# holds the part alone, and `n` is the part's size. A part of a slice has not run on a card: the one caller
+# that asks for one stands behind _NATIVE_TILED_REGIONS until it has.
+fn _native_texture_tiled_part_copy(ctx, tex, host, n, detile, slice, col, row, cols, rows): i64 {
     var fmt = native_tex_fmt(tex);
     var w = load32(tex + NATIVE_TEX_FIELD_WIDTH);
     var h = load32(tex + NATIVE_TEX_FIELD_HEIGHT);
@@ -2801,10 +2818,14 @@ fn _native_texture_tiled_copy(ctx, tex, host, n, detile, slice): i64 {
     if (native_tex_tiled_params(fmt, w, h, &tp) != 0) {
         return _native_fail_with(GPU_ERR_TEXTURE, "tiled copy (native AMD): not a compressed surface of a valid size");
     }
-    var wb = load64(&tp +  0);
-    var hb = load64(&tp +  8);
-    var bb = load64(&tp + 48);
-    if (n != wb * hb * bb) {
+    if (cols == 0 && rows == 0) {
+        cols = load64(&tp + 0);
+        rows = load64(&tp + 8);
+    }
+    if (cols < 1 || rows < 1 || col < 0 || row < 0 || cols > load64(&tp) - col || rows > load64(&tp + 8) - row) {
+        return _native_fail_with(GPU_ERR_TEXTURE, "tiled copy (native AMD): the part leaves the surface");
+    }
+    if (n != cols * rows * load64(&tp + 48)) {
         return _native_fail_with(GPU_ERR_BUFFER, "tiled copy (native AMD): n is not the surface's block footprint");
     }
 
@@ -2838,7 +2859,7 @@ fn _native_texture_tiled_copy(ctx, tex, host, n, detile, slice): i64 {
     }
     var ib_addr = native_ctx_ib_slot_addr(ctx, slot);
     memset(ib_addr, 0, _NATIVE_IB_SIZE);   # SDMA: a zero dword is a NOP
-    var sdma_bytes = native_tex_build_tiled_copy_packet(ib_addr, tex, stage_va, detile, slice);
+    var sdma_bytes = _native_tex_build_tiled_part_packet(ib_addr, tex, stage_va, detile, slice, col, row, cols, rows);
     var rc = 0 - 1;
     if (sdma_bytes > 0) {
         rc = _native_dma_submit_oneshot(ctx, slot, stage_h,
@@ -3110,6 +3131,75 @@ fn _backend_native_texture_write_layer_level(ctx, tex, layer, level, src, n): i6
     var stride = native_tex_row_pitch(tex) * load32(tex + NATIVE_TEX_FIELD_HEIGHT);
     if (stride <= 0) { stride = per_slice; }
     _native_tex_rows_io(tex, addr + layer * stride, src, n, 0);   # 4.5.3: was the stdlib byte-loop memcpy
+    return 0;
+}
+
+# 4.6.0, BACKEND_SLOT_TEXTURE_WRITE_REGION: `rq` (_TEX_RQ_*) is a region that _gpu_texture_write_region
+# (src/texture.cyr) has checked against the texture. A LINEAR surface takes it a row of blocks at a
+# time through the CPU mapping, once the context's queued GPU work is done, as every write here:
+#   level 0    rows native_tex_row_pitch apart (padded in what is sampled or drawn into), layer k
+#              k * pitch * height past the first
+#   level > 0  of a chain: at native_tex_level_offset, its rows tight
+# A compressed storage texture or chain is linear too, a row of blocks where the others have a row
+# of texels. What is between the rows is not touched.
+# A tiled surface (compressed and sampleable) is not a row of anything to the CPU. A region that is
+# one or more whole layers goes the way of write_layer_level, the copy engine. A part of a layer goes
+# there too, with the corner in the packet (_native_texture_tiled_part_copy), once _NATIVE_TILED_REGIONS
+# is 1. It is 0, and such a part is refused, because no card has run that packet yet. To prove it, set
+# it to 1 and run `make test-native-texture-rect-e2e`, whose part C then writes parts of tiled BC7 layers; when
+# that is green, keep the 1 and take the refusal out.
+const _NATIVE_TILED_REGIONS = 0;
+fn _backend_native_texture_write_region(ctx, rq): i64 {
+    var tex = load64(rq + _TEX_RQ_TEX);
+    var level = load64(rq + _TEX_RQ_LEVEL);
+    var z = load64(rq + _TEX_RQ_Z);
+    var d = load64(rq + _TEX_RQ_D);
+    var src = load64(rq + _TEX_RQ_SRC);
+    var addr = load64(tex + NATIVE_TEX_FIELD_ADDR);
+    if (addr == 0) {
+        return _native_fail_with(GPU_ERR_TEXTURE, "texture write (native AMD): the texture has no mapping");
+    }
+    var fmt = native_tex_fmt(tex);
+    var width = load32(tex + NATIVE_TEX_FIELD_WIDTH);
+    var height = load32(tex + NATIVE_TEX_FIELD_HEIGHT);
+    var bw = mabda_texfmt_block_width(fmt);
+    var bh = mabda_texfmt_block_height(fmt);
+    var bytes = mabda_texfmt_block_bytes(fmt);
+    var cols = mabda_texfmt_blocks_for_dim(load64(rq + _TEX_RQ_W), bw);
+    var rows = mabda_texfmt_blocks_for_dim(load64(rq + _TEX_RQ_H), bh);
+    if (cols * rows * bytes == 0) {
+        return _native_fail_with(GPU_ERR_TEXTURE, "texture write (native AMD): the texture's format is invalid");
+    }
+    var tiled = native_tex_sw_mode(tex) != GFX9_SW_MODE_LINEAR;
+    if (tiled && _NATIVE_TILED_REGIONS == 0) {
+        var part = 0;
+        if (cols != mabda_texfmt_blocks_for_dim(width, bw)) { part = 1; }
+        if (rows != mabda_texfmt_blocks_for_dim(height, bh)) { part = 1; }
+        if (part == 1) {
+            return _native_fail_with(GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+              "native AMD writes a tiled (compressed sampleable) layer whole, not a part of it");
+        }
+    }
+    var qr = _native_quiesce(ctx);
+    if (qr != 0) { return _native_tex_io_refuse_wait(qr); }
+    var row = cols * bytes;
+    if (tiled) {
+        for (var k = 0; k < d; k = k + 1) {
+            var rc = _native_texture_tiled_part_copy(ctx, tex, src + k * row * rows, row * rows, 0, z + k,
+              load64(rq + _TEX_RQ_X) / bw, load64(rq + _TEX_RQ_Y) / bh, cols, rows);
+            if (rc != 0) { return rc; }
+        }
+        return 0;
+    }
+    var pitch = native_tex_row_pitch(tex);
+    if (level > 0) {
+        pitch = mabda_texfmt_blocks_for_dim(mip_level_dim(width, level), bw) * bytes;
+        addr = addr + native_tex_level_offset(fmt, width, height, level);
+    }
+    addr = addr + load64(rq + _TEX_RQ_Y) / bh * pitch + load64(rq + _TEX_RQ_X) / bw * bytes;
+    for (var k = 0; k < d; k = k + 1) {
+        _native_copy_rows(addr + (z + k) * pitch * height, pitch, src + k * row * rows, row, row, rows);
+    }
     return 0;
 }
 
@@ -4323,6 +4413,8 @@ fn backend_native_new(): i64 {
       &_backend_native_texture_create_cube);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL,
       &_backend_native_texture_write_layer_level);
+    backend_set_slot(b, BACKEND_SLOT_TEXTURE_WRITE_REGION,
+      &_backend_native_texture_write_region);   # 4.6.0
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_READ,
       &_backend_native_texture_read);
     backend_set_slot(b, BACKEND_SLOT_TEXTURE_RELEASE,
@@ -5082,6 +5174,16 @@ fn native_tex_tiled_params(fmt, width, height, out): i64 {
 # unreachable past native_tex_tiled_params, whose 8192 cap keeps wb, hb <= 2048).
 # Callers test `> 0`.
 fn native_tex_build_tiled_copy_packet(buf, tex, lin_va, detile, slice): i64 {
+    var tp[56];
+    if (native_tex_tiled_params(native_tex_fmt(tex), load32(tex + NATIVE_TEX_FIELD_WIDTH),
+        load32(tex + NATIVE_TEX_FIELD_HEIGHT), &tp) != 0) { return 0 - 1; }
+    return _native_tex_build_tiled_part_packet(buf, tex, lin_va, detile, slice, 0, 0, load64(&tp), load64(&tp + 8));
+}
+
+# 4.6.0: the same for `cols` x `rows` blocks at block (col, row) of the slice. The linear side holds the part
+# alone, tight: its pitch is `cols`. The surface's own numbers (its extent, its epitch, where the slice
+# lies) are those of the whole; for the whole slice the packet is the one that it was, word for word.
+fn _native_tex_build_tiled_part_packet(buf, tex, lin_va, detile, slice, col, row, cols, rows): i64 {
     var fmt = native_tex_fmt(tex);
     var w = load32(tex + NATIVE_TEX_FIELD_WIDTH);
     var h = load32(tex + NATIVE_TEX_FIELD_HEIGHT);
@@ -5099,8 +5201,8 @@ fn native_tex_build_tiled_copy_packet(buf, tex, lin_va, detile, slice): i64 {
     var sw = native_tex_sw_mode(tex);
     # epitch = awb-1 (see CONTRACT); ext/copy region + linear pitch in BLOCKS
     # (the tiled element); linear slice = wb*hb blocks; dim = 2D(1).
-    return native_sdma_build_copy_tiled(buf, tiled_va, lin_va,
-      esize, sw, 1, awb - 1, wb, hb, wb, wb * hb, wb, hb, detile);
+    return native_sdma_build_copy_tiled_at(buf, tiled_va, col, row, lin_va,
+      esize, sw, 1, awb - 1, wb, hb, cols, cols * rows, cols, rows, detile);
 }
 
 # Byte offset of mip `level` within the contiguous chain (the sum of the

@@ -210,6 +210,11 @@ long wgpu_shim_request_device(WGPUAdapter adapter, long* result_ptr) {
         feats[nfeat++] = (WGPUFeatureName)WGPUNativeFeature_ShaderF64;
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery))
         feats[nfeat++] = WGPUFeatureName_TimestampQuery;
+    // 4.6.0: Depth32FloatStencil8, so MABDA_TEXFMT_DEPTH32F_STENCIL8 (32-bit depths with a stencil)
+    // can be made. A launcher without this line still has the 24-bit format, which needs no feature;
+    // gpu_ctx_supports_depth_format tells a program which ones it has.
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8))
+        feats[nfeat++] = WGPUFeatureName_Depth32FloatStencil8;
     // v4.1.0 / wgpu-native v29.0.1.1: WGPUNativeFeature_SpirvShaderPassthrough is
     // GONE from wgpu.h. It was not renamed — its old slot 0x00030017 is left
     // UNASSIGNED (ClearTexture, commented out at 0x00030016 in v29.0.0.0, is now
@@ -426,7 +431,13 @@ long wgpu_shim_surface_get_capabilities(WGPUSurface surface, WGPUAdapter adapter
 // WGPUStringView BY VALUE, hence the shim; one shim instead of nine slots.
 //   target: 0 = WGPUCommandEncoder, 1 = WGPURenderPassEncoder, 2 = WGPUComputePassEncoder
 //   op:     0 = push group (label), 1 = pop group, 2 = insert marker (label)
+//           256 + n, on a render pass only (4.6.0): set the stencil reference to n, 0 .. 255;
+//           the label is not read
 // Returns 0, or -1 for an unknown target/op (nothing is called).
+// The stencil reference is no debug mark. It is here so that it needs no slot of its own: a slot
+// more would make every consumer rebuild its launcher, and a launcher from 4.3.0 to 4.5.8 answers -1
+// to an op that it does not know, which mabda reports as GPU_ERR_FFI_SYMBOL. The number travels in
+// `op`, never in `label`: those launchers read `label` as text before they look at `op`.
 long wgpu_shim_debug_op(long target, void* encoder, long op, const char* label) {
     WGPUStringView sv = { label, mabda_label_len(label) };
     if (!encoder) return -1;
@@ -440,6 +451,10 @@ long wgpu_shim_debug_op(long target, void* encoder, long op, const char* label) 
         if (op == 0) { wgpuRenderPassEncoderPushDebugGroup(p, sv); return 0; }
         if (op == 1) { wgpuRenderPassEncoderPopDebugGroup(p); return 0; }
         if (op == 2) { wgpuRenderPassEncoderInsertDebugMarker(p, sv); return 0; }
+        if (op >= 256 && op < 512) {
+            wgpuRenderPassEncoderSetStencilReference(p, (uint32_t)(op - 256));
+            return 0;
+        }
     } else if (target == 2) {
         WGPUComputePassEncoder p = (WGPUComputePassEncoder)encoder;
         if (op == 0) { wgpuComputePassEncoderPushDebugGroup(p, sv); return 0; }

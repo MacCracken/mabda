@@ -7,6 +7,7 @@ include "src/lib.cyr"
 include "lib/assert.cyr"
 include "tests/tcyr/compiler_common.cyr"
 include "tests/tcyr/spirv_ranga_kernels.cyr"
+include "tests/tcyr/region_model.cyr"
 
 fn test_native_ioc_encode_directions() {
     # dir lives in bits 30-31. Each direction swaps bit patterns there.
@@ -1693,6 +1694,25 @@ fn test_native_texture_create_2d_fmt_guards() {
     assert_eq(_backend_native_texture_create_2d_rgba8(&ctx, 16, 8193), 0, "RGBA8 8193 tall -> 0");
     assert_eq(_backend_native_texture_create_2d_fmt_mipped(&ctx, 64, 64, MABDA_TEXFMT_RGBA8, 8), 0,
       "a mipped create past the natural chain (7 levels) -> 0");
+    # 4.6.0: a depth format with a stencil, whose block is the depth alone, is stored by neither create.
+    for (var f = MABDA_TEXFMT_DEPTH24PLUS_STENCIL8; f <= MABDA_TEXFMT_DEPTH32F_STENCIL8; f = f + 1) {
+        for (var k = 0; k < 5; k = k + 1) {
+            gpu_error_clear();
+            var made = 1;
+            if (k == 0) { made = _backend_native_texture_create_2d_fmt(&ctx, 8, 8, f); }
+            if (k == 1) { made = _backend_native_texture_create_2d_fmt_mipped(&ctx, 8, 8, f, 2); }
+            if (k == 2) { made = _backend_native_texture_create_2d_sampleable(&ctx, 8, 8, f); }
+            if (k == 3) { made = _backend_native_texture_create_2d_array(&ctx, 8, 8, f, 2); }
+            if (k == 4) { made = _backend_native_texture_create_cube(&ctx, 8, f, 1); }
+            assert_eq(made, 0, "a depth-stencil format: refused");
+            assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "  its code");
+            if (k < 2) {
+                assert_streq(gpu_last_error_message(),
+                  "native AMD has no depth or stencil: a depth-stencil format is not stored", "  its reason");
+            }
+        }
+    }
+    gpu_error_clear();
     assert_eq(native_ctx_tex_va_next(&ctx), 0, "every refusal above is before any VA");
     assert_eq(native_ctx_va_free(&ctx), 0, "nor was the VA free list ever made");
     # The public primitives refuse before GEM_CREATE: fd -1, so a size that reached the
@@ -2233,6 +2253,153 @@ fn test_native_layer_write_mipped_level0() {
     assert_eq(_backend_native_texture_write_layer_level(&ctx, &tex, 0, 0, &src, 64), GPU_ERR_BUFFER,
       "level 1's size: refused");
     gpu_error_clear();
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# 4.6.0: gpu_texture_write_rect / _write_box on native AMD
+# ---------------------------------------------------------------------------
+# An idle context on the native backend, so that the public calls run: info, the one rule, the filler.
+fn _nr_ctx(ctx): i64 {
+    memset(ctx, 0, GPU_CONTEXT_SIZE);
+    store64(ctx, 0 - 1);   # fd -1: an ioctl that a call reaches refuses with EBADF
+    store64(ctx + 32, backend_native_new());
+    return 0;
+}
+
+# A texture record over `mem`: `levels` of a chain, or `layers` (0 = no array). `t_va` != 0: sampleable, so padded rows.
+fn _nr_tex(t, mem, fmt, w, h, levels, layers, t_va): i64 {
+    memset(t, 0, NATIVE_TEX_STRUCT_SIZE);
+    store64(t + NATIVE_TEX_FIELD_HANDLE, 9);
+    store64(t + NATIVE_TEX_FIELD_VA, _NATIVE_TEXTURE_VA_BASE);
+    store64(t + NATIVE_TEX_FIELD_ADDR, mem);
+    store64(t + NATIVE_TEX_FIELD_SIZE, rm_size(fmt, w, h, 1));
+    store32(t + NATIVE_TEX_FIELD_WIDTH, w);
+    store32(t + NATIVE_TEX_FIELD_HEIGHT, h);
+    store32(t + NATIVE_TEX_FIELD_MIP_COUNT, levels);
+    store32(t + NATIVE_TEX_FIELD_FMT, fmt);
+    native_tex_set_t_va(t, t_va);
+    if (layers != 0) { native_tex_set_slice_count(t, layers); }
+    return 0;
+}
+
+# Random regions of `t` against the model, all `size` bytes of its memory compared after each, the padding between the
+# rows and the levels too. `pitch` is what level 0's rows are apart; a chain's other levels have tight rows, each
+# level 256-byte aligned behind the one before.
+fn _nr_rounds(t, mem, size, fmt, w, h, levels, layers, pitch, rounds, what) {
+    var ctx[216];
+    _nr_ctx(&ctx);
+    var model = alloc(size);
+    var src = alloc(w * h * 8 * layers);
+    rm_noise(mem, size);
+    memcpy(model, mem, size);
+    var r: i64[6];
+    var wrong = 0;
+    var refused = 0;
+    for (var i = 0; i < rounds; i = i + 1) {
+        var level = rm_rand(levels);
+        var lw = mip_level_dim(w, level);
+        var lh = mip_level_dim(h, level);
+        rm_pick(&r, fmt, lw, lh, layers);
+        # The first rounds are the issue's own: the whole level, then a block in each corner and in the middle.
+        if (i < 6) {
+            level = 0;
+            store64(&r, 0);
+            store64(&r + 8, 0);
+            store64(&r + 16, layers - 1);
+            store64(&r + 24, if (i == 0) { w } else { rm_bw(fmt) });
+            store64(&r + 32, if (i == 0) { h } else { rm_bh(fmt) });
+            store64(&r + 40, 1);
+            if (i == 2 || i == 4) { store64(&r, (rm_blocks(w, rm_bw(fmt)) - 1) * rm_bw(fmt)); }
+            if (i == 3 || i == 4) { store64(&r + 8, (rm_blocks(h, rm_bh(fmt)) - 1) * rm_bh(fmt)); }
+            if (i == 5) {
+                store64(&r, rm_blocks(w, rm_bw(fmt)) / 2 * rm_bw(fmt));
+                store64(&r + 8, rm_blocks(h, rm_bh(fmt)) / 2 * rm_bh(fmt));
+            }
+        }
+        var n = rm_size(fmt, load64(&r + 24), load64(&r + 32), load64(&r + 40));
+        rm_noise(src, n);
+        if (gpu_texture_write_box(&ctx, t, level, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+            load64(&r + 32), load64(&r + 40), src, n) != 0) { refused = refused + 1; }
+        var at = 0;
+        var p = pitch;
+        for (var l = 0; l < level; l = l + 1) {
+            at = (at + rm_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l), 1) + 255) / 256 * 256;
+        }
+        if (level > 0) { p = rm_size(fmt, mip_level_dim(w, level), 1, 1); }
+        rm_put(model + at, p, pitch * h, fmt, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+          load64(&r + 32), load64(&r + 40), src);
+        if (memeq(model, mem, size) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(refused, 0, what);
+    assert_eq(wrong, 0, "  after each region: its texels, and every other byte as it was");
+    return 0;
+}
+
+fn test_native_texture_write_region() {
+    var t[64];
+    var size = 65536;
+    var mem = alloc(size);
+    _rm_seed = 4600;
+    _nr_tex(&t, mem, MABDA_TEXFMT_RGBA8, 36, 11, 1, 5, 0x200100);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_RGBA8, 36, 11, 1, 5, 256, 300, "a sampleable array: rows 256 bytes apart");
+    _nr_tex(&t, mem, MABDA_TEXFMT_RGBA8, 36, 11, 1, 0, 0);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_RGBA8, 36, 11, 1, 1, 144, 200, "a storage texture: tight rows");
+    _nr_tex(&t, mem, MABDA_TEXFMT_RGBA16F, 13, 9, 4, 0, 0);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_RGBA16F, 13, 9, 4, 1, 104, 300, "a chain with odd sides, RGBA16F");
+    _nr_tex(&t, mem, MABDA_TEXFMT_BC7, 50, 30, 6, 0, 0);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_BC7, 50, 30, 6, 1, 208, 300, "a stored BC7 chain with cut blocks");
+    _nr_tex(&t, mem, MABDA_TEXFMT_ASTC_6X6, 50, 30, 1, 0, 0);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_ASTC_6X6, 50, 30, 1, 1, 144, 200, "a stored ASTC 6x6 texture");
+    _nr_tex(&t, mem, MABDA_TEXFMT_RGBA8, 36, 11, 0, 0, 0);
+    store64(&t + NATIVE_RT_FIELD_VA, _NATIVE_RT_VA_BASE);
+    _nr_rounds(&t, mem, size, MABDA_TEXFMT_RGBA8, 36, 11, 1, 1, 256, 200, "a render target: rows 256 bytes apart");
+    return 0;
+}
+
+fn _nr_refused(rc, code, msg, what): i64 {
+    assert_eq(rc, code, what);
+    assert_eq(gpu_last_error(), code, "  its code recorded");
+    assert_streq(gpu_last_error_message(), msg, "  its reason");
+    gpu_error_clear();
+    return 0;
+}
+
+# What native AMD alone refuses, and that a refusal writes nothing. The shared refusals are target_tier's.
+fn test_native_texture_write_region_refusals() {
+    var ctx[216];
+    _nr_ctx(&ctx);
+    var mem[2048];
+    memset(&mem, 0x11, 2048);
+    var src[256];
+    memset(&src, 0x22, 256);
+    var t[64];
+    _nr_tex(&t, &mem, MABDA_TEXFMT_BC7, 16, 8, 1, 3, 0x200100);
+    native_tex_set_sw_mode(&t, GFX9_SW_MODE_64KB_S);
+    gpu_error_clear();
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 1, 0, 4, 4, 4, 4, &src, 16), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "native AMD writes a tiled (compressed sampleable) layer whole, not a part of it",
+      "a part of a tiled layer");
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 1, 0, 0, 0, 16, 4, &src, 64), GPU_ERR_NOT_IMPLEMENTED,   #skip-lint
+      "native AMD writes a tiled (compressed sampleable) layer whole, not a part of it",
+      "whole rows, but not all of them");
+    # A whole tiled layer is the copy engine's, as write_layer_level's: without a device it gets as far as the staging.
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 1, 0, 0, 0, 16, 8, &src, 128), GPU_ERR_OTHER,
+      "tiled copy (native AMD): the staging BO could not be created", "a whole tiled layer goes to the copy engine");
+    _nr_tex(&t, &mem, MABDA_TEXFMT_RGBA8, 8, 8, 1, 0, 0);
+    store64(&t + NATIVE_TEX_FIELD_ADDR, 0);
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write (native AMD): the texture has no mapping", "no mapping");
+    store64(&t + NATIVE_TEX_FIELD_HANDLE, 0);
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the texture was released (or is a surface frame already shown)", "a released one");
+    _nr_tex(&t, &mem, MABDA_TEXFMT_RGBA8, 8, 8, 1, 0, 0);
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 1, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the region leaves the level", "layer 1 of a texture without layers");
+    _nr_refused(gpu_texture_write_rect(&ctx, &t, 0, 1, 0, 0, 1, 1, &src, 4), GPU_ERR_TEXTURE,
+      "texture write: the level is outside the texture's mip levels", "level 1 of 1");
+    for (var i = 0; i < 2048; i = i + 1) { if (load8(&mem + i) != 0x11) { store8(&src, 0x33); } }
+    assert_eq(load8(&src), 0x22, "no refusal wrote a byte");
     return 0;
 }
 
@@ -3249,6 +3416,125 @@ fn test_native_tex_build_tiled_copy_packet() {
     store32(&tex + NATIVE_TEX_FIELD_FMT, MABDA_TEXFMT_RGBA8);
     assert_eq(native_tex_build_tiled_copy_packet(&pkt, &tex, 0, 0, 0), 0 - 1,
       "uncompressed -> -1");
+    return 0;
+}
+
+# 4.6.0 (T24): what the copy engine would do with a linear-to-tiled packet, read by the packet's own fields as Mesa
+# writes them (ac_emit_sdma_copy_tiled_sub_window, SDMA 4.0). `lin` is the memory at the linear VA. `surf` holds the
+# slices' elements row after row, `ext_w` a row, where the engine would put them through the swizzle: which element
+# goes where is the packet's, where that element lies is the hardware's.
+fn _sd_run(pkt, base_va, tiled_size, lin, surf, slice_bytes): i64 {
+    if ((load32(pkt) & 0xFFFF) != 0x501) { return 0 - 1; }
+    if ((load32(pkt) >> 31) != 0) { return 0 - 2; }
+    var va = load32(pkt + 4) | (load32(pkt + 8) << 32);
+    var slice = (va - base_va) / tiled_size;
+    if (base_va + slice * tiled_size != va) { return 0 - 3; }
+    var ox = load32(pkt + 12) & 0x3FFF;
+    var oy = (load32(pkt + 12) >> 16) & 0x3FFF;
+    var ext_w = ((load32(pkt + 16) >> 16) & 0x3FFF) + 1;
+    var ext_h = (load32(pkt + 20) & 0x3FFF) + 1;
+    if ((load32(pkt + 16) & 0xFFFF) != 0 || (load32(pkt + 20) >> 16) != 0) { return 0 - 4; }   # z 0, one slice
+    var bytes = 1 << (load32(pkt + 24) & 7);
+    if (load32(pkt + 36) != 0 || (load32(pkt + 40) & 0xFFFF) != 0) { return 0 - 5; }           # the linear corner
+    var pitch = ((load32(pkt + 40) >> 16) & 0x3FFF) + 1;
+    var w = (load32(pkt + 48) & 0x3FFF) + 1;
+    var h = ((load32(pkt + 48) >> 16) & 0x3FFF) + 1;
+    if (load32(pkt + 52) != 0) { return 0 - 6; }
+    if (ox + w > ext_w || oy + h > ext_h || w > pitch) { return 0 - 7; }
+    for (var y = 0; y < h; y = y + 1) {
+        memcpy(surf + slice * slice_bytes + ((oy + y) * ext_w + ox) * bytes, lin + y * pitch * bytes, w * bytes);
+    }
+    return 0;
+}
+
+# Parts of a tiled slice: the packet for the whole is the one that it was, and random parts land in their place. What no
+# CPU can show is that the engine reads the corner as Mesa writes it: the gate on a card does, and until it has,
+# _NATIVE_TILED_REGIONS is 0 and the public call refuses a part.
+fn test_native_tiled_part_packet() {
+    var t[64];
+    var base = 0xFFFF800180000000;
+    _nr_tex(&t, 0, MABDA_TEXFMT_BC7, 300, 260, 1, 2, 0x200100);   # 75 x 65 blocks, in 64 KiB blocks of 64 x 64
+    store64(&t + NATIVE_TEX_FIELD_VA, base);
+    native_tex_set_sw_mode(&t, GFX9_SW_MODE_64KB_S);
+    var tp[56];
+    native_tex_tiled_params(MABDA_TEXFMT_BC7, 300, 260, &tp);
+    var size = load64(&tp + 32);
+    assert_eq(size, 262144, "300 x 260 in BC7: 4 blocks of 64 KiB a slice");
+    var whole[56];
+    var pkt[56];
+    assert_eq(native_tex_build_tiled_copy_packet(&whole, &t, 0xFFFF800200000000, 0, 1), 56, "the whole of slice 1");
+    var want: i64[14];
+    store64(&want, 0x501);
+    store64(&want + 8, 0x80040000);          # the slice
+    store64(&want + 16, 0xFFFF8001);
+    store64(&want + 24, 0);                  # no corner
+    store64(&want + 32, 74 << 16);
+    store64(&want + 40, 64);
+    store64(&want + 48, 4 | (9 << 3) | (1 << 9) | (127 << 16));
+    store64(&want + 56, 0);
+    store64(&want + 64, 0xFFFF8002);
+    store64(&want + 72, 0);
+    store64(&want + 80, 74 << 16);
+    store64(&want + 88, 75 * 65 - 1);
+    store64(&want + 96, 74 | (64 << 16));
+    store64(&want + 104, 0);
+    var wrong = 0;
+    for (var i = 0; i < 14; i = i + 1) { if (load32(&whole + i * 4) != load64(&want + i * 8)) { wrong = wrong + 1; } }
+    assert_eq(wrong, 0, "  all 14 words as before there were parts");
+    _native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, 1, 0, 0, 75, 65);
+    assert_eq(memeq(&pkt, &whole, 56), 1, "  and the part that is the whole: the same words");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, 0, 60, 62, 15, 3), 56, "a part");
+    assert_eq(load32(&pkt + 12), 60 | (62 << 16), "  word 3: its corner, x low, y high");
+    assert_eq(load32(&pkt + 48), 14 | (2 << 16), "  word 12: its size");
+    assert_eq(load32(&pkt + 40), 14 << 16, "  word 10: the staging's rows are the part's");
+    assert_eq(load32(&pkt + 44), 44, "  word 11: and its slice");
+    assert_eq(load32(&pkt + 16), load32(&whole + 16), "  words 4 and 5: the surface's extent");
+    assert_eq(load32(&pkt + 20), load32(&whole + 20), "  is the whole's");
+    assert_eq(load32(&pkt + 24), load32(&whole + 24), "  word 6: so is its epitch");
+    memset(&pkt, 0xAA, 56);
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 61, 0, 15, 1), 0, "a part past the right edge");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 0, 63, 1, 3), 0, "past the bottom");
+    assert_eq(_native_tex_build_tiled_part_packet(&pkt, &t, 0, 0, 0, 0 - 1, 0, 1, 1), 0, "a negative corner");
+    assert_eq(_sdma_dirty_bytes(&pkt, 56), 0, "  refused, and nothing written");
+    # Random parts of both slices, through the packet's reading above, against the model.
+    var slice = 75 * 65 * 16;
+    var surf = alloc(slice * 2);
+    var model = alloc(slice * 2);
+    var lin = alloc(slice);
+    _rm_seed = 24;
+    rm_noise(surf, slice * 2);
+    memcpy(model, surf, slice * 2);
+    var r: i64[6];
+    wrong = 0;
+    for (var i = 0; i < 300; i = i + 1) {
+        rm_pick(&r, MABDA_TEXFMT_BC7, 300, 260, 2);
+        var cols = rm_blocks(load64(&r + 24), 4);
+        var rows = rm_blocks(load64(&r + 32), 4);
+        rm_noise(lin, cols * rows * 16);
+        _native_tex_build_tiled_part_packet(&pkt, &t, 0xFFFF800200000000, 0, load64(&r + 16), load64(&r) / 4,
+          load64(&r + 8) / 4, cols, rows);
+        if (_sd_run(&pkt, base, size, lin, surf, slice) != 0) { wrong = wrong + 1; }
+        rm_put(model, 75 * 16, slice, MABDA_TEXFMT_BC7, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24),
+          load64(&r + 32), 1, lin);
+        if (i % 20 == 0) { if (memeq(model, surf, slice * 2) == 0) { wrong = wrong + 1; } }
+    }
+    assert_eq(wrong, 0, "300 random parts: each in its place");
+    assert_eq(memeq(model, surf, slice * 2), 1, "  and every other block as it was");
+    # The copy itself, as far as it goes without a device: what it refuses, and the staging that a right part reaches.
+    var ctx[216];
+    _nr_ctx(&ctx);
+    gpu_error_clear();
+    var out = "tiled copy (native AMD): the part leaves the surface";
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 75, 0, 1, 1), GPU_ERR_TEXTURE, out,
+      "column 75");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 0, 65, 1, 1), GPU_ERR_TEXTURE, out, "row 65");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 16, 0, 0, 0 - 1, 0, 1, 1), GPU_ERR_TEXTURE, out, "-1");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 0, 0, 0, 0, 0, 0, 1), GPU_ERR_TEXTURE, out, "0 x 1");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 31, 0, 0, 0, 0, 2, 1), GPU_ERR_BUFFER,
+      "tiled copy (native AMD): n is not the surface's block footprint", "a byte short");
+    _nr_refused(_native_texture_tiled_part_copy(&ctx, &t, lin, 32, 0, 0, 73, 64, 2, 1), GPU_ERR_OTHER,
+      "tiled copy (native AMD): the staging BO could not be created", "the last two blocks: on to the staging");
+    assert_eq(_NATIVE_TILED_REGIONS, 0, "until the gate is green on a card, the public call refuses a part");
     return 0;
 }
 
@@ -7601,6 +7887,10 @@ fn test_native_quiesce_sites_refuse_while_busy() {
     assert_eq(_backend_native_texture_write_level(&ctx, &tex, 0, &src, 64), GPU_ERR_OTHER, "level write waits");
     assert_eq(_backend_native_texture_write_layer_level(&ctx, &tex, 0, 0, &src, 64), GPU_ERR_OTHER,
       "layer write waits");
+    store64(&ctx + 32, backend_native_new());   # 4.6.0: a region too
+    store64(&tex + NATIVE_TEX_FIELD_HANDLE, 0x55);
+    assert_eq(gpu_texture_write_rect(&ctx, &tex, 0, 0, 0, 0, 1, 1, &src, 4), GPU_ERR_OTHER, "region write waits");
+    store64(&tex + NATIVE_TEX_FIELD_HANDLE, 0);
     assert_eq(load8(&mem), 0x11, "still nothing written");
     # Releases: refused while the wait fails (the GPU may still use the memory).
     store64(&tex + NATIVE_TEX_FIELD_HANDLE, 0x55);
@@ -9293,6 +9583,9 @@ fn main() {
     test_native_texture_layer_stride_padded();
     test_native_target_rows_padded();
     test_native_layer_write_mipped_level0();
+    test_native_texture_write_region();
+    test_native_texture_write_region_refusals();
+    test_native_tiled_part_packet();
     test_native_linear_create_padded_span();
     test_native_buffer_create_release_guards();
     test_native_buffer_write_read_roundtrip();
