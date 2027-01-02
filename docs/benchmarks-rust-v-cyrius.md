@@ -318,19 +318,20 @@ the difference is the compiler's.
 | BC5 encode, 128 x 128 | 16.88 ms | 16.31 ms | 11.81 ms | -3 % | -43 % | 0 |
 | BC7 decode, 128 x 128 | 345 µs | 353 µs | 258 µs | -6 % | -42 % | 0 |
 | BC1 decode, 128 x 128 | 55.60 µs | 51.59 µs | 34.05 µs | -5 % | -43 % | 0 |
-| 57 kernels of SPIR-V to GFX9 | 1.16 ms | 1.51 ms | 1.11 ms | +17 % | -40 % | +27 % |
-| the same to SM75 | 1.59 ms | 1.74 ms | 1.37 ms | +1 % | -43 % | +8 % |
-| ranga's 12 kernels to GFX9 | 417 µs | 516 µs | 385 µs | +12 % | -39 % | +20 % |
-| the same to SM75 | 722 µs | 760 µs | 595 µs | -2 % | -42 % | +4 % |
+| 57 kernels of SPIR-V to GFX9 | 1.11 ms | 1.46 ms | 1.08 ms | +17 % | -40 % | +27 % |
+| the same to SM75 | 1.53 ms | 1.66 ms | 1.33 ms | +1 % | -43 % | +8 % |
+| ranga's 12 kernels to GFX9 | 404 µs | 498 µs | 383 µs | +13 % | -38 % | +20 % |
+| the same to SM75 | 698 µs | 742 µs | 581 µs | +1 % | -41 % | +7 % |
 
-- **What 4.6.0 costs:** a SPIR-V kernel takes longer to compile, for the compilers look at more: on average 26 µs in place of 20 for GFX9, and 31 in
-  place of 28 for SM75. A level write on wgpu asks more before it calls: 67 ns in place of 56. mabda's own code costs more nowhere else.
+- **What 4.6.0 costs:** a SPIR-V kernel takes longer to compile, for the compilers look at more: on average 26 µs in place of 19 for GFX9, and 29 in
+  place of 27 for SM75. A level write on wgpu asks more before it calls: 67 ns in place of 56. mabda's own code costs more nowhere else.
 - `pipeline_desc_fill_3d` takes a fifth longer and runs 14 % fewer instructions, and 4.5.8's sources do the same with cyrius 6.8.8. Nearly all of it is the
   loop of the standard library's `memset`, which is shorter now and lies at another address.
 - New rows, the BC7 efforts over one picture of 128 x 128: `MABDA_BC7_ALL` 215 ms (143 ms optimized), `MABDA_BC7_FEW`
   20.05 ms (11.96 ms), `MABDA_BC7_ONE` 13.36 ms (7.82 ms).
-- A program with the native SPIR-V compiler (`native_spirv_saxpy_e2e`) has 361,304 bytes in place of 303,632, and 246,616 optimized. One that
+- A program with the native SPIR-V compiler (`native_spirv_saxpy_e2e`) has 361,224 bytes in place of 303,632, and 246,536 optimized. One that
   calls nothing of it stays as it was (`programs/smoke.cyr`: 12,808 bytes, 8,712 optimized).
+- The four rows on SPIR-V were taken again in the same way, once `GFX9_OPT_COUNTED_WAITS` and `LOWER_OPT_OFFSET` were 0.
 
 The GPU rows above are older: `make bench-gpu` did not run for 4.6.0.
 

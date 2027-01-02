@@ -1,9 +1,9 @@
 # Request: a loaded picture in blocks (BC) into one layer of a texture — RESOLVED
 
-**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>), both ways. `gpu_texture_load_ktx2_into(ctx, tex, layer, bytes, len)`, as proposed, and
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (2027-01-01), both ways. `gpu_texture_load_ktx2_into(ctx, tex, layer, bytes, len)`, as proposed, and
 `gpu_texture_load_dds_into`, on all three backends; `gpu_ktx2_info` and `gpu_dds_info` read a file's size, format and levels. And
 `gpu_texture_copy_rect` takes whole blocks on wgpu. A file that does not fit writes nothing. CPU: `tests/tcyr/texture_files.tcyr` (a BC7 file with all
-levels into layer 1, and damage in the last level alone). <<CARD>> Hardware: `make test-compressed-texture-e2e` on the Cezanne and on NVK,
+levels into layer 1, and damage in the last level alone). Hardware: `make test-compressed-texture-e2e` on the Cezanne and on NVK,
 `make test-native-ktx2-sc-load-e2e`, `make test-native-bc-array-e2e` and `make test-nvidia-texture-e2e`. How to use it: `docs/guides/usage.md`,
 *Texture files, and a file into a layer*.
 **Filed:** 2027-01-01, from soorat 2.6.0 (`soorat/docs/adr/0002`, row 108).

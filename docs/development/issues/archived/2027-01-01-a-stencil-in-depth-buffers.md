@@ -1,10 +1,10 @@
 # Request: a stencil in depth buffers — RESOLVED
 
-**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>), all five points, on wgpu: two formats
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (2027-01-01), all five points, on wgpu: two formats
 (`MABDA_TEXFMT_DEPTH24PLUS_STENCIL8`, `_DEPTH32F_STENCIL8`), `gpu_pipeline_desc_stencil`, `gpu_pass_desc_stencil`,
 `gpu_texture_view_depth_only`, and the number through the launcher's slot 80, so there are still 84 slots. The way without the number that the
 filing proposes works as it says. Two things that it does not say: everything in the pass that takes no decals needs `GPU_STENCIL_ZERO`, and a
-pass that reads the depths needs the stencil read-only too. CPU: `tests/tcyr/target_tier.tcyr`, `render_tier.tcyr`. <<CARD>> Hardware:
+pass that reads the depths needs the stencil read-only too. CPU: `tests/tcyr/target_tier.tcyr`, `render_tier.tcyr`. Hardware:
 part D of `make test-target-tier-e2e`, whose D1 is the filing's own two passes, on the Cezanne and on NVK. How to use it:
 `docs/guides/usage.md`, *Marking pixels with a stencil*.
 **As filed:** nothing is wrong: `MABDA_TEXFMT_DEPTH32F` is the one depth format, and it has no

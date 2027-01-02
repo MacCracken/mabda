@@ -1,8 +1,8 @@
 # Request: 2D arrays with smaller copies (mip levels) — RESOLVED
 
-**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>) on wgpu: `gpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers,
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (2027-01-01) on wgpu: `gpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers,
 mip_count)`, as proposed. Native AMD takes one level and refuses more with its reason. CPU: `tests/tcyr/target_tier.tcyr`, the filing's own case of
-three layers of 64 x 32 in RGBA8 and BC7. <<CARD>> Hardware: `make test-wgpu-array-mips-e2e`, where a shader reads every texel of each layer and level,
+three layers of 64 x 32 in RGBA8 and BC7. Hardware: `make test-wgpu-array-mips-e2e`, where a shader reads every texel of each layer and level,
 on the Cezanne and on NVK. How to use them: `docs/guides/usage.md`, *Arrays with smaller copies*.
 **As filed:** nothing is wrong: the comment at `gpu_texture_create_2d_array` and the roadmap
 ("Mipped array / cube loads") both say that it is missing. This is a consumer that needs it.

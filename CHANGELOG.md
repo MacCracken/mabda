@@ -13,7 +13,7 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
-## [4.6.0] — <<DATE>>
+## [4.6.0] — 2027-01-01
 
 **Every issue that was filed is closed, nine of them.** On wgpu there are arrays with smaller copies, 3D textures, copies of
 compressed blocks, and a stencil. On all three backends a program can write a part of a texture, and load a file into one layer
@@ -33,9 +33,8 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   format; a `mip_count` of 0 is the full chain. On wgpu. Native AMD takes one level and refuses more, native NVIDIA has no arrays.
 - **A part of a texture** (soorat): `gpu_texture_write_rect(ctx, tex, layer, level, x, y, w, h, src, n)` writes a rectangle and leaves
   every other texel as it is. `gpu_texture_write_box` does it in several layers, faces or slices at once. Compressed formats go by whole
-  blocks, or blocks up to the level's edge. On wgpu every texture but a depth one; on native NVIDIA its RGBA8 textures and targets; on
-  native AMD arrays, cubes, targets and chains, and <<CARD>> of a compressed texture that is sampled only whole layers. The smaller copies
-  are not made again.
+  blocks, or blocks up to the level's edge. On wgpu every texture but a depth one; on native AMD every texture and
+  target; on native NVIDIA its RGBA8 textures and targets. The smaller copies are not made again.
 - **3D textures on wgpu** (kiran): `gpu_texture_create_3d(ctx, width, height, depth, fmt, mip_count)`, sides of 1 to 2,048 texels
   (`MABDA_MAX_TEXTURE_DIM_3D`), in every colour format that is not compressed. They bind as `texture_3d<f32>`, and `GPU_ADDRESS_REPEAT`
   repeats along all three axes. Writes, reads, copies, `gpu_texture_generate_mipmaps`, `gpu_texture_view_create` with `GPU_VIEW_3D`, and
@@ -93,12 +92,14 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
 ### Changed
 - **The new `deps/wgpu_main.c` is needed for two things**: `MABDA_TEXFMT_DEPTH32F_STENCIL8`, whose feature it asks for, and
   `gpu_render_pass_set_stencil_reference`. An older launcher refuses that call (`GPU_ERR_FFI_SYMBOL`) and takes all the others.
-- **The native compilers write other machine code for kernels that compiled before**, with the same results. The constant part of an
-  address goes into the load or store, which kernels with vectors, structs or constant indices feel; some constants need no word of
-  their own on AMD; and there a use waits for its own load, not for all. <<CARD>> What that gains was measured with `make bench-native-compute`
-  and `make bench-nvidia-compute`. Each of the three has a constant that takes it back: `LOWER_OPT_OFFSET`, `GFX9_OPT_INLINE`,
-  `GFX9_OPT_COUNTED_WAITS`.
-- Compiling a kernel takes about a fifth longer, 57 µs in place of 48 for both cards together (see *Metrics*).
+- **On native AMD the numbers -16 to -1 and 1/(2*pi) need no word of their own in the machine code.** A loop that multiplies by -3 and
+  takes 7 away needs 13.9 % less time on the Cezanne. Kernels with such a number get other code than from 4.5.8, with the same results.
+  `GFX9_OPT_INLINE` 0 takes it back.
+- Every other kernel keeps the machine code of 4.5.8, but for four rare shapes: a compare of two constants, blocks in an order of their own, a
+  uniform branch into the middle of a divergent region, and on NVIDIA one component of a constant `dvec2`.
+- Two more changes of the code were measured, made no difference that the bench can show, and are off: on AMD a use that waits for its own load and not
+  for all (`GFX9_OPT_COUNTED_WAITS`), and on both cards the constant part of an address in the load or store (`LOWER_OPT_OFFSET`).
+- Compiling a kernel takes about a fifth longer, 55 µs in place of 46 for both cards together (see *Metrics*).
 - **Refused shaders have clearer codes**: a push-constant block (41) and any block but the first of an array of blocks (42), which were
   "malformed access chain"; more than 64 scalars in a variable or a whole value (43); more than 32,768 bytes of Workgroup memory (44).
   `LOWER_ERR_ARRAY_STRIDE`, `LOWER_ERR_MEMBER_OFFSET` and `GISEL_ERR_RETURN_IN_SELECTION` stay as names, and nothing returns them.
@@ -154,13 +155,13 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   that does not fit becomes. A TU116 makes 0 of a NaN in an f32 and 0x80000000 of one in an f64, for a `uint` too.
 
 ### Metrics
-- The CPU benches against 4.5.8, each release on its own pin; `docs/benchmarks-rust-v-cyrius.md` has the table. Compiling a SPIR-V kernel takes 30 %
-  longer for AMD (26 µs in place of 20, the mean of 57 kernels) and 9 % longer for NVIDIA (31 in place of 28). A level write on wgpu costs 67 ns of
+- The CPU benches against 4.5.8, each release on its own pin; `docs/benchmarks-rust-v-cyrius.md` has the table. Compiling a SPIR-V kernel takes a
+  third longer for AMD (26 µs in place of 19, the mean of 57 kernels) and 9 % longer for NVIDIA (29 in place of 27). A level write on wgpu costs 67 ns of
   checks in place of 56. mabda's own code costs more nowhere else, and cyrius 6.8.8 takes 1 to 21 % of the instructions away. In an optimized
   build (`CYRIUS_RELEASE=1`) 4.6.0 runs 28 to 69 % fewer instructions than 4.5.8, and its block compressors take 54 to 74 % of the time.
 
 ### Verified
-- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,342 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
+- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,346 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
   every gate of `make test-all`. In `make check-spirv-sim` 167 kernels, 600 random ones and some 900 GLSL modules gave no wrong value on either
   simulated card.
 - **Against 4.5.8**: over a million random calls of the older texture, pass, pipeline and file calls give the same codes and hand the same bytes to
@@ -168,12 +169,15 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
 - **The 21 wgpu gates on Mesa's Vulkan driver for the processor** (lavapipe 26.3.3): all of them, the arrays with levels, the 3D textures, the
   stencil and the copies of blocks among them.
 - **`texture_threads`** passes for aarch64 and riscv64, under qemu, and fifty times each on a Raspberry Pi 4 and on a Spacemit X60.
-- <<CARD>> **`make test-gpu` on the Cezanne** (RADV): all 21 gates, among them arrays with levels, 3D textures, and a stencil that one pass marks
-  and the next one draws on.
-- <<CARD>> **`make test-native-all` on the Cezanne**: all 89 gates; three need DRM master and say SKIP without it. 167 compiled kernels give the
-  right value in every lane or are refused with their own code.
-- <<CARD>> **On the TU116**: `make test-nvidia-all`, all 23 gates, with the same kernels, and `make test-gpu` on NVK, all 21.
-- **Not run:** wgpu on any other GPU, and the gates that need the screen.
+- **`make test-gpu` on the Cezanne** (RADV) and on the TU116 (NVK): all 21 gates on each, among them arrays with levels, 3D textures, and a stencil
+  that one pass marks and the next one draws on.
+- **The native backend on the Cezanne**: 86 of the 89 gates of `make test-native-all`. 167 compiled kernels give the right value in every lane or are
+  refused with their own code: one by one, in one run, and in one run more with the two constants at 0, as they are now. 24 parts of
+  a tiled BC7 array stand where they belong, also across its 64 KB blocks.
+- **The native backend on the TU116**: 17 of the 23 gates of `make test-nvidia-all`, with the same 167 kernels and eight of its own, also with
+  `LOWER_OPT_OFFSET` at 0. NVIDIA's disassembler reads each new instruction as what it is.
+- No gate hung, and the kernel's log stayed clean on both.
+- **Not run:** the nine native gates that need the screen or the card node, and wgpu on any other GPU.
 
 ## [4.5.8] — 2026-12-30
 

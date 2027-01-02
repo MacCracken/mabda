@@ -16,7 +16,7 @@ BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-1
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
 arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23;
 v4.5.7, cyrius 6.8.6, 2026-12-29; v4.5.8, a frame's passes timed on the card, 2026-12-30; v4.6.0, every
-issue that was filed: textures, a stencil, the native compilers, the block compressors, <<DATE>>).
+issue that was filed: textures, a stencil, the native compilers, the block compressors, 2027-01-01).
 
 Build and test commands, the release gate and the rules a change must meet are in
 [`CLAUDE.md`](../../CLAUDE.md).

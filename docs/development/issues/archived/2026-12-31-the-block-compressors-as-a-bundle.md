@@ -1,6 +1,6 @@
 # Request: the block compressors as a bundle of their own — RESOLVED
 
-**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>): `[lib.blocks]`, `dist/mabda-blocks.cyr`, 158 KB, an asset of the release. The
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (2027-01-01): `[lib.blocks]`, `dist/mabda-blocks.cyr`, 158 KB, an asset of the release. The
 three open points: the kept memory is a module of its own (`src/kept.cyr`) and `gpu_caps_supports_format` stands elsewhere, so no name
 is without a definition; `make dist` writes its `.deps`; and a program takes one of the two bundles. `docs/stdlib-integration.md`, *Only the block
 compressors*, says what to write when two libraries want different ones; each of its sentences was tried. `make check-bundles` (CI) compiles it
