@@ -1,6 +1,6 @@
 # Consumer Integration Guide
 
-> Written against mabda 4.5.8 / Cyrius 6.8.7. Full launcher-wiring
+> Written against mabda 4.5.8 / Cyrius 6.8.8. Full launcher-wiring
 > walk-through in [`docs/stdlib-integration.md`](../stdlib-integration.md).
 >
 > mabda ships **three backends** behind one public API: wgpu-native

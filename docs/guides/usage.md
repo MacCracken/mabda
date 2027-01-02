@@ -1,6 +1,6 @@
 # Usage Guide
 
-> Written against mabda 4.5.8 / Cyrius 6.8.7. See
+> Written against mabda 4.5.8 / Cyrius 6.8.8. See
 > [`docs/stdlib-integration.md`](../stdlib-integration.md) for
 > consumer-project setup (manifest, deps, launcher build rule), and
 > [`render-graph.md`](render-graph.md) if you want to orchestrate

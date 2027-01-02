@@ -24,7 +24,7 @@ In your `cyrius.cyml`:
 [package]
 name = "my-app"
 version = "0.1.0"
-cyrius = "6.8.7"
+cyrius = "6.8.8"
 
 # No [build] section: see "4. Build it". A wgpu-path consumer has no entry point
 # of its own, so `cyrius build` cannot produce the program.

@@ -238,7 +238,7 @@ multi-backend rationale.
 
 ## Build
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.7+ and gcc
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.8.8+ and gcc
 (for the GPU integration test only — CPU tests and benchmarks need
 only `cyrius`).
 
