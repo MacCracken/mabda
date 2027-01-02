@@ -8,6 +8,10 @@
 # seeded LCG, and loads each mutant through gpu_texture_load_dds_result and
 # gpu_texture_load_ktx2_result, on a stub native-AMD backend that records what it is asked to
 # create, write and release, and with stand-in decoders.
+# 4.6.0: each mutant also goes through gpu_dds_info / gpu_ktx2_info, and into layer 2 of 3 of a stub
+# texture that has what the info said (gpu_texture_load_dds_into / _ktx2_into); in one case of eight
+# one of the texture's numbers is another, and in one of sixteen a write fails. New files: 3D textures
+# of both kinds, BC1_RGB, levelCount 0, cut blocks with a whole chain, ASTC 6 x 6.
 #
 # Invariants, per mutant and per loader:
 #   (1) the load returns: a crash fails the run, and the fuzz recipe's timeout stops a hang;
@@ -16,7 +20,12 @@
 #   (3) every write the loader asks of the backend reads only bytes of the file, or of the
 #       level the decoder just produced; and a decoder is given only bytes of the file;
 #   (4) an Err carries a GPU_ERR_* code and leaves every texture it created released; an Ok is
-#       the one texture created and not released.
+#       the one texture created and not released;
+#   (5) the file's pages are read-only while it is loaded;
+#   (6) a header that the info takes has numbers that a program may use as they are, and one that
+#       it refuses gives all 0; the load takes no file that the info refuses;
+#   (7) a load into a layer writes each level of that layer once, in order and at its size, or, when
+#       the file is refused, nothing; and it gives back every level it unpacked.
 # The decoded-bytes budget is set to 1 MiB, so a decode stays small. Every buffer is allocated
 # once, before the loop.
 #
@@ -28,6 +37,13 @@
 #   4 — a decoder was handed bytes outside the file
 #   5 — an Err with no GPU_ERR_* code, or a texture it created left unreleased
 #   6 — an Ok that is not exactly the one texture created and not released
+#   7 — a write into a layer named another layer, a level out of order, or not the level's size
+#   8 — an info that says 0 with a number outside of its range, or refuses and leaves an answer
+#   9 — a refused load into a layer wrote something
+#  10 — a load into a layer that says 0 did not write every level once, or took a texture that differs
+#  11 — an unpacked level was not given back
+#  12 — the load took a file that the info refuses
+#  13 — too few mutants got as far as a write into a layer: the run would test nothing
 
 include "src/lib.cyr"
 
@@ -58,9 +74,14 @@ var fz_work = alloc(FZ_FILE_CAP);
 # What the current load may read: the file, and the level the decoder last produced.
 var fz_file = 0;
 var fz_len = 0;
-var fz_dec = 0;
+var fz_dec: i64[16];     # where each level was unpacked to since the load began (a file has at most 14)
+var fz_dec_len: i64[16];
 var fz_dec_n = 0;
 var fz_dec_delta = 0;    # what the stand-in decoders add to a full decode: 0, or -1 / +1
+var fz_dec_at = 0;       # the call that fz_dec_delta is for, or 0 for every call
+var fz_sum = 0;
+var fz_steady = 1;       # 1: no number of the stub texture is wrong and no write fails
+var fz_into_last = 0;    # what the last load into a layer answered: 1 for an Ok
 var fz_created = 0;
 var fz_released = 0;
 
@@ -72,9 +93,19 @@ fn in_span(p, n, base, len) {
     return 1;
 }
 fn readable(p, n) {
-    if (in_span(p, n, fz_file, fz_len) == 1) { return 1; }
-    if (in_span(p, n, fz_dec, fz_dec_n) == 1) { return 1; }
-    return 0;
+    var ok = in_span(p, n, fz_file, fz_len);
+    var i = 0;
+    while (i < fz_dec_n) {
+        if (in_span(p, n, fz_dec[i], fz_dec_len[i]) == 1) { ok = 1; }
+        i = i + 1;
+    }
+    if (ok == 0) { return 0; }
+    # and read it, so that a span that is no longer mapped faults here
+    var sum = load8(p + n - 1);
+    var at = 0;
+    while (at < n) { sum = sum + load8(p + at); at = at + 512; }
+    fz_sum = fz_sum + sum;
+    return 1;
 }
 
 # The stub backend (BACKEND_KIND_AMD).
@@ -82,12 +113,34 @@ fn fz_create_sampleable(ctx, w, h, fmt) { fz_created = fz_created + 1; return FZ
 fn fz_create_mipped(ctx, w, h, fmt, mc) { fz_created = fz_created + 1; return FZ_TEX; }
 fn fz_create_array(ctx, w, h, fmt, layers) { fz_created = fz_created + 1; return FZ_TEX; }
 fn fz_create_cube(ctx, w, fmt, mc) { fz_created = fz_created + 1; return FZ_TEX; }
+fn fz_create_3d(ctx, w, h, d, fmt, mc) { fz_created = fz_created + 1; return FZ_TEX; }
 fn fz_write_level(ctx, tex, level, src, n) {
     if (readable(src, n) == 0) { syscall(60, 3); }
     return 0;
 }
+
+# The texture that a file is loaded into: what it says of itself, and what was written.
+const FZ_LAYERS = 3;
+const FZ_LAYER  = 2;
+var fz_into = 0;         # 1 while a load into a layer runs
+var fz_ti: i64[6];       # _TEX_INFO_*: width, height, format, levels, layers, depth
+var fz_writes = 0;
+var fz_w_fail = 0 - 1;   # the write that fails, or -1
+fn fz_info(ctx, tex, out) {
+    memcpy(out, &fz_ti, _TEX_INFO_SIZE);
+    return 0;
+}
 fn fz_write_layer_level(ctx, tex, layer, level, src, n) {
     if (readable(src, n) == 0) { syscall(60, 3); }
+    if (fz_into == 1) {
+        if (layer != FZ_LAYER) { syscall(60, 7); }
+        if (level != fz_writes) { syscall(60, 7); }
+        if (n != mabda_texfmt_data_size(fz_ti[2], mip_level_dim(fz_ti[0], level), mip_level_dim(fz_ti[1], level))) {
+            syscall(60, 7);
+        }
+        fz_writes = fz_writes + 1;
+        if (fz_writes - 1 == fz_w_fail) { return GPU_ERR_DEVICE_LOST; }
+    }
     return 0;
 }
 fn fz_release(ctx, tex) { fz_released = fz_released + 1; return 0; }
@@ -97,8 +150,12 @@ fn fz_release(ctx, tex) { fz_released = fz_released + 1; return 0; }
 fn fz_decoded(src, src_len, dst, dst_cap) {
     if (in_span(src, src_len, fz_file, fz_len) == 0) { syscall(60, 4); }
     memset(dst, 0x5A, dst_cap);
-    fz_dec = dst;
-    fz_dec_n = dst_cap;
+    if (fz_dec_n >= 16) { syscall(60, 11); }
+    fz_dec[fz_dec_n] = dst;
+    fz_dec_len[fz_dec_n] = dst_cap;
+    fz_dec_n = fz_dec_n + 1;
+    # a level in the middle that fails, and not only the first
+    if (fz_dec_at != 0) { if (fz_dec_n != fz_dec_at) { return dst_cap; } }
     return dst_cap + fz_dec_delta;
 }
 fn fz_zstd(src, src_len, dst, dst_cap) { return fz_decoded(src, src_len, dst, dst_cap); }
@@ -110,6 +167,8 @@ backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE, &fz_create_sam
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED, &fz_create_mipped);
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY, &fz_create_array);
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_CUBE, &fz_create_cube);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_CREATE_3D, &fz_create_3d);
+backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_INFO, &fz_info);
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, &fz_write_level);
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, &fz_write_layer_level);
 backend_set_slot(fz_b, BACKEND_SLOT_TEXTURE_RELEASE, &fz_release);
@@ -194,8 +253,80 @@ fn mk_ktx2(fmt, vk, w, h, levels, layers, faces, scheme) {
     return off;
 }
 
-const FZ_SEEDS = 9;
+# The same as 3D textures: mk_dds / mk_ktx2 make the header, and each level has its slices.
+fn mk_dds_3d(w, h, d, levels) {
+    mk_dds(MABDA_TEXFMT_RGBA8, 0, 28, w, h, 0, 1, 1);
+    store32(fz_work + 8, _DDSD_DEPTH);
+    store32(fz_work + 24, d);
+    store32(fz_work + 28, levels);
+    store32(fz_work + 132, _DDS_DIM_TEXTURE3D);
+    var off = 148;
+    var l = 0;
+    while (l < levels) {
+        var ln = mip_level_dim(w, l) * mip_level_dim(h, l) * mip_level_dim(d, l) * 4;
+        fill_pattern(fz_work + off, ln);
+        off = off + ln;
+        l = l + 1;
+    }
+    return off;
+}
+fn mk_ktx2_3d(w, h, d, levels, scheme) {
+    mk_ktx2(MABDA_TEXFMT_RGBA8, 37, w, h, levels, 0, 1, scheme);
+    store32(fz_work + 28, d);
+    var off = 80 + levels * 24;
+    var l = 0;
+    while (l < levels) {
+        var ulen = mip_level_dim(w, l) * mip_level_dim(h, l) * mip_level_dim(d, l) * 4;
+        var blen = ulen;
+        if (scheme != 0) { blen = 16; }
+        store64(fz_work + 80 + l * 24, off);
+        store64(fz_work + 80 + l * 24 + 8, blen);
+        store64(fz_work + 80 + l * 24 + 16, ulen);
+        fill_pattern(fz_work + off, blen);
+        off = off + blen;
+        l = l + 1;
+    }
+    return off;
+}
+
+# BC1_RGB (vkFormat 131) with a chain. Every block has four colours, where no index differs from mabda's BC1; one
+# flipped bit in an endpoint makes it three colours, where index 3 does.
+fn mk_ktx2_bc1_rgb() {
+    var n = mk_ktx2(MABDA_TEXFMT_BC1, 131, 16, 16, 5, 0, 1, 0);
+    var p = 80 + 5 * 24;
+    while (p < n) {
+        store32(fz_work + p, 0x00008000);
+        store32(fz_work + p + 4, 0xE4E4E4E4);
+        p = p + 8;
+    }
+    return n;
+}
+
+# levelCount 0: one level, and "make the others".
+fn mk_ktx2_lc0() {
+    var n = mk_ktx2(MABDA_TEXFMT_RGBA8, 37, 12, 20, 1, 0, 1, 0);
+    store32(fz_work + 40, 0);
+    return n;
+}
+
+const FZ_SEEDS = 18;
+const FZ_ASTC  = 17;     # the stub AMD samples no ASTC: this one loads into a layer only
+# 0 when seed k is a DDS, 1 when it is a KTX2.
+fn seed_kind(k) {
+    if (k < 4) { return 0; }
+    if (k == 9 || k == 10) { return 0; }
+    return 1;
+}
 fn mk_seed(k) {
+    if (k == 9) { return mk_dds(MABDA_TEXFMT_BC7, 0, 98, 12, 20, 5, 1, 1); }        # cut blocks
+    if (k == 10) { return mk_dds_3d(8, 4, 6, 4); }
+    if (k == 11) { return mk_ktx2_3d(8, 4, 6, 4, 0); }
+    if (k == 12) { return mk_ktx2_3d(4, 4, 9, 4, KTX2_SC_ZSTD); }
+    if (k == 13) { return mk_ktx2_bc1_rgb(); }
+    if (k == 14) { return mk_ktx2_lc0(); }
+    if (k == 15) { return mk_ktx2(MABDA_TEXFMT_BC7, 145, 12, 20, 5, 0, 1, 0); }     # cut blocks
+    if (k == 16) { return mk_ktx2(MABDA_TEXFMT_BC7, 145, 12, 20, 5, 0, 1, KTX2_SC_ZLIB); }
+    if (k == FZ_ASTC) { return mk_ktx2(MABDA_TEXFMT_ASTC_6X6, 165, 20, 14, 5, 0, 1, 0); }
     if (k == 0) { return mk_dds(MABDA_TEXFMT_BC1, _DDS_FOURCC_DXT1, 0 - 1, 64, 64, 7, 1, 1); }
     if (k == 1) { return mk_dds(MABDA_TEXFMT_RGBA8, 0, 28, 16, 16, 5, 1, 1); }      # DXGI RGBA8
     if (k == 2) { return mk_dds(MABDA_TEXFMT_BC1, _DDS_FOURCC_DXT1, 0 - 1, 8, 8, 1, 6, 1); }
@@ -209,13 +340,109 @@ fn mk_seed(k) {
 
 # --- one load, checked ---
 
+# What the info says of the file (0 DDS, 1 KTX2): its answer in fz_fi, and 1 when it takes the header.
+var fz_fi: i64[9];       # GPU_TEXFILE_INFO_SIZE bytes
+var fz_good = 0;         # headers that an info took
+fn in_range(v, lo, hi) {
+    if (v < lo) { syscall(60, 8); }
+    if (v > hi) { syscall(60, 8); }
+    return 0;
+}
+fn info_one(which, n) {
+    memset(&fz_fi, 0xEE, GPU_TEXFILE_INFO_SIZE);
+    var rc = 0;
+    if (which == 0) { rc = gpu_dds_info(fz_file, n, &fz_fi); } else { rc = gpu_ktx2_info(fz_file, n, &fz_fi); }
+    if (rc != 0) {
+        var i = 0;
+        while (i < 9) { if (fz_fi[i] != 0) { syscall(60, 8); } i = i + 1; }
+        return 0;
+    }
+    var w = load64(&fz_fi + GPU_TEXFILE_WIDTH);
+    var h = load64(&fz_fi + GPU_TEXFILE_HEIGHT);
+    var fmt = load64(&fz_fi + GPU_TEXFILE_FORMAT);
+    var levels = load64(&fz_fi + GPU_TEXFILE_LEVELS);
+    var layers = load64(&fz_fi + GPU_TEXFILE_LAYERS);
+    var faces = load64(&fz_fi + GPU_TEXFILE_FACES);
+    var depth = load64(&fz_fi + GPU_TEXFILE_DEPTH);
+    var side = 8192;
+    if (depth != 0) { side = 2048; }
+    in_range(w, 1, side);
+    in_range(h, 1, side);
+    in_range(depth, 0, 2048);
+    in_range(layers, 1, 256);
+    if (faces != 1) { if (faces != 6) { syscall(60, 8); } }
+    if (mabda_texfmt_data_size(fmt, w, h) <= 0) { syscall(60, 8); }
+    if (mabda_texfmt_is_depth(fmt) == 1) { syscall(60, 8); }
+    if (depth == 0) { in_range(levels, 1, mip_level_count(w, h)); }
+    if (depth != 0) {
+        in_range(levels, 1, mip_level_count_3d(w, h, depth));
+        if (layers * faces != 1) { syscall(60, 8); }
+        if (mabda_texfmt_is_color_target(fmt) == 0) { syscall(60, 8); }
+    }
+    if (layers * faces > 1) { in_range(levels, 1, 1); }
+    var packed = load64(&fz_fi + GPU_TEXFILE_PACKED);
+    if (packed != KTX2_SC_NONE) {
+        if (which == 0) { syscall(60, 8); }
+        in_range(packed, KTX2_SC_ZSTD, KTX2_SC_ZLIB);
+    }
+    in_range(load64(&fz_fi + GPU_TEXFILE_GENERATE), 0, which);
+    fz_good = fz_good + 1;
+    return 1;
+}
+
+# The file into layer 2 of 3 of a texture that is what the info said, but for `wrong`: 0, or which of its
+# numbers is another (1 to 4). Returns 1 when it was loaded.
+var fz_into_ok = 0;
+var fz_into_late = 0;    # refused after something had been unpacked
+fn into_one(which, n, good, wrong) {
+    fz_ti[0] = load64(&fz_fi + GPU_TEXFILE_WIDTH);
+    fz_ti[1] = load64(&fz_fi + GPU_TEXFILE_HEIGHT);
+    fz_ti[2] = load64(&fz_fi + GPU_TEXFILE_FORMAT);
+    fz_ti[3] = load64(&fz_fi + GPU_TEXFILE_LEVELS);
+    fz_ti[4] = FZ_LAYERS;
+    fz_ti[5] = 0;
+    if (wrong != 0) { fz_ti[wrong - 1] = fz_ti[wrong - 1] + 1; }
+    fz_into = 1;
+    fz_writes = 0;
+    fz_dec_n = 0;
+    fz_created = 0;
+    var rc = 0;
+    if (which == 0) { rc = gpu_texture_load_dds_into(fz_ctx, FZ_TEX, FZ_LAYER, fz_file, n); }
+    if (which == 1) { rc = gpu_texture_load_ktx2_into(fz_ctx, FZ_TEX, FZ_LAYER, fz_file, n); }
+    fz_into = 0;
+    if (fz_created != 0) { syscall(60, 10); }
+    if (_ktx2_maps_live != 0) { syscall(60, 11); }
+    if (rc == 0) {
+        if (fz_writes != fz_ti[3]) { syscall(60, 10); }
+        if (good == 0) { syscall(60, 10); }
+        if (wrong != 0) { syscall(60, 10); }
+        fz_into_ok = fz_into_ok + 1;
+        return 1;
+    }
+    if (fz_writes != 0) {
+        if (fz_w_fail != fz_writes - 1) { syscall(60, 9); }
+    }
+    if (fz_dec_n > 0) { fz_into_late = fz_into_late + 1; }
+    return 0;
+}
+
 var fz_loaded = 0;
-# Load the n bytes at fz_work through one loader (0 DDS, 1 KTX2); returns 1 for an Ok.
+# The n bytes at fz_work through one kind of calls (0 DDS, 1 KTX2): the info, the load and the load into a
+# layer. Returns 1 for a load that is Ok.
 fn load_one(which, n) {
+    if (cyr_mprotect(fz_map_base, FZ_FILE_CAP, PROT_READ | PROT_WRITE) != 0) { syscall(60, 1); }
     fz_file = fz_map_end - n;
     fz_len = n;
     memcpy(fz_file, fz_work, n);
-    fz_dec = 0;
+    if (cyr_mprotect(fz_map_base, FZ_FILE_CAP, PROT_READ) != 0) { syscall(60, 1); }
+    var good = info_one(which, n);
+    var wrong = 0;
+    fz_w_fail = 0 - 1;
+    if (fz_steady == 0) {
+        if (rng_below(8) == 0) { wrong = 1 + rng_below(4); }
+        if (rng_below(16) == 0) { fz_w_fail = rng_below(3); }
+    }
+    fz_into_last = into_one(which, n, good, wrong);
     fz_dec_n = 0;
     fz_created = 0;
     fz_released = 0;
@@ -237,8 +464,11 @@ fn load_one(which, n) {
         if (code == GPU_ERR_OTHER) { known = 1; }
         if (known == 0) { syscall(60, 5); }
         if (fz_created != fz_released) { syscall(60, 5); }
+        if (_ktx2_maps_live != 0) { syscall(60, 11); }
         return 0;
     }
+    if (_ktx2_maps_live != 0) { syscall(60, 11); }
+    if (good == 0) { syscall(60, 12); }
     if (r != FZ_TEX) { syscall(60, 6); }
     if (fz_created != fz_released + 1) { syscall(60, 6); }
     fz_loaded = fz_loaded + 1;
@@ -301,23 +531,30 @@ fn mutate(n) {
     return n;
 }
 
-# Every seed loads unmutated, through its own loader.
+# Every seed loads unmutated, through its own loader, and into a layer when it is one picture.
 var k = 0;
 while (k < FZ_SEEDS) {
     var n0 = mk_seed(k);
     if (n0 > FZ_FILE_CAP) { syscall(60, 2); }
-    var which = 1;
-    if (k < 4) { which = 0; }
-    if (load_one(which, n0) != 1) { syscall(60, 2); }
+    var loaded = load_one(seed_kind(k), n0);
+    if (loaded != 1) { if (k != FZ_ASTC) { syscall(60, 2); } }
+    var single = load64(&fz_fi + GPU_TEXFILE_LAYERS) * load64(&fz_fi + GPU_TEXFILE_FACES);
+    if (load64(&fz_fi + GPU_TEXFILE_DEPTH) != 0) { single = 0; }
+    if (single == 1) { if (fz_into_last != 1) { syscall(60, 2); } }
+    if (single != 1) { if (fz_into_last != 0) { syscall(60, 2); } }
     k = k + 1;
 }
+fz_steady = 0;
+fz_good = 0;
+fz_into_ok = 0;
+fz_into_late = 0;
 
 var seeds[32];
 store64(&seeds +  0,    1);
 store64(&seeds +  8,   42);
 store64(&seeds + 16,  137);
 store64(&seeds + 24, 9001);
-var mutants_per_seed = 5000;
+var mutants_per_seed = 15000;
 
 fz_loaded = 0;
 var seed_i = 0;
@@ -333,6 +570,7 @@ while (seed_i < 4) {
         }
         fz_dec_delta = 0;
         if (rng_below(8) == 0) { fz_dec_delta = 1 - 2 * rng_below(2); }
+        fz_dec_at = rng_below(5);
         load_one(0, n);
         load_one(1, n);
         m = m + 1;
@@ -342,4 +580,13 @@ while (seed_i < 4) {
 println("asset_parse: mutant loads that succeeded (the rest refused):");
 print_num(fz_loaded);
 println("");
+println("asset_parse: headers an info took, loads into a layer, and those refused after unpacking:");
+print_num(fz_good);
+println("");
+print_num(fz_into_ok);
+println("");
+print_num(fz_into_late);
+println("");
+if (fz_into_ok < 1000) { syscall(60, 13); }
+if (fz_into_late < 50) { syscall(60, 13); }
 syscall(60, 0);

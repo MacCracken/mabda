@@ -22,9 +22,9 @@
 # swaps alpha with R (1), G (2) or B (3) after decoding.
 #
 # The partition and anchor tables are the D3D11 BC7 tables, taken as data from Microsoft's
-# DirectXTex (BC6HBC7.cpp, g_aPartitionTable / g_aFixUp; MIT). Every entry is checked by
-# programs/native_bc7_e2e.cyr, which compares this decoder with the Cezanne's hardware sampler
-# on random blocks of every mode.
+# DirectXTex (BC6HBC7.cpp, g_aPartitionTable / g_aFixUp; MIT, its notice stands at _bc7_init). Every
+# entry is checked by programs/native_bc7_e2e.cyr, which compares this decoder with the Cezanne's
+# hardware sampler on random blocks of every mode.
 #
 # The image loops of mabda_bc7_encode and mabda_bc7_decode are texture_bcn.cyr's
 # (_bc_encode_image, _bc_decode_image; 4.5.3 audit), shared with BC1 / BC3 / BC4 / BC5.
@@ -36,6 +36,10 @@
 # 4.5.6: static. It was an alloc() block _bc7_tab kept, so after the program's alloc_reset(), or the
 # reset of the alloc_push scope the first block was coded in, every BC7 decode and encode read its
 # partitions, anchors and weights from the program's data: wrong texels, no error.
+# 4.6.0: threads may come first at the same time. Each that finds _bc7_tab 0 writes the whole table,
+# the same values to the same places, and then sets _bc7_tab with atomic_cas, which is a release:
+# who sees the address (atomic_load_acquire) sees every value. With a plain store another thread on
+# aarch64 or riscv64 could see the address first and read zeros for partitions and weights.
 const _BC7_TAB_ENTRIES = 348;
 var _bc7_tab_static: i64[348];   # _BC7_TAB_ENTRIES
 var _bc7_tab = 0;                # its address once it is filled
@@ -52,8 +56,33 @@ fn _bc7_set8(t, i, a, b, c, d, e, f, g, h): i64 {
     return 0;
 }
 
+# Entries 0 to 319 below, the partitions and the anchors, are from DirectXTex
+# (https://github.com/microsoft/DirectXTex, DirectXTex/BC6HBC7.cpp). A program that is built with them
+# has to carry this notice, in its documentation or beside it (also in LICENSE-DIRECTXTEX):
+#
+# MIT License
+#
+# Copyright (c) Microsoft Corporation.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE
 fn _bc7_init(): i64 {
-    if (_bc7_tab != 0) { return 0; }
+    if (atomic_load_acquire(&_bc7_tab) != 0) { return 0; }
     var t = &_bc7_tab_static;
     _bc7_set8(t, 0, 0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80);
     _bc7_set8(t, 8, 0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000);
@@ -102,7 +131,7 @@ fn _bc7_init(): i64 {
     store64(t + 345 * 8, 55);
     store64(t + 346 * 8, 60);
     store64(t + 347 * 8, 64);
-    _bc7_tab = t;
+    atomic_cas(&_bc7_tab, 0, t);
     return 0;
 }
 
@@ -353,10 +382,26 @@ fn _bc7_decode_block(blk, out): i64 {
 # measured on what the decoder returns, so it is the real one. A partial block's padding is left
 # out of every rank and error, and out of every fit but that of a subset holding nothing else
 # (4.5.3 audit).
+#
+# The effort (4.6.0) says how much of that a block gets. mabda_bc7_encode takes all of it.
+#   MABDA_BC7_ALL   everything above, and the winner fitted once more with a local search;
+#   MABDA_BC7_FEW   modes 6, 5 and 4 (rotation 0, the first index selection). A block that is then
+#                   still off by more than _BC7_FEW_OFF a texel also gets the 2 best partitions of
+#                   mode 1, or of mode 7 when it has alpha;
+#   MABDA_BC7_ONE   mode 6 alone.
+# Each one's candidates are among those of the one before it, so a block is never better with less.
+const MABDA_BC7_ALL = 0;
+const MABDA_BC7_FEW = 1;
+const MABDA_BC7_ONE = 2;
+# The squared error of one texel up to which MABDA_BC7_FEW leaves a block as it is: a mean square of 4
+# in R, G and B, where a step of 2 in each is hard to see. The number is mabda's own, no part of the
+# format or of what mabda_bc7_encode_effort promises: another one trades time for quality. At 12 a
+# block of 16 texels goes on past 192.
+const _BC7_FEW_OFF = 12;
 
-var _bc7_best = 0;        # the block search's running best error
-var _bc7_best_cfg = 0;    # and its configuration: m | part << 8 | rot << 16 | isel << 24
-var _bc7_polishing = 0;   # 1 while the winner is re-fitted with _bc7_polish (_bc7_fit)
+# A block's search keeps its state on its own stack (_bc7_cand's `st`), so several threads may each
+# encode a block at the same time. Through 4.5.8 it stood in three globals, and threads spoiled each
+# other's blocks.
 
 # The _bc_ helpers (_bc_rdiv, _bc_clamp8, _bc_stats, _bc_axis and its parts) serve the BC1 / BC3
 # encoders in texture_bcn.cyr too (4.5.3 audit: they were _bc7_-prefixed).
@@ -666,8 +711,9 @@ fn _bc7_try_endpoints(px, mask, chs, nch, bits, pk, ib, e0f, e1f, res, idx): i64
 }
 
 # Fit one subset (`mask`) for `nch` channels chs[] with `bits`-bit endpoints, p-bit kind `pk`
-# and `ib`-bit indices: res (the codes, p-bits and error) and idx[t] for the texels of mask.
-fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
+# and `ib`-bit indices: res (the codes, p-bits and error) and idx[t] for the texels of mask. With
+# `polish` 1 the fit then goes through the local search of _bc7_polish.
+fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, polish, res, idx): i64 {
     memset(res, 0, _BC7_RES);
     store64(res + 80, 1 << 60);
     var mean[32];
@@ -747,7 +793,7 @@ fn _bc7_fit(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
         _bc7_try_endpoints(px, mask, chs, nch, bits, pk, ib, &e0f, &e1f, res, idx);
         it = it + 1;
     }
-    if (_bc7_polishing == 1) { _bc7_polish(px, mask, chs, nch, bits, pk, ib, res, idx); }
+    if (polish == 1) { _bc7_polish(px, mask, chs, nch, bits, pk, ib, res, idx); }
     return 0;
 }
 
@@ -879,14 +925,14 @@ fn _bc7_assign_fitted(px, mask, chs, nch, bits, pk, ib, res, idx): i64 {
 # Encode px (16 texels x 4 channels, i64) in mode m with partition `part`, rotation `rot` and
 # index selection `isel` into the 16-byte `out`. Returns the decoded block's squared error.
 fn _bc7_encode_mode(px, m, part, rot, isel, out): i64 {
-    return _bc7_encode_mode_v(px, m, part, rot, isel, 0xFFFF, out);
+    return _bc7_encode_mode_v(px, m, part, rot, isel, 0xFFFF, 0, out);
 }
 
 # _bc7_encode_mode fitted to the texels of `valid` only (4.5.3 audit); the others are a partial
 # block's padding, which take their nearest index once their subset is fitted. A subset holding
-# padding only is fitted to that padding, so it decodes near the texels it repeats. Returns the
-# squared error over `valid`.
-fn _bc7_encode_mode_v(px, m, part, rot, isel, valid, out): i64 {
+# padding only is fitted to that padding, so it decodes near the texels it repeats. `polish` 1
+# searches around every fit (_bc7_fit). Returns the squared error over `valid`.
+fn _bc7_encode_mode_v(px, m, part, rot, isel, valid, polish, out): i64 {
     var rp[512];
     memcpy(&rp, px, 512);
     if (rot > 0) {
@@ -920,10 +966,10 @@ fn _bc7_encode_mode_v(px, m, part, rot, isel, valid, out): i64 {
     var pad = 0xFFFF - valid;    # a partial block's padding: fitted around, then indexed
     if (sep == 1) {
         # one subset, which holds texel 0, always the image's
-        _bc7_fit(&rp, valid, &chs, 3, cb, 0, cib, &res, &idx);
+        _bc7_fit(&rp, valid, &chs, 3, cb, 0, cib, polish, &res, &idx);
         var cha[8];
         store64(&cha, 3);
-        _bc7_fit(&rp, valid, &cha, 1, ab, 0, aib, &resa, &idxa);
+        _bc7_fit(&rp, valid, &cha, 1, ab, 0, aib, polish, &resa, &idxa);
         if (pad != 0) {
             _bc7_assign_fitted(&rp, pad, &chs, 3, cb, 0, cib, &res, &idx);
             _bc7_assign_fitted(&rp, pad, &cha, 1, ab, 0, aib, &resa, &idxa);
@@ -940,7 +986,7 @@ fn _bc7_encode_mode_v(px, m, part, rot, isel, valid, out): i64 {
             # texel decodes through such a subset, so its fit leaves the error over `valid` alone.
             var fit = mask & valid;
             if (fit == 0) { fit = mask; }
-            _bc7_fit(&rp, fit, &chs, nch, cb, pk, ib, &res + s * _BC7_RES, &idx);
+            _bc7_fit(&rp, fit, &chs, nch, cb, pk, ib, polish, &res + s * _BC7_RES, &idx);
             if (fit != mask) {
                 _bc7_assign_fitted(&rp, mask - fit, &chs, nch, cb, pk, ib, &res + s * _BC7_RES, &idx);
             }
@@ -1151,81 +1197,105 @@ fn _bc7_top_parts(errs, nparts, k, out): i64 {
     return 0;
 }
 
-fn _bc7_cand(px, m, part, rot, isel, valid, out): i64 {
+# One candidate of a block's search: encode px so, and keep the block at `out` when it beats the best
+# one so far. `st` is the search's state, two i64 on the stack of _bc7_encode_block_v:
+#   st[0] the best squared error   st[1] what gave it: m | part << 8 | rot << 16 | isel << 24
+fn _bc7_cand(st: *i64, px, m, part, rot, isel, valid, polish, out): i64 {
     var tmp[16];
-    var e = _bc7_encode_mode_v(px, m, part, rot, isel, valid, &tmp);
-    if (e < _bc7_best) {
-        _bc7_best = e;
-        _bc7_best_cfg = m | (part << 8) | (rot << 16) | (isel << 24);
+    var e = _bc7_encode_mode_v(px, m, part, rot, isel, valid, polish, &tmp);
+    if (e < st[0]) {
+        st[0] = e;
+        st[1] = m | (part << 8) | (rot << 16) | (isel << 24);
         memcpy(out, &tmp, 16);
     }
     return 0;
 }
 
+# How many of a block's 16 texels `valid` holds.
+fn _bc7_texels(valid): i64 {
+    var n = 0;
+    for (var t = 0; t < 16; t = t + 1) { n = n + ((valid >> t) & 1); }
+    return n;
+}
+
 # Encode one block (px: 16 texels x 4 channels, i64) into the 16 bytes at `out`. Returns its
 # squared error.
 fn _bc7_encode_block(px, out): i64 {
-    return _bc7_encode_block_v(px, 0xFFFF, out);
+    return _bc7_encode_block_v(px, 0xFFFF, MABDA_BC7_ALL, out);
 }
 
 # _bc7_encode_block fitted to the texels of `valid` only (4.5.3 audit): every candidate's
 # partition rank and error, and the fit of every subset holding texels of `valid`, leave a
-# partial block's padding out. Returns the squared error over `valid`.
-fn _bc7_encode_block_v(px, valid, out): i64 {
-    _bc7_best = 1 << 62;
+# partial block's padding out. `effort` is MABDA_BC7_ALL, _FEW or _ONE. Returns the squared error
+# over `valid`.
+fn _bc7_encode_block_v(px, valid, effort, out): i64 {
+    var st: i64[2];       # see _bc7_cand
+    st[0] = 1 << 62;
+    st[1] = 0;
     var opaque = 1;
     var t = 0;
     while (t < 16) {
         if (load64(px + (t * 4 + 3) * 8) != 255) { opaque = 0; }
         t = t + 1;
     }
-    _bc7_cand(px, 6, 0, 0, 0, valid, out);
-    if (_bc7_best == 0) { return 0; }
+    _bc7_cand(&st, px, 6, 0, 0, 0, valid, 0, out);
+    if (st[0] == 0) { return 0; }
+    if (effort == MABDA_BC7_ONE) { return st[0]; }
     var parts[32];
     var errs[512];
+    if (effort == MABDA_BC7_FEW) {
+        _bc7_cand(&st, px, 5, 0, 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 4, 0, 0, 0, valid, 0, out);
+        # a partial block's limit counts its own texels, as its error does
+        if (st[0] <= _BC7_FEW_OFF * _bc7_texels(valid)) { return st[0]; }
+        var pm = if (opaque == 1) { 1 } else { 7 };
+        _bc7_part_errs(px, 2, 4 - opaque, valid, &errs);
+        _bc7_top_parts(&errs, 64, 2, &parts);
+        _bc7_cand(&st, px, pm, load64(&parts), 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, pm, load64(&parts + 8), 0, 0, valid, 0, out);
+        return st[0];
+    }
     if (opaque == 1) {
-        _bc7_cand(px, 5, 0, 0, 0, valid, out);
-        _bc7_cand(px, 4, 0, 0, 0, valid, out);
-        _bc7_cand(px, 4, 0, 0, 1, valid, out);
+        _bc7_cand(&st, px, 5, 0, 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 4, 0, 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 4, 0, 0, 1, valid, 0, out);
         _bc7_part_errs(px, 2, 3, valid, &errs);
         _bc7_top_parts(&errs, 64, 4, &parts);
         var i = 0;
         while (i < 4) {
-            _bc7_cand(px, 1, load64(&parts + i * 8), 0, 0, valid, out);
-            _bc7_cand(px, 3, load64(&parts + i * 8), 0, 0, valid, out);
+            _bc7_cand(&st, px, 1, load64(&parts + i * 8), 0, 0, valid, 0, out);
+            _bc7_cand(&st, px, 3, load64(&parts + i * 8), 0, 0, valid, 0, out);
             i = i + 1;
         }
         _bc7_part_errs(px, 3, 3, valid, &errs);
         _bc7_top_parts(&errs, 16, 2, &parts);       # mode 0 has the first 16 partitions
-        _bc7_cand(px, 0, load64(&parts), 0, 0, valid, out);
-        _bc7_cand(px, 0, load64(&parts + 8), 0, 0, valid, out);
+        _bc7_cand(&st, px, 0, load64(&parts), 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 0, load64(&parts + 8), 0, 0, valid, 0, out);
         _bc7_top_parts(&errs, 64, 2, &parts);
-        _bc7_cand(px, 2, load64(&parts), 0, 0, valid, out);
-        _bc7_cand(px, 2, load64(&parts + 8), 0, 0, valid, out);
+        _bc7_cand(&st, px, 2, load64(&parts), 0, 0, valid, 0, out);
+        _bc7_cand(&st, px, 2, load64(&parts + 8), 0, 0, valid, 0, out);
     } else {
         var rot = 0;
         while (rot < 4) {
-            _bc7_cand(px, 5, 0, rot, 0, valid, out);
-            _bc7_cand(px, 4, 0, rot, 0, valid, out);
-            _bc7_cand(px, 4, 0, rot, 1, valid, out);
+            _bc7_cand(&st, px, 5, 0, rot, 0, valid, 0, out);
+            _bc7_cand(&st, px, 4, 0, rot, 0, valid, 0, out);
+            _bc7_cand(&st, px, 4, 0, rot, 1, valid, 0, out);
             rot = rot + 1;
         }
         _bc7_part_errs(px, 2, 4, valid, &errs);
         _bc7_top_parts(&errs, 64, 4, &parts);
         var i2 = 0;
         while (i2 < 4) {
-            _bc7_cand(px, 7, load64(&parts + i2 * 8), 0, 0, valid, out);
+            _bc7_cand(&st, px, 7, load64(&parts + i2 * 8), 0, 0, valid, 0, out);
             i2 = i2 + 1;
         }
     }
     # the winner, re-fitted with the endpoint local search (kept only if it improves)
-    if (_bc7_best > 0) {
-        var cfg = _bc7_best_cfg;
-        _bc7_polishing = 1;
-        _bc7_cand(px, cfg & 0xFF, (cfg >> 8) & 0xFF, (cfg >> 16) & 0xFF, (cfg >> 24) & 0xFF, valid, out);
-        _bc7_polishing = 0;
+    if (st[0] > 0) {
+        var cfg = st[1];
+        _bc7_cand(&st, px, cfg & 0xFF, (cfg >> 8) & 0xFF, (cfg >> 16) & 0xFF, (cfg >> 24) & 0xFF, valid, 1, out);
     }
-    return _bc7_best;
+    return st[0];
 }
 
 # Encode an RGBA8 image to BC7: `width` x `height` texels at `src` (`src_len` bytes,
@@ -1237,15 +1307,32 @@ fn _bc7_encode_block_v(px, valid, out): i64 {
 # padding only is fitted to that padding. Returns the bytes written, or a negative GPU_ERR_*:
 # -GPU_ERR_TEXTURE_DIMENSION for a size outside 1..MABDA_MAX_TEXTURE_DIM_2D, -GPU_ERR_BUFFER for
 # a null buffer, a short pitch, a src too short for its rows or a short dst. CPU only;
-# deterministic; not thread-safe: the block search keeps its state in module globals, like
-# mabda's other CPU state, so call it from one thread at a time. The image loop is
-# _bc_encode_image (texture_bcn.cyr), shared with the BC1 / BC3 / BC4 / BC5 encoders.
+# deterministic. The image loop is _bc_encode_image (texture_bcn.cyr), shared with the BC1 / BC3 /
+# BC4 / BC5 encoders.
+# Threads (4.6.0): any number may encode and decode at the same time, the first call included, and
+# they may read one `src`. Each needs a part of `dst` of its own. To share the work on one picture,
+# give each thread whole rows of blocks: rows 4k .. 4k + 3 of the picture (`height` 4, or what is left
+# at the bottom) go to dst + k * mabda_texfmt_data_size(fmt, width, 4). The blocks are those of one call.
 # The blocks are the same for MABDA_TEXFMT_BC7_SRGB (4.5.0): encode the sRGB-encoded bytes
 # and create the texture in that id, and sampling decodes them to linear.
 # 4.5.0 audit: `src_len` is new. Without it the strided read could not be bounded.
 # @public
 fn mabda_bc7_encode(src, src_len, width, height, src_pitch, dst, dst_len): i64 {
     return _bc_encode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, src_pitch, dst, dst_len);
+}
+
+# mabda_bc7_encode with less of the search, for work that is looked at today and made again tomorrow.
+# `effort` is MABDA_BC7_ALL (the blocks of mabda_bc7_encode), MABDA_BC7_FEW or MABDA_BC7_ONE. On the
+# picture of `make bench` FEW takes about a tenth of ALL's time, and ONE a seventeenth. The size of
+# `dst`, the returns and what threads may do are mabda_bc7_encode's. Another effort is refused with
+# -GPU_ERR_FORMAT_UNSUPPORTED and its reason (gpu_last_error_message), and nothing is written.
+# @public
+fn mabda_bc7_encode_effort(src, src_len, width, height, src_pitch, dst, dst_len, effort): i64 {
+    if (effort < MABDA_BC7_ALL || effort > MABDA_BC7_ONE) {
+        _gpu_err_record(GPU_ERR_FORMAT_UNSUPPORTED, "bc7 encode: the effort is MABDA_BC7_ALL, _FEW or _ONE", 1);
+        return 0 - GPU_ERR_FORMAT_UNSUPPORTED;
+    }
+    return _bc_encode_image(MABDA_TEXFMT_BC7, src, src_len, width, height, src_pitch, dst, dst_len, effort);
 }
 
 # Decode a BC7 image (`width` x `height`, the blocks mabda_bc7_encode writes; `src_len` bytes)

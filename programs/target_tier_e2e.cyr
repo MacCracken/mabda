@@ -13,13 +13,25 @@
 #     each cube face and into a mip level through attachment views; mip chains
 #     generated for RGBA8, sRGB, RGBA16F and a cube; texture-to-texture copies;
 #     the errors (attachments of two sizes, a depth upload, view ranges, copy
-#     formats); 1000 descriptor frames allocate 0 bytes of Cyrius heap.
+#     formats); 1000 descriptor frames allocate 0 bytes of Cyrius heap. 4.6.0: parts of
+#     a texture (gpu_texture_write_rect) in RGBA8, R8 and RGBA16F.
 #   C (4.5.2, soorat's L28 / L30 / L31 / L41) — the device's limits through launcher
 #     slot 83 (WebGPU's defaults, beside the adapter's); R8 and R16F targets cleared,
 #     rendered into, read back at 1 and 2 bytes a texel, and sampled; a texture's,
 #     a target's and a view's size and format read back; 1000 iterations of making and
 #     freeing builders, targets, views, buffers, modules, pipelines and nested passes
 #     grow the Cyrius heap by 0 bytes once the record pools are warm.
+#   D (4.6.0, soorat's request for a stencil) — for DEPTH24PLUS_STENCIL8, and for
+#     DEPTH32F_STENCIL8 where the device has it:
+#     D1 a pass marks what takes decals, and the next one draws on the mark alone while
+#        its shader reads the depth of the same buffer; the number is never set
+#     D2 300 marks on one texel stop at 255
+#     D3 load and store from pass to pass, a back face with a rule of its own, the two
+#        masks, a stencil that is dropped
+#     D4 two marks told apart by gpu_render_pass_set_stencil_reference, which is 0 again
+#        when the next pass begins
+#     D5 D1 with 4 samples
+#     D6 a write to a read-only stencil is refused, and the next pass draws
 #
 # Linked with deps/wgpu_main.c via `make test-target-tier-e2e`.
 include "src/lib.cyr"
@@ -887,6 +899,414 @@ fn _check_pools(ctx): i64 {
     return 0;
 }
 
+# ---------------------------------------------------------------------------
+# B — writing a part of a texture (4.6.0)
+# ---------------------------------------------------------------------------
+# `tex` is w x h with `bpp` bytes a texel; `model` is what its `level` should hold.
+fn _region(ctx, tex, level, model, w, h, bpp, x, y, rw, rh, seed): i64 {
+    var src = alloc(rw * rh * bpp);
+    for (var i = 0; i < rw * rh * bpp; i = i + 1) { store8(src + i, (i * 13 + seed * 71 + 5) & 0xFF); }
+    if (gpu_texture_write_rect(ctx, tex, 0, level, x, y, rw, rh, src, rw * rh * bpp) != 0) { return 0; }
+    for (var r = 0; r < rh; r = r + 1) { memcpy(model + ((y + r) * w + x) * bpp, src + r * rw * bpp, rw * bpp); }
+    var v = gpu_texture_view_create(ctx, tex, GPU_VIEW_2D, level, 1, 0, 1);
+    if (v == 0) { return 0; }
+    gpu_device_wait_idle(ctx);
+    var rc = gpu_texture_read(ctx, v, _rgba, w * h * bpp);
+    gpu_texture_view_release(ctx, v);
+    if (rc != 0) { return 0; }
+    return memeq(_rgba, model, w * h * bpp);
+}
+
+fn _check_regions(ctx): i64 {
+    gpu_error_take(ctx);
+    gpu_error_clear();
+    for (var k = 0; k < 3; k = k + 1) {
+        var fmt = MABDA_TEXFMT_RGBA8;
+        var bpp = 4;
+        if (k == 1) { fmt = MABDA_TEXFMT_R8; bpp = 1; }
+        if (k == 2) { fmt = MABDA_TEXFMT_RGBA16F; bpp = 8; }
+        var tex = gpu_texture_create_2d_fmt_mipped(ctx, 30, 18, fmt, 2);
+        if (tex == 0) { return _fail("B: a 30 x 18 texture of two levels"); }
+        var m = alloc(30 * 18 * bpp);
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 0, 0, 30, 18, 1) == 0) { return _fail("B: a whole level as a part"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 7, 5, 11, 6, 2) == 0) { return _fail("B: a part in the middle"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 0, 3, 2, 9, 3) == 0) { return _fail("B: a part at the left edge"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 27, 1, 3, 8, 4) == 0) { return _fail("B: a part at the right edge"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 9, 0, 5, 1, 5) == 0) { return _fail("B: a part at the top"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 4, 16, 20, 2, 6) == 0) { return _fail("B: a part at the bottom"); }
+        if (_region(ctx, tex, 0, m, 30, 18, bpp, 29, 17, 1, 1, 7) == 0) { return _fail("B: the last texel"); }
+        var s = alloc(15 * 9 * bpp);
+        if (_region(ctx, tex, 1, s, 15, 9, bpp, 0, 0, 15, 9, 8) == 0) { return _fail("B: the whole of level 1"); }
+        if (_region(ctx, tex, 1, s, 15, 9, bpp, 3, 2, 4, 5, 9) == 0) { return _fail("B: a part of level 1"); }
+        if (gpu_texture_write_rect(ctx, tex, 0, 0, 28, 0, 3, 1, s, 3 * bpp) != GPU_ERR_TEXTURE) {
+            return _fail("B: a part that leaves the level is not refused");
+        }
+        if (gpu_texture_write_rect(ctx, tex, 0, 0, 0, 0, 3, 1, s, 3 * bpp - 1) != GPU_ERR_BUFFER) {
+            return _fail("B: a part with another size is not refused");
+        }
+        gpu_error_clear();
+        gpu_texture_release(ctx, tex);
+    }
+    if (gpu_error_take(ctx) != 0) { return _fail("B: a part left an error with wgpu"); }
+    _pass("B: gpu_texture_write_rect in RGBA8, R8 and RGBA16F: nine parts each, every other texel as it was");
+    return 0;
+}
+
+# ---------------------------------------------------------------------------
+# D — a stencil (4.6.0), for each depth format that has one
+# ---------------------------------------------------------------------------
+# The quads, in NDC and in pixels (64 x 64, row 0 on top). Front faces run counterclockwise.
+#   T      x -0.5 .. 0.5, y -0.5 .. 0.5, depth 0.5, blue     columns 16 .. 47, rows 16 .. 47
+#   NEAR   x 0 .. 1,      y 0 .. 1,      depth 0.2, green    columns 32 .. 63, rows 0 .. 31
+#   ALL    the whole target,             depth 0.8, red
+#   BACK   T again, seen from behind
+const _Q_T    = 0;
+const _Q_NEAR = 6;
+const _Q_ALL  = 12;
+const _Q_BACK = 18;
+
+var _DEPTH_WGSL = "struct O { @builtin(position) p: vec4<f32> };
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> O {
+    var o: O;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return o;
+}
+@group(0) @binding(0) var one: texture_depth_2d;
+@group(0) @binding(0) var four: texture_depth_multisampled_2d;
+@fragment fn fs_one(v: O) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(one, vec2<i32>(v.p.xy), 0), 0.25, 1.0, 1.0);
+}
+@fragment fn fs_four(v: O) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(four, vec2<i32>(v.p.xy), 0), 0.25, 1.0, 1.0);
+}
+";
+
+var _stq = 0;        # the quads' buffer
+var _stm = 0;        # the module of _DEPTH_WGSL
+var _sbuf = 0;       # the stencil read back, a byte a texel
+var _ds = 0;         # the depth-stencil target under test
+var _col = 0;        # and its picture
+var _sfmt = 0;
+
+fn _stencil_setup(ctx): i64 {
+    var vb = alloc(24 * 28);
+    var h = f64_sub(F64_0, _HALF);
+    var m1 = f64_sub(F64_0, F64_1);
+    _quad(vb, _Q_T, h, h, _HALF, _HALF, _Z_MID, F64_0, F64_0, F64_1);
+    _quad(vb, _Q_NEAR, F64_0, F64_0, F64_1, F64_1, _Z_NEAR, F64_0, F64_1, F64_0);
+    _quad(vb, _Q_ALL, m1, m1, F64_1, F64_1, _Z_FAR, F64_1, F64_0, F64_0);
+    _quad(vb, _Q_BACK, _HALF, h, h, _HALF, _Z_MID, F64_0, F64_0, F64_1);
+    _stq = gpu_buffer_create(ctx, 24 * 28, GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST);
+    if (gpu_buffer_write(ctx, _stq, 0, vb, 24 * 28) != 0) { return _fail("D: the quads"); }
+    _stm = gpu_shader_module_create(ctx, _DEPTH_WGSL, strlen(_DEPTH_WGSL));
+    if (_stm == 0) { return _fail("D: the module that reads the depth"); }
+    _sbuf = alloc(W * W);
+    return 0;
+}
+
+# A pipeline for the quads: the depth test, then the stencil of both faces.
+fn _st_desc(samples, depth_write, depth_compare, compare, fail_op, depth_fail_op, pass_op): i64 {
+    var d = gpu_pipeline_desc_new(_scene, "vs_main");
+    gpu_pipeline_desc_fragment(d, _scene, "fs_main");
+    gpu_pipeline_desc_vertex_preset(d, GPU_VERTEX_LAYOUT_LINE);
+    gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW);
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    gpu_pipeline_desc_depth(d, _sfmt, depth_write, depth_compare);
+    gpu_pipeline_desc_stencil(d, compare, fail_op, depth_fail_op, pass_op);
+    if (samples != 1) { gpu_pipeline_desc_multisample(d, samples, 0); }
+    return d;
+}
+fn _st_make(ctx, d): i64 {
+    var p = gpu_render_pipeline_create_desc(ctx, d);
+    gpu_pipeline_desc_free(d);
+    return p;
+}
+# One that looks at nothing and does `op` wherever it draws.
+fn _st_op(ctx, op): i64 {
+    return _st_make(ctx, _st_desc(1, 0, GPU_COMPARE_ALWAYS, GPU_COMPARE_ALWAYS, GPU_STENCIL_KEEP,
+        GPU_STENCIL_KEEP, op));
+}
+
+# A pass over _col and _ds. `load` is for the picture and the depth, `sload` and `number` for the stencil;
+# sload 0 says nothing of it.
+fn _st_begin(ctx, load, sload, number): i64 {
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, _col, load, _black);
+    gpu_pass_desc_depth(pd, _ds, load, F64_1);
+    if (sload != 0) { gpu_pass_desc_stencil(pd, sload, number); }
+    var p = gpu_render_pass_begin_desc(ctx, pd);
+    gpu_pass_desc_free(pd);
+    return p;
+}
+fn _st_draw(ctx, pass, pipe, first): i64 {
+    var rc = gpu_render_pass_set_pipeline(ctx, pass, pipe);
+    rc = rc | gpu_render_pass_set_vertex_buffer(ctx, pass, 0, _stq, 0, 0);
+    return rc | gpu_render_pass_draw_vertices(ctx, pass, 6, 1, first, 0);
+}
+
+# The stencil of _ds as bytes in _sbuf: 1, or 0 when a call failed.
+fn _st_read(ctx): i64 {
+    var v = gpu_texture_view_create_aspect(ctx, _ds, GPU_ASPECT_STENCIL_ONLY, GPU_VIEW_2D, 0, 1, 0, 1);
+    if (v == 0) { return 0; }
+    gpu_device_wait_idle(ctx);
+    memset(_sbuf, 0x5A, W * W);
+    var rc = gpu_texture_read(ctx, v, _sbuf, W * W);
+    gpu_texture_view_release(ctx, v);
+    if (rc != 0) { return 0; }
+    return 1;
+}
+fn _in_t(x, y): i64 { return x >= 16 && x < 48 && y >= 16 && y < 48; }
+fn _in_near(x, y): i64 { return x >= 32 && y < 32; }
+# Has every texel the stencil `inside` within T and `around` everywhere else?
+fn _st_is(ctx, inside, around): i64 {
+    if (_st_read(ctx) == 0) { return 0; }
+    for (var i = 0; i < W * W; i = i + 1) {
+        var want = around;
+        if (_in_t(i % W, i / W)) { want = inside; }
+        if ((load8(_sbuf + i) & 0xFF) != want) {
+            _info_int("    texel ", i);
+            _info_int("    has   ", load8(_sbuf + i) & 0xFF);
+            _info_int("    wants ", want);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+# The picture's pixel: red, green and blue to within `near`.
+fn _rgb_is(x, y, r, g, b, near): i64 {
+    var p = _rgba + (y * W + x) * 4;
+    var dr = (load8(p) & 0xFF) - r;
+    var dg = (load8(p + 1) & 0xFF) - g;
+    var db = (load8(p + 2) & 0xFF) - b;
+    if (dr < 0 - near || dr > near || dg < 0 - near || dg > near) { return 0; }
+    return db >= 0 - near && db <= near;
+}
+
+# D1 and D5: the issue's own case. One pass draws the taker T, which adds 1 to the stencil, NEAR, which is in
+# front of it and sets 0, and ALL, which is behind it. The next pass draws the whole screen where the stencil
+# is not 0, and its shader reads the depth of the same buffer. The number to compare with is never set: it is 0.
+fn _stencil_mark(ctx, samples, name): i64 {
+    _col = gpu_render_target_create(ctx, W, W, MABDA_TEXFMT_RGBA8, samples);
+    _ds = gpu_render_target_create(ctx, W, W, _sfmt, samples);
+    if (_col == 0 || _ds == 0) { return _fail("D1: the picture and the depth-stencil target"); }
+    var taker = _st_make(ctx, _st_desc(samples, 1, GPU_COMPARE_LESS, GPU_COMPARE_ALWAYS,
+        GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INCREMENT_CLAMP));
+    var other = _st_make(ctx, _st_desc(samples, 1, GPU_COMPARE_LESS, GPU_COMPARE_ALWAYS,
+        GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_ZERO));
+    if (taker == 0 || other == 0) { return _fail("D1: the pipelines that mark"); }
+    var p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 0);
+    if (p == 0) { return _fail("D1: the first pass"); }
+    var rc = _st_draw(ctx, p, taker, _Q_T);
+    rc = rc | _st_draw(ctx, p, other, _Q_NEAR);
+    rc = rc | _st_draw(ctx, p, other, _Q_ALL);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D1: the first pass returned an error"); }
+    # the depth of the same target, for a shader
+    var l = gpu_bind_group_layout_new();
+    var ms = 0;
+    if (samples > 1) { ms = 1; }
+    gpu_bgl_texture(l, 0, FRAG, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, ms);
+    var bgl = gpu_bind_group_layout_create(ctx, l);
+    gpu_bind_group_layout_free(l);
+    var depth = gpu_texture_view_depth_only(ctx, _ds);
+    if (bgl == 0 || depth == 0) { return _fail("D1: a view of the depth alone"); }
+    var g = gpu_bind_group_new(bgl);
+    gpu_bg_texture(g, 0, depth);
+    var bg = gpu_bind_group_create(ctx, g);
+    gpu_bind_group_free(g);
+    if (bg == 0) { return _fail("D1: the depth as texture_depth_2d"); }
+    var d = gpu_pipeline_desc_new(_stm, "vs_full");
+    gpu_pipeline_desc_fragment(d, _stm, if (samples > 1) { "fs_four" } else { "fs_one" });
+    gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    gpu_pipeline_desc_bind_group_layout(d, 0, bgl);
+    gpu_pipeline_desc_depth(d, _sfmt, 0, GPU_COMPARE_ALWAYS);
+    gpu_pipeline_desc_stencil(d, GPU_COMPARE_NOT_EQUAL, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+    if (samples != 1) { gpu_pipeline_desc_multisample(d, samples, 0); }
+    var decal = _st_make(ctx, d);
+    if (decal == 0) { return _fail("D1: the pipeline that draws on the mark"); }
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, _col, GPU_LOAD_LOAD, _black);
+    gpu_pass_desc_depth(pd, _ds, GPU_LOAD_LOAD, F64_1);
+    gpu_pass_desc_depth_read_only(pd, 1);
+    gpu_pass_desc_stencil_read_only(pd, 1);
+    p = gpu_render_pass_begin_desc(ctx, pd);
+    gpu_pass_desc_free(pd);
+    if (p == 0) { return _fail("D1: the second pass"); }
+    rc = gpu_render_pass_set_pipeline(ctx, p, decal);
+    rc = rc | gpu_render_pass_set_bind_group(ctx, p, 0, bg, 0, 0);
+    rc = rc | gpu_render_pass_draw_vertices(ctx, p, 3, 1, 0, 0);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D1: the second pass returned an error"); }
+    if (_read_rt(ctx, _col) != 0) { return _fail("D1: reading the picture"); }
+    for (var i = 0; i < W * W; i = i + 1) {
+        var x = i % W;
+        var y = i / W;
+        var ok = 0;
+        if (_in_near(x, y)) {
+            ok = _rgb_is(x, y, 0, 255, 0, 0);
+        } elif (_in_t(x, y)) {
+            ok = _rgb_is(x, y, 128, 64, 255, 1);     # the depth 0.5 that the shader read
+        } else {
+            ok = _rgb_is(x, y, 255, 0, 0, 0);
+        }
+        if (ok == 0) {
+            _info_int("    column ", x);
+            _info_int("    row    ", y);
+            return _fail("D1: the mark, or the picture around it");
+        }
+    }
+    _pass(name);
+    gpu_bind_group_release(ctx, bg);
+    gpu_texture_view_release(ctx, depth);
+    gpu_bind_group_layout_release(ctx, bgl);
+    gpu_render_pipeline_release(ctx, decal);
+    gpu_render_pipeline_release(ctx, taker);
+    gpu_render_pipeline_release(ctx, other);
+    gpu_render_target_release(ctx, _ds);
+    gpu_render_target_release(ctx, _col);
+    return 0;
+}
+
+fn _check_stencil(ctx): i64 {
+    var d1 = "D1: one pass marks, the next draws on the mark alone and reads the same buffer's depth";
+    if (_stencil_mark(ctx, 1, d1) != 0) { return 1; }
+    _col = gpu_render_target_create(ctx, W, W, MABDA_TEXFMT_RGBA8, 1);
+    _ds = gpu_render_target_create(ctx, W, W, _sfmt, 1);
+    if (_col == 0 || _ds == 0) { return _fail("D: the targets"); }
+    var add = _st_op(ctx, GPU_STENCIL_INCREMENT_CLAMP);
+    var rep = _st_op(ctx, GPU_STENCIL_REPLACE);
+    if (add == 0 || rep == 0) { return _fail("D: two pipelines"); }
+    # D2
+    var p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 0);
+    var rc = 0;
+    for (var i = 0; i < 300; i = i + 1) { rc = rc | _st_draw(ctx, p, add, _Q_T); }
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D2: 300 draws returned an error"); }
+    if (_st_is(ctx, 255, 0) == 0) { return _fail("D2: 300 takers on one texel are not 255"); }
+    _pass("D2: 300 takers on a texel stop at 255, read back through a view of the stencil");
+    # D3: cleared to 7 and kept, added to in the next pass
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 7);
+    rc = gpu_render_pass_end(ctx, p);
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_LOAD, 0);
+    rc = rc | _st_draw(ctx, p, add, _Q_T);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D3: two passes returned an error"); }
+    if (_st_is(ctx, 8, 7) == 0) { return _fail("D3: 7 from the first pass, 8 after the second"); }
+    # back faces take 1 away while front faces add 1: 5, then 6 everywhere, then 5 again behind T
+    var d = _st_desc(1, 0, GPU_COMPARE_ALWAYS, GPU_COMPARE_ALWAYS, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP,
+      GPU_STENCIL_INCREMENT_CLAMP);
+    gpu_pipeline_desc_stencil_back(d, GPU_COMPARE_ALWAYS, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP,
+      GPU_STENCIL_DECREMENT_CLAMP);
+    var two = _st_make(ctx, d);
+    if (two == 0) { return _fail("D3: a pipeline with two faces"); }
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 5);
+    rc = _st_draw(ctx, p, two, _Q_ALL);
+    rc = rc | _st_draw(ctx, p, two, _Q_BACK);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D3: the two faces returned an error"); }
+    if (_st_is(ctx, 5, 6) == 0) { return _fail("D3: the back face's own rule"); }
+    # 0x30 compared with 0 in the low four bits is equal; inverted in the low two it is 0x33
+    d = _st_desc(1, 0, GPU_COMPARE_ALWAYS, GPU_COMPARE_EQUAL, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+    gpu_pipeline_desc_stencil_masks(d, 0x0F, 0x03);
+    var masked = _st_make(ctx, d);
+    if (masked == 0) { return _fail("D3: a pipeline with masks"); }
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 0x30);
+    rc = _st_draw(ctx, p, masked, _Q_T);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D3: the masks returned an error"); }
+    if (_st_is(ctx, 0x33, 0x30) == 0) { return _fail("D3: the two masks"); }
+    # dropped at the end: WebGPU gives 0 for it afterwards
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, _col, GPU_LOAD_CLEAR, _black);
+    gpu_pass_desc_depth(pd, _ds, GPU_LOAD_CLEAR, F64_1);
+    gpu_pass_desc_stencil(pd, GPU_LOAD_CLEAR, 9);
+    gpu_pass_desc_stencil_store(pd, GPU_STORE_DISCARD);
+    p = gpu_render_pass_begin_desc(ctx, pd);
+    gpu_pass_desc_free(pd);
+    rc = gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D3: the pass that drops its stencil"); }
+    if (_st_is(ctx, 0, 0) == 0) { return _fail("D3: a stencil that was dropped"); }
+    _pass("D3: kept from pass to pass, two faces with two rules, both masks, and dropped");
+    # D4: 5 in T, then 9 in NEAR, then a draw for the 9 alone; in the next pass the number is 0 again
+    var nine = _st_make(ctx, _st_desc(1, 0, GPU_COMPARE_ALWAYS, GPU_COMPARE_EQUAL, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP,
+        GPU_STENCIL_KEEP));
+    if (nine == 0) { return _fail("D4: the pipeline that looks for a number"); }
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 0);
+    rc = gpu_render_pass_set_stencil_reference(ctx, p, 5);
+    rc = rc | _st_draw(ctx, p, rep, _Q_T);
+    rc = rc | gpu_render_pass_set_stencil_reference(ctx, p, 9);
+    rc = rc | _st_draw(ctx, p, rep, _Q_NEAR);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, 0, 0);
+    rc = rc | gpu_render_pass_set_stencil_reference(ctx, p, 9);
+    rc = rc | _st_draw(ctx, p, nine, _Q_ALL);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D4: a pass returned an error"); }
+    if (_read_rt(ctx, _col) != 0) { return _fail("D4: reading the picture"); }
+    for (var j = 0; j < W * W; j = j + 1) {
+        var red = 0;
+        if (_in_near(j % W, j / W)) { red = 255; }
+        if (_rgb_is(j % W, j / W, red, 0, 0, 0) == 0) { return _fail("D4: the draw for the mark 9"); }
+    }
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, 0, 0);
+    rc = _st_draw(ctx, p, nine, _Q_ALL);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D4: the pass without a number"); }
+    if (_read_rt(ctx, _col) != 0) { return _fail("D4: reading the picture again"); }
+    for (var k = 0; k < W * W; k = k + 1) {
+        var full = 255;
+        if (_in_near(k % W, k / W) || _in_t(k % W, k / W)) { full = 0; }
+        if (_rgb_is(k % W, k / W, full, 0, 0, 0) == 0) { return _fail("D4: the number is not 0 when a pass begins"); }
+    }
+    _pass("D4: two marks told apart by the number, which is 0 again in the next pass");
+    # D6: what wgpu alone sees: a pipeline that writes the stencil in a pass that has it read-only
+    gpu_error_clear();
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, 0, 0);
+    _st_draw(ctx, p, add, _Q_T);
+    if (gpu_render_pass_end(ctx, p) != GPU_ERR_VALIDATION) {
+        return _fail("D6: a write to a read-only stencil is not GPU_ERR_VALIDATION");
+    }
+    gpu_error_clear();
+    p = _st_begin(ctx, GPU_LOAD_CLEAR, GPU_LOAD_CLEAR, 0);
+    rc = _st_draw(ctx, p, add, _Q_T);
+    rc = rc | gpu_render_pass_end(ctx, p);
+    if (rc != 0) { return _fail("D6: the pass after the refused one"); }
+    if (_st_is(ctx, 1, 0) == 0) { return _fail("D6: the pass after the refused one did not draw"); }
+    _pass("D6: a write to a read-only stencil ends GPU_ERR_VALIDATION, and the next pass draws");
+    gpu_render_pipeline_release(ctx, add);
+    gpu_render_pipeline_release(ctx, rep);
+    gpu_render_pipeline_release(ctx, two);
+    gpu_render_pipeline_release(ctx, masked);
+    gpu_render_pipeline_release(ctx, nine);
+    gpu_render_target_release(ctx, _ds);
+    gpu_render_target_release(ctx, _col);
+    if (_stencil_mark(ctx, 4, "D5: the same mark with 4 samples a pixel") != 0) { return 1; }
+    if (gpu_error_take(ctx) != 0) { return _fail("D: wgpu had an error to report"); }
+    return 0;
+}
+
+fn _check_stencils(ctx): i64 {
+    gpu_error_take(ctx);
+    gpu_error_clear();
+    if (_stencil_setup(ctx) != 0) { return 1; }
+    if (gpu_ctx_supports_depth_format(ctx, MABDA_TEXFMT_DEPTH24PLUS_STENCIL8) == 0) {
+        return _fail("D: the 24-bit depth with a stencil, which every device has");
+    }
+    _info("MABDA_TEXFMT_DEPTH24PLUS_STENCIL8:");
+    _sfmt = MABDA_TEXFMT_DEPTH24PLUS_STENCIL8;
+    if (_check_stencil(ctx) != 0) { return 1; }
+    if (gpu_ctx_supports_depth_format(ctx, MABDA_TEXFMT_DEPTH32F_STENCIL8) == 0) {
+        _e2e_line(1, "SKIP: ", "D with MABDA_TEXFMT_DEPTH32F_STENCIL8: the device has no such depths");
+        return 0;
+    }
+    _info("MABDA_TEXFMT_DEPTH32F_STENCIL8:");
+    _sfmt = MABDA_TEXFMT_DEPTH32F_STENCIL8;
+    return _check_stencil(ctx);
+}
+
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
     var res_tag, res = gpu_context_from_preinit(preinit_ptr);
@@ -904,10 +1324,12 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     if (_check_views(ctx) != 0) { return 1; }
     if (_check_mips(ctx) != 0) { return 1; }
     if (_check_copies(ctx) != 0) { return 1; }
+    if (_check_regions(ctx) != 0) { return 1; }
     if (_check_heap(ctx) != 0) { return 1; }
     if (_check_device_limits(ctx) != 0) { return 1; }
     if (_check_single_channel(ctx) != 0) { return 1; }
     if (_check_pools(ctx) != 0) { return 1; }
+    if (_check_stencils(ctx) != 0) { return 1; }
     _e2e_summary();
     return 0;
 }

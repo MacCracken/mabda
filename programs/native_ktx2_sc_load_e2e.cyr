@@ -8,6 +8,9 @@
 # (ktx2sc_payload_byte):
 #   - a 3-level RGBA8 64x64 mip chain, zstd; the same, zlib (the mipped 2D path);
 #   - a 4-layer RGBA8 32x32 array, zstd; a 6-face RGBA8 16x16 cube, zlib (the layered path).
+#   - 4.6.0: gpu_texture_load_ktx2_into: the zstd chain into a 2D texture of 3 levels that is there
+#     already, and a zstd BC7 file of one level into layer 2 of a tiled array of 4, whose other
+#     layers keep their blocks (read back with the detiling copy).
 # Like a consumer, it includes sankoch itself and registers its decoders
 # (`make test-native-ktx2-sc-load-e2e`).
 #
@@ -99,6 +102,60 @@ fn _check(ctx, name, path, levels, slices): i64 {
     return 0;
 }
 
+# 4.6.0: files into textures that exist.
+fn _check_into(ctx): i64 {
+    var buf = alloc(8192);
+    var k = 0;
+    while (k < KTX2SC_COUNT && streq(ktx2sc_name(k), "zstd_rgba8_mips") == 0) { k = k + 1; }
+    var n = ktx2sc_build(k, buf);
+    var tex = gpu_texture_create_2d_fmt_mipped(ctx, 64, 64, MABDA_TEXFMT_RGBA8, 3);
+    if (tex == 0) { print_cstr("FAIL: into: the 64 x 64 texture\n"); return 3; }
+    var rc = gpu_texture_load_ktx2_into(ctx, tex, 0, buf, n);
+    if (rc != 0) { print_cstr("FAIL: into: the zstd chain, err "); print_i64(rc); print_cstr("\n"); return 3; }
+    var bad = 0;
+    for (var l = 0; l < 3; l = l + 1) {
+        bad = bad + _diff(load64(tex + NATIVE_TEX_FIELD_ADDR) + native_tex_level_offset(MABDA_TEXFMT_RGBA8, 64, 64, l),
+          ktx2sc_seed(k), l, 0, mabda_texfmt_data_size(MABDA_TEXFMT_RGBA8, mip_level_dim(64, l), mip_level_dim(64, l)));
+    }
+    gpu_texture_release(ctx, tex);
+    if (bad != 0) { print_cstr("FAIL: into: "); print_i64(bad); print_cstr(" bytes of the chain differ\n"); return 4; }
+    print_cstr("PASS: a zstd chain into a texture that is there: 3 levels exact in the GPU BO\n");
+    k = 0;
+    while (k < KTX2SC_COUNT && streq(ktx2sc_name(k), "zstd_bc7") == 0) { k = k + 1; }
+    n = ktx2sc_build(k, buf);
+    var fi: i64[9];
+    if (gpu_ktx2_info(buf, n, &fi) != 0) { print_cstr("FAIL: into: the BC7 file's header\n"); return 3; }
+    var w = fi[0];
+    var h = fi[1];
+    var size = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, w, h);
+    var arr = gpu_texture_create_2d_array(ctx, w, h, MABDA_TEXFMT_BC7, 4);
+    if (arr == 0) { print_cstr("FAIL: into: the BC7 array of 4\n"); return 3; }
+    var blocks = alloc(size);
+    for (var z = 0; z < 4; z = z + 1) {
+        memset(blocks, 0xA0 + z, size);
+        if (gpu_texture_write_layer_level(ctx, arr, z, 0, blocks, size) != 0) {
+            print_cstr("FAIL: into: marking a layer\n");
+            return 3;
+        }
+    }
+    rc = gpu_texture_load_ktx2_into(ctx, arr, 2, buf, n);
+    if (rc != 0) { print_cstr("FAIL: into: layer 2, err "); print_i64(rc); print_cstr("\n"); return 3; }
+    for (var r = 0; r < 4; r = r + 1) {
+        if (_native_texture_tiled_copy(ctx, arr, blocks, size, 1, r) != 0) {
+            print_cstr("FAIL: into: reading a layer\n");
+            return 3;
+        }
+        if (r == 2) { bad = bad + _diff(blocks, ktx2sc_seed(k), 0, 0, size); }
+        if (r != 2) {
+            for (var i = 0; i < size; i = i + 1) { if ((load8(blocks + i) & 0xFF) != 0xA0 + r) { bad = bad + 1; } }
+        }
+    }
+    gpu_texture_release(ctx, arr);
+    if (bad != 0) { print_cstr("FAIL: into: "); print_i64(bad); print_cstr(" bytes of the array differ\n"); return 4; }
+    print_cstr("PASS: a zstd BC7 file into layer 2 of a tiled array, and the other three as they were\n");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     print_cstr("mabda native KTX2 zstd / zlib supercompression load (4.5.0)\n");
@@ -112,6 +169,7 @@ fn main(): i64 {
     if (rc == 0) { rc = _check(ctx, "zlib_rgba8_mips", "tests/assets/sc_zlib_rgba8_mips.ktx2", 3, 1); }
     if (rc == 0) { rc = _check(ctx, "zstd_array4", "tests/assets/sc_zstd_array4.ktx2", 1, 4); }
     if (rc == 0) { rc = _check(ctx, "zlib_cube", "tests/assets/sc_zlib_cube.ktx2", 1, 6); }
+    if (rc == 0) { rc = _check_into(ctx); }
     gpu_context_release(ctx);
     if (rc == 0) { print_cstr("OK — supercompressed KTX2 levels and slices land exactly in the GPU BO\n"); }
     return rc;

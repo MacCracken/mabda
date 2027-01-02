@@ -59,7 +59,8 @@
 # (_bcn_init, about 2.6 million search steps) and sets _bcn_enc_ready. 4.5.3 audit: a first
 # decode had built the whole table, and read none of the encoders' entries.
 # _bcn_tab is set once (_bcn_tab_publish), so _bcn_enc_ready always describes the one table,
-# also when a decode's first call races an encoder's first call on another thread.
+# also when a decode's first call races an encoder's first call on another thread. Several first
+# encodes may fill the table at once: they write the same values to the same places (4.6.0).
 # 4.5.6: it is kept memory (_mabda_keep, src/kept.cyr). It was an alloc() block, so after the
 # program's alloc_reset(), or the reset of the alloc_push scope the first use was in, the decoders
 # took their weights and the encoders their codes from the program's data: wrong texels, no error.
@@ -122,9 +123,10 @@ fn _bcn_single(t, bits, base, mid): i64 {
 # one published first is the one both use. 4.5.3 review: with a plain store, the decode's
 # weights-only table could replace the one the encoder was filling, and once _bcn_enc_ready was
 # set every encode read zeros from it. atomic_cas (lib/atomic.cyr) orders the weights' stores
-# before the publish. Returns the table in use.
+# before the publish. Returns the table in use. 4.6.0: when `t` came second its memory goes back;
+# it stayed mapped, and unused.
 fn _bcn_tab_publish(t): i64 {
-    atomic_cas(&_bcn_tab, 0, t);
+    if (atomic_cas(&_bcn_tab, 0, t) == 0) { _mabda_drop(t, _BCN_TAB_ENTRIES * 8); }
     return _bcn_tab;
 }
 
@@ -132,7 +134,7 @@ fn _bcn_tab_publish(t): i64 {
 # Returns 0, or -1 when the allocation fails.
 fn _bcn_init_weights(): i64 {
     if (_mabda_kept_lost(&_bcn_tab_resets) == 1) { _bcn_tab = 0; _bcn_enc_ready = 0; }
-    if (_bcn_tab != 0) { return 0; }
+    if (atomic_load_acquire(&_bcn_tab) != 0) { return 0; }
     var t = _mabda_keep(_BCN_TAB_ENTRIES * 8);
     if (t == 0) { return 0 - 1; }
     var w8 = t + 1024 * 8;
@@ -160,11 +162,13 @@ fn _bcn_init_weights(): i64 {
 # The whole table, for the encoders: the weights (_bcn_init_weights), then the nearest codes and
 # the one-colour pairs. Guarded by _bcn_enc_ready, not _bcn_tab: a decode before the first encode
 # leaves _bcn_tab set with only the weights written. It fills the table in use, _bcn_tab, which
-# is set once (_bcn_tab_publish), whichever first call published it. Returns 0, or -1 when the
+# is set once (_bcn_tab_publish), whichever first call published it. _bcn_enc_ready is set with a
+# release and read with an acquire, so who sees it 1 sees every entry (4.6.0: both were plain, and on
+# aarch64 or riscv64 another thread could see the mark before the codes). Returns 0, or -1 when the
 # allocation fails.
 fn _bcn_init(): i64 {
     if (_bcn_init_weights() != 0) { return 0 - 1; }
-    if (_bcn_enc_ready != 0) { return 0; }
+    if (atomic_load_acquire(&_bcn_enc_ready) != 0) { return 0; }
     var t = _bcn_tab;
     var v = 0;
     while (v < 256) {
@@ -176,7 +180,7 @@ fn _bcn_init(): i64 {
     _bcn_single(t, 6, 768, 0);
     _bcn_single(t, 5, 1040, 1);
     _bcn_single(t, 6, 1296, 1);
-    _bcn_enc_ready = 1;
+    atomic_store_release(&_bcn_enc_ready, 1);
     return 0;
 }
 
@@ -951,8 +955,8 @@ fn _bc_rows_fit(len, width, height, pitch): i64 {
 # or BC7 handles; the arguments and returns are mabda_bc7_encode's / mabda_bc7_decode's. A
 # partial block at the right or bottom edge repeats the edge texels into its padding, and its
 # block encoder is given the image's own texels (`valid`) to fit (see _bc7_encode_block_v and
-# _bcn_encode_block_v).
-fn _bc_encode_image(fmt, src, src_len, width, height, src_pitch, dst, dst_len): i64 {
+# _bcn_encode_block_v). `effort` is BC7's, MABDA_BC7_ALL to _ONE; the other formats have one way.
+fn _bc_encode_image(fmt, src, src_len, width, height, src_pitch, dst, dst_len, effort = MABDA_BC7_ALL): i64 {
     if (width < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
     if (height < 1) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
     if (width > MABDA_MAX_TEXTURE_DIM_2D) { return 0 - GPU_ERR_TEXTURE_DIMENSION; }
@@ -994,7 +998,7 @@ fn _bc_encode_image(fmt, src, src_len, width, height, src_pitch, dst, dst_len): 
                 t = t + 1;
             }
             var blk = dst + (by * bxn + bx) * bb;
-            if (bc7 == 1) { _bc7_encode_block_v(&px, valid, blk); }
+            if (bc7 == 1) { _bc7_encode_block_v(&px, valid, effort, blk); }
             if (bc7 == 0) { _bcn_encode_block_v(fmt, &px, valid, &rep, blk); }
             bx = bx + 1;
         }

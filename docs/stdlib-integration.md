@@ -114,6 +114,33 @@ matching `-D` flag, and the third needs no flag:
 Then `cyrius deps` fetches the tag into the dep cache under
 `~/.cyrius/deps/mabda/<tag>/` and copies the bundle into `lib/mabda.cyr`.
 
+### Only the block compressors
+
+A program that compresses textures on the CPU, and does nothing with a graphics card, takes the
+bundle `dist/mabda-blocks.cyr` (4.6.0). It has `mabda_bc1_encode` to `mabda_bc7_decode`,
+`mabda_bc_encode` / `mabda_bc_decode`, the `MABDA_TEXFMT_*` ids with the calls about sizes, and the
+`GPU_ERR_*` codes. It is some 160 KB of source, where `dist/mabda.cyr` has 2.8 MB, and it builds for
+Windows without a warning. Of the `[deps.mabda]` table above only the last line is another:
+
+```cyml
+modules = ["dist/mabda-blocks.cyr"]
+```
+
+For BC7 there are three efforts: `mabda_bc7_encode` takes the whole search, which a finished game
+wants, and `mabda_bc7_encode_effort(src, src_len, width, height, src_pitch, dst, dst_len, effort)` takes
+`MABDA_BC7_ALL` (the same), `MABDA_BC7_FEW` (about a tenth of the time) or `MABDA_BC7_ONE` (a
+seventeenth). Any number of threads may encode at once: give each whole rows of blocks, as the comment
+on `mabda_bc7_encode` says, and the blocks are those of one call.
+
+`dist/mabda.cyr` has all of it too. So a program takes one of the two, never both. `cyrius deps`
+sees to that for the libraries a program uses, because it takes a dependency named `mabda` once:
+
+- mabda stands in `[deps] stdlib`: that one is used, and the small bundle is left out.
+- One library wants `dist/mabda.cyr` and another `dist/mabda-blocks.cyr`: **write `[deps.mabda]`
+  with `dist/mabda.cyr` into the program's own `cyrius.cyml`.** It comes before what the libraries
+  ask for. Without it the library that the manifest names first decides, and if that is the small
+  bundle, the build stops with `undefined function` for the first call it does not have.
+
 ## 2. Write your consumer code
 
 Use only the `@public` API. Every non-FFI file in mabda's `src/` has

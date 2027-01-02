@@ -132,6 +132,11 @@ uses, shipped as the support bundle `dist/mabda-wlclient.cyr` (`[lib.wlclient]`,
 wlclient`) for consumers' tests and examples. `src/lib.cyr` does not include it: consumers own
 their windows.
 
+`dist/mabda-blocks.cyr` (`[lib.blocks]`, 4.6.0) is a part of the core: `error`, `kept`, `wgpu_types`,
+`texture_format`, `texture_bc7` and `texture_bcn`, for a program that compresses textures and has no
+graphics card in mind. Those six may call each other and the stdlib, nothing else of `src/`. `make
+check-bundles` compiles each bundle on its own, and takes no warning.
+
 ## FFI Architecture
 
 Cyrius cannot call C functions directly (no extern declarations).

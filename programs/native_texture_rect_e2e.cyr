@@ -1,0 +1,287 @@
+# programs/native_texture_rect_e2e.cyr — parts of a texture on native AMD, seen by the card (4.6.0)
+#
+# gpu_texture_write_rect and gpu_texture_write_box write through the CPU's mapping of a linear surface. The
+# CPU suites prove where the bytes go; this proves that the texture unit reads them from there.
+#
+#   A. An RGBA8 array of 100 x 36 x 3, whose rows are padded from 400 to 512 bytes. 24 parts: the whole of a
+#      layer, each edge, one texel, a box over all three layers, and random ones. After each part every
+#      layer is drawn onto a target of its size, one texel for one pixel, and all 10,800 are compared.
+#   B. A render target that a pass has drawn into: a part is written over the picture, and the read back
+#      shows the part, and the drawn picture everywhere else.
+#   C. BC7, tiled: 300 x 260 texels in 2 layers, so a part can cross the 64 KB blocks. A whole layer goes
+#      through the copy engine. A part is either refused with its reason and changes nothing, or it is
+#      right: the layers are read back whole with the detiling copy that native_sdma_tiled_roundtrip proves.
+#      The program says which of the two it met (_NATIVE_TILED_REGIONS in src/backend_native.cyr decides).
+#   D. The same parts by _native_texture_tiled_part_copy, the copy of a part that gpu_texture_write_rect
+#      does not use while that constant is 0. Green here, on the Cezanne, is what the constant waits for.
+#      Exit code 11: the copy engine puts a part elsewhere, and the constant has to stay 0.
+#
+# Exit codes: 0 pass; 1 ctx; 2 shaders; 3 create; 4 write; 5 target, sampler or pipeline; 6 bind;
+#   7 draw (a hang?); 8 a texel differs; 9 read; 10 an unexpected answer; 11 see D.
+include "src/lib.cyr"
+
+fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
+fn print_i64(n): i64 {
+    var buf[32];
+    memset(&buf, 0, 32);
+    var len = fmt_int_buf(n, &buf);
+    syscall(1, 1, &buf, len);
+    return 0;
+}
+fn _fail(code, msg): i64 {
+    print_cstr("FAIL: ");
+    print_cstr(msg);
+    if (gpu_last_error() != 0) {
+        print_cstr(" (");
+        print_cstr(gpu_last_error_message());
+        print_cstr(")");
+    }
+    print_cstr("\n");
+    return code;
+}
+
+var _seed = 4600;
+fn _noise(): i64 {
+    _seed = (_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return _seed >> 8;
+}
+fn _below(n): i64 { return _noise() % n; }
+
+const W = 100;
+const H = 36;
+const LAYERS = 3;
+
+var g_samp = 0;
+var g_pipe = 0;
+var g_rt = 0;
+var g_model = 0;     # the texels of every layer, tight
+var g_back = 0;
+
+# Draw layer `k` of `tex` onto the target and count the pixels that are not the model's. -1: a call failed.
+fn _layer_differs(ctx, tex, k): i64 {
+    var pass = gpu_render_pass_begin(ctx, g_rt, color_from_rgba8(0x55, 0x55, 0x55, 0x55));
+    if (pass == 0) { return 0 - 1; }
+    if (gpu_render_pass_bind_texture_layer(ctx, pass, tex, g_samp, k) != 0) {
+        gpu_render_pass_end(ctx, pass);
+        return 0 - 1;
+    }
+    var rc = gpu_render_pass_draw(ctx, pass, g_pipe, 3, 1);
+    gpu_render_pass_end(ctx, pass);
+    if (rc != 0) { return 0 - 1; }
+    if (gpu_render_target_read(ctx, g_rt, g_back, W * H * 4) != 0) { return 0 - 1; }
+    var bad = 0;
+    for (var i = 0; i < W * H; i = i + 1) {
+        if (load32(g_back + i * 4) != load32(g_model + (k * W * H + i) * 4)) { bad = bad + 1; }
+    }
+    return bad;
+}
+
+# Write a part into the texture and into the model.
+fn _part(ctx, tex, x, y, z, w, h, d): i64 {
+    var src = alloc(w * h * d * 4);
+    for (var i = 0; i < w * h * d; i = i + 1) { store32(src + i * 4, _noise() * 16807 & 0xFFFFFFFF); }
+    for (var k = 0; k < d; k = k + 1) {
+        for (var r = 0; r < h; r = r + 1) {
+            memcpy(g_model + ((z + k) * W * H + (y + r) * W + x) * 4, src + (k * h + r) * w * 4, w * 4);
+        }
+    }
+    if (d == 1) { return gpu_texture_write_rect(ctx, tex, z, 0, x, y, w, h, src, w * h * 4); }
+    return gpu_texture_write_box(ctx, tex, 0, x, y, z, w, h, d, src, w * h * d * 4);
+}
+
+fn _array_parts(ctx): i64 {
+    var tex = gpu_texture_create_2d_array(ctx, W, H, MABDA_TEXFMT_RGBA8, LAYERS);
+    if (tex == 0) { return _fail(3, "A: the 100 x 36 x 3 array"); }
+    g_model = alloc(W * H * LAYERS * 4);
+    g_back = alloc(W * H * 4);
+    for (var k = 0; k < LAYERS; k = k + 1) {
+        if (_part(ctx, tex, 0, 0, k, W, H, 1) != 0) { return _fail(4, "A: a whole layer as a part"); }
+    }
+    for (var n = 0; n < 24; n = n + 1) {
+        var x = 0;
+        var y = 0;
+        var z = n % LAYERS;
+        var w = W;
+        var h = H;
+        var d = 1;
+        if (n == 1) { w = 1; h = 1; }
+        if (n == 2) { x = W - 1; y = H - 1; w = 1; h = 1; }
+        if (n == 3) { w = 7; }
+        if (n == 4) { x = W - 9; w = 9; }
+        if (n == 5) { h = 1; }
+        if (n == 6) { y = H - 2; h = 2; }
+        if (n == 7) { x = 31; y = 5; z = 0; w = 40; h = 20; d = LAYERS; }
+        if (n > 7) {
+            x = _below(W);
+            y = _below(H);
+            w = 1 + _below(W - x);
+            h = 1 + _below(H - y);
+            d = 1 + _below(LAYERS - z);
+        }
+        if (_part(ctx, tex, x, y, z, w, h, d) != 0) { return _fail(4, "A: a part of a layer"); }
+        for (var j = 0; j < LAYERS; j = j + 1) {
+            var bad = _layer_differs(ctx, tex, j);
+            if (bad < 0) { return _fail(7, "A: drawing a layer"); }
+            if (bad > 0) {
+                print_cstr("  part "); print_i64(n); print_cstr(", layer "); print_i64(j);
+                print_cstr(": "); print_i64(bad); print_cstr(" of 3600 texels differ\n");
+                return _fail(8, "A: the card reads something else");
+            }
+        }
+    }
+    print_cstr("PASS: A: 24 parts of a padded RGBA8 array, every texel of 3 layers read by the card after each\n");
+    gpu_texture_release(ctx, tex);
+    return 0;
+}
+
+# The target still shows the last layer that was drawn: the model of that layer is its picture.
+fn _target_part(ctx): i64 {
+    var pic = g_model + (LAYERS - 1) * W * H * 4;
+    var src = alloc(33 * 17 * 4);
+    for (var i = 0; i < 33 * 17; i = i + 1) { store32(src + i * 4, 0xFF00FF00 + i); }
+    if (gpu_texture_write_rect(ctx, g_rt, 0, 0, 50, 11, 33, 17, src, 33 * 17 * 4) != 0) {
+        return _fail(4, "B: a part of a render target");
+    }
+    for (var r = 0; r < 17; r = r + 1) { memcpy(pic + ((11 + r) * W + 50) * 4, src + r * 33 * 4, 33 * 4); }
+    if (gpu_render_target_read(ctx, g_rt, g_back, W * H * 4) != 0) { return _fail(9, "B: the read back"); }
+    if (memeq(g_back, pic, W * H * 4) == 0) { return _fail(8, "B: the part, or the picture around it"); }
+    print_cstr("PASS: B: a part written over a drawn target: the part, and the picture around it\n");
+    return 0;
+}
+
+const BW = 300;
+const BH = 260;
+const COLS = 75;      # blocks
+const ROWS = 65;
+
+fn _tiled_same(ctx, tex, model, back, n): i64 {
+    for (var k = 0; k < 2; k = k + 1) {
+        memset(back, 0, n);
+        if (_native_texture_tiled_copy(ctx, tex, back, n, 1, k) != 0) { return 0 - 1; }
+        if (memeq(back, model + k * n, n) == 0) { return 0; }
+    }
+    return 1;
+}
+
+fn _tiled_parts(ctx): i64 {
+    var n = COLS * ROWS * 16;
+    var tex = gpu_texture_create_2d_array(ctx, BW, BH, MABDA_TEXFMT_BC7, 2);
+    if (tex == 0) { return _fail(3, "C: the BC7 array"); }
+    if (native_tex_sw_mode(tex) != GFX9_SW_MODE_64KB_S) { return _fail(3, "C: the BC7 array is not tiled"); }
+    var model = alloc(2 * n);
+    var back = alloc(n);
+    var src = alloc(2 * n);
+    for (var i = 0; i < 2 * n; i = i + 4) { store32(model + i, _noise() * 48271 & 0xFFFFFFFF); }
+    if (gpu_texture_write_box(ctx, tex, 0, 0, 0, 0, BW, BH, 2, model, 2 * n) != 0) {
+        return _fail(4, "C: both whole layers as one box");
+    }
+    if (_tiled_same(ctx, tex, model, back, n) != 1) { return _fail(8, "C: the whole layers"); }
+    print_cstr("PASS: C: both layers of a tiled BC7 array written as one box\n");
+    var taken = 0;
+    for (var p = 0; p < 24; p = p + 1) {
+        # blocks: a part across the corner of four 64 KB blocks (64 x 64 BC7 blocks each), then others
+        var x = 60;
+        var y = 60;
+        var w = 9;
+        var h = 5;
+        var z = p & 1;
+        var q = p % 12;
+        if (q == 1) { x = 0; y = 0; w = 1; h = 1; }
+        if (q == 2) { x = 74; y = 64; w = 1; h = 1; }
+        if (q == 3) { x = 0; y = 63; w = 75; h = 2; }
+        if (q > 3) { x = _below(COLS); y = _below(ROWS); w = 1 + _below(COLS - x); h = 1 + _below(ROWS - y); }
+        for (var i2 = 0; i2 < w * h * 16; i2 = i2 + 4) { store32(src + i2, _noise() * 48271 & 0xFFFFFFFF); }
+        gpu_error_clear();
+        var rc = 0;
+        if (p < 12) {
+            rc = gpu_texture_write_rect(ctx, tex, z, 0, x * 4, y * 4, w * 4, h * 4, src, w * h * 16);
+            if (rc == 0) { taken = taken + 1; }
+        } else {
+            rc = _native_texture_tiled_part_copy(ctx, tex, src, w * h * 16, 0, z, x, y, w, h);
+            if (rc != 0) { return _fail(11, "D: the copy of a part"); }
+        }
+        if (rc == 0) {
+            for (var r = 0; r < h; r = r + 1) {
+                memcpy(model + z * n + ((y + r) * COLS + x) * 16, src + r * w * 16, w * 16);
+            }
+        } else {
+            if (rc != GPU_ERR_NOT_IMPLEMENTED) {   #skip-lint
+                return _fail(10, "C: a part is refused with another code");
+            }
+            if (gpu_last_error() != rc) { return _fail(10, "C: a part is refused without a reason"); }
+        }
+        if (_tiled_same(ctx, tex, model, back, n) != 1) {
+            if (p < 12) { return _fail(8, "C: a part, or what is beside it"); }
+            return _fail(11, "D: a part lands elsewhere, or touches what is beside it");
+        }
+        if (p >= 12) {
+            # and the same part out of the surface
+            memset(back, 0, w * h * 16);
+            if (_native_texture_tiled_part_copy(ctx, tex, back, w * h * 16, 1, z, x, y, w, h) != 0) {
+                return _fail(11, "D: reading a part");
+            }
+            if (memeq(back, src, w * h * 16) == 0) { return _fail(11, "D: a part reads back as another one"); }
+        }
+    }
+    if (taken == 12) { print_cstr("PASS: C: 12 parts of tiled layers, also across 64 KB blocks\n"); }
+    if (taken == 0) {
+        print_cstr("PASS: C: parts of a tiled layer are refused with their reason, and change nothing\n");
+    }
+    if (taken != 0 && taken != 12) { return _fail(10, "C: some parts are taken and some refused"); }
+    print_cstr("PASS: D: 12 parts by the copy engine with a corner: _NATIVE_TILED_REGIONS may become 1\n");
+    gpu_texture_release(ctx, tex);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    color_init();
+    print_cstr("mabda native AMD: parts of a texture (4.6.0)\n");
+    print_cstr("--------------------------------------------\n");
+    var ct, cv = gpu_context_new_native();
+    if (is_err_result(ct) == 1) { print_cstr("FAIL: ctx\n"); return 1; }
+    var ctx = cv;
+    var fd = native_ctx_fd(ctx);
+    # a triangle over the whole target, and a fragment shader that loads the texel under each pixel
+    var vs_bo[16];
+    var fs_bo[16];
+    if (native_bo_create_gtt(fd, 4096, &vs_bo) != 0) { print_cstr("FAIL: vs bo\n"); return 2; }
+    if (native_bo_create_gtt(fd, 4096, &fs_bo) != 0) { print_cstr("FAIL: fs bo\n"); return 2; }
+    var vs_va = 0xFFFF800100000000;
+    var fs_va = 0xFFFF800100001000;
+    memset(load64(&vs_bo + 8), 0, 4096);
+    memset(load64(&fs_bo + 8), 0, 4096);
+    native_gfx9_shader_fullscreen_triangle_vs(load64(&vs_bo + 8), 0);
+    native_gfx9_shader_textured_load_array_fs(load64(&fs_bo + 8), 0);
+    if (native_gem_va_map(fd, load64(&vs_bo), vs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: vs va\n");
+        return 2;
+    }
+    if (native_gem_va_map(fd, load64(&fs_bo), fs_va, 4096, _NATIVE_PERM_SHADER) != 0) {
+        print_cstr("FAIL: fs va\n");
+        return 2;
+    }
+    var vs_mod[16];
+    var fs_mod[16];
+    native_buf_pair_write(&vs_mod, load64(&vs_bo), vs_va);
+    native_buf_pair_write(&fs_mod, load64(&fs_bo), fs_va);
+    g_rt = gpu_render_target_create_2d_rgba8(ctx, W, H);
+    g_samp = gpu_sampler_create(ctx, NATIVE_SAMP_FILTER_POINT, NATIVE_SAMP_ADDR_CLAMP);
+    g_pipe = gpu_render_pipeline_create(ctx, &vs_mod, &fs_mod, 0);
+    if (g_rt == 0 || g_samp == 0 || g_pipe == 0) { return _fail(5, "the target, the sampler or the pipeline"); }
+    var rc = _array_parts(ctx);
+    if (rc == 0) { rc = _target_part(ctx); }
+    if (rc == 0) { rc = _tiled_parts(ctx); }
+    gpu_render_pipeline_release(ctx, g_pipe);
+    gpu_render_target_release(ctx, g_rt);
+    native_gem_va_unmap(fd, load64(&fs_bo), fs_va, 4096);
+    native_bo_release_gtt(fd, load64(&fs_bo), load64(&fs_bo + 8), 4096);
+    native_gem_va_unmap(fd, load64(&vs_bo), vs_va, 4096);
+    native_bo_release_gtt(fd, load64(&vs_bo), load64(&vs_bo + 8), 4096);
+    gpu_context_release(ctx);
+    if (rc == 0) { print_cstr("OK — native AMD writes parts of textures where the card reads them\n"); }
+    return rc;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

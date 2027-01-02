@@ -24,13 +24,15 @@
 #   make check-kernel-log — seat-closeout.sh and soak.sh refuse a kernel log they cannot read, and
 #                         seat-closeout.sh a desktop / ssh shell or an active display manager (stubs)
 #   make version-check  — VERSION vs CHANGELOG, README, the [deps.mabda] tags, the guides' stamps
+#   make check-bundles  — every dist/ bundle compiles alone; dist/mabda-blocks.cyr for Linux and Windows
+#   make build-texture-threads — the compressors' cold-thread test for aarch64 and riscv64 (qemu runs it)
 #   make build-gpu-programs — compile-check every programs/*.cyr (cyrius check; nothing runs)
 #   make lint-deferrals — cyrius lint --strict-deferrals over every linted file
 #   make example-link   — build examples/stdlib-consumer, never run it (link step needs wgpu-native)
 #   make check-build-rules — program rules list PROG_DEPS; make dist covers every bundle; every
 #                         prerequisite has a rule or a file, every program a build rule (no compiler)
 #   make build          — link-check the library (programs/smoke.cyr)
-#   make dist           — regenerate every bundle (dist/mabda.cyr, dist/mabda-wlclient.cyr): distlib --all
+#   make dist           — regenerate every bundle (dist/mabda{,-wlclient,-blocks}.cyr): distlib --all
 #   make dist-check     — CI's dist gate locally: name any stale bundle, change nothing (distlib --check)
 #   make test-gpu       — every headless wgpu gate, tallied (= test-wgpu-all; requires wgpu-native)
 #   make test-native-all / test-nvidia-all — every native AMD / NVIDIA gate, tallied (needs the GPU)
@@ -40,8 +42,8 @@
 #   make test-native-submit-setup — v3 Phase B.3.a ctx/BO-list/VA setup (requires DRM hardware)
 #   make test-all       — version-check + doc claims + workflow hygiene + dangerous patterns + lint
 #                         + fmt-check + vet + static gates + build-rule check + deferral lint + dist
-#                         regen + DCE smoke build + CPU tests + self-tests + fuzz + fixture checks +
-#                         program compile check + example link: CI's gates but the bench (no GPU)
+#                         regen + the bundles on their own + DCE smoke build + CPU tests + the threads
+#                         test for two other processors + self-tests + fuzz + fixture checks + program compile check + example link: CI's gates but the bench (no GPU)
 #   make lint / fmt-check / vet  — quality gates (also in test-all)
 #   make clean          — scrub build/
 
@@ -148,6 +150,15 @@ test-raw-include: check-lib-wiring
 	@mkdir -p build
 	$(CYRIUS) build --no-deps tests/tcyr/mabda_raw_include.tcyr build/mabda_raw_include
 	./build/mabda_raw_include
+
+# The block compressors in threads that start cold, for the two processors that may show one thread's
+# stores to another in another order (4.6.0; tests/tcyr/texture_threads.tcyr says what it looks for).
+# qemu runs both programs where it is installed, which proves the code, but not the order: on x86_64
+# qemu keeps it. The proof is a run on a machine of each: copy build/texture_threads_aarch64 and
+# build/texture_threads_riscv64 there and start each some fifty times. Each has to end with 0.
+.PHONY: build-texture-threads
+build-texture-threads: check-lib-wiring
+	@mkdir -p build; CYRIUS="$(CYRIUS)" sh scripts/build-texture-threads.sh
 
 .PHONY: bench
 bench: check-lib-wiring
@@ -278,7 +289,7 @@ check-lib-wiring-guard:
 # Every Cyrius file the quality gates cover, CI included (.github/workflows/ci.yml).
 # The consumer example is here so its source is linted and fmt-checked like the rest
 # (`make example-link` compiles it; its link step needs wgpu-native).
-LINT_FILES = src/*.cyr programs/*.cyr tests/tcyr/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr \
+LINT_FILES = src/*.cyr programs/*.cyr tests/tcyr/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr tests/bundles/*.cyr \
              fuzz/*.fcyr examples/stdlib-consumer/src/main.cyr
 
 .PHONY: lint
@@ -365,20 +376,39 @@ vet:
 	$(CYRIUS) vet programs/smoke.cyr
 
 # Every bundle cyrius.cyml declares: dist/mabda.cyr ([lib]) and each [lib.<name>] profile, today
-# dist/mabda-wlclient.cyr (4.5.1), with their .deps sidecars. A bare `cyrius distlib` writes the
-# base bundle only, which is all this ran until 4.5.3: after a src/wlclient.cyr edit or a
-# version bump, test-all passed locally while CI's wlclient dist gate failed. --all (cyrius
-# 6.5.8+) also picks up any profile added later. `make check-build-rules` checks this recipe.
+# dist/mabda-wlclient.cyr (4.5.1) and dist/mabda-blocks.cyr (4.6.0), with their .deps sidecars. A
+# bare `cyrius distlib` writes the base bundle only, which is all this ran until 4.5.3: after a
+# src/wlclient.cyr edit or a version bump, test-all passed locally while CI's wlclient dist gate
+# failed. --all (cyrius 6.5.8+) also picks up any profile added later. `make check-build-rules`
+# checks this recipe.
+#
+# --no-default-features (4.6.0): distlib compiles each bundle and writes down the stdlib leaves it
+# needs. With mabda's own default features on, samvada and chitra stand beside the bundle, and what
+# they include does not count as a need, though a consumer has neither. So wlclient's list was empty,
+# and that of the block compressors lacked four leaves of seven. `make check-bundles` proves the lists.
+DIST_FLAGS = --no-default-features
+
 .PHONY: dist
 dist:
-	$(CYRIUS) distlib --all
+	$(CYRIUS) distlib --all $(DIST_FLAGS)
 
 # CI's dist gate, locally: regenerates each bundle into a temporary sibling under dist/,
 # byte-compares it (and its .deps sidecar) with the working-tree copy, removes the temporary
 # and names any stale bundle. Leaves the tree as it was.
 .PHONY: dist-check
 dist-check:
-	$(CYRIUS) distlib --check
+	$(CYRIUS) distlib --check $(DIST_FLAGS)
+
+# Every bundle works for somebody who has only that bundle: each compiles alone without a warning, a
+# program on dist/mabda-blocks.cyr alone runs on Linux and builds for Windows, and a program whose
+# libraries want two different bundles gets one. Reads dist/ as it is, so it runs after `dist`.
+# The --self-test runs first.
+.PHONY: check-bundles
+check-bundles: check-lib-wiring
+	@mkdir -p build; \
+	CYRIUS="$(CYRIUS)" sh scripts/check-bundles.sh --self-test > /dev/null \
+		|| CYRIUS="$(CYRIUS)" sh scripts/check-bundles.sh --self-test || exit 1; \
+	CYRIUS="$(CYRIUS)" sh scripts/check-bundles.sh
 
 # Every rule that builds from a programs/*.cyr source lists PROG_DEPS (src/, lib/ less the
 # git-dep bundles, cyrius.cyml), `make dist` regenerates every bundle, every prerequisite has a
@@ -440,7 +470,7 @@ check-workflows:
 .PHONY: test-all
 test-all: version-check check-doc-claims check-workflows check-dangerous-patterns lint fmt-check vet \
           check-buffer-sizing check-stack-array-sizing check-program-write-lengths check-build-rules \
-          lint-deferrals dist build test check-count-script check-fuzz-logs check-make-dry-run \
+          lint-deferrals dist check-bundles build test build-texture-threads check-count-script check-fuzz-logs check-make-dry-run \
           check-lib-wiring-guard check-kernel-log fuzz check-fixtures check-gate-rollups build-gpu-programs \
           example-link
 
@@ -635,6 +665,26 @@ build/wgpu_array_sample_e2e: build/wgpu_array_sample_e2e.o deps/wgpu_main.o
 .PHONY: test-wgpu-array-sample-e2e
 test-wgpu-array-sample-e2e: build/wgpu_array_sample_e2e
 	./build/wgpu_array_sample_e2e
+
+# 4.6.0 — wgpu 2D arrays with smaller copies: a compute shader reads every texel of every layer and level of
+# a 64 x 32 x 3 array with 7 levels, RGBA8 and BC7, after whole writes, parts and generated levels.
+build/wgpu_array_mips_e2e: build/wgpu_array_mips_e2e.o deps/wgpu_main.o
+	$(GCC) deps/wgpu_main.o build/wgpu_array_mips_e2e.o \
+		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
+
+.PHONY: test-wgpu-array-mips-e2e
+test-wgpu-array-mips-e2e: build/wgpu_array_mips_e2e
+	./build/wgpu_array_mips_e2e
+
+# 4.6.0 — 3D textures on wgpu: levels, slices and boxes in three formats, read back and by a shader, a
+# repeating sampler on three axes and between levels, generated levels, copies of all slices, files.
+build/texture_3d_e2e: build/texture_3d_e2e.o deps/wgpu_main.o
+	$(GCC) deps/wgpu_main.o build/texture_3d_e2e.o \
+		$(WGPU_DIR)/lib/libwgpu_native.a -lpthread -ldl -lm -o $@
+
+.PHONY: test-texture-3d-e2e
+test-texture-3d-e2e: build/texture_3d_e2e
+	./build/texture_3d_e2e
 
 # v3.4.1 AA.3c — wgpu draw-time layer selection: a FIXED array WGSL reads a
 # @binding(2) uniform; gpu_render_pass_bind_texture_layer picks the slice per draw.
@@ -1598,6 +1648,17 @@ build/native_ktx2_sc_load_e2e: programs/native_ktx2_sc_load_e2e.cyr $(PROG_DEPS)
 test-native-ktx2-sc-load-e2e: build/native_ktx2_sc_load_e2e
 	./build/native_ktx2_sc_load_e2e
 
+# 4.6.0 — parts of a texture on native AMD: written through the CPU's mapping, read by the texture unit.
+# A padded RGBA8 array after each of 24 parts, a part over a drawn target, and tiled BC7 layers, whose
+# parts are either refused and change nothing, or right.
+build/native_texture_rect_e2e: programs/native_texture_rect_e2e.cyr $(PROG_DEPS)
+	@mkdir -p build
+	$(CYRIUS) build programs/native_texture_rect_e2e.cyr $@
+
+.PHONY: test-native-texture-rect-e2e
+test-native-texture-rect-e2e: build/native_texture_rect_e2e
+	./build/native_texture_rect_e2e
+
 # 4.5.0 — BC7 against the Cezanne's texture unit: random blocks of every mode, and the CPU
 # encoder's output, sampled and compared texel by texel with mabda's CPU decode.
 build/native_bc7_e2e: programs/native_bc7_e2e.cyr $(PROG_DEPS)
@@ -1968,7 +2029,8 @@ WGPU_GATES = test-phase0 test-compute-e2e test-render-e2e test-render-graph-e2e 
              test-target-tier-e2e test-compute-tier-e2e test-timestamps-e2e test-spirv-e2e \
              test-f64-compute-e2e \
              test-compressed-texture-e2e test-wgpu-transfer-copy-e2e test-wgpu-texture-sample-e2e \
-             test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-layer-select-e2e \
+             test-wgpu-srgb-sample-e2e test-wgpu-array-sample-e2e test-wgpu-array-mips-e2e \
+             test-texture-3d-e2e test-wgpu-array-layer-select-e2e \
              test-wgpu-cube-sample-e2e
 
 # Developer gate: every headless wgpu integration program, tallied.
