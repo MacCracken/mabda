@@ -3,7 +3,7 @@
 > GPU foundation layer for AGNOS. Written in Cyrius. **Three backends behind one
 > public API**: wgpu-native (cross-vendor default), native AMD (amdgpu DRM /
 > GFX9 / PM4), and native NVIDIA (nouveau DRM, Turing/SM75). Baseline:
-> **v4.5.8**. Module/assertion/bundle counts live in the
+> **v4.6.0**. Module/assertion/bundle counts live in the
 > filesystem + `CHANGELOG.md`, not here — they go stale on every cut.
 
 This document is **forward-looking**: every planned release is pinned below, in order.
@@ -15,7 +15,8 @@ v4.5.1, window surfaces for soorat's port, 2026-12-03; v4.5.2, soorat's remainin
 BC1 / BC3 / BC4 / BC5 encoders, 2026-12-07; v4.5.3, the deep P(-1) audit, 2026-12-07; v4.5.4, no drive-relative opens in
 a Windows build, 2026-12-18; v4.5.5, wrong values from native SPIR-V kernels and KTX2 on Windows and
 arm64 macOS, 2026-12-22; v4.5.6, mabda's own state across `alloc_reset()` and `alloc_push`, 2026-12-23;
-v4.5.7, cyrius 6.8.6, 2026-12-29; v4.5.8, a frame's passes timed on the card, 2026-12-30).
+v4.5.7, cyrius 6.8.6, 2026-12-29; v4.5.8, a frame's passes timed on the card, 2026-12-30; v4.6.0, every
+issue that was filed: textures, a stencil, the native compilers, the block compressors, <<DATE>>).
 
 Build and test commands, the release gate and the rules a change must meet are in
 [`CLAUDE.md`](../../CLAUDE.md).
@@ -26,66 +27,7 @@ One item lost its blocker in December 2026, waits for no release and needs no GP
 `trait Backend`** (under "Awaiting placement"). The maintainer decides first whether to do it, since v5.1
 may take the indirection out.
 
-Before it comes v4.6.0 (below), which writes to the same tables of backend functions. After both comes v5.0.
-
-## v4.6.0 — cyrius 6.8.8, and every issue that is filed
-
-Placed by the maintainer: on 2026-12-31 in the fold wave of cyrius 6.8.9, as v4.5.9, and on 2027-01-01 with "all mabda filed
-issues"; the same day it became a minor, for it adds much public API. Nine issues. No new launcher slot, and what an existing
-caller sees stays as it is. Private names, sizes and numbers are handed out at the start, because three lanes work side by side.
-
-**First, alone:** the pin, and `src/resource.cyr`'s kept memory in a module of its own (the bundle below needs it).
-
-**Textures and the stencil** (each was tried on a fake wgpu; what closes them is a run on a card):
-
-- **[Arrays with smaller copies](issues/2027-01-01-arrays-with-smaller-copies.md)** on wgpu. Native AMD refuses more than one level
-  with its reason, as the issue allows. Loading such arrays from files stays below, under "Mipped array / cube loads".
-- **[Writing a part of a texture](issues/2027-01-01-write-part-of-a-texture.md)** on all three backends, with one way to name a region for
-  writes and copies. A part of a tiled compressed texture on native AMD ships only if its run on the Cezanne is right.
-- **[Blocks into a layer](issues/2027-01-01-compressed-blocks-into-a-layer.md)**: a KTX2 or DDS file into one layer of a texture, a call that
-  reads only a file's size, format and levels, and copies of blocks on wgpu. A file that does not fit changes nothing.
-- **[3D textures](issues/2026-12-31-no-3d-textures.md)** on wgpu: levels, slices, regions, reading back, files. Writing one from a compute
-  shader stays below. The native backends refuse them.
-- **[A stencil in depth buffers](issues/2027-01-01-a-stencil-in-depth-buffers.md)** on wgpu: two formats, the pass, the pipeline, a view of
-  the depth alone, and the number to compare with through the launcher's slot 80. The 32-bit format asks for a feature, so it
-  needs this release's launcher; the 24-bit one does not.
-
-**The native compilers:** [the tracker of 2026-12-07](issues/2026-12-07-native-gfx9-compiler-open-limits.md), both tables. First a
-simulator for each instruction set goes into the tree, with a make target: joining two halves of the trial gave wrong lanes with
-no error, and only the simulators saw it. Then the control flow (a divergent `break`, `continue`, `return`), bools as masks, vector
-operations, access chains of any depth, Private, Function and Workgroup memory with barriers, and the optimizations. Refused
-after it: a push-constant block and the later blocks of an array of blocks, which no mabda call can supply, and values of more than
-64 scalars. What the compilers lack beyond the tracker (the limit of 256 ids, `OpSwitch`, function calls, matrix products, atomics)
-goes into one new issue.
-
-**The compressors, and one notice:**
-
-- **[DirectXTex's notice](issues/2027-01-01-the-notice-of-directxtex.md)**: the whole license text with its copyright line stands in
-  `src/texture_bc7.cyr`, at the tables (the maintainer, 2027-01-01), so every bundle has it; also in a file, the README and the release. The
-  places that name Mesa are read in the same change, and a table that was taken over gets its notice the same way.
-- **[BC7 with an effort, and in several threads](issues/2026-12-31-bc7-with-an-effort-and-in-threads.md)**. Three runs of its
-  program gave 3,276 to 3,359 other blocks of 4,096 with four threads, and 0 with its patch; texture_bc7 and texture_bcn pass.
-  The patch is the start. What it leaves:
-  - **The first use of the tables by two threads.** `_bc7_init` publishes its table with a plain store, and `_bcn_init` sets
-    `_bcn_enc_ready` with one, so on aarch64 and riscv64 another thread can see the mark before the values.
-    `_bcn_tab_publish` has the way (`atomic_cas`). Done when threads that start cold give one thread's blocks, for BC7 and for
-    BC1, BC3, BC4 and BC5, on a machine of each kind, and when the comments say what threads may share.
-  - Every effort in the tests: the whole search's bytes stay what 4.5.8 writes, the other two never fail a block and are
-    decoded again; a partial block, a transparent one, an effort that does not exist. A bench row for each.
-  - The limit at which the middle effort goes on to partitions stays mabda's own and is written down.
-- **[The block compressors as a bundle of their own](issues/2026-12-31-the-block-compressors-as-a-bundle.md)**, `[lib.blocks]`.
-  Its three open points, tried in a copy:
-  - The names without a definition go when the kept memory of `src/resource.cyr` (`_mabda_keep` to `_mabda_kept_lost`) is a
-    module of its own and `gpu_caps_supports_format` stands beside the other capability questions. The bundle is then
-    error, kept, wgpu_types, texture_format, texture_bcn and texture_bc7, 144 KB for 2,707, and builds without a warning.
-  - `cyrius distlib blocks` writes its `.deps` then. It took `lib/mabda.cyr` only to define those names.
-  - A program that gets both has one: where the whole of mabda comes in as the stdlib's, cyrius does not vendor the small
-    bundle and says so (since 6.7.22). Still to try: a game whose other library pins `dist/mabda.cyr` by its tag.
-  - CI checks the bundle's bytes and builds a program on it alone, for Linux and for Windows.
-
-**What only a card can prove**, in this order, each after the simulators are green on the same commit: on the Cezanne
-`test-native-spirv-control-flow-e2e`, the new region test, `test-native-all`, then `test-gpu` through wgpu; on the NVIDIA card
-`test-nvidia-spirv-compute-e2e`, `test-nvidia-all`, `test-gpu`. A wrong loop can hang a GPU, so somebody is near.
+The next release that is planned is v5.0.
 
 ## The Long Arc
 
@@ -110,9 +52,7 @@ AMD-on-wgpu is **deprecated** as of v4.0.1 (see the retirement policy
 below).
 
 ```
-  v2.0.0 → v4.5.8  ─▶  shipped — see CHANGELOG.md
-  v4.6.0           ─▶  cyrius 6.8.8, and every filed issue: textures, a stencil, the native
-                        compilers' tracker, the block compressors as a bundle
+  v2.0.0 → v4.6.0  ─▶  shipped — see CHANGELOG.md
   v5.0             ─▶  native rendering beyond the vertex-less subset; Intel native
                         (tentative); NVIDIA wgpu path retires
   v5.1             ─▶  full wgpu retirement — wgpu-native + C launcher + the FFI
@@ -177,7 +117,7 @@ needs it.** On native AMD and NVIDIA the render tier serves a vertex-less, unbou
 one single-sample RGBA8 target, a cleared one-attachment descriptor pass, and its readback;
 everything else is `GPU_ERR_NOT_IMPLEMENTED` (`src/backend_native_rtier.cyr`). A consumer that  #skip-lint
 draws geometry (soorat, and kiran through it) cannot leave wgpu on NVIDIA until vertex fetch,
-bind groups, depth, blending, MSAA, the render formats, views and copies run natively. That
+bind groups, depth and stencil, blending, MSAA, the render formats, 3D textures, views and copies run natively. That
 needs a render-capable native shader path (a WGSL front end, or SPIR-V render lowering beside
 the compute lowering), plus native BGRA8 / RGBA16F sampling and sRGB render targets (the
 sRGB decode on sampling landed in 4.5.0).
@@ -197,7 +137,12 @@ render-capable native path above:
   every level at the level-0 padded pitch (256-byte rows, #290), levels stacked: that changes
   `native_tex_level_offset` / `native_mip_level_offset`, `native_texture_level_va`, the
   downsample kernel's ABI (a pitch SGPR), `_native_mip_box_cpu`, `write_level` and
-  `native_mipmap_e2e` (or the chain is tiled instead). When it lands, `_ktx2_generates_chain` (`src/asset_load.cyr`) takes native
+  `native_mipmap_e2e` (or the chain is tiled instead). Two facts from Mesa (2027-01-01): in a linear GFX9 chain the
+  heights halve rounding UP (`ComputeSurfaceLinearPadding`), so after an odd height the next level does not start where
+  `mip_level_dim` says; and for a tiled chain the SDMA packet names the level in its first word (level count - 1 at bit 20,
+  the level at bit 24), so the engine places the small levels. A shader that reads any level but 0 is missing too. Arrays
+  with levels (`gpu_texture_create_2d_array_mipped`, wgpu since 4.6.0) come with it.
+  When it lands, `_ktx2_generates_chain` (`src/asset_load.cyr`) takes native
   AMD RGBA8 / BGRA8 too, so a 2D KTX2 with levelCount 0 generates its chain there, as on wgpu
   since 4.5.3.
 - **An in-IB render-pass clear** (a CP DMA_DATA fill of the target ahead of the draw): since
@@ -303,7 +248,9 @@ across every supported vendor.
   The same bump repairs what 4.5.8 met in pass timestamps: wgpu 30 tracks which queries were
   written (wgpu #3993) and drops a refused pass's end stamp, so `_wgpu_drop_end_stamp` can go;
   wgpu 31 takes the begin stamp at the top of the pipeline, so the guide's "take the median"
-  can be weighed again. The written bytes stay: they make a pass left out read 0.
+  can be weighed again. The written bytes stay: they make a pass left out read 0. Look at one rule of the stencil then as well:
+  v29 takes depth and stencil for one texture, so a pass that reads the depth of its own attachment needs both read-only
+  (WebGPU asks it for the depth alone).
 
 New work lands in the release it belongs to, or here with its blocker named. Before calling
 anything hardware-blocked, check the box (`lspci`): the dev box's GPU has been swapped between
@@ -331,19 +278,25 @@ at these names):
   means reading its DDPF_RGB bit count, channel masks and byte order into an RGBA8 / BGRA8
   upload (`_dds_parse`).
 - **Mipped array / cube loads**: a DDS or KTX2 array or cube with more than one level is refused
-  (`GPU_ERR_FORMAT_UNSUPPORTED`). wgpu can hold a mipped cube (`gpu_texture_create_cube`'s
-  mip_count, 4.3.1), and a mipped array from v4.6.0 on. Left are the loader's per-level span
-  pre-pass (KTX2 is level-outer, DDS face-outer), and on native AMD a mipped create and layered
-  writes past level 0.
-- **Writing a 3D texture from a compute shader**: v4.6.0 makes 3D textures that are read. kiran's request
-  leaves this "only when somebody asks".
+  (`GPU_ERR_FORMAT_UNSUPPORTED`). wgpu holds both (a mipped cube since 4.3.1, a mipped array since 4.6.0), so there only
+  the two file readers are left: a per-level span pre-pass (KTX2 is level-outer, DDS face-outer). Until then a file for each
+  layer goes in with `gpu_texture_load_ktx2_into`. Native AMD lacks a mipped create and layered writes past level 0 too.
+- **What the native SPIR-V compilers still refuse**: [the issue](issues/2027-01-01-what-the-native-compilers-still-refuse.md)
+  lists it, the limit of 256 ids first.
+- **A part of a tiled compressed texture on native AMD**: `gpu_texture_write_rect` takes whole layers of a sampled BC texture
+  there and refuses a part. The code for the part is in the tree behind `_NATIVE_TILED_REGIONS` (`src/backend_native.cyr`), and
+  part D of `make test-native-texture-rect-e2e` tries it on the card. Done when that part is green on the Cezanne: set the constant
+  to 1, and take the refusal and its rows in `tests/tcyr/native.tcyr` out.
+- **Writing a 3D texture from a compute shader**: since 4.6.0 mabda makes 3D textures that shaders read, and files and writes
+  fill. kiran's request left this for "only when somebody asks". It needs a storage-texture entry in the bind group layouts, which the
+  `gpu_bgl_*` calls have for no texture today.
 - **wgpu block-compressed readback**: `gpu_texture_read` of a BC / ETC2 / ASTC texture on wgpu
   returns `GPU_ERR_NOT_IMPLEMENTED`; `_wgpu_tex_read_sub` needs a block-row un-pad (audit
   2026-06-15 T#1). The wgpu path leaves the tree at v5.1.
 - **wgpu mip blit for RGB10A2 / R8 / R16F** (the blit cache from 5 formats to 8; audit #111):
   4.5.2 kept them out of the blit (soorat's L30), and taking them needs the wgpu hardware gate.
   A 2D KTX2 with levelCount 0 in those formats then generates its chain on wgpu too
-  (`_ktx2_generates_chain` follows `_wgpu_blit_index`).
+  (`_ktx2_generates_chain` follows `_wgpu_blit_index`). 3D textures have their own blit for all eight since 4.6.0.
 - **Native AMD odd render targets** (audit #292 / #446): the viewport half extents are f64 since
   4.5.3, exact for an odd side, but `native_rt_create_2d_rgba8`,
   `_backend_native_render_target_create_2d_rgba8`, `_native_rt_attachment_check` and
@@ -396,14 +349,13 @@ at these names):
 - **Native errno map** (audit #278, `src/backend_native_amdgpu.cyr`): whether a compute wait's
   timeout (ETIME / ETIMEDOUT, today `GPU_ERR_SURFACE_TIMEOUT`) and a missing syncobj (ENOENT,
   today `GPU_ERR_ADAPTER_NOT_FOUND`) get `GPU_ERR_*` codes of their own. New codes are additive
-  public API and need a minor; v4.6.0 is one, and nobody has placed it there.
+  public API and need a minor.
 - **Removals 4.5.3 deprecated** (a removal is breaking, so v5.0 at the earliest): the unused
   native primitives `native_cs_submit`, `native_bo_create_vram` and `native_probe_device` (audit
   #280), and `native_pm4_context_control` with `IT_CONTEXT_CONTROL`; and, internal, the
   vestigial MIR block record (audit #327 / #411: `mir_finalize_block0`, `mir_block_*`,
   `MIR_BLOCK_REC`, the MirMod +24 slot and `mir_mod_init`'s `blocks, blocks_len` arguments, about
-  157 test and 20 program call sites) with the ptr record's unused `const_off` / `dynamic` fields,
-  unless the FLAT immediate offset lands first (v4.6.0 takes it).
+  157 test and 20 program call sites). The two unused fields of the ptr record that stood here are in use since 4.6.0.
 
 ---
 
