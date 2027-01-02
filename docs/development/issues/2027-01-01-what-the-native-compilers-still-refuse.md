@@ -11,7 +11,8 @@ wgpu for the shapes that they already knew. This one lists what was met while it
 **Severity:** none on its own. wgpu runs all of it.
 **Affects:** native AMD (GFX9) and native NVIDIA (SM75) alike, but for the nesting.
 
-Every row was tried on 2027-01-01 with a small GLSL kernel, through glslang and `spirv-opt -O --compact-ids`, in both compilers.
+Every row was tried on 2027-01-01 with a small GLSL kernel, through glslang and `spirv-opt -O --compact-ids`, in both compilers,
+but for the two that say so.
 
 ## A kernel that is too large
 
