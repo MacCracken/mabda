@@ -389,10 +389,15 @@ vet:
 # needs. With mabda's own default features on, samvada and chitra stand beside the bundle, and what
 # they include does not count as a need, though a consumer has neither. So wlclient's list was empty,
 # and that of the block compressors lacked four leaves of seven. `make check-bundles` proves the lists.
+#
+# With that flag and no lib/ yet (a fresh clone), distlib fills lib/ without samvada and chitra and takes
+# their rows out of cyrius.lock. So `cyrius deps` fills an empty lib/ first.
 DIST_FLAGS = --no-default-features
+FILL_LIB = @[ -n "$$(ls lib 2> /dev/null)" ] || $(CYRIUS) deps
 
 .PHONY: dist
 dist:
+	$(FILL_LIB)
 	$(CYRIUS) distlib --all $(DIST_FLAGS)
 
 # CI's dist gate, locally: regenerates each bundle into a temporary sibling under dist/,
@@ -400,6 +405,7 @@ dist:
 # and names any stale bundle. Leaves the tree as it was.
 .PHONY: dist-check
 dist-check:
+	$(FILL_LIB)
 	$(CYRIUS) distlib --check $(DIST_FLAGS)
 
 # Every bundle works for somebody who has only that bundle: each compiles alone without a warning, a
