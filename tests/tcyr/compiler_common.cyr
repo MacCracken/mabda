@@ -464,18 +464,42 @@ fn _spv_saxpy_add_entry(buf, n, model): i64 {
 # ================================================================
 # The by-construction proof: walk the waitcnt'd list and confirm NO instruction
 # ever reads the result of a still-outstanding load. Returns 1 if the invariant
-# holds, 0 on the first violation. Both emitted simms wait vmcnt(0), so either
-# s_waitcnt clears the outstanding set.
+# holds, 0 on the first violation. It keeps its own count (4.6.0): operations of a kind land in
+# order, and an s_waitcnt leaves at most the n youngest in flight, n read back from the simm's bits.
 fn _wc_check_invariant(out, n): i64 {
-    var outstanding[8192];   # MIR_MAX_CAP_IDS i64
-    memset(&outstanding, 0, 8192);
-    var i = 0;
-    while (i < n) {
+    var due[8192];      # MIR_MAX_CAP_IDS i64: the number of the load that writes an <id> | 1 << 32 for LDS
+    memset(&due, 0, 8192);
+    var issued[16];     # operations so far: [buffers, LDS]
+    var landed[16];
+    memset(&issued, 0, 16);
+    memset(&landed, 0, 16);
+    for (var i = 0; i < n; i = i + 1) {
         var op = gisel_op(out, i);
-        if (_wc_uses_outstanding(out, i, &outstanding, MIR_MAX_CAP_IDS) == 1) { return 0; }
-        if (op == GISEL_S_WAITCNT) { memset(&outstanding, 0, 8192); }
-        if (op == GISEL_GLOBAL_LOAD) { _wc_mark(&outstanding, MIR_MAX_CAP_IDS, gisel_dst(out, i)); }
-        i = i + 1;
+        var fl = gisel_flags(out, i);
+        for (var q = 0; q < 3; q = q + 1) {
+            var id = if (q == 0) { gisel_a(out, i) } else { if (q == 1) { gisel_b(out, i) } else { gisel_c(out, i) } };
+            if ((fl & (MIR_FLAG_A_IMM << q)) != 0 || id <= 0 || id >= MIR_MAX_CAP_IDS) { continue; }
+            var x = load64(&due + id * 8);
+            if ((x & 0xFFFFFFFF) > load64(&landed + (x >> 32) * 8)) { return 0; }
+        }
+        if (op == GISEL_S_WAITCNT) {
+            var simm = gisel_a(out, i);
+            var vm = (simm & 15) | (((simm >> 14) & 3) << 4);
+            var ds = (simm >> 8) & 15;
+            if (vm != 63 && load64(&issued) - vm > load64(&landed)) { store64(&landed, load64(&issued) - vm); }
+            if (ds != 15 && load64(&issued + 8) - ds > load64(&landed + 8)) {
+                store64(&landed + 8, load64(&issued + 8) - ds);
+            }
+        }
+        var kind = 0 - 1;
+        if (op == GISEL_GLOBAL_LOAD || op == GISEL_GLOBAL_LOAD_DWORDX2) { kind = 0; }
+        if (op == GISEL_GLOBAL_STORE || op == GISEL_GLOBAL_STORE_DWORDX2) { kind = 0; }
+        if (op == GISEL_DS_LOAD || op == GISEL_DS_LOAD_DWORDX2) { kind = 1; }
+        if (op == GISEL_DS_STORE || op == GISEL_DS_STORE_DWORDX2) { kind = 1; }
+        if (kind < 0) { continue; }
+        store64(&issued + kind * 8, load64(&issued + kind * 8) + 1);
+        var d = gisel_dst(out, i);
+        if (d > 0 && d < MIR_MAX_CAP_IDS) { store64(&due + d * 8, load64(&issued + kind * 8) | (kind << 32)); }
     }
     return 1;
 }

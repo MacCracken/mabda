@@ -28,7 +28,13 @@ const MIR_VK_BUILTIN = 2;   # payload = MIR_BI_* code
 const MIR_VK_BUFVAR  = 3;   # payload = binding number (a StorageBuffer/Uniform var)
 const MIR_VK_SSA   = 4;   # def = defining instruction index
 const MIR_VK_PTR   = 5;   # payload = index into the ptrs[] access side-table
+# From here on a value is a record of other values, no operand: mir_emit refuses each.
 const MIR_VK_VECTOR  = 6;   # payload = packed component <id>s (16 bits each); count in the type
+# A Private or Function variable (4.6.0): def = its type <id>, payload = its first scalar's <id> | how many << 32.
+const MIR_VK_REGVAR = 7;
+# A struct, array or matrix (4.6.0): def = its SPIR-V type <id>, payload = its first scalar's <id> | how many << 32.
+const MIR_VK_AGG   = 8;
+const MIR_VK_ALIAS = 9;     # a scalar of one that is another value: payload = that value's <id>
 
 # Uniformity (value record slot 2). UNIFORM → SGPR/SALU, DIVERGENT → VGPR/VALU.
 const MIR_UNIFORM = 0;
@@ -41,7 +47,8 @@ const MIR_T_VOID      = 0;
 const MIR_T_I32       = 1;
 const MIR_T_U32       = 2;
 const MIR_T_F32       = 3;
-const MIR_T_BOOL      = 4;
+const MIR_T_BOOL      = 4;   # a 0 / -1 mask in a register, or a constant one (an integer compare's flag is MIR_T_U32)
+const MIR_BOOL_TRUE   = 0xFFFFFFFF;   # a true constant's payload, every bit of the mask; false is 0
 # v3.2 F.7a — f64 (double): a 64-bit scalar occupying an even-aligned register PAIR
 # downstream (v[2:3] / s[0:1]); the base byte stays < 256 so vec2/3/4 f64 still encode
 # as MIR_T_F64 | (count << 8). F.7 completed the f64 back end and set MABDA_NATIVE_F64 to 1
@@ -54,6 +61,7 @@ const MIR_T_UNSUPPORTED = 255;
 const MIR_BI_LOCAL_INVOC_ID  = 0;
 const MIR_BI_WORKGROUP_ID  = 1;
 const MIR_BI_GLOBAL_INVOC_ID = 2;
+const MIR_BI_LOCAL_INVOC_INDEX = 3;   # one u32, computed where it is loaded (4.6.0)
 
 # Block terminators (block record slot 3). RETURN is the only one: N.7's branches are
 # instructions in the flat list (MIR_OP_LABEL / _BRANCH / _COND_BRANCH, below).
@@ -194,8 +202,7 @@ const MIR_OP_FDIV         = 71;
 # 4.5.3 (audit) — (f64)u32, OpConvertUToF with an f64 result (GFX9 v_cvt_f64_u32, VOP1 0x16).
 # Before 4.5.3 every OpConvertUToF lowered to the SIGNED 32-bit CVT_F32, so a u32 >= 2^31
 # converted negative and an f64 result kept a stale high dword. Meet-classified like
-# CVT_F64_I32 (outside every forced-DIVERGENT range). SM75 does not select it yet (its f64
-# path refuses the u32 operand, SM75_ERR_BAD_OPERAND).
+# CVT_F64_I32 (outside every forced-DIVERGENT range). SM75 selects it since 4.6.0 (I2F.F64.U32).
 const MIR_OP_CVT_F64_U32  = 72;
 # 4.5.3 (audit #336) — set the wave's f32 denormal mode (GFX9 s_setreg_imm32_b32 on MODE's f32
 # FP_DENORM field). a = 1 keeps f32 denormals, a = 0 restores the kernel's mode (flushed); a is
@@ -203,9 +210,13 @@ const MIR_OP_CVT_F64_U32  = 72;
 # GFX9 f32 division macro emits it, around its residual FMA and v_div_fmas (_spirv_lower_fdiv_f32);
 # SM75 never sees one (its target takes the portable MIR_OP_FDIV).
 const MIR_OP_F32_DENORM_MODE = 73;
-# 4.6.0 hands out 74 .. 79 to the operations; the next free number is 80.
-# (u32)f64 toward zero: OpConvertFToU of a double (GFX9 v_cvt_u32_f64). Nothing lowers to it so far.
+# 4.6.0: 74 and 75. The next free number is 76.
+# (u32)f64 toward zero, held inside 0 .. 2^32 - 1: OpConvertFToU of a double (GFX9 v_cvt_u32_f64, SM75
+# F2I.U32.F64.RZ). Before 4.6.0 no op converted one, and it was refused (MIR_ERR_UNSUPPORTED_TYPE).
 const MIR_OP_CVT_U32_F64  = 74;
+# OpControlBarrier and OpMemoryBarrier (4.6.0). a, an immediate: bit 0 the whole workgroup stops here, bit 1 the
+# semantics name buffers, bit 2 they name Workgroup memory.
+const MIR_OP_BARRIER      = 75;
 
 # Is `op` an integer compare? The ICMP opcodes are split across two ranges
 # (22-27 unsigned/equality, 32-35 signed), so a single range test would silently
@@ -252,7 +263,11 @@ const MIR_MAX_CAP_IDS        = 1024;
 # instruction field that is not (MIR_ERR_OVERFLOW, 4.5.3).
 const MIR_VAL_REC = 40;   # [kind, type, unif, def, payload]
 const MIR_INSTR_REC = 32;   # [op, result|type<<32, a|b<<32, c|flags<<32]
-const MIR_PTR_REC = 32;   # [binding, elem_type, off_id, const_off|dynamic<<32]
+const MIR_PTR_CLASSES = 0xFFFFFFF0;   # from here on a pointer record's "binding" is a class (4.6.0)
+const MIR_PTR_REG = 0xFFFFFFF0;
+const MIR_PTR_IN  = 0xFFFFFFF1;
+const MIR_PTR_WG  = 0xFFFFFFF2;
+const MIR_PTR_REC = 32;   # [binding | chain << 32, elem_type | step << 32, off_id, const_off | layout << 32]
 const MIR_BLOCK_REC = 32;   # [first_instr, instr_count, label_id, terminator]
 
 # instr flags bits (high 32 of slot +24): which operands are immediates (so the
@@ -261,12 +276,12 @@ const MIR_FLAG_A_IMM = 2;
 const MIR_FLAG_B_IMM = 4;
 const MIR_FLAG_C_IMM = 8;
 # v4.4.0 — a COND_BRANCH whose BACKWARD target (a loop header) needs phi copies has them as the
-# next N instructions, N in bits 8-15. Bit 16 / 17 says which target takes them. See
+# next N instructions, N in bits 8-19 (8-15 until 4.6.0). Bit 20 / 21 says which target takes them. See
 # _spirv_lower_cond_branch; gfx9_isel places them on that edge.
 const MIR_CB_MOVES_SHIFT  = 8;
-const MIR_CB_MOVES_MAX    = 255;
-const MIR_CB_MOVES_ON_TRUE  = 0x10000;
-const MIR_CB_MOVES_ON_FALSE = 0x20000;
+const MIR_CB_MOVES_MAX    = 0xFFF;       # the largest count, and the field's mask
+const MIR_CB_MOVES_ON_TRUE  = 0x100000;
+const MIR_CB_MOVES_ON_FALSE = 0x200000;
 
 # ================================================================
 # MirMod header (80 bytes; caller stack `var m[80]`)
@@ -435,6 +450,13 @@ fn mir_val_unif(m, id): i64 { return load64(load64(m + 0) + id * MIR_VAL_REC + 1
 fn mir_val_def(m, id): i64 { return load64(load64(m + 0) + id * MIR_VAL_REC + 24); }
 fn mir_val_payload(m, id): i64 { return load64(load64(m + 0) + id * MIR_VAL_REC + 32); }
 
+# Write a value's payload alone. For an SSA value the back ends read none; the lowering keeps the mask of a
+# compare there (_spirv_bool_mask, 4.6.0).
+fn mir_set_val_payload(m, id, payload): i64 {
+    store64(load64(m + 0) + id * MIR_VAL_REC + 32, payload);
+    return 0;
+}
+
 fn _mir_set_val_unif(m, id, unif): i64 {
     store64(load64(m + 0) + id * MIR_VAL_REC + 16, unif);
     return 0;
@@ -482,15 +504,15 @@ fn mir_emit(m, op, result, type, a, b, c, flags): i64 {
     # loud instead of reading the vector record's placeholder uniformity. (N.10a review.)
     if (a != 0) { if ((flags & MIR_FLAG_A_IMM) == 0) {
             if (a >= cap) { return 0 - MIR_ERR_ID_OOR; }
-            if (mir_val_kind(m, a) == MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            if (mir_val_kind(m, a) >= MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         } }
     if (b != 0) { if ((flags & MIR_FLAG_B_IMM) == 0) {
             if (b >= cap) { return 0 - MIR_ERR_ID_OOR; }
-            if (mir_val_kind(m, b) == MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            if (mir_val_kind(m, b) >= MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         } }
     if (c != 0) { if ((flags & MIR_FLAG_C_IMM) == 0) {
             if (c >= cap) { return 0 - MIR_ERR_ID_OOR; }
-            if (mir_val_kind(m, c) == MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
+            if (mir_val_kind(m, c) >= MIR_VK_VECTOR) { return 0 - MIR_ERR_UNSUPPORTED_OP; }
         } }
     var base = load64(m + 8) + n * MIR_INSTR_REC;
     store64(base + 0, op);
@@ -515,6 +537,17 @@ fn mir_set_instr_flags(m, i, flags): i64 {
     store64(slot, (load64(slot) & 0xFFFFFFFF) | ((flags & 0xFFFFFFFF) << 32));
     return 0;
 }
+# Note on LABEL i that its block heads a loop: b = the label of the loop's merge block, c = its continue target's, both
+# immediates (4.6.0). i must be a LABEL's, < n_instrs.
+fn mir_set_loop_head(m, i, merge, cont): i64 {
+    if (i < 0) { return 0 - MIR_ERR_ID_OOR; }
+    if (i >= load64(m + 32)) { return 0 - MIR_ERR_ID_OOR; }
+    if ((merge >> 32) != 0 || (cont >> 32) != 0) { return 0 - MIR_ERR_OVERFLOW; }
+    var base = load64(m + 8) + i * MIR_INSTR_REC;
+    store64(base + 16, mir_instr_a(m, i) | (merge << 32));
+    store64(base + 24, cont | ((MIR_FLAG_A_IMM | MIR_FLAG_B_IMM | MIR_FLAG_C_IMM) << 32));
+    return 0;
+}
 fn mir_instr_op(m, i): i64 { return load64(load64(m + 8) + i * MIR_INSTR_REC + 0); }
 fn mir_instr_result(m, i): i64 { return load64(load64(m + 8) + i * MIR_INSTR_REC + 8) & 0xFFFFFFFF; }
 fn mir_instr_type(m, i): i64 { return (load64(load64(m + 8) + i * MIR_INSTR_REC + 8) >> 32) & 0xFFFFFFFF; }
@@ -526,14 +559,27 @@ fn mir_instr_flags(m, i): i64 { return (load64(load64(m + 8) + i * MIR_INSTR_REC
 # ================================================================
 # Access (ptr) side-table (ptrs + idx * 32) — OpAccessChain results
 # ================================================================
-# Records a (binding, byte-offset-expression) buffer access. `off_id` is the SSA
-# <id> giving the dynamic byte offset (0 = none → const offset only). Sets
+# Records a (binding, byte-offset-expression) buffer access. The fields, two to a slot (4.6.0):
+#   +0   low: the binding                             high: the word offset of the OpAccessChain in the stream
+#   +8   low: the MIR type of the element, MIR_T_UNSUPPORTED for a struct, an array or a matrix
+#        high: the bytes from one component of a vector to the next, 0 when they lie together; for a
+#        struct, an array or a matrix the low three bits of every step and offset that led to it
+#   +16  `off_id`, the SSA <id> giving the dynamic byte offset (0 = none → const offset only)
+#   +24  low: the constant offset                     high: the matrix layout of the member it lies in
+# Both halves of +0 and +8 come in one argument (binding | word << 32, type | step << 32). A pointer that is
+# not into a buffer has a class in the binding's place, one of the MIR_PTR_* below, and its own meaning for the
+# rest:
+#   MIR_PTR_REG  into a register variable: +8 high how the leaves a value may name lie (step | reach << 8),
+#                +16 the value that says how many leaves to go on, +24 the first leaf | the variable's <id>
+#   MIR_PTR_IN   a component of an Input builtin: +16 the component's index <id>, +24 high the builtin
+#   MIR_PTR_WG   into Workgroup memory: like a buffer's, and the variable itself is one, with no chain word, its
+#                first byte at +24 and its type <id> in the high half. Loads and stores look at the class. Sets
 # vals[result_id] = PTR (payload = ptr index). Returns the ptr index or a
 # NEGATIVE error.
 # 4.5.3 (audit #322): the uninit check comes first, as in mir_emit and _mir_set_val. A zeroed
 # header has cap_ptrs == 0 too, so the n >= cap_ptrs test reported MIR_ERR_CAP_EXCEEDED for a
 # module mir_mod_init never set up.
-fn mir_add_ptr(m, result_id, binding, elem_type, off_id, const_off, dynamic): i64 {
+fn mir_add_ptr(m, result_id, binding, elem_type, off_id, const_off, extra): i64 {
     if (load64(m + 64) <= 0) { return 0 - MIR_ERR_MOD_UNINIT; }
     var n = load64(m + 48);
     if (n >= load64(m + 56)) { return 0 - MIR_ERR_CAP_EXCEEDED; }
@@ -543,18 +589,21 @@ fn mir_add_ptr(m, result_id, binding, elem_type, off_id, const_off, dynamic): i6
     store64(base + 0, binding);
     store64(base + 8, elem_type);
     store64(base + 16, off_id);
-    store64(base + 24, (const_off & 0xFFFFFFFF) | (dynamic << 32));
+    store64(base + 24, (const_off & 0xFFFFFFFF) | (extra << 32));
     _mir_set_val(m, result_id, MIR_VK_PTR, MIR_T_VOID, MIR_UNIFORM, 0 - 1, n);
     store64(m + 48, n + 1);
     return n;
 }
 
 fn mir_n_ptrs(m): i64 { return load64(m + 48); }
-fn mir_ptr_binding(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 0); }
-fn mir_ptr_elem_type(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 8); }
+fn mir_ptr_binding(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 0) & 0xFFFFFFFF; }
+fn mir_ptr_is_buffer(m, idx): bool { return mir_ptr_binding(m, idx) < MIR_PTR_CLASSES; }
+fn mir_ptr_word(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 0) >> 32; }
+fn mir_ptr_elem_type(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 8) & 0xFFFFFFFF; }
+fn mir_ptr_comp_step(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 8) >> 32; }
 fn mir_ptr_off_id(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 16); }
 fn mir_ptr_const_off(m, idx): i64 { return load64(load64(m + 16) + idx * MIR_PTR_REC + 24) & 0xFFFFFFFF; }
-fn mir_ptr_dynamic(m, idx): i64 { return (load64(load64(m + 16) + idx * MIR_PTR_REC + 24) >> 32) & 0xFFFFFFFF; }
+fn mir_ptr_extra(m, idx): i64 { return (load64(load64(m + 16) + idx * MIR_PTR_REC + 24) >> 32) & 0xFFFFFFFF; }
 
 # ================================================================
 # Blocks (blocks + b * 32) — the MVP's one block record, vestigial
@@ -663,6 +712,9 @@ fn _mir_instr_unif(m, i): i64 {
     var op = mir_instr_op(m, i);
     var a = mir_instr_a(m, i);
     if (op == MIR_OP_LOAD) { return MIR_DIVERGENT; }
+    # 4.6.0: a compare made into a 0 / -1 mask sits in a VGPR, whoever agrees on it: what reads a mask (a
+    # branch, v_bfi_b32, a phi's copy) takes a VGPR only.
+    if (op == MIR_OP_ISELECT && mir_instr_type(m, i) == MIR_T_BOOL) { return MIR_DIVERGENT; }
     # GFX9 vector-only ops (N.9 udiv primitives) have no scalar form, so their result is
     # always per-lane VGPR — force DIVERGENT regardless of operand uniformity. This makes
     # the udiv macro fully vector even for uniform operands (each lane computes the same).

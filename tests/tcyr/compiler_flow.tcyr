@@ -1,0 +1,357 @@
+# Mabda test suite — control flow in the native SPIR-V compilers: the order the blocks are lowered in, the lanes
+# that leave a region, the regions themselves.
+#
+# make check-spirv-sim runs every kernel named here; these rows look at the order, the MIR and the GFX9 records.
+
+include "tests/tcyr/compiler_common.cyr"
+include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/compiler_mir.cyr"
+
+fn _fl_index(name): i64 {
+    for (var k = 0; k < CFK_COUNT; k = k + 1) { if (streq(cfk_name(k), name) == 1) { return k; } }
+    return 0 - 1;
+}
+
+# Compile corpus kernel `name` for one card (SPIRV_TARGET_*) into `isa` (16384 B): the code's length or the
+# NEGATIVE error.
+fn _fl_compile(name, target, isa): i64 {
+    var spv[8192];
+    var n = cfk_build(_fl_index(name), &spv);
+    return _fl_compile_words(&spv, n, target, isa);
+}
+fn _fl_compile_words(spv, n, target, isa): i64 {
+    var desc[72];
+    if (target == SPIRV_TARGET_SM75) {
+        var rs = sm75_compile_spirv(spv, n, isa, 16384, &desc);
+        return if (rs < 0) { rs } else { load64(&desc + SM75_DESC_LEN) };
+    }
+    var rc = _native_compile_spirv_isa(spv, n, isa, 16384, &desc);
+    return if (rc < 0) { rc } else { load64(&desc + DESC_ISA_LEN) };
+}
+
+# The word offset of the n-th (from 0) instruction `op` of the module, or -1.
+fn _fl_find(spv, len, op, n): i64 {
+    var off = SPIRV_HEADER_WORDS;
+    while (off < len / 4) {
+        if (spirv_op(spirv_word(spv, off)) == op) {
+            if (n == 0) { return off; }
+            n = n - 1;
+        }
+        off = off + spirv_op_wordcount(spirv_word(spv, off));
+    }
+    return 0 - 1;
+}
+
+# The order _spirv_block_order gives kernel `name`, as a number: one decimal digit for each block, its place in
+# the stream (1 the entry block). 0: the stream is in order.
+fn _fl_order(name): i64 {
+    var spv[8192];
+    var n = cfk_build(_fl_index(name), &spv);
+    _spirv_build_label_table(&spv, n);
+    var ord[8192];
+    var first = _fl_find(&spv, n, SPIRV_OP_LABEL, 0);
+    var nb = _spirv_block_order(&spv, first, _fl_find(&spv, n, SPIRV_OP_FUNCTION_END, 0), &ord);
+    var r = 0;
+    for (var i = 0; i < nb; i = i + 1) {
+        var place = 0;
+        while (_fl_find(&spv, n, SPIRV_OP_LABEL, place) != _spirv_label_lookup(&spv, load64(&ord + i * 8))) {
+            place = place + 1;
+        }
+        r = r * 10 + place + 1;
+    }
+    _lower_lab_ptr = 0;
+    return r;
+}
+
+fn test_block_order() {
+    assert_eq(_fl_order("if_else_div"), 0, "an if / else as glslang writes it is in order");
+    assert_eq(_fl_order("if_nest8"), 0, "so are eight nested ifs");
+    assert_eq(_fl_order("loop_break"), 0, "and a loop with a break");
+    assert_eq(_fl_order("if_merge_first"), 1342, "a merge block ahead of its arms goes behind them");
+    assert_eq(_fl_order("loop_exit_in_middle"), 12354, "a loop's merge block goes behind its continue target");
+    var isa = alloc(16384);
+    assert_eq(_fl_compile("loop_exit_in_middle", SPIRV_TARGET_GFX9, isa) > 0, 1, "such a loop compiles for GFX9");
+    assert_eq(_fl_compile("loop_exit_in_middle", SPIRV_TARGET_SM75, isa) > 0, 1, "and for SM75");
+    return 0;
+}
+
+# A block that nothing reaches is left out on GFX9, wherever it stands: its branch was taken for a back-edge, or it
+# for the THEN part. SM75's threads find their way without structure, and its code stays as the stream has it.
+fn test_dead_blocks() {
+    var isa = alloc(16384);
+    spirv_lower_set_target(SPIRV_TARGET_GFX9);
+    assert_eq(_fl_order("dead_block_back"), 1235, "the block that nothing reaches is not in the order");
+    assert_eq(_fl_order("dead_block_ahead_of_then"), 1345, "nor is one between an if's branch and its THEN part");
+    assert_eq(_fl_compile("dead_block_back", SPIRV_TARGET_GFX9, isa) > 0, 1, "GFX9: dead_block_back compiles");
+    assert_eq(_fl_compile("dead_block_ahead_of_then", SPIRV_TARGET_GFX9, isa) > 0, 1, "  and dead_block_ahead_of_then");
+    spirv_lower_set_target(SPIRV_TARGET_SM75);
+    assert_eq(_fl_order("dead_block_back"), 0, "SM75 takes the stream as it is");
+    spirv_lower_set_target(SPIRV_TARGET_GFX9);
+    # a label <id> used twice is no block that nothing reaches: it stays refused
+    var spv[8192];
+    var n = cfk_build(_fl_index("dead_block_back"), &spv);
+    var twice = _fl_find(&spv, n, SPIRV_OP_LABEL, 3);
+    store32(&spv + twice * 4 + 4, spirv_word(&spv, _fl_find(&spv, n, SPIRV_OP_LABEL, 1) + 1));
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_GFX9, isa) < 0, 1, "a label used twice is refused");
+    return 0;
+}
+
+# Every path of a block that ends badly: the scan stops at the block's end whatever is missing.
+fn test_block_end() {
+    var b[96];
+    var t[40];
+    memset(&b, 0, 96);
+    store32(&b + 0, (2 << 16) | SPIRV_OP_LABEL);              store32(&b + 4, 5);
+    store32(&b + 8, (4 << 16) | SPIRV_OP_LOOP_MERGE);         store32(&b + 12, 6);  store32(&b + 16, 7);
+    store32(&b + 24, (4 << 16) | SPIRV_OP_BRANCH_CONDITIONAL); store32(&b + 28, 9);
+    store32(&b + 32, 6);  store32(&b + 36, 8);
+    store32(&b + 40, (2 << 16) | SPIRV_OP_LABEL);             store32(&b + 44, 8);
+    store32(&b + 48, (1 << 16) | SPIRV_OP_RETURN);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "a loop header ends behind its branch");
+    assert_eq(load64(&t), 6, "  its merge block");
+    assert_eq(load64(&t + 8), 7, "  its continue target");
+    assert_eq(load64(&t + 16), 2, "  two targets");
+    assert_eq(load64(&t + 24) * 100 + load64(&t + 32), 608, "  6 and 8");
+    assert_eq(_spirv_block_end(&b, 24, 10, &t), 13, "a block that returns ends there");
+    assert_eq(load64(&t + 16), 0, "  with no target");
+    store32(&b + 24, (4 << 16) | SPIRV_OP_LINE);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "a block without a terminator ends at the next label");
+    assert_eq(_spirv_block_end(&b, 10, 0, &t), 10, "  or at the function's end");
+    store32(&b + 40, (1 << 16) | SPIRV_OP_FUNCTION_END);
+    assert_eq(_spirv_block_end(&b, 24, 0, &t), 10, "  or at OpFunctionEnd");
+    return 0;
+}
+
+# A back-edge to a block without an OpLoopMerge is refused on GFX9, which would take any block that is jumped
+# back to for a loop's header. loop_lcg with its OpLoopMerge made an OpLine.
+fn test_back_edge_needs_loop_merge() {
+    var spv[8192];
+    var isa = alloc(16384);
+    var n = cfk_build(_fl_index("loop_div"), &spv);
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_GFX9, isa) > 0, 1, "loop_div compiles");
+    var lm = _fl_find(&spv, n, SPIRV_OP_LOOP_MERGE, 0);
+    store32(&spv + lm * 4, (4 << 16) | SPIRV_OP_LINE);
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_GFX9, isa), 0 - LOWER_ERR_CONTROL_FLOW,
+      "without its OpLoopMerge it does not");
+    assert_eq(_fl_compile_words(&spv, n, SPIRV_TARGET_SM75, isa) > 0, 1, "SM75's threads need no header: as before");
+    return 0;
+}
+
+# ---- lanes that leave a region (GFX9) ----
+# `if (j == n) break;`: the loop saves EXEC though its own exit is the only divergent one there is, the THEN
+# block switches its lanes off, and behind the if's restore the code skips to the exit when nobody is left.
+fn test_break_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("break_in_if", &m, mem, out);
+    assert_eq(k > 0, 1, "break_in_if selects");
+    var save = _lk_rec(out, k, GISEL_S_LOOP_SAVE, 0);
+    assert_eq(gisel_a(out, save), 100, "the loop's pair is s[100:101]");
+    var iff = _lk_rec(out, k, GISEL_S_SAVEEXEC, 0);
+    assert_eq(gisel_a(out, iff), 98, "the if's is s[98:99]");
+    var off = _lk_rec(out, k, GISEL_S_EXEC_ZERO, 0);
+    assert_eq(off > iff, 1, "the lanes that break switch themselves off");
+    assert_eq(_lk_rec(out, k, GISEL_S_EXEC_ZERO, 1), 0 - 1, "  once");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK, 0), 0 - 1, "  and wait in no pair: the loop's has them");
+    assert_eq(gisel_op(out, off + 1), GISEL_LABEL, "the if's end comes next");
+    assert_eq(gisel_op(out, off + 2), GISEL_S_OR_EXEC, "  which brings back the lanes that stay");
+    assert_eq(gisel_a(out, off + 2), 98, "  from the if's own pair");
+    assert_eq(gisel_op(out, off + 3), GISEL_S_CBRANCH_EXECZ, "  and skips when there are none");
+    var back = _lk_rec(out, k, GISEL_S_LOOP_RESTORE, 0);
+    assert_eq(gisel_c(out, off + 3), gisel_a(out, back - 1), "  to the loop's exit");
+    assert_eq(gisel_a(out, back), 100, "  which brings back every lane that entered");
+    return 0;
+}
+
+# A `continue` two ifs deep: one PARK, emptied behind the loop's label so that every turn starts with it empty.
+fn test_continue_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("continue_nested_if", &m, mem, out);
+    assert_eq(k > 0, 1, "continue_nested_if selects");
+    var init = _lk_rec(out, k, GISEL_S_PARK_INIT, 0);
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK_INIT, 1), 0 - 1, "one PARK opens");
+    assert_eq(gisel_op(out, init - 1), GISEL_LABEL, "  right behind a label");
+    var turns = 0;
+    for (var j = init; j < k; j = j + 1) {
+        if (gisel_op(out, j) == GISEL_S_BRANCH && gisel_a(out, j) == gisel_a(out, init - 1)) { turns = turns + 1; }
+    }
+    assert_eq(turns, 1, "  the one the back-edge takes");
+    var park = _lk_rec(out, k, GISEL_S_PARK, 0);
+    assert_eq(gisel_a(out, park), gisel_a(out, init), "the lanes that go on wait in its pair");
+    assert_eq(gisel_op(out, park + 1), GISEL_S_EXEC_ZERO, "  and switch themselves off");
+    var given = 0;
+    for (var i = park; i < k; i = i + 1) {
+        if (gisel_op(out, i) == GISEL_S_OR_EXEC) { if (gisel_a(out, i) == gisel_a(out, init)) { given = given + 1; } }
+    }
+    assert_eq(given, 1, "  until the continue target gives them back");
+    # a conditional branch that is the `continue` itself: the third pair is used for three instructions
+    k = _lk_isel("continue_nested_else", &m, mem, out);
+    assert_eq(k > 0, 1, "continue_nested_else selects");
+    var t = _lk_rec(out, k, GISEL_S_SAVEEXEC_N, 0);
+    assert_eq(t > 0, 1, "the lanes where the condition is false are taken");
+    assert_eq(gisel_op(out, t + 1), GISEL_S_PARK, "  parked");
+    assert_eq(gisel_op(out, t + 2), GISEL_S_EXEC_STAY, "  and the others go on");
+    assert_eq(gisel_a(out, t + 2), gisel_a(out, t), "  from the same pair");
+    assert_eq(gisel_op(out, t + 3), GISEL_S_CBRANCH_EXECZ, "  unless there are none");
+    return 0;
+}
+
+# Two loops one after the other, the second one's header being the first one's exit: the label stands ahead of both
+# the first loop's restore and the second one's save, and the second back-edge goes behind the save.
+fn test_loop_header_is_merge() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("loop_header_is_loop_merge", &m, mem, out);
+    assert_eq(k > 0, 1, "loop_header_is_loop_merge selects");
+    var back = _lk_rec(out, k, GISEL_S_LOOP_RESTORE, 0);
+    assert_eq(gisel_op(out, back - 1), GISEL_LABEL, "the header's label");
+    assert_eq(gisel_op(out, back + 1), GISEL_S_LOOP_SAVE,
+      "  the first loop's lanes come back, then the second's are saved");
+    assert_eq(gisel_op(out, back + 2), GISEL_LABEL, "  and a second label");
+    assert_eq(gisel_a(out, back + 1), 100, "  in the pair that the first loop had");
+    var l1 = gisel_a(out, back - 1);
+    var l2 = gisel_a(out, back + 2);
+    var from1 = 0;
+    var from2 = 0;
+    for (var i = 0; i < k; i = i + 1) {
+        if (_cf_branch_target(out, i) == l1) { if (i < back) { from1 = from1 + 1; } else { from1 = from1 + 100; } }
+        if (_cf_branch_target(out, i) == l2) { if (i > back) { from2 = from2 + 1; } else { from2 = from2 + 100; } }
+    }
+    assert_eq(from1, 1, "only the first loop's exit takes the first label");
+    assert_eq(from2, 1, "only the second loop's back-edge takes the second");
+    return 0;
+}
+
+# The FALSE block first: the if of the opposite condition, with the ELSE part behind it.
+fn test_inverted_if() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("if_inverted", &m, mem, out);
+    assert_eq(k > 0, 1, "if_inverted selects");
+    assert_eq(_lk_rec(out, k, GISEL_S_SAVEEXEC_N, 0) > 0, 1, "  the lanes where the condition is false run the block");
+    assert_eq(_lk_rec(out, k, GISEL_S_SAVEEXEC, 0), 0 - 1, "  and no others");
+    assert_eq(_lk_rec(out, k, GISEL_S_ELSE, 0), 0 - 1, "  with no ELSE part");
+    k = _lk_isel("if_false_first", &m, mem, out);
+    assert_eq(k > 0, 1, "if_false_first selects");
+    assert_eq(_lk_rec(out, k, GISEL_S_SAVEEXEC_N, 1) > 0, 1, "  both ifs are turned round");
+    assert_eq(_lk_rec(out, k, GISEL_S_ELSE, 0) > 0, 1, "  the outer one with an ELSE part");
+    return 0;
+}
+
+# A return inside two loops: the lanes go out of both loops' pairs, and behind the outermost loop the wave ends if
+# nobody is left.
+fn test_return_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("return_nested_loops", &m, mem, out);
+    assert_eq(k > 0, 1, "return_nested_loops selects");
+    var d1 = _lk_rec(out, k, GISEL_S_SAVE_DROP, 0);
+    assert_eq(gisel_op(out, d1 + 1), GISEL_S_SAVE_DROP, "two pairs lose the lanes that return");
+    assert_eq(gisel_a(out, d1), 100, "  the outer loop's");
+    assert_eq(gisel_a(out, d1 + 1), 98, "  and the inner one's");
+    assert_eq(gisel_op(out, d1 + 2), GISEL_S_EXEC_ZERO, "  and they switch themselves off");
+    var go = _lk_rec(out, k, GISEL_S_CBRANCH_EXECNZ, 0);
+    assert_eq(gisel_op(out, go - 1), GISEL_S_LOOP_RESTORE, "behind the outer loop's restore");
+    assert_eq(gisel_a(out, go - 1), 100, "  (the outer one)");
+    assert_eq(gisel_op(out, go + 1), GISEL_S_ENDPGM, "  the wave ends");
+    assert_eq(gisel_op(out, go + 2), GISEL_LABEL, "  unless a lane is left");
+    assert_eq(gisel_c(out, go), gisel_a(out, go + 2), "  which jumps over the s_endpgm");
+    # an OpReturn right behind the region ends the wave by itself
+    k = _lk_isel("return_in_loop", &m, mem, out);
+    assert_eq(_lk_rec(out, k, GISEL_S_CBRANCH_EXECNZ, 0) > 0, 1, "return_in_loop has code behind the loop");
+    k = _lk_isel("return_all_lanes", &m, mem, out);
+    assert_eq(k > 0, 1, "return_all_lanes selects: each arm returns, and its merge block is OpUnreachable");
+    return 0;
+}
+
+# The wrapper that spirv-opt puts around a function with early returns, inside a divergent if: lanes leave it from
+# two ifs deep, and gather in a pair that opens where the switch stands, inside the outer if's region.
+fn test_switch_wrapper_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("return_in_switch_wrapper", &m, mem, out);
+    assert_eq(k > 0, 1, "return_in_switch_wrapper selects");
+    var outer = _lk_rec(out, k, GISEL_S_SAVEEXEC, 0);
+    var park = _lk_rec(out, k, GISEL_S_PARK_INIT, 0);
+    assert_eq(gisel_a(out, outer), 100, "the outer if has the first pair");
+    assert_eq(park > outer, 1, "the PARK opens inside it");
+    assert_eq(gisel_a(out, park), 98, "  with the second");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK_INIT, 1), 0 - 1, "  and it is the only one");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK, 0) > park, 1, "the deep return waits in it");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK, 1), 0 - 1, "  the other one is an if / else of its own");
+    # the lowering: one BRANCH that names the merge block, and no compare of the selector
+    var sw = 0 - 1;
+    for (var i = 0; i < mir_n_instrs(&m); i = i + 1) {
+        if (mir_instr_op(&m, i) == MIR_OP_BRANCH && mir_instr_type(&m, i) != 0) { sw = i; }
+    }
+    assert_eq(sw > 0, 1, "the OpSwitch is a BRANCH");
+    assert_eq(_lk_count(&m, MIR_OP_ICMP_EQ), 0, "  with no compare");
+    return 0;
+}
+
+# A loop of one turn, `do { .. } while (false)`, has no back-edge. Its header's LABEL names its merge block and its
+# continue target, so that the lanes that leave it gather from there: eight such loops in a row use the same few
+# pairs again. From the start of the program on, each took its own.
+fn test_one_turn_loops() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("one_turn_loops_8", &m, mem, out);
+    assert_eq(k > 0, 1, "one_turn_loops_8 selects");
+    var heads = 0;
+    for (var i = 0; i < mir_n_instrs(&m); i = i + 1) {
+        if (mir_instr_op(&m, i) == MIR_OP_LABEL && mir_instr_b(&m, i) != 0) { heads = heads + 1; }
+    }
+    assert_eq(heads, 8, "  eight LABELs name a merge block");
+    var low = 100;
+    var parks = 0;
+    for (var r = 0; r < k; r = r + 1) {
+        if (gisel_op(out, r) != GISEL_S_PARK_INIT) { continue; }
+        parks = parks + 1;
+        if (gisel_a(out, r) < low) { low = gisel_a(out, r); }
+        assert_eq(r > 0, 1, "  no pair opens ahead of the program");
+    }
+    assert_eq(parks >= 8, 1, "  each loop has lanes that wait");
+    assert_eq(low >= 98, 1, "  in two pairs at most");
+    k = _lk_isel("one_turn_loop_in_else", &m, mem, out);
+    assert_eq(k > 0, 1, "one_turn_loop_in_else selects");
+    var inside = _lk_rec(out, k, GISEL_S_PARK_INIT, 1);
+    assert_eq(inside > _lk_rec(out, k, GISEL_S_ELSE, 0), 1, "  its pair opens in the ELSE part");
+    return 0;
+}
+
+# A kernel without a break or a `continue` in an if opens nothing of this: the selection runs once.
+fn test_no_needs_no_cost() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var out = alloc(49152);
+    var k = _lk_isel("loop_div_if_inside", &m, mem, out);
+    assert_eq(k > 0, 1, "loop_div_if_inside selects");
+    assert_eq(_lk_rec(out, k, GISEL_S_PARK_INIT, 0), 0 - 1, "  with no PARK");
+    assert_eq(_lk_rec(out, k, GISEL_S_EXEC_ZERO, 0), 0 - 1, "  and no lane switched off");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_block_order();
+    test_dead_blocks();
+    test_block_end();
+    test_back_edge_needs_loop_merge();
+    test_break_records();
+    test_continue_records();
+    test_loop_header_is_merge();
+    test_inverted_if();
+    test_return_records();
+    test_switch_wrapper_records();
+    test_one_turn_loops();
+    test_no_needs_no_cost();
+    return assert_summary();
+}

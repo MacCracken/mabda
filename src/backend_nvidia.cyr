@@ -78,8 +78,8 @@ const NV_BUF_SIZE = 24;
 const NV_BUF_OWNER = 32;
 const NV_BUF_STRUCT_SIZE = 40;
 
-# NVIDIA shader-module struct (104 bytes since 4.5.3, 72 since 4.4.0, 48 before): handle, va (program GPU VA),
-# addr (CPU mmap, for release), regcount, size, nbind, and the LocalSize x / y / z the QMD's
+# NVIDIA shader-module struct (120 bytes since 4.6.0, 104 since 4.5.3, 72 since 4.4.0, 48 before): handle,
+# va (program GPU VA), addr (CPU mmap, for release), regcount, size, nbind, and the LocalSize x / y / z the QMD's
 # CTA_THREAD_DIMENSION takes (N9: a compiled kernel's OpExecutionMode LocalSize; 1, 1, 1 for
 # pre-captured SASS, the proof-of-life block). The QMD's PROGRAM_ADDRESS = va;
 # REGISTER_COUNT_V = regcount. nbind (4.3.0) is how many buffer pointers the
@@ -103,6 +103,8 @@ const NV_BUF_STRUCT_SIZE = 40;
 # src, the form it was made from: SHADER_SRC_SASS (the create guessed its metadata;
 # gpu_shader_module_set_sass_info sets it, audit #380) or SHADER_SRC_SPIRV (compiled:
 # the compile's own metadata).
+# 4.6.0: +104 shared, the bytes of Workgroup memory that a compiled kernel has, and +112 bars, 1 when it stops its
+# group at a barrier. The QMD must say both (_nv_qmd_set_group); 0 for a SASS module.
 const NV_SHMOD_HANDLE = 0;
 const NV_SHMOD_VA     = 8;
 const NV_SHMOD_ADDR   = 16;
@@ -116,7 +118,9 @@ const NV_SHMOD_REFS   = 72;
 const NV_SHMOD_RELEASED = 80;
 const NV_SHMOD_OWNER  = 88;
 const NV_SHMOD_SRC    = 96;
-const NV_SHMOD_STRUCT_SIZE = 104;
+const NV_SHMOD_SHARED = 104;
+const NV_SHMOD_BARS   = 112;
+const NV_SHMOD_STRUCT_SIZE = 120;
 
 # Turing compute block limits (CUDA compute capability 7.5): 1024 threads per block,
 # x / y <= 1024, z <= 64.
@@ -789,6 +793,8 @@ fn _backend_nvidia_shader_module_create(ctx, bytes_ptr, n, kind): i64 {
     store64(shmod + NV_SHMOD_LOCALZ,   1);
     store64(shmod + NV_SHMOD_OWNER,    ctx);               # 4.5.3 (audit #382)
     store64(shmod + NV_SHMOD_SRC,      SHADER_SRC_SASS);   # 4.5.3 (audit #380)
+    store64(shmod + NV_SHMOD_SHARED,   0);
+    store64(shmod + NV_SHMOD_BARS,     0);
     _gpu_set_last_shader_err(0);
     return shmod;
 }
@@ -858,6 +864,8 @@ fn _nv_shader_compile_spirv(ctx, words, n): i64 {
     store64(shmod + NV_SHMOD_LOCALZ,   lz);
     store64(shmod + NV_SHMOD_OWNER,    ctx);                # 4.5.3 (audit #382)
     store64(shmod + NV_SHMOD_SRC,      SHADER_SRC_SPIRV);   # 4.5.3 (audit #380)
+    store64(shmod + NV_SHMOD_SHARED,   spirv_lower_group_bytes());
+    store64(shmod + NV_SHMOD_BARS,     spirv_lower_group_stops());
     _gpu_set_last_shader_err(0);
     return shmod;
 }
@@ -927,6 +935,13 @@ fn _nv_qmd_set_block(qmd, shmod): i64 {
     store32(qmd + 0x4C, (_nv_shmod_dim(shmod, NV_SHMOD_LOCALY) & 0xFFFF)
       | ((_nv_shmod_dim(shmod, NV_SHMOD_LOCALZ) & 0xFFFF) * 0x10000));
     return 0;
+}
+
+# 4.6.0: what the QMD says of Workgroup memory and barriers (backend_nvidia_qmd.cyr).
+fn _nv_qmd_set_group(qmd, shmod): i64 {
+    var threads = _nv_shmod_dim(shmod, NV_SHMOD_LOCALX) * _nv_shmod_dim(shmod, NV_SHMOD_LOCALY)
+    * _nv_shmod_dim(shmod, NV_SHMOD_LOCALZ);
+    return native_nv_qmd_set_shared(qmd, load64(shmod + NV_SHMOD_SHARED), threads, load64(shmod + NV_SHMOD_BARS));
 }
 
 # The block dimensions a module dispatches with: its LocalSize, or 1 where unset.
@@ -1139,6 +1154,7 @@ fn _backend_nvidia_compute_dispatch(ctx, shmod, x, y, z, bp): i64 {
     store32(qmd_addr + 0x34, y);
     store32(qmd_addr + 0x38, z);
     _nv_qmd_set_block(qmd_addr, shmod);
+    _nv_qmd_set_group(qmd_addr, shmod);
     # Dispatch pushbuffer: SET_OBJECT + memory windows + SEND_PCAS.
     var push_len = native_nv_push_dispatch(push_addr, qmd_va);
     return _nv_submit(ctx, push_va, push_len);

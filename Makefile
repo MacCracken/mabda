@@ -17,6 +17,7 @@
 #   make check-program-write-lengths — static gate: no hand-counted write lengths / pass tallies
 #   make check-count-script — self-test of scripts/count-test-assertions.sh
 #   make check-fixtures — generated test fixtures match their sources (ranga, f64, control flow)
+#   make check-spirv-sim — what both native SPIR-V compilers make, run on two simulated cards (+ self-test)
 #   make check-gate-rollups — every GPU gate target is in a roll-up below (+ the roll-up self-test)
 #   make check-doc-claims — the living docs repeat no claim the code has retired
 #   make check-workflows — CI workflow hygiene (pinned installer, read-only token, no persisted creds)
@@ -43,7 +44,9 @@
 #   make test-all       — version-check + doc claims + workflow hygiene + dangerous patterns + lint
 #                         + fmt-check + vet + static gates + build-rule check + deferral lint + dist
 #                         regen + the bundles on their own + DCE smoke build + CPU tests + the threads
-#                         test for two other processors + self-tests + fuzz + fixture checks + program compile check + example link: CI's gates but the bench (no GPU)
+#                         test for two other processors + self-tests + fuzz + fixture checks +
+#                         simulated kernels + program compile check + example link: CI's gates but
+#                         the bench (no GPU)
 #   make lint / fmt-check / vet  — quality gates (also in test-all)
 #   make clean          — scrub build/
 
@@ -470,9 +473,9 @@ check-workflows:
 .PHONY: test-all
 test-all: version-check check-doc-claims check-workflows check-dangerous-patterns lint fmt-check vet \
           check-buffer-sizing check-stack-array-sizing check-program-write-lengths check-build-rules \
-          lint-deferrals dist check-bundles build test build-texture-threads check-count-script check-fuzz-logs check-make-dry-run \
-          check-lib-wiring-guard check-kernel-log fuzz check-fixtures check-gate-rollups build-gpu-programs \
-          example-link
+          lint-deferrals dist check-bundles build test build-texture-threads check-count-script \
+          check-fuzz-logs check-make-dry-run check-lib-wiring-guard check-kernel-log fuzz check-fixtures \
+          check-spirv-sim check-gate-rollups build-gpu-programs example-link
 
 # ---------------------------------------------------------------------------
 # GPU integration tests (require wgpu-native + deps/wgpu_main.c shim)
@@ -1160,6 +1163,20 @@ check-fixtures: check-ranga-fixtures check-f64-fixtures
 		echo "check-cf-fixtures: SKIPPED (spirv-as / spirv-val not on PATH; install SPIRV-Tools)"; \
 	fi
 
+# What the two native compilers make of the corpus, of random kernels and of random GLSL, run on a
+# simulated GFX9 and a simulated SM75 and compared lane by lane with the right answer
+# (scripts/check-spirv-sim.py, no GPU). Its self-test breaks a few right programs first. Run it
+# before a card program after any change of a compiler: a wrong loop can hang a GPU. Without llvm-mc,
+# SPIRV-Tools or glslang the part that needs them is reported SKIPPED by name; CI (CI=true) fails instead.
+build/spirv_batch: programs/diagnostics/spirv_batch.cyr $(PROG_DEPS)
+	@mkdir -p build
+	$(CYRIUS) build programs/diagnostics/spirv_batch.cyr $@
+
+.PHONY: check-spirv-sim
+check-spirv-sim: build/spirv_batch
+	@./scripts/check-spirv-sim.py --self-test $(if $(CI),--require-tools)
+	@./scripts/check-spirv-sim.py $(if $(CI),--require-tools)
+
 # The generated f64 oracle fixture must match its generator (python3 only).
 .PHONY: check-f64-fixtures
 check-f64-fixtures:
@@ -1200,16 +1217,20 @@ test-native-ranga-kernels-e2e: build/ranga_kernels_e2e
 test-nvidia-ranga-kernels-e2e: build/ranga_kernels_e2e
 	./build/ranga_kernels_e2e nvidia
 
-# Wall-clock time of ranga's whole-image kernels compiled for SM75, 1024x1024 on the TU116
-# (the v2 scheduling measurement; run on the tree before and after a compiler change). Not a
-# gate. Masterless; runs over ssh on chew.
-build/nvidia_compute_bench: programs/nvidia_compute_bench.cyr $(PROG_DEPS) tests/tcyr/spirv_ranga_kernels.cyr tests/tcyr/spirv_cf_kernels.cyr
+# Wall-clock time of ranga's whole-image kernels and two loops, as the native compilers make them, 1024x1024. Run
+# it on the tree before and after a compiler change; on AMD also with each GFX9_OPT_* / LOWER_OPT_* constant at 0
+# (4.6.0; the program's head lists them). Not a gate. Masterless; the NVIDIA one runs over ssh on chew.
+build/compute_bench: programs/compute_bench.cyr $(PROG_DEPS) tests/tcyr/spirv_ranga_kernels.cyr tests/tcyr/spirv_cf_kernels.cyr
 	@mkdir -p build
-	$(CYRIUS) build programs/nvidia_compute_bench.cyr $@
+	$(CYRIUS) build programs/compute_bench.cyr $@
+
+.PHONY: bench-native-compute
+bench-native-compute: build/compute_bench
+	./build/compute_bench amd
 
 .PHONY: bench-nvidia-compute
-bench-nvidia-compute: build/nvidia_compute_bench
-	./build/nvidia_compute_bench
+bench-nvidia-compute: build/compute_bench
+	./build/compute_bench nvidia
 
 # v3.2 F.7e — the first COMPILED f64 on silicon: an f64 FMA SPIR-V kernel compiled in-tree
 # (gfx9_compile) + dispatched on Cezanne, bit-exact vs the fused-FMA reference.

@@ -57,6 +57,7 @@ const GFX9_INLINE_F32_1_0 = 242;         # inline f32 1.0
 const GFX9_INLINE_F32_2_0 = 244;         # inline f32 2.0
 const GFX9_INLINE_F32_4_0 = 246;         # inline f32 4.0 (v3.4 AA.5b — cube face id 4)
 const GFX9_SADDR_OFF = 127;              # FLAT SADDR field = 127 → "off" (no scalar addr)
+const GFX9_FLAT_OFFSET_MAX = 4095;       # of the 13 bits, signed, that a global access adds to its address
 const GFX9_FLAT_SEG_GLOBAL = 2;          # FLAT SEG field: 0=flat, 1=scratch, 2=global
 
 # A VGPR as a 9-bit VOP src operand.
@@ -71,9 +72,8 @@ fn gfx9_sgpr(n): i64 {
 
 # An integer inline-constant as a 9-bit VOP src operand.
 # Returns GFX9_SRC_LITERAL (255) when k is outside the inline range
-# [-16, 64] — the caller then emits k as a trailing literal dword. A MIR constant or immediate
-# carries -1..-16 zero-extended (0xFFFFFFFF..0xFFFFFFF0), which lands on the literal path: correct,
-# one dword longer (docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md).
+# [-16, 64] — the caller then emits k as a trailing literal dword. A 32-bit operand of the compiler
+# carries -1..-16 zero-extended: gfx9_inline_i32 asks for it.
 fn gfx9_inline_int(k): i64 {
     if (k >= 0) {
         if (k <= 64) { return 128 + k; }
@@ -84,8 +84,20 @@ fn gfx9_inline_int(k): i64 {
     return GFX9_SRC_LITERAL;
 }
 
+# 4.6.0: shorter code for constants, -16 .. -1 in 32-bit slots and 1/(2*pi). ⚠ It changes the code of kernels that
+# compiled before. 0 gives the code back that 4.5.8 made: each was a literal dword.
+const GFX9_OPT_INLINE = 1;
+
+# The inline code of a 32-bit integer slot's operand: gfx9_inline_int of the value as a SIGNED 32-bit integer, so
+# 0xFFFFFFF0 .. 0xFFFFFFFF are -16 .. -1. Only for 32-bit slots: a 64-bit one sign-extends. In a float slot an
+# integer code stands for the integer's bits, so the same code is right there.
+fn gfx9_inline_i32(k): i64 {
+    if (GFX9_OPT_INLINE == 1 && k >= 0xFFFFFFF0 && k <= 0xFFFFFFFF) { return gfx9_inline_int(k - 0x100000000); }
+    return gfx9_inline_int(k);
+}
+
 # An f32 inline-constant as a 9-bit VOP src operand. GFX9 has dedicated operand codes for
-# a fixed set of float constants (no literal dword): ±0.5/±1.0/±2.0/±4.0 → 240..247, and
+# a fixed set of float constants (no literal dword): ±0.5/±1.0/±2.0/±4.0 → 240..247, 1/(2*pi) → 248, and
 # +0.0 is the integer-0 code 128 (the same bits; llvm-mc gfx90c: `v_med3_f32 v5, v3, 0.0, 1.0`
 # puts 0x80 in src1). -0.0 (0x80000000) has no inline code. `bits` is the f32 bit pattern
 # (zero-extended). Returns GFX9_SRC_LITERAL for any other value — the caller then emits it as a
@@ -103,6 +115,7 @@ fn gfx9_inline_float(bits): i64 {
     if (bits == 0xC0000000) { return 245; }   # -2.0
     if (bits == 0x40800000) { return 246; }   # 4.0
     if (bits == 0xC0800000) { return 247; }   # -4.0
+    if (GFX9_OPT_INLINE == 1 && bits == 0x3E22F983) { return 248; }   # 1/(2*pi)
     return GFX9_SRC_LITERAL;
 }
 
@@ -189,6 +202,7 @@ const GFX9_VOPC_V_CMP_LG_F64  = 0x65;   # ordered != (less-greater)
 const GFX9_VOPC_V_CMP_GE_F64  = 0x66;   # ordered >=
 
 # VOP3a (two-dword) — bits 25-16 opcode (10-bit).
+const GFX9_VOP3_V_CNDMASK_B32 = 0x100;   # the e64 form: src2 = the mask's SGPR pair (here VCC); llvm-mc-verified
 const GFX9_VOP3_V_BFE_U32   = 0x1C8;
 const GFX9_VOP3_V_ADD3_U32  = 0x1FF;
 const GFX9_VOP3_V_OR3_B32   = 0x202;
@@ -255,6 +269,7 @@ const GFX9_SOP2_S_XOR_B64   = 0x11;   # if / else: saved ^= EXEC; EXEC ^= saved
 const GFX9_SOP1_S_MOV_B32         = 0x00;
 const GFX9_SOP1_S_MOV_B64         = 0x01;   # N.7: save/restore EXEC (64-bit)
 const GFX9_SOP1_S_AND_SAVEEXEC_B64  = 0x20;   # N.7: divergent if — mask EXEC, save old
+const GFX9_SOP1_S_ANDN1_SAVEEXEC_B64 = 0x33;   # 4.6.0: sdst = EXEC; EXEC &= ~ssrc0 (the lanes where VCC is 0)
 const GFX9_SOP1_S_OR_SAVEEXEC_B64 = 0x21;   # v4.4.0: else — sdst = EXEC; EXEC |= ssrc0
 
 # SOPP (single-dword) — bits 22-16 opcode.
@@ -265,6 +280,7 @@ const GFX9_SOPP_S_CBRANCH_SCC0  = 0x04;   # N.7: branch if SCC == 0 (uniform)
 const GFX9_SOPP_S_CBRANCH_SCC1  = 0x05;   # N.7: branch if SCC == 1 (uniform)
 const GFX9_SOPP_S_CBRANCH_EXECZ = 0x08;   # N.7: branch if EXEC == 0 (divergent skip)
 const GFX9_SOPP_S_CBRANCH_EXECNZ  = 0x09;
+const GFX9_SOPP_S_BARRIER       = 0x0A;   # 4.6.0: the wave waits for its workgroup
 const GFX9_SOPP_S_WAITCNT       = 0x0C;
 
 # SOPC (single-dword) — scalar compare, sets SCC. bits 22-16 opcode. The u32
@@ -306,6 +322,10 @@ const GFX9_SMEM_S_LOAD_DWORDX8 = 0x03;
 const GFX9_FLAT_GLOBAL_LOAD_DWORD = 0x14;   # llvm-mc-verified
 const GFX9_FLAT_GLOBAL_LOAD_DWORDX2 = 0x15;   # 2 dwords (an f64 / vec2) per lane; llvm-mc-verified
 const GFX9_FLAT_GLOBAL_STORE_DWORD  = 0x1C;
+const GFX9_DS_WRITE_B32 = 13;            # LDS (4.6.0); llvm-mc gfx90c-verified, all four
+const GFX9_DS_READ_B32  = 54;
+const GFX9_DS_WRITE_B64 = 77;
+const GFX9_DS_READ_B64  = 118;
 const GFX9_FLAT_GLOBAL_STORE_DWORDX2 = 0x1D;  # 2-dword store (f64); llvm-mc gfx900-verified (v3.2 F.4)
 
 # ================================================================
@@ -437,6 +457,19 @@ fn gfx9_enc_flat_lo(op, seg, offset, glc, slc): i64 {
 
 fn gfx9_enc_flat_hi(vdst, saddr, data, vaddr): i64 {
     return ((vdst & 0xFF) << 24) | ((saddr & 0x7F) << 16) | ((data & 0xFF) << 8) | (vaddr & 0xFF);
+}
+
+# ================================================================
+# DS — workgroup memory, LDS (two dwords; 4.6.0).
+# ================================================================
+# Word 0: 0xD8000000 | op<<17 | offset(16-bit)          (GDS, bit 16, stays 0)
+# Word 1: vdst<<24 | data1<<16 | data0<<8 | addr
+# A GFX9 wave needs no M0 for it. Reproduces ds_write_b32 v1, v2 offset:65532 = 0xD81AFFFC / 0x00000201 and
+# ds_read_b64 v[4:5], v1 = 0xD8EC0000 / 0x04000001.
+fn gfx9_enc_ds_lo(op, offset): i64 { return 0xD8000000 | ((op & 0xFF) << 17) | (offset & 0xFFFF); }
+
+fn gfx9_enc_ds_hi(vdst, data, vaddr): i64 {
+    return ((vdst & 0xFF) << 24) | ((data & 0xFF) << 8) | (vaddr & 0xFF);
 }
 
 # ================================================================

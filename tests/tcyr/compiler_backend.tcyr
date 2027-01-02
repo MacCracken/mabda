@@ -401,10 +401,9 @@ fn test_mir_unif_f64_div_ops_forced_divergent() {
     return 0;
 }
 
-# SAXPY: two loads then a use of each. The use of x[i] (instr 5) gets vmcnt(0)
-# before it; that single wait covers BOTH loads, so the use of y[i] (instr 6)
-# needs none. A final vmcnt(0) lgkmcnt(0) drains the store before s_endpgm. This
-# is the hand-authored downsample wait pattern (0x0F70 then 0x0070).
+# SAXPY: two loads then a use of each. The use of x[i] waits until only y's load is left, vmcnt(1),
+# and the use of y[i] for that one, vmcnt(0) (4.6.0: the first wait covered both). A final
+# vmcnt(0) lgkmcnt(0) drains the store before s_endpgm.
 fn test_gfx9_waitcnt_saxpy() {
     var buf[640];
     var m[80];
@@ -418,17 +417,18 @@ fn test_gfx9_waitcnt_saxpy() {
     var ic = gfx9_isel(&m, &isel, 480);
     var out[640];
     var wc = gfx9_waitcnt(&m, &isel, ic, &out, 624);
-    assert_eq(wc, 11, "9 isel + 2 waits = 11");
-    # the vmcnt(0) lands right before the first use of a load (the f32 multiply)
+    assert_eq(wc, 12, "9 isel + 3 waits = 12");
+    # the wait lands right before the first use of a load (the f32 multiply)
     assert_eq(gisel_op(&out, 5), GISEL_S_WAITCNT, "5 is a waitcnt");
-    assert_eq(gisel_a(&out, 5), GFX9_WAITCNT_VM, "5 simm = vmcnt(0) 0x0F70");
+    assert_eq(gisel_a(&out, 5), 0x0F71, "5 simm = vmcnt(1)");
     assert_eq(gisel_op(&out, 6), GISEL_V_MUL_F32, "6 a*x (the consumer)");
-    assert_eq(gisel_op(&out, 7), GISEL_V_ADD_F32, "7 +y needs no extra wait");
-    assert_eq(gisel_op(&out, 8), GISEL_GLOBAL_STORE, "8 store");
+    assert_eq(gisel_a(&out, 7), GFX9_WAITCNT_VM, "7 simm = vmcnt(0) 0x0F70");
+    assert_eq(gisel_op(&out, 8), GISEL_V_ADD_F32, "8 +y");
+    assert_eq(gisel_op(&out, 9), GISEL_GLOBAL_STORE, "9 store");
     # the drain wait precedes s_endpgm
-    assert_eq(gisel_op(&out, 9), GISEL_S_WAITCNT, "9 is a waitcnt");
-    assert_eq(gisel_a(&out, 9), GFX9_WAITCNT_VM_LGKM, "9 simm = vmcnt(0) lgkmcnt(0) 0x0070");
-    assert_eq(gisel_op(&out, 10), GISEL_S_ENDPGM, "10 endpgm");
+    assert_eq(gisel_op(&out, 10), GISEL_S_WAITCNT, "10 is a waitcnt");
+    assert_eq(gisel_a(&out, 10), GFX9_WAITCNT_VM_LGKM, "10 simm = vmcnt(0) lgkmcnt(0) 0x0070");
+    assert_eq(gisel_op(&out, 11), GISEL_S_ENDPGM, "11 endpgm");
     # the waitcnt carries an immediate operand (no register)
     assert_eq(gisel_flags(&out, 5) & MIR_FLAG_A_IMM, MIR_FLAG_A_IMM, "wait simm is immediate");
     assert_eq(_wc_check_invariant(&out, wc), 1, "no use-before-wait in the output");
@@ -1515,6 +1515,98 @@ fn test_gfx9_waitcnt_waits_before_branches() {
     return 0;
 }
 
+# 4.6.0 — counted waits: what each use leaves in flight. Three loads and a store, then a use of each load, as LLVM
+# writes them for this chip: vmcnt(3), (2), (1), the store among those that are left.
+fn test_gfx9_waitcnt_counts() {
+    var m[80];
+    var vals[640];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 640, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var isel[3600];
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 5, 0, 0, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 1, GISEL_GLOBAL_LOAD, 6, 0, 0, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 2, GISEL_GLOBAL_LOAD, 7, 0, 0, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 3, GISEL_GLOBAL_STORE, 0, 4, 0, 4, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 4, GISEL_V_ADD_U32, 8, 5, 5, 0, 0);
+    _gisel_emit(&isel, 5, GISEL_V_ADD_U32, 9, 6, 5, 0, 0);
+    _gisel_emit(&isel, 6, GISEL_V_ADD_U32, 10, 7, 6, 0, 0);
+    _gisel_emit(&isel, 7, GISEL_V_ADD_U32, 11, 5, 7, 0, 0);
+    _gisel_emit(&isel, 8, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var out[7200];
+    var n = gfx9_waitcnt(&m, &isel, 9, &out, 7200);
+    assert_eq(n, 13, "four waits");
+    assert_eq(gisel_a(&out, 4), 0x0F73, "the first load: three may be left");
+    assert_eq(gisel_a(&out, 6), 0x0F72, "the second: two");
+    assert_eq(gisel_a(&out, 8), 0x0F71, "the third: the store");
+    assert_eq(gisel_op(&out, 10), GISEL_V_ADD_U32, "all three are in: no wait");
+    assert_eq(_wc_check_invariant(&out, n), 1, "no use before its wait");
+    # the check itself sees a wait that is one too short
+    _gisel_emit(&out, 6, GISEL_S_WAITCNT, 0, 0x0F73, 0, 0, MIR_FLAG_A_IMM);
+    assert_eq(_wc_check_invariant(&out, n), 0, "vmcnt(3) where (2) is due is caught");
+    # 70 loads, then a use of the first: the field holds 63 at most, and 63 is "no wait"
+    for (var i = 0; i < 70; i = i + 1) { _gisel_emit(&isel, i, GISEL_GLOBAL_LOAD, 5, 0, 0, 0, MIR_FLAG_B_IMM); }
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 6, 0, 0, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 70, GISEL_V_ADD_U32, 8, 6, 6, 0, 0);
+    _gisel_emit(&isel, 71, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    gfx9_waitcnt(&m, &isel, 72, &out, 7200);
+    assert_eq(gisel_a(&out, 70), 0xCF7E, "vmcnt(62)");
+    # the same for LDS, whose field holds 15
+    for (var j = 0; j < 20; j = j + 1) { _gisel_emit(&isel, j, GISEL_DS_LOAD, 5, 0, 0, 0, MIR_FLAG_B_IMM); }
+    _gisel_emit(&isel, 0, GISEL_DS_LOAD, 6, 0, 0, 0, MIR_FLAG_B_IMM);
+    _gisel_emit(&isel, 20, GISEL_V_ADD_U32, 8, 6, 6, 0, 0);
+    _gisel_emit(&isel, 21, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    gfx9_waitcnt(&m, &isel, 22, &out, 7200);
+    assert_eq(gisel_a(&out, 20), 0xCE7F, "lgkmcnt(14)");
+    assert_eq(_wc_simm(0, 0 - 1), GFX9_WAITCNT_VM, "vmcnt(0) alone");
+    assert_eq(_wc_simm(0 - 1, 0), GFX9_WAITCNT_LGKM, "lgkmcnt(0) alone");
+    assert_eq(_wc_simm(0, 0), GFX9_WAITCNT_VM_LGKM, "both");
+    return 0;
+}
+
+# 4.6.0 — LDS has a counter of its own. A use of an LDS read waits for lgkmcnt(0) alone, one of a buffer's load for
+# vmcnt(0) alone, one of both for both; a branch for whatever is in flight; a barrier for everything there was,
+# stores too.
+fn test_gfx9_waitcnt_workgroup_memory() {
+    var m[80];
+    var vals[640];
+    var instrs[512];
+    var ptrs[64];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 640, &instrs, 512, &ptrs, 64, &blocks, 32, 16);
+    var isel[480];
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 5, 0, 0, 0, 0);
+    _gisel_emit(&isel, 1, GISEL_DS_LOAD, 6, 0, 0, 0, 0);
+    _gisel_emit(&isel, 2, GISEL_V_ADD_U32, 7, 6, 6, 0, 0);
+    _gisel_emit(&isel, 3, GISEL_DS_LOAD_DWORDX2, 8, 0, 0, 0, 0);
+    _gisel_emit(&isel, 4, GISEL_V_ADD_U32, 9, 5, 8, 0, 0);
+    _gisel_emit(&isel, 5, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    var out[960];
+    assert_eq(gfx9_waitcnt(&m, &isel, 6, &out, 960), 9, "three waits");
+    assert_eq(gisel_a(&out, 2), GFX9_WAITCNT_LGKM, "the use of an LDS read waits for LDS alone");
+    assert_eq(gisel_a(&out, 5), GFX9_WAITCNT_VM_LGKM, "a use of both, for both");
+    assert_eq(gisel_a(&out, 7), GFX9_WAITCNT_VM_LGKM, "the end, for all");
+    # a store of each kind, then the two barriers
+    _gisel_emit(&isel, 0, GISEL_DS_STORE, 0, 5, 0, 5, 0);
+    _gisel_emit(&isel, 1, GISEL_S_BARRIER, 0, 5, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 2, GISEL_S_BARRIER, 0, 4, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    assert_eq(gfx9_waitcnt(&m, &isel, 4, &out, 960), 6, "a store, a stop, a memory barrier, the end");
+    assert_eq(gisel_a(&out, 1), GFX9_WAITCNT_VM_LGKM, "a store is waited for");
+    assert_eq(gisel_op(&out, 2), GISEL_S_BARRIER, "  before the group stops");
+    assert_eq(gisel_op(&out, 3), GISEL_S_WAITCNT, "an OpMemoryBarrier is the wait alone");
+    assert_eq(gisel_op(&out, 4), GISEL_S_WAITCNT, "  the end's own follows");
+    # an LDS read in flight at a branch
+    _gisel_emit(&isel, 0, GISEL_DS_LOAD, 5, 0, 0, 0, 0);
+    _gisel_emit(&isel, 1, GISEL_S_BRANCH, 0, 9, 0, 9, MIR_FLAG_A_IMM | MIR_FLAG_C_IMM);
+    _gisel_emit(&isel, 2, GISEL_LABEL, 0, 9, 0, 0, MIR_FLAG_A_IMM);
+    _gisel_emit(&isel, 3, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
+    gfx9_waitcnt(&m, &isel, 4, &out, 960);
+    assert_eq(gisel_a(&out, 1), GFX9_WAITCNT_LGKM, "lgkmcnt(0) ahead of the branch");
+    return 0;
+}
+
 # 4.4.0 audit LOW-1 — a uniform branch on a 0/-1 mask (MIR_T_BOOL) is refused. A mask comes only
 # from a float compare, which is divergent; a uniform one is a malformed module, and the uniform
 # path would have branched on whatever SCC held.
@@ -1541,7 +1633,7 @@ fn test_gfx9_isel_uniform_mask_condition_refused() {
     return 0;
 }
 
-fn test_gfx9_isel_rejects_return_in_selection() {
+fn test_gfx9_isel_return_in_selection() {
     var m[80];
     var vals[640];
     var instrs[512];
@@ -1558,8 +1650,13 @@ fn test_gfx9_isel_rejects_return_in_selection() {
     mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
     mir_run_uniformity(&m);
     var isel[768];
-    assert_eq(gfx9_isel(&m, &isel, 768), 0 - GISEL_ERR_RETURN_IN_SELECTION,
-      "OpReturn inside a divergent if is rejected, not miscompiled");
+    var k = gfx9_isel(&m, &isel, 768);
+    assert_eq(k, 9, "OpReturn inside a divergent if selects (4.6.0)");
+    # the compare, saveexec, xor, execz; label 4; the lanes that return go: exec = 0; label 5, the others come back;
+    # the program's end. Nothing in between ends the wave.
+    assert_eq(gisel_op(&isel, 5), GISEL_S_EXEC_ZERO, "the lanes that return switch themselves off");
+    assert_eq(gisel_op(&isel, 7), GISEL_S_OR_EXEC, "the merge block brings the others back");
+    assert_eq(gisel_op(&isel, 8), GISEL_S_ENDPGM, "the one s_endpgm is the last record");
     return 0;
 }
 
@@ -1898,7 +1995,7 @@ fn test_gfx9_emit_scratch_reported() {
     _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v1
     _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # v[2:3]
     _mir_set_val(&m, 12, MIR_VK_SSA, MIR_T_F64, MIR_DIVERGENT, 0, 0);   # v[4:5]
-    mir_set_const(&m, 13, MIR_T_I32, 0xFFFFFFFF);                       # exponent -1: a literal
+    mir_set_const(&m, 13, MIR_T_I32, 0xFFFFFFEF);                       # exponent -17: a literal (-16 is inline, 4.6.0)
     mir_set_const(&m, 14, MIR_T_I32, 3);                                # exponent 3: inline
     _mir_set_val(&m, 15, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);   # v6
     mir_set_const(&m, 16, MIR_T_U32, 100);                              # a literal multiplier
@@ -2240,6 +2337,98 @@ fn test_gfx9_emit_f32_zero_inline() {
     mir_set_const(&m, 11, MIR_T_F32, 0x80000000);
     assert_eq(gfx9_emit_program(&m, &isel, 5, &alloc, &abi, &built, 0, 256), 0 - CMP_ERR_VOP3_LITERAL,
       "-0.0 in a VOP3 is a literal: refused");
+    return 0;
+}
+
+# 4.6.0 — a VOP3 of two operands has no literal form, and two literals were refused (CMP_ERR_VOP3_LITERAL). Each goes
+# into a spare VGPR, and the grant covers the higher one even when a later instruction needs only one.
+fn test_gfx9_emit_vop3_two_literals() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    mir_set_const(&m, 12, MIR_T_U32, 100);
+    mir_set_const(&m, 13, MIR_T_U32, 200);
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 5);
+    store64(&alloc + 11 * 16, 6);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 10 * 8, 1);
+    store64(&isvgpr + 11 * 8, 1);
+    var isel[240];
+    _gisel_emit(&isel, 0, GISEL_V_MUL_HI_U32, 10, 12, 13, 0, 0);
+    _gisel_emit(&isel, 1, GISEL_V_MUL_HI_U32, 11, 10, 13, 0, 0);
+    var built[64];
+    var scr[16];
+    store64(&scr + CMP_SCRATCH_VGPR, 8);
+    store64(&scr + CMP_SCRATCH_USED, 0 - 1);
+    var p = _cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr);
+    assert_eq(p, 24, "two moves with a literal, then the product");
+    assert_eq(load32(&built), 0x7E1002FF, "v_mov_b32 v8, 100");
+    assert_eq(load32(&built + 4), 100, "  its literal");
+    assert_eq(load32(&built + 8), 0x7E1202FF, "v_mov_b32 v9, 200");
+    assert_eq(load32(&built + 20), 0x00021308, "v_mul_hi_u32 v5, v8, v9");
+    assert_eq(_cmp_emit_one(&m, &isel, 1, &alloc, &abi, &isvgpr, &built, 0, &scr), 16,
+      "then one with a single literal");
+    assert_eq(load64(&scr + CMP_SCRATCH_USED), 9, "v9 stays the highest one written");
+    # no room for the second: the program is a register too large
+    store64(&scr + CMP_SCRATCH_VGPR, 255);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 0 - RA_ERR_VGPR_OVERFLOW,
+      "v256 is none");
+    return 0;
+}
+
+# 4.6.0 — the constant part of an address in the access: b of a FLAT or DS record. llvm-mc gfx90c:
+# global_load_dword v5, v3, s[0:1] offset:4092, ds_read_b32 v5, v3 offset:65532. One too large fails loud.
+fn test_gfx9_emit_access_offsets() {
+    var m[80];
+    var vals[1280];
+    var instrs[512];
+    var ptrs[512];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 1200, &instrs, 128, &ptrs, 128, &blocks, 32, 30);
+    _mir_set_val(&m, 10, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    _mir_set_val(&m, 11, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0, 0);
+    mir_set_bufvar(&m, 17, 0);
+    var abi[64];
+    gfx9_abi_assign(&m, &abi);
+    var alloc[512];
+    memset(&alloc, 0xFF, 30 * 16);
+    store64(&alloc + 10 * 16, 3);
+    store64(&alloc + 11 * 16, 5);
+    var isvgpr[256];
+    memset(&isvgpr, 0, 256);
+    store64(&isvgpr + 10 * 8, 1);
+    store64(&isvgpr + 11 * 8, 1);
+    var isel[96];
+    var built[64];
+    var scr[16];
+    store64(&scr + CMP_SCRATCH_VGPR, 8);
+    store64(&scr + CMP_SCRATCH_USED, 0 - 1);
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 11, 10, 4092, 0, MIR_FLAG_B_IMM);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 8, "a load 4,092 bytes on");
+    assert_eq(load32(&built), 0xDC508FFC, "  its 13-bit field");
+    assert_eq(load32(&built + 4), 0x05000003, "  v5 from v3 + s[0:1]");
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 11, 10, 4096, 0, MIR_FLAG_B_IMM);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 0 - CMP_ERR_FLAT_CONST_OFFSET,
+      "4,096 would be read as -4,096");
+    _gisel_emit(&isel, 0, GISEL_GLOBAL_STORE, 0, 10, 4096, 11, MIR_FLAG_B_IMM);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 0 - CMP_ERR_FLAT_CONST_OFFSET,
+      "  in a store too");
+    _gisel_emit(&isel, 0, GISEL_DS_LOAD, 11, 10, 65532, 0, MIR_FLAG_B_IMM);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 8, "LDS 65,532 bytes on");
+    assert_eq(load32(&built), 0xD86CFFFC, "  its 16-bit field");
+    _gisel_emit(&isel, 0, GISEL_DS_LOAD, 11, 10, 65536, 0, MIR_FLAG_B_IMM);
+    assert_eq(_cmp_emit_one(&m, &isel, 0, &alloc, &abi, &isvgpr, &built, 0, &scr), 0 - CMP_ERR_FLAT_CONST_OFFSET,
+      "65,536 is too much");
     return 0;
 }
 
@@ -2720,8 +2909,10 @@ fn main(): i64 {
     test_gfx9_rsrc1_ex();
     test_gfx9_regalloc_loop_liveness();
     test_gfx9_regalloc_allocates_each_value_once();
-    test_gfx9_isel_rejects_return_in_selection();
+    test_gfx9_isel_return_in_selection();
     test_gfx9_waitcnt_waits_before_branches();
+    test_gfx9_waitcnt_workgroup_memory();
+    test_gfx9_waitcnt_counts();
     test_gfx9_isel_uniform_mask_condition_refused();
     test_gfx9_isel_nested_selection_compiles();
     test_gfx9_isel_nesting_depth_limit();
@@ -2740,6 +2931,8 @@ fn main(): i64 {
     test_gisel_writes_vgpr_salu_table();
     test_gfx9_isel_cvt_widths();
     test_gfx9_emit_f32_zero_inline();
+    test_gfx9_emit_vop3_two_literals();
+    test_gfx9_emit_access_offsets();
     test_gfx9_emit_vopc_f64_literal_refused();
     test_gfx9_emit_unallocated_dst_refused();
     test_gfx9_isel_result_less_op_refused();

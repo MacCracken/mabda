@@ -108,6 +108,36 @@ fn test_sm75_isel_saxpy() {
     return 0;
 }
 
+# 4.6.0: what a barrier becomes, for each thing MIR_OP_BARRIER's immediate may say; each BAR and MEMBAR has a NOP
+# behind it.
+fn test_sm75_isel_barrier() {
+    var out[1024];
+    var st[680];
+    memset(&st, 0, 680);
+    store64(&st + 8, 1024 / SM75I_REC);
+    for (var what = 0; what < 8; what = what + 1) {
+        store64(&st, 0);
+        assert_eq(_s75_barrier(&out, &st, what) >= 0, 1, "a barrier selects");
+        var n = load64(&st);
+        var bars = 0;
+        var gpu = 0;
+        var nops = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            if (sm75i_op(&out, i) == SM75I_BAR) { bars = bars + 1; }
+            if (sm75i_op(&out, i) == SM75I_NOP) { nops = nops + 1; }
+            if (sm75i_op(&out, i) == SM75I_MEMBAR) { gpu = gpu + ((sm75i_flags(&out, i) >> 8) & 1); }
+        }
+        assert_eq(bars, what & 1, "a BAR only where the group stops");
+        assert_eq(nops * 2, n, "every second record a NOP");
+        var buffers = (what >> 1) & 1;
+        assert_eq(gpu, buffers * (1 + (what & 1)), "buffers named: MEMBAR.GPU, and ahead of the BAR too");
+        if (what == 0) { assert_eq(n, 0, "a memory barrier that names no memory is nothing"); }
+        if (what == 5) { assert_eq(n, 4, "barrier(): BAR, NOP, MEMBAR.CTA, NOP"); }
+        if (what == 7) { assert_eq(sm75i_op(&out, 0), SM75I_MEMBAR, "the first of three"); }
+    }
+    return 0;
+}
+
 # GlobalInvocationId = WorkgroupId * 64 + LocalInvocationId: S2R CTAID + S2R TID + IMAD.
 fn test_sm75_isel_gid() {
     var spv[640];
@@ -136,7 +166,7 @@ fn test_sm75_isel_gid() {
 
 # Int-compare OpSelect, straight-line, from the control-flow suite.
 fn test_sm75_isel_selects() {
-    var spv[1680];
+    var spv[8192];
     var out[12288];
     var hist[384];
     var n = _cfk("sel_div_adjacent", &spv);
@@ -315,11 +345,7 @@ fn test_sm75_isel_udiv_macro() {
     mir_mod_init(&m, &vals, 2560, &instrs, 2048, &ptrs, 64, &blocks, 32, 16);
     _mir_set_val(&m, 3, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);   # n
     _mir_set_val(&m, 4, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);   # d
-    var buf[64];
-    store32(&buf + 0, 0x07230203); store32(&buf + 12, 16);
-    store32(&buf + 20, (5 << 16) | 134);   # OpUDiv %2 %5 %3 %4
-    store32(&buf + 24, 2); store32(&buf + 28, 5); store32(&buf + 32, 3); store32(&buf + 36, 4);
-    assert_eq(_spirv_lower_udiv(&buf, 5, 5, &m), 0, "OpUDiv lowers to the macro");
+    assert_eq(_spirv_lower_udiv(&m, 5, 3, 4), 0, "OpUDiv %5 = %3 / %4 lowers to the macro");
     mir_emit(&m, MIR_OP_RET, 0, MIR_T_VOID, 0, 0, 0, 0);
     mir_run_uniformity(&m);
     var out[4800];
@@ -371,7 +397,7 @@ fn test_sm75_isel_limits() {
 #     own region (one exit label) remains, opened just before its header label.
 #   sel_div_adjacent — no branch at all: none.
 fn test_sm75_isel_reconvergence() {
-    var spv[1680];
+    var spv[8192];
     var out[24576];
     var hist[384];
     var n = _cfk("if_nest_shared", &spv);
@@ -524,10 +550,10 @@ fn test_sm75_isel_cond_must_be_defined() {
 # (v_cmp_ne_u32), so the same kernel compiled on AMD alone. Now ISETP.NE Pk, mask, 0 feeds the
 # guarded BRA. Only that mask: a bool copy of an INTEGER compare has no register and stays refused.
 fn test_sm75_isel_branch_on_f64_mask() {
-    var spv[1680];
+    var spv[8192];
     var out[12288];
     var hist[384];
-    assert_eq(NVP_MAX_BYTES <= 1680, 1, "the probe fits spv[]");
+    assert_eq(NVP_MAX_BYTES <= 8192, 1, "the probe fits spv[]");
     var n = nvp_build(0, &spv);
     assert_eq(streq(nvp_name(0), "if_f64_cmp"), 1, "probe 0 is if_f64_cmp");
     var k = _s75_run(&spv, n, &out, &hist);
@@ -625,7 +651,7 @@ fn test_sm75_isel_backedge_f64_const() {
     assert_eq((sm75i_flags(&out, gi + 5) >> 8) & 1, 0, "unguarded");
     assert_eq(sm75i_a(&out, gi + 5), 10, "to the header");
     # the probe kernel (an f64 phi fed 2.0 on a conditional latch, from SPIR-V)
-    var spv[1680];
+    var spv[8192];
     var out3[12288];
     var hist[384];
     assert_eq(streq(nvp_name(1), "loop_phi_f64_const_latch"), 1, "probe 1");
@@ -787,7 +813,7 @@ fn test_sm75_isel_const_shift_mod32() {
     assert_eq(sm75i_b(&out, 6), 11, "a register amount stays the register (.W wraps it)");
     assert_eq(sm75i_flags(&out, 6) & MIR_FLAG_B_IMM, 0, "not an immediate");
     # from SPIR-V: the probe shift_const_oob shifts by the constants 1000 and 333
-    var spv[1680];
+    var spv[8192];
     var out3[12288];
     var hist[384];
     assert_eq(streq(nvp_name(6), "shift_const_oob"), 1, "probe 6");
@@ -827,7 +853,7 @@ fn test_sm75_isel_fsqrt() {
     assert_eq(sm75i_b(&out, 0), 3, "its source in src1");
     assert_eq(sm75i_a(&out, 0), 0, "src0 unused");
     assert_eq(sm75i_op(&out, 1), SM75I_EXIT, "then EXIT");
-    var spv[1680];
+    var spv[8192];
     var out3[12288];
     var hist[384];
     assert_eq(streq(nvp_name(7), "sqrt_f32"), 1, "probe 7");
@@ -848,6 +874,7 @@ fn main(): i64 {
     test_sm75_put_refuses_error_operands();
     test_sm75_isel_saxpy();
     test_sm75_isel_gid();
+    test_sm75_isel_barrier();
     test_sm75_isel_selects();
     test_sm75_isel_refusals();
     test_sm75_isel_operand_rules();

@@ -1,0 +1,953 @@
+# Mabda test suite — what a value is in the SPIR-V lowering: constants and the compares of them, bools as
+# 0 / -1 masks, vectors part by part, whole structs and matrices, register variables.
+#
+# Whether the lanes come out right is the corpus's business (make check-spirv-sim runs every kernel of
+# tests/spirv/control_flow/). These rows look at the MIR: what each form becomes, and what is refused.
+
+include "tests/tcyr/compiler_common.cyr"
+include "tests/tcyr/spirv_cf_kernels.cyr"
+include "tests/tcyr/compiler_mir.cyr"
+
+# ---- compares of two constants ----
+# Every compare at every pair of the values where one could go wrong, against the same question asked
+# of i64 values: zero-extended for the unsigned compares, sign-extended for the signed ones.
+fn _lv_sext(v): i64 { return (v ^ 0x80000000) - 0x80000000; }
+fn _lv_icmp(op, a, b): i64 {
+    if (op == MIR_OP_ICMP_EQ) { return if (a - b == 0) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_NE) { return if (a - b == 0) { 0 } else { 1 }; }
+    if (op >= MIR_OP_ICMP_SLT) { a = _lv_sext(a); b = _lv_sext(b); }
+    if (op == MIR_OP_ICMP_ULT || op == MIR_OP_ICMP_SLT) { return if (a < b) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_UGT || op == MIR_OP_ICMP_SGT) { return if (b < a) { 1 } else { 0 }; }
+    if (op == MIR_OP_ICMP_ULE || op == MIR_OP_ICMP_SLE) { return if (b < a) { 0 } else { 1 }; }
+    return if (a < b) { 0 } else { 1 };
+}
+
+fn test_icmp_fold() {
+    var v[40];
+    store64(&v + 0, 0);
+    store64(&v + 8, 1);
+    store64(&v + 16, 0x7FFFFFFF);
+    store64(&v + 24, 0x80000000);
+    store64(&v + 32, 0xFFFFFFFF);
+    var wrong = 0;
+    var n = 0;
+    for (var op = MIR_OP_ICMP_EQ; op <= MIR_OP_ICMP_SGE; op = op + 1) {
+        if (mir_op_is_icmp(op) == false) { continue; }
+        for (var i = 0; i < 5; i = i + 1) {
+            for (var j = 0; j < 5; j = j + 1) {
+                var want = if (_lv_icmp(op, load64(&v + i * 8), load64(&v + j * 8)) == 1) { MIR_BOOL_TRUE } else { 0 };
+                if (_spirv_icmp_fold(op, load64(&v + i * 8), load64(&v + j * 8)) != want) { wrong = wrong + 1; }
+                n = n + 1;
+            }
+        }
+    }
+    assert_eq(n, 250, "ten compares, five values on each side");
+    assert_eq(wrong, 0, "each folds to the compare's answer");
+    return 0;
+}
+
+# A compare of two constants leaves no instruction, and neither does a branch or a select on one: only the
+# side that is taken is reached.
+fn test_const_compare_lowers_to_nothing() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    for (var t = SPIRV_TARGET_GFX9; t <= SPIRV_TARGET_SM75; t = t + 1) {
+        assert_eq(_lk_lower("cmp_two_literals", t, &m, mem), 0, "cmp_two_literals lowers");
+        assert_eq(_lk_count(&m, MIR_OP_ICMP_UGT), 0, "  without a compare");
+        assert_eq(_lk_count(&m, MIR_OP_ISELECT), 0, "  and without a select");
+        assert_eq(_lk_lower("cmp_two_literals_branch", t, &m, mem), 0, "cmp_two_literals_branch lowers");
+        assert_eq(_lk_count(&m, MIR_OP_COND_BRANCH), 0, "  each conditional branch goes one way");
+        assert_eq(_lk_lower("bool_const", t, &m, mem), 0, "bool_const lowers: OpConstantTrue / False have values");
+        assert_eq(_lk_count(&m, MIR_OP_ISELECT), 1, "  only the select on %lt is left");
+    }
+    return 0;
+}
+
+# The seed pass: a bool constant's value, and a malformed one.
+fn test_bool_constants_seed() {
+    var buf[64];
+    memset(&buf, 0, 64);
+    store32(&buf + 0, 0x07230203);
+    store32(&buf + 12, 16);
+    store32(&buf + 20, (3 << 16) | SPIRV_OP_CONSTANT_TRUE);   store32(&buf + 24, 4);   store32(&buf + 28, 9);
+    store32(&buf + 32, (3 << 16) | SPIRV_OP_CONSTANT_FALSE);  store32(&buf + 36, 4);   store32(&buf + 40, 10);
+    var types[512];
+    memset(&types, 0, 512);
+    _spirv_set_type(&types, 4, SPIRV_TYK_BOOL, 0, 0, 16);
+    _spirv_set_type(&types, 2, SPIRV_TYK_INT, 32, 0, 16);
+    var deco[512];
+    memset(&deco, 0xFF, 512);
+    var outbi[128];
+    memset(&outbi, 0xFF, 128);
+    var m[80];
+    var vals[2560];
+    var instrs[512];
+    var ptrs[128];
+    var blocks[32];
+    mir_mod_init(&m, &vals, 2560, &instrs, 512, &ptrs, 128, &blocks, 32, 16);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0, "true and false seed");
+    assert_eq(mir_val_kind(&m, 9), MIR_VK_CONST, "OpConstantTrue is a constant");
+    assert_eq(mir_val_type(&m, 9), MIR_T_BOOL, "  a mask");
+    assert_eq(mir_val_payload(&m, 9), MIR_BOOL_TRUE, "  of all ones");
+    assert_eq(mir_val_payload(&m, 10), 0, "OpConstantFalse is 0");
+    store32(&buf + 24, 2);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0 - MIR_ERR_UNSUPPORTED_TYPE,
+      "OpConstantTrue of a type that is no bool is refused");
+    store32(&buf + 24, 4);
+    store32(&buf + 28, 16);
+    assert_eq(_spirv_lower_seed_globals(&buf, 44, &types, &deco, &m, &outbi), 0 - MIR_ERR_ID_OOR,
+      "and one whose result is past id_bound");
+    return 0;
+}
+
+# ---- bools as masks ----
+# Lower the op at word 5 of a module made of `w` words (id_bound 32) into `m`. %2 = u32, %4 = bool,
+# %5 and %6 per-lane u32 values, %7 = %5 < %6 (a flag), %8 a mask, %9 true, %10 false. Block label 31.
+fn _lv_one(buf, wc, op, m, mem): i64 {
+    store32(buf + 0, 0x07230203);
+    store32(buf + 12, 32);
+    store32(buf + 20, (wc << 16) | op);
+    var types = mem + 8000;
+    memset(types, 0, 1024);
+    _spirv_set_type(types, 2, SPIRV_TYK_INT, 32, 0, 32);
+    _spirv_set_type(types, 4, SPIRV_TYK_BOOL, 0, 0, 32);
+    mir_mod_init(m, mem, 4000, mem + 4000, 2048, mem + 6400, 256, mem + 6800, 32, 32);
+    _mir_set_val(m, 5, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(m, 6, MIR_VK_SSA, MIR_T_U32, MIR_DIVERGENT, 0 - 1, 0);
+    _mir_set_val(m, 8, MIR_VK_SSA, MIR_T_BOOL, MIR_DIVERGENT, 0 - 1, 0);
+    mir_set_const(m, 9, MIR_T_BOOL, MIR_BOOL_TRUE);
+    mir_set_const(m, 10, MIR_T_BOOL, 0);
+    mir_emit(m, MIR_OP_ICMP_ULT, 7, MIR_T_U32, 5, 6, 0, 0);
+    _lower_true = 0;
+    _lower_false = 0;
+    _lower_cur_label = 31;
+    var lsz[24];
+    memset(&lsz, 0, 24);
+    return _spirv_lower_one_instr(buf, 5, wc, op, types, 0, 0, m, &lsz);
+}
+
+# %20 = <op> %4 a b
+fn _lv_bool_op(op, a, b, m, mem): i64 {
+    var buf[64];
+    store32(&buf + 24, 4); store32(&buf + 28, 20); store32(&buf + 32, a); store32(&buf + 36, b);
+    return _lv_one(&buf, if (op == SPIRV_OP_LOGICAL_NOT) { 4 } else { 5 }, op, m, mem);
+}
+
+fn test_logical_ops() {
+    var m[80];
+    var mem = alloc(16384);
+    # NOT of a flag is the opposite compare of the same operands; nothing is made a mask
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 7, 0, &m, mem) >= 0, 1, "OpLogicalNot of a compare lowers");
+    assert_eq(mir_n_instrs(&m), 2, "  to one instruction");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_ICMP_UGE, "  the opposite compare");
+    assert_eq(mir_instr_a(&m, 1), 5, "  of a");
+    assert_eq(mir_instr_b(&m, 1), 6, "  and b");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 8, 0, &m, mem) >= 0, 1, "of a mask");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_XOR, "  it flips every bit");
+    assert_eq(mir_val_type(&m, 20), MIR_T_BOOL, "  and is a mask");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 9, 0, &m, mem), 0, "of true");
+    assert_eq(mir_val_kind(&m, 20), MIR_VK_CONST, "  it is a constant");
+    assert_eq(mir_val_payload(&m, 20), 0, "  false");
+    # AND of a flag and a mask: the flag is made one (an ISELECT of true and false), then AND
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 7, 8, &m, mem) >= 0, 1, "OpLogicalAnd of a flag and a mask");
+    assert_eq(mir_n_instrs(&m), 3, "  to two instructions");
+    assert_eq(mir_instr_op(&m, 1), MIR_OP_ISELECT, "  the flag's mask");
+    assert_eq(mir_instr_a(&m, 1), 7, "  of the compare");
+    assert_eq(mir_val_payload(&m, mir_instr_b(&m, 1)), MIR_BOOL_TRUE, "  -1 where it is true");
+    assert_eq(mir_val_payload(&m, mir_instr_c(&m, 1)), 0, "  0 where it is not");
+    assert_eq(mir_instr_op(&m, 2), MIR_OP_AND, "  and the AND");
+    # a flag used twice in one block has one mask
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_OR, 7, 7, &m, mem) >= 0, 1, "OpLogicalOr of a flag with itself");
+    assert_eq(_lk_count(&m, MIR_OP_ISELECT), 1, "  makes one mask");
+    _lower_cur_label = 30;
+    assert_eq(_spirv_bool_mask(&m, 7) >= 32, 1, "asked for in another block");
+    assert_eq(_lk_count(&m, MIR_OP_ISELECT), 2, "  it is made again there");
+    # EQUAL is NOT of NOT_EQUAL
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT_EQUAL, 7, 8, &m, mem) >= 0, 1, "OpLogicalNotEqual");
+    assert_eq(_lk_count(&m, MIR_OP_XOR), 1, "  is an XOR");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_EQUAL, 7, 8, &m, mem) >= 0, 1, "OpLogicalEqual");
+    assert_eq(_lk_count(&m, MIR_OP_XOR), 2, "  is the same, turned round");
+    # constants: every pair of them, every operation
+    var wrong = 0;
+    for (var op = SPIRV_OP_LOGICAL_EQUAL; op <= SPIRV_OP_LOGICAL_AND; op = op + 1) {
+        for (var q = 0; q < 4; q = q + 1) {
+            var a = q & 1;
+            var b = q >> 1;
+            var want = if (a == b) { 1 } else { 0 };
+            if (op == SPIRV_OP_LOGICAL_NOT_EQUAL) { want = 1 - want; }
+            if (op == SPIRV_OP_LOGICAL_OR) { want = a | b; }
+            if (op == SPIRV_OP_LOGICAL_AND) { want = a & b; }
+            _lv_bool_op(op, 10 - a, 10 - b, &m, mem);
+            if (mir_val_kind(&m, 20) != MIR_VK_CONST) { wrong = wrong + 1; }
+            if (mir_val_payload(&m, 20) != want * MIR_BOOL_TRUE) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "over true and false each folds to its answer");
+    # what is no bool
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 5, 8, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "an integer is no bool");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_AND, 8, 0, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "<id> 0 neither");
+    assert_eq(_lv_bool_op(SPIRV_OP_LOGICAL_NOT, 32, 0, &m, mem), 0 - MIR_ERR_ID_OOR, "nor one past id_bound");
+    var buf[64];
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 7); store32(&buf + 36, 8);
+    assert_eq(_lv_one(&buf, 5, SPIRV_OP_LOGICAL_AND, &m, mem), 0 - MIR_ERR_UNSUPPORTED_TYPE, "a u32 result is refused");
+    assert_eq(_lv_one(&buf, 4, SPIRV_OP_LOGICAL_AND, &m, mem), 0 - MIR_ERR_UNSUPPORTED_OP, "and a cut instruction");
+    return 0;
+}
+
+# The opposite of each compare answers the opposite, for every pair of the values of test_icmp_fold.
+fn test_icmp_opposite() {
+    var wrong = 0;
+    for (var op = MIR_OP_ICMP_EQ; op <= MIR_OP_ICMP_SGE; op = op + 1) {
+        if (mir_op_is_icmp(op) == false) { continue; }
+        var opp = _spirv_icmp_opposite(op);
+        if (_spirv_icmp_opposite(opp) != op) { wrong = wrong + 1; }
+        for (var q = 0; q < 9; q = q + 1) {
+            var x = if (q % 3 == 0) { 0 } else { if (q % 3 == 1) { 5 } else { 0xFFFFFFFB } };
+            var y = if (q / 3 == 0) { 0 } else { if (q / 3 == 1) { 5 } else { 0xFFFFFFFB } };
+            if (_spirv_icmp_fold(op, x, y) == _spirv_icmp_fold(opp, x, y)) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "ten compares, each turned round and back");
+    return 0;
+}
+
+# What the operations over values are, and how many operands each reads (4.6.0): every op the dispatcher
+# sends there, and nothing else.
+fn test_operation_arity() {
+    var ones = 0;
+    var twos = 0;
+    var threes = 0;
+    for (var op = 1; op < 400; op = op + 1) {
+        if (op == SPIRV_OP_EXT_INST) { continue; }
+        var n = _spirv_arity(op, 0);
+        if (n == 1) { ones = ones + 1; }
+        if (n == 2) { twos = twos + 1; }
+        if (n == 3) { threes = threes + 1; }
+        if (n != 0) { assert_eq(_spirv_op_has_result(op), true, "an operation has a result <id>"); }
+    }
+    assert_eq(ones, 12,
+      "one operand: the five conversions, OpLogicalNot, OpNot, two negations, OpBitcast, OpAny, OpAll");
+    assert_eq(twos, 46, "two: 13 ALU ops, 6 divisions, 10 integer and 12 float compares, 4 on bools, OpDot");
+    assert_eq(threes, 1, "three: OpSelect");
+    assert_eq(_spirv_arity(SPIRV_OP_EXT_INST, GLSL_STD450_FCLAMP), 3, "FClamp reads three");
+    assert_eq(_spirv_arity(SPIRV_OP_EXT_INST, 13), 0, "Sin is not lowered");
+    assert_eq(_spirv_is_operation(SPIRV_OP_LOAD), false, "a load is no operation over values");
+    # the type of the result is asked first now: a division or a compare with one that no value can have
+    var m[80];
+    var mem = alloc(16384);
+    var buf[64];
+    store32(&buf + 24, 3); store32(&buf + 28, 20); store32(&buf + 32, 5); store32(&buf + 36, 6);
+    assert_eq(_lv_one(&buf, 5, SPIRV_OP_UDIV, &m, mem), 0 - MIR_ERR_UNSUPPORTED_TYPE,
+      "OpUDiv of an unknown type is refused");
+    assert_eq(_lv_one(&buf, 5, SPIRV_OP_ULESSTHAN, &m, mem), 0 - MIR_ERR_UNSUPPORTED_TYPE, "  and OpULessThan");
+    store32(&buf + 24, 2);
+    assert_eq(_lv_one(&buf, 5, SPIRV_OP_UDIV, &m, mem), 0, "of a u32 it lowers");
+    return 0;
+}
+
+# ---- operations on whole vectors ----
+# N records for each, the result their vector, and what does not fit together refused.
+fn test_vector_operations() {
+    var m[80];
+    var mem = alloc(16384);
+    var v2u = MIR_T_U32 | (2 << 8);
+    var v2f = MIR_T_F32 | (2 << 8);
+    var v2b = MIR_T_BOOL | (2 << 8);
+    var v3u = MIR_T_U32 | (3 << 8);
+    var buf[64];
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 5); store32(&buf + 36, 6);
+    var v[24];
+    memset(&v, 0, 24);
+    # OpConvertUToF of a vec2
+    _lv_one(&buf, 5, SPIRV_OP_IADD, &m, mem);
+    var at = mir_n_instrs(&m);
+    mir_set_vector(&m, 11, v2u, 5 | (6 << 16));
+    store64(&v, 11);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_CONVERT_U_TO_F, 0, v2f, 12, &v, 1), 0, "a conversion of a vec2");
+    assert_eq(mir_n_instrs(&m) - at, 2, "  is two");
+    assert_eq(mir_instr_op(&m, at), MIR_OP_CVT_F32_U, "  unsigned ones");
+    assert_eq(mir_instr_a(&m, at + 1), 6, "  the second of the second component");
+    assert_eq(mir_vec_comp(&m, 12, 1), mir_instr_result(&m, at + 1), "  and the result's");
+    # OpULessThan of two vec2s: two flags, each made a mask at once
+    at = mir_n_instrs(&m);
+    store64(&v + 8, 11);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_ULESSTHAN, 0, v2b, 13, &v, 2), 0, "a compare of vec2s");
+    assert_eq(mir_n_instrs(&m) - at, 4, "  is two compares and two masks");
+    assert_eq(mir_instr_op(&m, at + 1), MIR_OP_ISELECT, "  each mask right behind its compare");
+    assert_eq(mir_val_type(&m, mir_vec_comp(&m, 13, 0)), MIR_T_BOOL, "  so a component is a mask");
+    # OpSelect with a vector condition, and with one bool for both components (SPIR-V 1.4)
+    at = mir_n_instrs(&m);
+    store64(&v, 13);
+    store64(&v + 8, 11);
+    store64(&v + 16, 11);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_SELECT, 0, v2u, 14, &v, 3), 0, "a select of vec2s");
+    assert_eq(mir_instr_op(&m, at + 1), MIR_OP_SELECT, "  two blends");
+    store64(&v, 8);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_SELECT, 0, v2u, 15, &v, 3), 0, "on one bool");
+    assert_eq(mir_instr_a(&m, mir_n_instrs(&m) - 1), 8, "  both read it");
+    # what does not fit together
+    var bad = 0 - MIR_ERR_UNSUPPORTED_TYPE;
+    mir_set_vector(&m, 16, v3u, 5 | (6 << 16) | (5 << 32));
+    store64(&v, 16);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_CONVERT_U_TO_F, 0, v2f, 17, &v, 1), bad, "three components into two");
+    store64(&v, 5);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_CONVERT_U_TO_F, 0, v2f, 17, &v, 1), bad, "a scalar into two");
+    store64(&v, 13);
+    store64(&v + 8, 12);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_SELECT, 0, v2u, 17, &v, 3), bad, "a select of f32s and u32s");
+    store64(&v + 8, 5);
+    assert_eq(_spirv_lower_vector_op(&m, SPIRV_OP_SELECT, 0, v2u, 17, &v, 3), bad, "  and of a scalar object");
+    assert_eq(mir_val_kind(&m, 17), MIR_VK_NONE, "nothing defined the result");
+    return 0;
+}
+
+# A builtin used whole: GlobalInvocationId's three components, each expanded with its own LocalSize.
+fn test_builtin_as_a_vector() {
+    var m[80];
+    var mem = alloc(16384);
+    var buf[64];
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 5); store32(&buf + 36, 6);
+    _lv_one(&buf, 5, SPIRV_OP_IADD, &m, mem);
+    var lsz[24];
+    store64(&lsz + 0, 8);
+    store64(&lsz + 8, 4);
+    store64(&lsz + 16, 2);
+    _lower_lsz = &lsz;
+    mir_set_builtin(&m, 11, MIR_T_U32 | (3 << 8), MIR_BI_GLOBAL_INVOC_ID);
+    var at = mir_n_instrs(&m);
+    var w = _spirv_whole_value(&m, 11);
+    assert_eq(mir_is_vector(&m, w), true, "a vector of its components");
+    assert_eq(mir_n_instrs(&m) - at, 12, "  two extracts, a product and a sum for each");
+    assert_eq(mir_instr_b(&m, at + 2), 8, "  the x component by 8");
+    assert_eq(mir_instr_b(&m, at + 6), 4, "  the y component by 4");
+    assert_eq(mir_instr_b(&m, at + 10), 2, "  the z component by 2");
+    assert_eq(mir_instr_result(&m, at + 11), mir_vec_comp(&m, w, 2), "  the last sum is z");
+    assert_eq(_spirv_whole_value(&m, 5), 5, "any other value is itself");
+    return 0;
+}
+
+# ---- what rearranges values ----
+# %20 = <op> %2 a [b ...] with the operand words w1 .. w4 (0xFFFFFFFE: not there), over _lv_one's values. %11 is the
+# uvec2 (%5, %6), %12 the uvec3 (%5, %6, %5), %13 the bvec2 (%7, %8).
+fn _lv_vec(op, rty, w1, w2, w3, w4, m, mem): i64 {
+    var buf[64];
+    var n = 3;
+    store32(&buf + 24, 2); store32(&buf + 28, 20); store32(&buf + 32, 5); store32(&buf + 36, 6);
+    _lv_one(&buf, 5, SPIRV_OP_IADD, m, mem);
+    mir_set_vector(m, 11, MIR_T_U32 | (2 << 8), 5 | (6 << 16));
+    mir_set_vector(m, 12, MIR_T_U32 | (3 << 8), 5 | (6 << 16) | (5 << 32));
+    mir_set_vector(m, 13, MIR_T_BOOL | (2 << 8), 7 | (8 << 16));
+    _mir_set_val(m, 20, MIR_VK_NONE, 0, 0, 0, 0);
+    var types = mem + 8000;
+    _spirv_set_type(types, 14, SPIRV_TYK_VECTOR, 2, 2, 32);
+    _spirv_set_type(types, 15, SPIRV_TYK_VECTOR, 2, 3, 32);
+    _spirv_set_type(types, 16, SPIRV_TYK_VECTOR, 4, 2, 32);
+    store32(&buf + 24, rty);
+    if (w1 != 0xFFFFFFFE) { store32(&buf + 32, w1); n = 4; }
+    if (w2 != 0xFFFFFFFE) { store32(&buf + 36, w2); n = 5; }
+    if (w3 != 0xFFFFFFFE) { store32(&buf + 40, w3); n = 6; }
+    if (w4 != 0xFFFFFFFE) { store32(&buf + 44, w4); n = 7; }
+    store32(&buf + 20, (n << 16) | op);
+    var lsz[24];
+    memset(&lsz, 0, 24);
+    return _spirv_lower_one_instr(&buf, 5, n, op, types, 0, 0, m, &lsz);
+}
+
+fn test_rearranging_values() {
+    var m[80];
+    var mem = alloc(16384);
+    var no = 0xFFFFFFFE;
+    var bad = 0 - MIR_ERR_UNSUPPORTED_OP;
+    var bty = 0 - MIR_ERR_UNSUPPORTED_TYPE;
+    # OpCompositeInsert %8 into component 1, OpVectorShuffle 2 0 of (a, b): records only
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 11, 0, no, &m, mem), 0, "an insert lowers");
+    assert_eq(mir_n_instrs(&m), 2, "  to no instruction");
+    assert_eq(mir_vec_comp(&m, 20, 0) * 100 + mir_vec_comp(&m, 20, 1), 606, "  component 0 is the object now");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 11, 2, no, &m, mem), bad, "past the vector");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 8, 11, 0, no, &m, mem), bty, "a bool into a uvec2");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 15, 6, 11, 0, no, &m, mem), bty, "a uvec2 as a uvec3");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 14, 6, 5, 0, no, &m, mem), bty, "into a scalar");
+    assert_eq(_lv_vec(SPIRV_OP_COMPOSITE_INSERT, 16, 7, 13, 1, no, &m, mem), 0, "a compare into a bvec2");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 14, 11, 12, 3, 0, &m, mem), 0, "a shuffle of a uvec2 and a uvec3");
+    assert_eq(mir_vec_comp(&m, 20, 0) * 100 + mir_vec_comp(&m, 20, 1), 605, "  3 is the second of b, 0 the first of a");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 14, 11, 12, 5, 0, &m, mem), bad, "a component past both");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 15, 11, 12, 1, 0, &m, mem), bad, "two components for a uvec3");
+    assert_eq(_lv_vec(SPIRV_OP_VECTOR_SHUFFLE, 16, 11, 12, 1, 0, &m, mem), bty, "numbers as bools");
+    # OpAny, OpAll, OpDot
+    assert_eq(_lv_vec(SPIRV_OP_ANY, 4, 13, no, no, no, &m, mem), 0, "OpAny of a bvec2");
+    assert_eq(mir_instr_op(&m, mir_n_instrs(&m) - 1), MIR_OP_OR, "  an OR");
+    assert_eq(mir_instr_result(&m, mir_n_instrs(&m) - 1), 20, "  into the result");
+    assert_eq(_lv_vec(SPIRV_OP_ALL, 4, 13, no, no, no, &m, mem), 0, "OpAll");
+    assert_eq(mir_instr_op(&m, mir_n_instrs(&m) - 1), MIR_OP_AND, "  an AND");
+    assert_eq(_lv_vec(SPIRV_OP_ALL, 4, 11, no, no, no, &m, mem), bty, "OpAll of numbers");
+    assert_eq(_lv_vec(SPIRV_OP_ANY, 4, 8, no, no, no, &m, mem), bty, "OpAny of one bool");
+    assert_eq(_lv_vec(SPIRV_OP_DOT, 2, 11, 11, no, no, &m, mem), bty, "OpDot of integers");
+    # a value nothing has made: the reason is that, not a bad operand
+    _lv_vec(SPIRV_OP_IADD, 2, 5, 6, no, no, &m, mem);
+    assert_eq(_spirv_check_defined(&m), 0, "every operand names a value");
+    _lv_vec(SPIRV_OP_IADD, 2, 5, 25, no, no, &m, mem);
+    assert_eq(_spirv_check_defined(&m), bad, "%25, which nothing defined");
+    assert_eq(_lv_vec(SPIRV_OP_COPY_OBJECT, 2, 25, no, no, no, &m, mem), bad, "  nor is it copied");
+    # OpUndef and zero values: a constant each, the vector's components one
+    assert_eq(_lv_vec(SPIRV_OP_UNDEF, 15, no, no, no, no, &m, mem), 0, "OpUndef of a uvec3");
+    assert_eq(mir_val_kind(&m, mir_vec_comp(&m, 20, 2)), MIR_VK_CONST, "  is three constants");
+    assert_eq(mir_val_payload(&m, mir_vec_comp(&m, 20, 2)), 0, "  of 0");
+    # a bit cast to a float: the value has the new type, a constant stays one
+    assert_eq(_lv_vec(SPIRV_OP_BITCAST, 2, 8, no, no, no, &m, mem), bty, "a bool has no bits to cast");
+    return 0;
+}
+
+# The arithmetic shift of constants, each amount, against the same shift of a sign-extended i64.
+fn test_ashr_fold() {
+    var wrong = 0;
+    var m[80];
+    var mem = alloc(16384);
+    _lv_vec(SPIRV_OP_UNDEF, 2, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, &m, mem);
+    for (var n = 0; n < 40; n = n + 1) {
+        for (var k = 0; k < 4; k = k + 1) {
+            var v = 0x80000000;
+            if (k == 1) { v = 0xFFFFFF85; }
+            if (k == 2) { v = 0x7FFFFFFF; }
+            if (k == 3) { v = 5; }
+            mir_set_const(&m, 21, MIR_T_U32, v);
+            mir_set_const(&m, 22, MIR_T_U32, n);
+            var want = v;
+            for (var s = 0; s < (n & 31); s = s + 1) { want = (want >> 1) | (want & 0x80000000); }
+            if (_spirv_const_fold(&m, MIR_OP_ASHR, 21, 22) != want) { wrong = wrong + 1; }
+        }
+    }
+    assert_eq(wrong, 0, "forty amounts of four values");
+    return 0;
+}
+
+# A phi of a vector: a copy for each component, and the swap of two vectors through temporaries.
+fn test_vector_phi_copies() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    assert_eq(_lk_lower("vec_phi_swap", SPIRV_TARGET_GFX9, &m, mem), 0, "vec_phi_swap lowers");
+    # the back-edge: j, p.x, p.y, q.x, q.y, each through a temporary, for p's components are q's sources
+    var back = 0 - 1;
+    for (var i = 0; i < mir_n_instrs(&m); i = i + 1) { if (mir_instr_op(&m, i) == MIR_OP_BRANCH) { back = i; } }
+    var temps = 0;
+    for (var t = back - 10; t < back - 5; t = t + 1) {
+        for (var w = back - 5; w < back; w = w + 1) {
+            if (mir_instr_a(&m, w) == mir_instr_result(&m, t)) { temps = temps + 1; }
+            if (mir_instr_a(&m, t) == mir_instr_result(&m, w)) { temps = temps + 100; }
+        }
+    }
+    assert_eq(temps % 100, 5, "five copies, each out of a temporary");
+    assert_eq(temps / 100, 4, "  and four of those read what the copies write");
+    return 0;
+}
+
+# A bool phi's copies: on a back-edge they stand behind the COND_BRANCH, where only moves may, so the mask
+# must be made ahead of it. On GFX9 a flag's mask is one v_cndmask_b32_e64 of two inline constants.
+fn test_bool_phi_masks() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    assert_eq(_lk_lower("phi_bool_back_edge", SPIRV_TARGET_GFX9, &m, mem), 0, "phi_bool_back_edge lowers");
+    var cb = 0;
+    while (cb < mir_n_instrs(&m) && mir_instr_op(&m, cb) != MIR_OP_COND_BRANCH) { cb = cb + 1; }
+    var nmv = (mir_instr_flags(&m, cb) >> MIR_CB_MOVES_SHIFT) & MIR_CB_MOVES_MAX;
+    assert_eq(nmv, 2, "two copies behind the back-edge's branch");
+    assert_eq(mir_instr_op(&m, cb + 1), MIR_OP_VMOV, "  a move");
+    assert_eq(mir_instr_op(&m, cb + 2), MIR_OP_VMOV, "  and a move");
+    var from = mir_instr_a(&m, cb + 2);
+    assert_eq(mir_val_type(&m, from), MIR_T_BOOL, "the bool one copies a mask");
+    assert_eq(mir_val_def(&m, from) < cb, 1, "  made ahead of the branch");
+    assert_eq(mir_instr_op(&m, mir_val_def(&m, from)), MIR_OP_ISELECT, "  out of the compare");
+    assert_eq(mir_val_unif(&m, from), MIR_DIVERGENT, "  and per-lane, whatever the compare is");
+    return 0;
+}
+
+# ---- access chains ----
+# The records of a few chains: pointer 0 of each kernel is the head's a[x] or o[x].
+fn test_chain_records() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    assert_eq(_lk_lower("chain_matrix_row_major", SPIRV_TARGET_GFX9, &m, mem), 0, "chain_matrix_row_major lowers");
+    assert_eq(mir_ptr_elem_type(&m, 1), MIR_T_F32 | (2 << 8), "a column, a vec2");
+    assert_eq(mir_ptr_comp_step(&m, 1), 16, "  whose components are MatrixStride apart");
+    assert_eq(mir_ptr_extra(&m, 1), 16 | 0x80000000, "  in a RowMajor matrix");
+    assert_eq(_lk_lower("chain_matrix_column", SPIRV_TARGET_GFX9, &m, mem), 0, "chain_matrix_column lowers");
+    assert_eq(mir_ptr_comp_step(&m, 1), 0, "a ColMajor column's lie together");
+    # three values times their steps, added up, and nothing else
+    assert_eq(_lk_lower("chain_nested_arrays", SPIRV_TARGET_GFX9, &m, mem), 0, "chain_nested_arrays lowers");
+    var i = 0;
+    while (mir_instr_op(&m, i) != MIR_OP_IMUL || mir_instr_b(&m, i) != 48) { i = i + 1; }
+    assert_eq(mir_instr_b(&m, i + 1), 12, "t[a][b][c]: a * 48, b * 12");
+    assert_eq(mir_instr_op(&m, i + 2), MIR_OP_IADD, "  the two added");
+    assert_eq(mir_instr_b(&m, i + 3), 4, "  c * 4");
+    assert_eq(mir_instr_result(&m, i + 4), mir_ptr_off_id(&m, 2), "  and that sum is the pointer's offset");
+    assert_eq(_lk_lower("chain_on_chain", SPIRV_TARGET_SM75, &m, mem), 0, "chain_on_chain lowers");
+    assert_eq(mir_ptr_elem_type(&m, 2), MIR_T_UNSUPPORTED, "a pointer to a struct");
+    assert_eq(mir_ptr_elem_type(&m, 4), MIR_T_U32, "  the chain on it reaches a word");
+    return 0;
+}
+
+# What a chain refuses: kernels of the corpus with one word of the n-th (from 0) instruction `op` changed, `value`
+# the new word or minus the place of the word to copy. Both compilers must say the same; returns what.
+const LV_CONST  = 0x100000000;
+const LV_RESULT = 0x200000000;      # + an opcode: the result <id> of the last such instruction ahead of it
+fn _lv_patched(name, op, n, word, value): i64 {
+    var g = _lv_gfx9(name, op, n, word, value);
+    return if (g == _lv_sm75) { g } else { 0 - 1 };
+}
+var _lv_sm75 = 0;        # what the SM75 compiler said
+fn _lv_gfx9(name, op, n, word, value): i64 {
+    var spv[8192];
+    var k = 0;
+    while (streq(cfk_name(k), name) == 0) { k = k + 1; }
+    var len = cfk_build(k, &spv);
+    var off = SPIRV_HEADER_WORDS;
+    while (spirv_op(spirv_word(&spv, off)) != op || n > 0) {
+        if (spirv_op(spirv_word(&spv, off)) == op) { n = n - 1; }
+        off = off + spirv_op_wordcount(spirv_word(&spv, off));
+    }
+    if (value < 0) { value = spirv_word(&spv, off + 0 - value); }        # -w: the word at w
+    if (value >= LV_RESULT) {
+        var last = 0;
+        for (var b = SPIRV_HEADER_WORDS; b < off; b = b + spirv_op_wordcount(spirv_word(&spv, b))) {
+            if (spirv_op(spirv_word(&spv, b)) == value - LV_RESULT) { last = spirv_word(&spv, b + 2); }
+        }
+        value = last;
+    }
+    if (value >= LV_CONST) {                                             # LV_CONST + k: the <id> of constant k
+        var c = SPIRV_HEADER_WORDS;
+        while (spirv_op(spirv_word(&spv, c)) != SPIRV_OP_CONSTANT || spirv_word(&spv, c + 3) != value - LV_CONST) {
+            c = c + spirv_op_wordcount(spirv_word(&spv, c));
+        }
+        value = spirv_word(&spv, c + 2);
+    }
+    store32(&spv + (off + word) * 4, value);
+    var isa[16384];
+    var desc[72];
+    var g = _native_compile_spirv_isa(&spv, len, &isa, 16384, &desc);
+    _lv_sm75 = sm75_compile_spirv(&spv, len, &isa, 16384, &desc);
+    return g;
+}
+
+fn test_chain_refusals() {
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    assert_eq(_lv_patched("chain_member1", SPIRV_OP_MEMBER_DECORATE, 2, 4, 16), 0, "another Offset is as good");
+    assert_eq(_lv_patched("chain_member1", SPIRV_OP_MEMBER_DECORATE, 2, 3, 0), bad, "a member without one is refused");
+    # the chain's result type: a pointer to a uvec3 in place of a uint; no pointer at all
+    assert_eq(_lv_patched("chain_aos", SPIRV_OP_ACCESS_CHAIN, 2, 1, 0 - 3), bad, "a result type that is no type");
+    # indices: no such member, a value where a constant belongs, a component past the vector
+    assert_eq(_lv_patched("chain_vec_comp", SPIRV_OP_ACCESS_CHAIN, 2, 6, 0 - 5), 0,
+      "a component that is a value is fine");
+    assert_eq(_lv_patched("chain_member1", SPIRV_OP_ACCESS_CHAIN, 2, 4, 0 - 5), bad, "a member index that is a value");
+    # steps: 0, and one that an f64 cannot be read at
+    assert_eq(_lv_patched("chain_std140_array", SPIRV_OP_DECORATE, 8, 3, 0), bad, "an ArrayStride of 0");
+    assert_eq(_lv_patched("chain_f64_member", SPIRV_OP_DECORATE, 8, 3, 12), bad, "doubles 12 bytes apart");
+    assert_eq(_lv_patched("chain_f64_member", SPIRV_OP_MEMBER_DECORATE, 2, 4, 4), bad, "  or at byte 4");
+    assert_eq(_lv_patched("chain_mat_array", SPIRV_OP_MEMBER_DECORATE, 3, 3, 0), bad,
+      "a matrix without a MatrixStride");
+    assert_eq(_lv_patched("chain_member0_offset16", SPIRV_OP_MEMBER_DECORATE, 1, 4, 0x80000000), 0 - MIR_ERR_OVERFLOW,
+      "an Offset past 2^31");
+    return 0;
+}
+
+# ---- whole structs, arrays and matrices ----
+# A stream of type declarations for the leaf walks: %1 bool, %2 u32, %3 f32, %4 f64, %5 vec2<f32>, %6 = u32 3, %7 =
+# u32[3], %8 = mat2x2 (two vec2s), %9 = struct { u32; f64; mat2x2; u32[3] }, %10 = struct {}, %11 = struct { %10 },
+# %12 = u32[%13], %13 = u32 65, %14 = %9[%6]; Offsets, ArrayStride and the matrix's layout. Returns its words.
+var _la_types[2048];
+var _la_consts[1024];
+fn _la_put(buf, at, op, w1, w2, w3, w4, w5): i64 {
+    var n = 1;
+    var w[40];
+    store64(&w, w1); store64(&w + 8, w2); store64(&w + 16, w3); store64(&w + 24, w4); store64(&w + 32, w5);
+    while (n < 6 && load64(&w + (n - 1) * 8) >= 0) {
+        store32(buf + (at + n) * 4, load64(&w + (n - 1) * 8));
+        n = n + 1;
+    }
+    store32(buf + at * 4, (n << 16) | op);
+    return at + n;
+}
+fn _la_build(buf): i64 {
+    var no = 0 - 1;
+    memset(buf, 0, 1024);
+    store32(buf, 0x07230203); store32(buf + 12, 32);
+    var at = 5;
+    at = _la_put(buf, at, SPIRV_OP_DECORATE, 7, SPIRV_DECO_ARRAY_STRIDE, 16, no, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 0, SPIRV_DECO_OFFSET, 4, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 1, SPIRV_DECO_OFFSET, 8, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 2, SPIRV_DECO_OFFSET, 32, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 2, SPIRV_DECO_MATRIX_STRIDE, 16, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 2, SPIRV_DECO_ROW_MAJOR, no, no);
+    at = _la_put(buf, at, SPIRV_OP_MEMBER_DECORATE, 9, 3, SPIRV_DECO_OFFSET, 64, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_BOOL, 1, no, no, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_INT, 2, 32, 0, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_FLOAT, 3, 32, no, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_FLOAT, 4, 64, no, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_VECTOR, 5, 3, 2, no, no);
+    at = _la_put(buf, at, SPIRV_OP_CONSTANT, 2, 6, 3, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_ARRAY, 7, 2, 6, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_MATRIX, 8, 5, 2, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_STRUCT, 9, 2, 4, 8, 7);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_STRUCT, 10, no, no, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_STRUCT, 11, 10, no, no, no);
+    at = _la_put(buf, at, SPIRV_OP_CONSTANT, 2, 13, 65, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_ARRAY, 12, 2, 13, no, no);
+    at = _la_put(buf, at, SPIRV_OP_TYPE_ARRAY, 14, 9, 6, no, no);
+    memset(&_la_types, 0, 2048);
+    memset(&_la_consts, 0, 1024);
+    spirv_build_type_table(buf, at * 4, &_la_types, 2048);
+    spirv_build_const_table(buf, at * 4, &_la_consts, 1024);
+    _lower_consts = &_la_consts;
+    return at;
+}
+
+fn test_leaf_list() {
+    var buf[1024];
+    var out[512];
+    var st[32];
+    var n = _la_build(&buf);
+    var ty = &_la_types;
+    _lower_lab_ptr = 0;                    # no label table: the walks scan for their types
+    assert_eq(_spirv_leaf_list(&buf, n, ty, 9, LEAF_BUFFER, 0, 0, &out, 0, 0), 9, "u32, f64, 2x2 floats, u32[3]");
+    assert_eq(load64(&out), MIR_T_U32 | (4 << 32), "  the first at its Offset 4");
+    assert_eq(load64(&out + 8), MIR_T_F64 | (8 << 32), "  the double at 8");
+    assert_eq(load64(&out + 3 * 8), MIR_T_F32 | (48 << 32), "  [0][1] of the RowMajor matrix at 32 + 16");
+    assert_eq(load64(&out + 4 * 8), MIR_T_F32 | (36 << 32), "  [1][0] at 32 + 4");
+    assert_eq(load64(&out + 8 * 8), MIR_T_U32 | (96 << 32), "  the array's last at 64 + 2 * 16");
+    assert_eq(_spirv_leaf_list(&buf, n, ty, 9, LEAF_TYPES, 0, 0, &out, 0, 0), 9, "without a layout: nine as well");
+    assert_eq(_spirv_leaf_count(&buf, n, ty, 14), 27, "three of them: 27");
+    assert_eq(_spirv_leaf_count(&buf, n, ty, 12), 0 - LOWER_ERR_VAR_SIZE, "65 are refused by name");
+    assert_eq(_spirv_leaf_count(&buf, n, ty, 10), 0 - MIR_ERR_UNSUPPORTED_TYPE, "an empty struct is refused");
+    assert_eq(_spirv_leaf_count(&buf, n, ty, 11), 0 - MIR_ERR_UNSUPPORTED_TYPE, "  and one that holds one");
+    assert_eq(_spirv_leaf_list(&buf, n, ty, 8, LEAF_BUFFER, 0, 0, &out, 0, 0), 0 - MIR_ERR_BAD_ACCESS_CHAIN,
+      "a matrix in a buffer needs a layout");
+    assert_eq(_spirv_leaf_list(&buf, n, ty, 9, LEAF_BUFFER, 0, 0x7FFFFFF0, &out, 0, 0), 0 - MIR_ERR_OVERFLOW,
+      "a byte past 2^31 is refused");
+    assert_eq(_spirv_leaf_list(&buf, n, ty, 2, LEAF_TYPES, 0, 0, &out, 0, LOWER_DEPTH_MAX + 1),
+      0 - MIR_ERR_UNSUPPORTED_TYPE, "so is a type 17 deep");
+    # one step down
+    assert_eq(_spirv_child(&buf, n, ty, 9, 3, &st), 0, "member 3");
+    assert_eq(load64(&st) * 100 + load64(&st + 8), 706, "  is %7, behind six scalars");
+    assert_eq(load64(&st + 16), 0, "  its siblings are not alike");
+    assert_eq(_spirv_child(&buf, n, ty, 14, 2, &st), 0, "element 2");
+    assert_eq(load64(&st + 8) * 100 + load64(&st + 16), 1809, "  behind 18, each element nine");
+    assert_eq(_spirv_child(&buf, n, ty, 8, 1, &st), 0, "column 1");
+    assert_eq(load64(&st) * 100 + load64(&st + 8), 502, "  is a vec2 behind two");
+    assert_eq(_spirv_child(&buf, n, ty, 9, 4, &st), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "there is no member 4");
+    assert_eq(_spirv_child(&buf, n, ty, 14, 3, &st), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "  nor an element 3");
+    assert_eq(_spirv_child(&buf, n, ty, 2, 0, &st), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "  nor a child of a number");
+    return 0;
+}
+
+# An aggregate is its scalars' <id>s; what puts one together or takes it apart asks for the kinds it says.
+fn test_aggregate_values() {
+    var buf[1024];
+    var m[80];
+    var mem = alloc(16384);
+    var small[64];
+    store32(&small + 24, 2); store32(&small + 28, 20); store32(&small + 32, 5); store32(&small + 36, 6);
+    _lv_one(&small, 5, SPIRV_OP_IADD, &m, mem);      # %5 and %6 are u32s, %7 a mask, %8 a flag
+    var n = _la_build(&buf);
+    var ty = &_la_types;
+    var bty = 0 - MIR_ERR_UNSUPPORTED_TYPE;
+    # %20 = u32[3] { %5, %6, %5 }
+    var at = n;
+    n = _la_put(&buf, at, SPIRV_OP_COMPOSITE_CONSTRUCT, 7, 20, 5, 6, 5);
+    assert_eq(_spirv_lower_composite_construct(&buf, at, 6, ty, &m), 0, "an array of three numbers");
+    assert_eq(mir_val_kind(&m, 20), MIR_VK_AGG, "  is an aggregate");
+    assert_eq(_spirv_value_count(&m, 20), 3, "  of three");
+    assert_eq(_spirv_leaf_of(&m, 20, 1), 6, "  whose second is %6 itself");
+    assert_eq(mir_emit(&m, MIR_OP_IADD, 0, MIR_T_U32, 5, 20, 0, 0), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "no operand of a MIR op");
+    assert_eq(mir_emit(&m, MIR_OP_VMOV, 0, MIR_T_U32, mir_val_payload(&m, 20) & 0xFFFFFFFF, 0, 0, 0),
+      0 - MIR_ERR_UNSUPPORTED_OP, "  nor is the record of one scalar");
+    assert_eq(_spirv_lower_composite_construct(&buf, at, 5, ty, &m), bty, "two numbers for three are refused");
+    store32(&buf + (at + 4) * 4, 8);
+    assert_eq(_spirv_lower_composite_construct(&buf, at, 6, ty, &m), bty, "so is a bool for a number");
+    store32(&buf + (at + 4) * 4, 27);
+    assert_eq(_spirv_lower_composite_construct(&buf, at, 6, ty, &m), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "  and an <id> nothing made");
+    # %21 = OpCompositeInsert %7 %6 %20 <index>, %22 = OpCompositeExtract %2 %21 <index>
+    var ins = n;
+    n = _la_put(&buf, ins, SPIRV_OP_COMPOSITE_INSERT, 7, 21, 6, 20, 2);
+    assert_eq(_spirv_lower_insert(&buf, ins, 6, ty, &m), 0, "an insert into the array");
+    assert_eq(_spirv_leaf_of(&m, 21, 2) * 100 + _spirv_leaf_of(&m, 21, 0), 605, "  puts %6 last and keeps the rest");
+    store32(&buf + (ins + 5) * 4, 3);
+    assert_eq(_spirv_lower_insert(&buf, ins, 6, ty, &m), 0 - MIR_ERR_UNSUPPORTED_OP, "past the end is refused");
+    var ex = n;
+    n = _la_put(&buf, ex, SPIRV_OP_COMPOSITE_EXTRACT, 2, 22, 20, 1, 0 - 1);
+    assert_eq(_spirv_agg_extract(&buf, ex, 5, ty, &m, 20) >= 0, 1, "an extract");
+    assert_eq(mir_instr_a(&m, mir_n_instrs(&m) - 1), 6, "  copies the scalar");
+    store32(&buf + (ex + 1) * 4, 3);
+    assert_eq(_spirv_agg_extract(&buf, ex, 5, ty, &m, 20), bty, "  of the type it says");
+    # one of more than 64 scalars is known to be one, and refused where it is read
+    _spirv_set_too_large(&buf, at, &m);
+    assert_eq(_spirv_agg_extract(&buf, ex, 5, ty, &m, 20), 0 - LOWER_ERR_VAR_SIZE, "too large: refused by name");
+    assert_eq(_spirv_lower_insert(&buf, ins, 6, ty, &m), 0 - LOWER_ERR_VAR_SIZE, "  by each reader");
+    return 0;
+}
+
+# ---- Private and Function variables ----
+# The pointer record of the k-th (from 0) chain into a register variable.
+fn _lv_reg_ptr(m, k): i64 {
+    for (var i = 0; i < mir_n_ptrs(m); i = i + 1) {
+        if (mir_ptr_binding(m, i) == MIR_PTR_REG) { if (k == 0) { return i; } k = k - 1; }
+    }
+    return 0 - 1;
+}
+# How many copies of a constant 0 go into leaf `leaf`.
+fn _lv_zeros(m, leaf): i64 {
+    var n = 0;
+    for (var i = 0; i < mir_n_instrs(m); i = i + 1) {
+        if (mir_instr_op(m, i) != MIR_OP_VMOV || mir_instr_result(m, i) != leaf) { continue; }
+        if ((mir_instr_flags(m, i) & MIR_FLAG_A_IMM) != 0 && mir_instr_a(m, i) == 0) { n = n + 1; }
+    }
+    return n;
+}
+
+fn test_register_variables() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    # var_divergent_store: v is read before it is written, u is not. Their records are the only two REGVARs.
+    assert_eq(_lk_lower("var_divergent_store", SPIRV_TARGET_GFX9, &m, mem), 0, "var_divergent_store lowers");
+    var seen = 0;
+    var first[16];
+    for (var id = 1; id < 256; id = id + 1) {
+        if (mir_val_kind(&m, id) == MIR_VK_REGVAR) {
+            store64(&first + (seen & 1) * 8, mir_val_payload(&m, id) & 0xFFFFFFFF);
+            assert_eq(mir_val_payload(&m, id) >> 32, 1, "a variable of one scalar");
+            seen = seen + 1;
+        }
+    }
+    assert_eq(seen, 2, "two variables");
+    assert_eq(_lv_zeros(&m, load64(&first)) + _lv_zeros(&m, load64(&first + 8)), 1,
+      "the one that is read first starts as 0, the one that is stored first does not");
+    assert_eq(mir_instr_op(&m, 0), MIR_OP_VMOV, "  and it does so ahead of everything");
+    # var_struct: P p[2] with five scalars in each P
+    assert_eq(_lk_lower("var_struct", SPIRV_TARGET_GFX9, &m, mem), 0, "var_struct lowers");
+    var p = _lv_reg_ptr(&m, 0);
+    assert_eq(mir_ptr_comp_step(&m, p), 5 | (5 << 8), "p[e].n: five scalars on, or none");
+    assert_eq(mir_ptr_const_off(&m, _lv_reg_ptr(&m, 1)), 1, "p[e].v starts one scalar in");
+    assert_eq(mir_ptr_elem_type(&m, _lv_reg_ptr(&m, 3)), MIR_T_UNSUPPORTED, "p[e1] is a whole struct");
+    # var_array_dynamic: a store looks at all four elements, a load takes the first unless one of three is meant
+    assert_eq(_lk_lower("var_array_dynamic", SPIRV_TARGET_GFX9, &m, mem), 0, "var_array_dynamic lowers");
+    assert_eq(_lk_count(&m, MIR_OP_ICMP_EQ), 4 + 4 + 3 + 3, "two stores and two loads by an index");
+    assert_eq(_lk_count(&m, MIR_OP_ISELECT), 14, "  a select for each");
+    # one that nothing uses is not there at all
+    assert_eq(_lk_lower("unused_large_variable", SPIRV_TARGET_SM75, &m, mem), 0, "unused_large_variable lowers");
+    seen = 0;
+    for (var u = 1; u < 256; u = u + 1) { if (mir_val_kind(&m, u) == MIR_VK_REGVAR) { seen = seen + 1; } }
+    assert_eq(seen, 1, "one of its two variables has registers");
+    assert_eq(_spirv_gcd(12, 18) * 100 + _spirv_gcd(0, 5), 605, "_spirv_gcd");
+    return 0;
+}
+
+fn test_variable_refusals() {
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    assert_eq(_lv_patched("var_f64_array", SPIRV_OP_ACCESS_CHAIN, 2, 4, LV_CONST + 2), 0, "d[2] of a double d[3]");
+    assert_eq(_lv_patched("var_f64_array", SPIRV_OP_ACCESS_CHAIN, 2, 4, LV_CONST + 3), bad,
+      "d[3]: there is no such register");
+    assert_eq(_lv_patched("var_struct", SPIRV_OP_ACCESS_CHAIN, 2, 5, LV_CONST + 3), bad,
+      "a struct's fourth member of three");
+    assert_eq(_lv_patched("var_struct", SPIRV_OP_ACCESS_CHAIN, 2, 1, 0 - 3), bad, "a result type that is no type");
+    assert_eq(_lv_patched("var_scalar_loop", SPIRV_OP_VARIABLE, 4, 3, 6), 0 - MIR_ERR_UNSUPPORTED_OP,
+      "a Private variable inside a function");
+    assert_eq(_lv_patched("refuse_var_too_large", SPIRV_OP_LOAD, 0, 2, 0 - 2), 0 - LOWER_ERR_VAR_SIZE, "65 scalars");
+    # a store of another kind of value: the variable's type counts
+    assert_eq(_lv_patched("var_bool", SPIRV_OP_STORE, 0, 2, LV_CONST + 1), 0 - MIR_ERR_UNSUPPORTED_TYPE,
+      "a number into a bool variable");
+    return 0;
+}
+
+# ---- Workgroup memory and barriers ----
+# The k-th (from 0) pointer record of a Workgroup variable itself: no chain made it.
+fn _lv_group_var(m, k): i64 {
+    for (var i = 0; i < mir_n_ptrs(m); i = i + 1) {
+        if (mir_ptr_binding(m, i) != MIR_PTR_WG || mir_ptr_word(m, i) != 0) { continue; }
+        if (k == 0) { return i; }
+        k = k - 1;
+    }
+    return 0 - 1;
+}
+
+fn test_group_memory_layout() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    # 128 structs of five words, 128 uints, one uint
+    assert_eq(_lk_lower("wg_two_vars", SPIRV_TARGET_GFX9, &m, mem), 0, "wg_two_vars lowers");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 0)), 0, "the structs come first");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 1)), 2560, "the uints behind 128 * 20 bytes");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 2)), 3072, "the single one last");
+    assert_eq(spirv_lower_group_bytes(), 3076, "3,076 bytes in all");
+    assert_eq(spirv_lower_group_stops(), 1, "and the group stops");
+    assert_eq(_lk_count(&m, MIR_OP_BARRIER), 1, "  once");
+    assert_eq(_lk_lower("wg_f64", SPIRV_TARGET_GFX9, &m, mem), 0, "wg_f64 lowers");
+    assert_eq(mir_ptr_const_off(&m, _lv_group_var(&m, 1)), 8, "doubles behind one uint start at 8");
+    assert_eq(spirv_lower_group_bytes(), 584, "  72 of them end at 584");
+    assert_eq(_lk_lower("unused_wg", SPIRV_TARGET_GFX9, &m, mem), 0, "unused_wg lowers");
+    assert_eq(spirv_lower_group_bytes() * 10 + spirv_lower_group_stops(), 0, "one that nothing uses takes nothing");
+    return 0;
+}
+
+# RSRC2's LDS_SIZE (bits 15-23): 512 bytes to one.
+fn test_group_memory_grant() {
+    var spv[8192];
+    var isa[16384];
+    var desc[72];
+    var k = 0;
+    while (streq(cfk_name(k), "wg_two_vars") == 0) { k = k + 1; }
+    assert_eq(_native_compile_spirv_isa(&spv, cfk_build(k, &spv), &isa, 16384, &desc), 0, "wg_two_vars compiles");
+    assert_eq((load64(&desc + DESC_RSRC2) >> 15) & 0x1FF, 7, "3,076 bytes are seven times 512");
+    assert_eq(_native_compile_spirv_isa(&spv, cfk_build(0, &spv), &isa, 16384, &desc), 0, "a kernel without any");
+    assert_eq(load64(&desc + DESC_RSRC2) >> 15, 0, "  asks for none");
+    return 0;
+}
+
+fn test_barrier_refusals() {
+    var bad = 0 - MIR_ERR_UNSUPPORTED_OP;
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 2), 0, "execution scope Workgroup");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 3), bad, "  Subgroup is refused");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 1, LV_CONST + 1), bad, "  and Device");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 2, LV_CONST + 1), 0, "memory scope Device is fine");
+    assert_eq(_lv_gfx9("wg_reverse", SPIRV_OP_CONTROL_BARRIER, 0, 3, LV_CONST + 0), 0, "and no memory semantics");
+    # 32,768 bytes are the limit: the array of 8,192 uints alone fits, one more uint does not
+    assert_eq(_lv_gfx9("refuse_wg_too_large", SPIRV_OP_STORE, 1, 2, 0 - 2), 0 - LOWER_ERR_WORKGROUP_MEM,
+      "32,772 bytes");
+    assert_eq(_lv_gfx9("refuse_wg_too_large", SPIRV_OP_STORE, 1, 1, LV_RESULT + SPIRV_OP_ACCESS_CHAIN), 0,
+      "32,768, the second variable not used any more");
+    return 0;
+}
+
+# The two forms that stay refused have a code and a reason of their own.
+fn test_named_refusals() {
+    assert_eq(_lv_patched("refuse_push_constant", SPIRV_OP_LOAD, 0, 2, 0 - 2), 0 - LOWER_ERR_PUSH_CONSTANT,
+      "a push-constant block");
+    assert_eq(_lv_patched("buffer_array_first", SPIRV_OP_ACCESS_CHAIN, 2, 4, 0 - 4), 0,
+      "block 0 of an array of blocks");
+    assert_eq(_lv_patched("buffer_array_first", SPIRV_OP_ACCESS_CHAIN, 2, 4, 0 - 6), 0 - LOWER_ERR_BUFFER_ARRAY,
+      "a block that a value names");
+    assert_eq(_lv_patched("refuse_buffer_array", SPIRV_OP_LOAD, 0, 2, 0 - 2), 0 - LOWER_ERR_BUFFER_ARRAY, "block 1");
+    var unk = gpu_shader_error_name(0 - 9999);
+    assert_neq(gpu_shader_error_name(0 - LOWER_ERR_PUSH_CONSTANT), unk, "the first has a reason");
+    assert_neq(gpu_shader_error_name(0 - LOWER_ERR_BUFFER_ARRAY), unk, "  and the second");
+    # every kernel of the corpus that is refused is refused with a code that has a reason, and not a retired one
+    for (var k = 0; k < CFK_COUNT; k = k + 1) {
+        var why = cfk_refuse(k);
+        if (why == 0) { continue; }
+        assert_neq(gpu_shader_error_name(why), unk, cfk_name(k));
+        assert_eq(memeq(gpu_shader_error_name(why), "lower: (not returned", 20), 0, "  a reason that is in use");
+    }
+    return 0;
+}
+
+# ---- Input builtins ----
+fn test_input_chains() {
+    var m[80];
+    var mem = alloc(LK_MEM);
+    var bad = 0 - MIR_ERR_BAD_ACCESS_CHAIN;
+    assert_eq(_lk_lower("input_gid_chain", SPIRV_TARGET_GFX9, &m, mem), 0, "input_gid_chain lowers");
+    assert_eq(_lk_count(&m, MIR_OP_EXTRACT), 5, "  a chain's load is the component alone: x, w, wgid.x, lid.x, lid.y");
+    var gid = mir_n_ptrs(&m) - 2;
+    assert_eq(mir_ptr_binding(&m, gid), MIR_PTR_IN, "  its pointer is no buffer's");
+    assert_eq(mir_ptr_is_buffer(&m, gid), false, "  and says so");
+    assert_eq(_lv_patched("input_gid_chain", SPIRV_OP_ACCESS_CHAIN, 3, 4, 0 - 4), 0, "the kernel as it is");
+    assert_eq(_lv_patched("input_gid_chain", SPIRV_OP_LOAD, 4, 1, 0 - 1), 0, "  twice");
+    # component 3 of a uvec3, a result that is a pointer to something else, a store into an Input
+    var spv[8192];
+    var k = 0;
+    while (streq(cfk_name(k), "input_gid_chain") == 0) { k = k + 1; }
+    var n = cfk_build(k, &spv);
+    var at = 0;
+    var c = 0;
+    for (var off = SPIRV_HEADER_WORDS; off < n / 4; off = off + spirv_op_wordcount(spirv_word(&spv, off))) {
+        if (spirv_op(spirv_word(&spv, off)) == SPIRV_OP_ACCESS_CHAIN) { c = c + 1; if (c == 3) { at = off; } }
+    }
+    var isa[16384];
+    var desc[72];
+    var ix = spirv_word(&spv, at + 4);
+    var rty = spirv_word(&spv, at + 1);
+    for (var off2 = SPIRV_HEADER_WORDS; off2 < at; off2 = off2 + spirv_op_wordcount(spirv_word(&spv, off2))) {
+        if (spirv_op(spirv_word(&spv, off2)) == SPIRV_OP_CONSTANT && spirv_word(&spv, off2 + 3) == 3) {
+            store32(&spv + (at + 4) * 4, spirv_word(&spv, off2 + 2));
+        }
+    }
+    assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 16384, &desc), bad, "component 3 of a uvec3 is refused");
+    store32(&spv + (at + 4) * 4, ix);
+    store32(&spv + (at + 1) * 4, spirv_word(&spv, at - 3));
+    assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 16384, &desc) < 0, 1, "so is a result of another type");
+    store32(&spv + (at + 1) * 4, rty);
+    assert_eq(_native_compile_spirv_isa(&spv, n, &isa, 16384, &desc), 0, "restored, it compiles");
+    return 0;
+}
+
+# LocalInvocationIndex asks only for the dimensions that are not 1, so the hardware loads no more than it must.
+fn test_local_index() {
+    var m[80];
+    var mem = alloc(16384);
+    var lsz[24];
+    for (var q = 0; q < 4; q = q + 1) {
+        _lv_vec(SPIRV_OP_UNDEF, 2, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, &m, mem);
+        store64(&lsz + 0, 8);
+        store64(&lsz + 8, if ((q & 1) != 0) { 4 } else { 1 });
+        store64(&lsz + 16, if ((q & 2) != 0) { 3 } else { 1 });
+        _lower_lsz = &lsz;
+        var at = mir_n_instrs(&m);
+        assert_eq(_spirv_local_index(&m, 21) >= 0, 1, "a LocalSize of 8 x (1 or 4) x (1 or 3)");
+        var dims = 1 + (q & 1) + (q >> 1);
+        assert_eq(_lk_count(&m, MIR_OP_EXTRACT), dims, "  asks for that many components");
+        assert_eq(mir_n_instrs(&m) - at, dims * 3 - 2, "  and multiplies and adds for each past the first");
+        assert_eq(mir_instr_result(&m, mir_n_instrs(&m) - 1), 21, "  the last into the result");
+        if ((q & 2) != 0) {
+            assert_eq(mir_instr_b(&m, mir_n_instrs(&m) - 2), if (q == 3) { 32 } else { 8 }, "  z by X * Y");
+        }
+    }
+    return 0;
+}
+
+# A chain of more than LOWER_CHAIN_MAX indices, its base chains' counted.
+fn test_chain_length() {
+    var b[256];
+    memset(&b, 0, 256);
+    var idx[256];
+    var base[8];
+    var m[80];
+    var mem = alloc(16384);
+    _lv_vec(SPIRV_OP_UNDEF, 2, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, &m, mem);
+    mir_set_bufvar(&m, 9, 0);
+    store32(&b + 20, ((4 + 32) << 16) | SPIRV_OP_ACCESS_CHAIN);
+    store32(&b + 32, 9);
+    for (var i = 0; i < 40; i = i + 1) { store32(&b + 36 + i * 4, 5); }
+    assert_eq(_spirv_chain_indices(&b, 5, &m, 32, &idx, &base), 32, "32 indices");
+    assert_eq(load64(&base), 9, "  of the variable");
+    store32(&b + 20, ((4 + 33) << 16) | SPIRV_OP_ACCESS_CHAIN);
+    assert_eq(_spirv_chain_indices(&b, 5, &m, 32, &idx, &base), 0 - MIR_ERR_BAD_ACCESS_CHAIN, "33 are refused");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_icmp_fold();
+    test_const_compare_lowers_to_nothing();
+    test_bool_constants_seed();
+    test_logical_ops();
+    test_icmp_opposite();
+    test_bool_phi_masks();
+    test_chain_records();
+    test_chain_refusals();
+    test_chain_length();
+    test_group_memory_layout();
+    test_group_memory_grant();
+    test_barrier_refusals();
+    test_register_variables();
+    test_variable_refusals();
+    test_leaf_list();
+    test_aggregate_values();
+    test_input_chains();
+    test_local_index();
+    test_named_refusals();
+    test_operation_arity();
+    test_vector_operations();
+    test_builtin_as_a_vector();
+    test_rearranging_values();
+    test_ashr_fold();
+    test_vector_phi_copies();
+    return assert_summary();
+}
