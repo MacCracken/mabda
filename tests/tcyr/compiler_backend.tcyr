@@ -401,9 +401,9 @@ fn test_mir_unif_f64_div_ops_forced_divergent() {
     return 0;
 }
 
-# SAXPY: two loads then a use of each. The use of x[i] waits until only y's load is left, vmcnt(1),
-# and the use of y[i] for that one, vmcnt(0) (4.6.0: the first wait covered both). A final
-# vmcnt(0) lgkmcnt(0) drains the store before s_endpgm.
+# SAXPY: two loads then a use of each. The first use waits for both, vmcnt(0), and the second finds its load in. A
+# final vmcnt(0) lgkmcnt(0) drains the store before s_endpgm. With GFX9_OPT_COUNTED_WAITS 1 the use of x[i] waits until
+# only y's load is left, vmcnt(1), and the use of y[i] has a wait of its own.
 fn test_gfx9_waitcnt_saxpy() {
     var buf[640];
     var m[80];
@@ -417,18 +417,19 @@ fn test_gfx9_waitcnt_saxpy() {
     var ic = gfx9_isel(&m, &isel, 480);
     var out[640];
     var wc = gfx9_waitcnt(&m, &isel, ic, &out, 624);
-    assert_eq(wc, 12, "9 isel + 3 waits = 12");
+    var c = GFX9_OPT_COUNTED_WAITS;
+    assert_eq(wc, 11 + c, "9 isel + 2 waits = 11");
     # the wait lands right before the first use of a load (the f32 multiply)
     assert_eq(gisel_op(&out, 5), GISEL_S_WAITCNT, "5 is a waitcnt");
-    assert_eq(gisel_a(&out, 5), 0x0F71, "5 simm = vmcnt(1)");
+    assert_eq(gisel_a(&out, 5), GFX9_WAITCNT_VM + c, "5 simm = vmcnt(0) 0x0F70");
     assert_eq(gisel_op(&out, 6), GISEL_V_MUL_F32, "6 a*x (the consumer)");
-    assert_eq(gisel_a(&out, 7), GFX9_WAITCNT_VM, "7 simm = vmcnt(0) 0x0F70");
-    assert_eq(gisel_op(&out, 8), GISEL_V_ADD_F32, "8 +y");
-    assert_eq(gisel_op(&out, 9), GISEL_GLOBAL_STORE, "9 store");
+    if (c == 1) { assert_eq(gisel_a(&out, 7), GFX9_WAITCNT_VM, "counted: a wait for y's load"); }
+    assert_eq(gisel_op(&out, 7 + c), GISEL_V_ADD_F32, "7 +y (no second wait: both loads are in)");
+    assert_eq(gisel_op(&out, 8 + c), GISEL_GLOBAL_STORE, "8 store");
     # the drain wait precedes s_endpgm
-    assert_eq(gisel_op(&out, 10), GISEL_S_WAITCNT, "10 is a waitcnt");
-    assert_eq(gisel_a(&out, 10), GFX9_WAITCNT_VM_LGKM, "10 simm = vmcnt(0) lgkmcnt(0) 0x0070");
-    assert_eq(gisel_op(&out, 11), GISEL_S_ENDPGM, "11 endpgm");
+    assert_eq(gisel_op(&out, 9 + c), GISEL_S_WAITCNT, "9 is a waitcnt");
+    assert_eq(gisel_a(&out, 9 + c), GFX9_WAITCNT_VM_LGKM, "9 simm = vmcnt(0) lgkmcnt(0) 0x0070");
+    assert_eq(gisel_op(&out, 10 + c), GISEL_S_ENDPGM, "10 endpgm");
     # the waitcnt carries an immediate operand (no register)
     assert_eq(gisel_flags(&out, 5) & MIR_FLAG_A_IMM, MIR_FLAG_A_IMM, "wait simm is immediate");
     assert_eq(_wc_check_invariant(&out, wc), 1, "no use-before-wait in the output");
@@ -1515,8 +1516,9 @@ fn test_gfx9_waitcnt_waits_before_branches() {
     return 0;
 }
 
-# 4.6.0 — counted waits: what each use leaves in flight. Three loads and a store, then a use of each load, as LLVM
-# writes them for this chip: vmcnt(3), (2), (1), the store among those that are left.
+# 4.6.0 — what each use leaves in flight. Three loads and a store, then a use of each load: the first use waits for all
+# of them. With GFX9_OPT_COUNTED_WAITS 1 each waits for its own load, as LLVM writes them for this chip: vmcnt(3), (2),
+# (1), the store among those that are left.
 fn test_gfx9_waitcnt_counts() {
     var m[80];
     var vals[640];
@@ -1536,29 +1538,38 @@ fn test_gfx9_waitcnt_counts() {
     _gisel_emit(&isel, 8, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
     var out[7200];
     var n = gfx9_waitcnt(&m, &isel, 9, &out, 7200);
-    assert_eq(n, 13, "four waits");
-    assert_eq(gisel_a(&out, 4), 0x0F73, "the first load: three may be left");
-    assert_eq(gisel_a(&out, 6), 0x0F72, "the second: two");
-    assert_eq(gisel_a(&out, 8), 0x0F71, "the third: the store");
-    assert_eq(gisel_op(&out, 10), GISEL_V_ADD_U32, "all three are in: no wait");
+    var counted = GFX9_OPT_COUNTED_WAITS == 1;
     assert_eq(_wc_check_invariant(&out, n), 1, "no use before its wait");
-    # the check itself sees a wait that is one too short
-    _gisel_emit(&out, 6, GISEL_S_WAITCNT, 0, 0x0F73, 0, 0, MIR_FLAG_A_IMM);
+    if (counted) {
+        assert_eq(n, 13, "four waits");
+        assert_eq(gisel_a(&out, 4), 0x0F73, "the first load: three may be left");
+        assert_eq(gisel_a(&out, 6), 0x0F72, "the second: two");
+        assert_eq(gisel_a(&out, 8), 0x0F71, "the third: the store");
+        assert_eq(gisel_op(&out, 10), GISEL_V_ADD_U32, "all three are in: no wait");
+    } else {
+        assert_eq(n, 11, "two waits");
+        assert_eq(gisel_a(&out, 4), GFX9_WAITCNT_VM, "the first use waits for all four");
+        for (var k = 5; k < 9; k = k + 1) { assert_eq(gisel_op(&out, k), GISEL_V_ADD_U32, "then no wait"); }
+    }
+    # the check itself sees a wait that is one too short: the second load may still be under way
+    _gisel_emit(&out, if (counted) { 6 } else { 4 }, GISEL_S_WAITCNT, 0, 0x0F73, 0, 0, MIR_FLAG_A_IMM);
     assert_eq(_wc_check_invariant(&out, n), 0, "vmcnt(3) where (2) is due is caught");
-    # 70 loads, then a use of the first: the field holds 63 at most, and 63 is "no wait"
+    # 70 loads, then a use of the first. A counted wait's field holds 63 at most, and 63 is "no wait"
     for (var i = 0; i < 70; i = i + 1) { _gisel_emit(&isel, i, GISEL_GLOBAL_LOAD, 5, 0, 0, 0, MIR_FLAG_B_IMM); }
     _gisel_emit(&isel, 0, GISEL_GLOBAL_LOAD, 6, 0, 0, 0, MIR_FLAG_B_IMM);
     _gisel_emit(&isel, 70, GISEL_V_ADD_U32, 8, 6, 6, 0, 0);
     _gisel_emit(&isel, 71, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
     gfx9_waitcnt(&m, &isel, 72, &out, 7200);
-    assert_eq(gisel_a(&out, 70), 0xCF7E, "vmcnt(62)");
+    assert_eq(gisel_a(&out, 70), if (counted) { 0xCF7E } else { GFX9_WAITCNT_VM }, "one wait for all, or vmcnt(62)");
+    assert_eq(_wc_simm(69, 0 - 1), 0xCF7E, "  69 may be left: vmcnt(62)");
     # the same for LDS, whose field holds 15
     for (var j = 0; j < 20; j = j + 1) { _gisel_emit(&isel, j, GISEL_DS_LOAD, 5, 0, 0, 0, MIR_FLAG_B_IMM); }
     _gisel_emit(&isel, 0, GISEL_DS_LOAD, 6, 0, 0, 0, MIR_FLAG_B_IMM);
     _gisel_emit(&isel, 20, GISEL_V_ADD_U32, 8, 6, 6, 0, 0);
     _gisel_emit(&isel, 21, GISEL_S_ENDPGM, 0, 0, 0, 0, 0);
     gfx9_waitcnt(&m, &isel, 22, &out, 7200);
-    assert_eq(gisel_a(&out, 20), 0xCE7F, "lgkmcnt(14)");
+    assert_eq(gisel_a(&out, 20), if (counted) { 0xCE7F } else { GFX9_WAITCNT_LGKM }, "the same, or lgkmcnt(14)");
+    assert_eq(_wc_simm(0 - 1, 19), 0xCE7F, "  19 may be left: lgkmcnt(14)");
     assert_eq(_wc_simm(0, 0 - 1), GFX9_WAITCNT_VM, "vmcnt(0) alone");
     assert_eq(_wc_simm(0 - 1, 0), GFX9_WAITCNT_LGKM, "lgkmcnt(0) alone");
     assert_eq(_wc_simm(0, 0), GFX9_WAITCNT_VM_LGKM, "both");
