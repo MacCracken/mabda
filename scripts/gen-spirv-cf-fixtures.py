@@ -20,6 +20,7 @@ A body that needs a type, a constant, a variable or a decoration the head does n
     ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
     ; size: <x> <y> <z>                       (LocalSize, in place of the head's 64 1 1)
+    ; val: <flag of spirv-val>                (a feature that the kernel needs, as --scalar-block-layout)
     ; input: %<name>                          (an Input variable of its own, for the OpEntryPoint)
 Seven kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
 the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), one_turn_loops_8 (eight loops of one turn in a row, which
@@ -243,16 +244,18 @@ def two_loads(v, turns):
 
 
 def assemble(text):
-    """The module's words. A head says `; env: <target environment>` when it needs another than Vulkan 1.1."""
+    """The module's words. A head says `; env: <target environment>` when it needs another than Vulkan 1.1, a body
+    `; val: <flag of spirv-val>` when it needs a feature that the validator asks for."""
     found = re.search(r"^; env: (\S+)", text, re.M)
     env = found.group(1) if found else "vulkan1.1"
+    flags = re.findall(r"^; val: (\S+)", text, re.M)
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "k.spvasm")
         out = os.path.join(td, "k.spv")
         open(src, "w").write(text)
         try:
             subprocess.run(["spirv-as", "--target-env", env, src, "-o", out], check=True)
-            subprocess.run(["spirv-val", "--target-env", env, out], check=True)
+            subprocess.run(["spirv-val", "--target-env", env, *flags, out], check=True)
         except FileNotFoundError as e:
             raise SystemExit(f"gen-spirv-cf-fixtures: {e.filename} not found — install SPIRV-Tools "
                              "(needed to regenerate and to --check)") from None
