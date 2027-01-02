@@ -18,8 +18,8 @@
 # taught a 112-byte test context and src/ comments still called MABDA_BACKEND_KIND compile-time.
 #
 # Each RETIRED row is `<extended regex> :: <why it is false now>`. A row goes in when a release
-# corrects a claim that agents and consumers kept following; the 4.5.3 audit found each of
-# these still in the docs after the code had changed.
+# corrects a claim that agents and consumers kept following; the 4.5.3 audit found the first
+# eleven still in the docs after the code had changed. The others were true until 4.6.0.
 #
 # Also checked: every ```cyrius block in the markdown that defines `fn mabda_main` (a wgpu-path
 # consumer, linked with the C launcher) includes lib/thread_local.cyr. The launcher's main()
@@ -39,7 +39,13 @@ baseline[- ]JPEG :: chitra 1.4 decodes progressive JPEG too
 (compile|build)[- ]time[^.]*MABDA_BACKEND_KIND :: a runtime var (src/backend.cyr) only gpu_context_from_preinit reads
 MABDA_BACKEND_KIND[^.]*(compile|build)[- ]time :: a runtime var (src/backend.cyr) only gpu_context_from_preinit reads
 MABDA_BACKEND_KIND[^.]*src/lib\.cyr :: it is defined in src/backend.cyr, a runtime var
-epitch = w ?- ?1 for LINEAR :: native AMD pads the rows of a linear surface to 256 bytes (native_linear_pitch_bytes, 4.5.3 #290)'
+epitch = w ?- ?1 for LINEAR :: native AMD pads the rows of a linear surface to 256 bytes (native_linear_pitch_bytes, 4.5.3 #290)
+mabda has no (3D|texture$)|mabda does not load .a volume :: wgpu has 3D textures since 4.6.0 (gpu_texture_create_3d), and files with one load
+mipped array needs a mip count|(mabda|wgpu).?s? (2D )?arrays? (has|have) (only )?one level :: gpu_texture_create_2d_array_mipped (4.6.0, wgpu); only native AMD arrays have one level
+compressed copies are not taken :: gpu_texture_copy_rect takes compressed formats in whole blocks (4.6.0, wgpu)
+writes? record(s)? no reason|own level, layer or size check :: every refused texture write records its reason since 4.6.0
+call it from one thread at a time|block search keeps its state in module globals :: any number of threads may encode blocks since 4.6.0 (src/texture_bc7.cyr)
+gfx9-compiler-open-limits|GFX9 compiler.?s open limits :: that tracker was closed in 4.6.0; what is still refused: docs/development/issues/2027-01-01-what-the-native-compilers-still-refuse.md'
 
 if [ "${1:-}" = "--self-test" ]; then
     self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -80,6 +86,12 @@ if [ "${1:-}" = "--self-test" ]; then
     fresh
     printf 'v5.0: decode baseline JPEG only.\n' > "$t/docs/development/roadmap.md"
     expect 1 "... and in the roadmap" 'roadmap\.md:1:'
+    fresh
+    printf 'A cloud is a stack of pictures, for mabda has no 3D textures.\n' > "$t/docs/guides/usage.md"
+    expect 1 "a claim that 4.6.0 retired is caught in a guide" '	docs/guides/usage\.md:1:'
+    fresh
+    printf "# More than one level is wgpu's: native AMD's arrays have one level.\n" > "$t/src/texture.cyr"
+    expect 0 "... and what still holds for native AMD passes"
     fresh
     printf 'fn t() { var ctx[112]; memset(&ctx, 0, 112); }\n' > "$t/tests/tcyr/x.tcyr"
     printf 'fn t() { var ctx[112]; }\n' > "$t/programs/x.cyr"

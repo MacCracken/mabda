@@ -39,6 +39,7 @@ a runtime variable that only `gpu_context_from_preinit` reads, and a
 ## Pick the backend
 
 ```cyrius
+# one of these three:
 # wgpu — exactly as v2.x. No code changes. Takes the C-built preinit ptr.
 var ctx_tag, ctx = gpu_context_from_preinit(preinit_ptr);
 
@@ -99,6 +100,71 @@ Until 4.5.3 this guide said native AMD takes pre-compiled GFX9 ISA through
 `gpu_shader_module_create`. It has not since v3.2.7 (N.6r): raw ISA
 carries no register-count or binding metadata, and the native dispatch
 needs both, so no public create call accepts it.
+
+### GLSL for the native compilers (4.6.0)
+
+Both native backends compile a compute shader as glslang writes it. Two commands make the module:
+
+```sh
+glslangValidator -V sums.comp -o sums.spv
+spirv-opt -O --compact-ids sums.spv -o sums.opt.spv
+```
+
+Take the second command too. It makes the machine code smaller, and it puts functions into the place where they
+are called, which the compilers ask for. **A module may have at most 256 ids**, the numbers that SPIR-V gives to its
+values. glslang's own output passes that soon, and `-O` without `--compact-ids` leaves the numbers as high as they
+were. This kernel adds up 64 numbers in each group, with memory that the group shares:
+
+```glsl
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer In { uint value[]; };
+layout(std430, binding = 1) buffer Out { uint sum[]; };
+shared uint part[64];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    part[i] = value[gl_GlobalInvocationID.x];
+    for (uint n = 32; n > 0; n /= 2) {
+        barrier();
+        if (i < n) { part[i] += part[i + n]; }
+    }
+    if (i == 0) { sum[gl_WorkGroupID.x] = part[0]; }
+}
+```
+
+It goes in as every SPIR-V module does, and wgpu takes the same bytes:
+
+```cyrius
+var kernel = gpu_shader_module_create_spirv(ctx, words, byte_len);
+if (kernel == 0) {
+    # which construct, in words; gpu_last_shader_error() is the number
+    var why = gpu_shader_error_name(gpu_last_shader_error());
+    return 1;
+}
+```
+
+What goes: loops and ifs of any shape with `break`, `continue` and early returns, local variables, arrays and
+structs, vectors and matrices, buffers in any layout (`std430`, `std140`, `row_major`), `double`, and shared memory
+with `barrier()`. What the compilers still refuse:
+
+| What | `gpu_last_shader_error()` |
+|---|---|
+| A module of more than 256 ids | -85 |
+| A `switch` with cases, a product with a matrix, `transpose`, an atomic, `.length()` of a buffer, a specialization constant, a texture or an image, a function that was not put in place | -20 |
+| Most of GLSL's own functions. Native has `sqrt`, `floor`, `abs`, `min`, `max`, `clamp` and `fma` of floats, `ldexp`, `dot`, `any` and `all`. It lacks `min`, `max`, `clamp` and `abs` of integers, `mix`, `fract`, `mod`, `ceil`, `round`, `sign`, `length`, `normalize`, `cross`, `sin`, `exp`, `pow`, `isnan` and the functions on bits | -20 |
+| Integers of 8, 16 or 64 bits | -21 |
+| `gl_NumWorkGroups` | -23 |
+| A push-constant block: no mabda call sets one. Take a uniform or a storage buffer | -41 |
+| Any block but the first of an array of buffer blocks | -42 |
+| A local variable, or a whole value, of more than 64 numbers (`uint t[65]`) | -43 |
+| More than 32,768 bytes of shared memory in one kernel (WebGPU promises 16,384) | -44 |
+| On AMD, ifs and loops nested deeper than 8. Each arm of an `else if` chain counts | -102 |
+| More live values than the card has registers | -51 on AMD, -135 on NVIDIA |
+
+Most of the missing functions are a line of GLSL of your own, for instance `a < b ? a : b` or
+`x - y * floor(x / y)`. What is missing is tracked in
+[an issue](../development/issues/2027-01-01-what-the-native-compilers-still-refuse.md).
 
 ### Pre-compiled GFX9 inside mabda
 
@@ -381,17 +447,36 @@ What native AMD does not do today:
 - **One surface size**, the connector's preferred mode, as on native
   NVIDIA (see "Surface dimension constraints"). Choosing another mode is
   open work: see the roadmap, "native KMS mode selection".
-- **Mip chains are storage-only** (below).
-- **The GFX9 compiler's open limits**: SPIR-V constructs wgpu runs that
-  the in-tree compiler refuses (loudly: the create returns 0 and
-  `gpu_shader_error_name(gpu_last_shader_error())` says why), tracked in
-  `docs/development/issues/2026-12-07-native-gfx9-compiler-open-limits.md`.
+- **Mip chains are storage-only, and arrays and cubes have one level** (see
+  "Textures on the native backends").
+- **No depth buffer, no stencil, no 3D texture, no copy between textures.** Each
+  call says so: `GPU_ERR_NOT_IMPLEMENTED` with a reason, and the two formats with a
+  stencil are refused at the texture's create. The depth and the copies belong to
+  v5.0 (see the roadmap).
+- **Some SPIR-V that wgpu runs**: see the table in "GLSL for the native
+  compilers".
 
 The rest of what that audit left open at 3.0 (the two-pass DRM
 discovery clamp, MED-4; `set_master`'s `-EINVAL`, MED-5; the per-draw
 and per-dispatch PM4 allocations, MED-7 and LOW-5; LOW-1 and LOW-2) was
 fixed in 3.0.0-rc.2. Until 4.5.3 this guide still listed those items as
 open.
+
+## Textures on the native backends
+
+[`usage.md`](usage.md#textures) explains the calls. This is how far each of them goes here:
+
+| | native AMD | native NVIDIA |
+|---|---|---|
+| `gpu_texture_write_rect`, `_write_box` (4.6.0) | arrays, cubes, targets and mip chains, and compressed textures that are only stored. Of a compressed texture that is sampled only whole layers, for its blocks lie in tiles | RGBA8 textures and targets |
+| `gpu_texture_load_ktx2_into`, `_dds_into` (4.6.0) | a layer or a face of one level, compressed ones too; a render target; a 2D texture with its levels | RGBA8 textures and targets, a file of one level |
+| `gpu_texture_create_2d_array_mipped` (4.6.0) | with `mip_count` 1 | refused: no arrays |
+| `gpu_texture_create_3d` (4.6.0) | refused | refused |
+| `gpu_texture_copy`, `_copy_rect` | refused | refused |
+
+A write waits until the GPU is done with the work of the context, and then goes
+through the CPU or the copy engine. So write many small parts of one layer as one
+bigger part.
 
 From the 4.5.3 audit: a texture loaded with a mip chain is
 storage-only on native AMD. A DDS or KTX2 file with 2+ levels, and
@@ -404,11 +489,12 @@ it passes such a file. A single-level file loads sampleable (a 2D one
 since 4.5.3, an array or cube one since v3.4). A sampleable native mip
 chain is open work (see the roadmap, "native sampleable mip chains").
 
-Native AMD cubes (and arrays) are single-level: pass `mip_count` 1 to
-`gpu_texture_create_cube` there. Its default 0 means the full chain, which
-native refuses for any size above 1 (it returns 0, the reason recorded
-since 4.5.3); wgpu builds the chain. A mipped cube or array is open work
-(see the roadmap, "mipped array / cube loads").
+Native AMD cubes and arrays have one level: pass `mip_count` 1 to
+`gpu_texture_create_cube` and `gpu_texture_create_2d_array_mipped` there.
+A `mip_count` of 0 means the full chain, which native refuses for any size
+above 1 (it returns 0, the reason recorded); wgpu builds the chain. A
+mipped cube or array is open work on native (see the roadmap, "mipped array /
+cube loads").
 
 ## Questions / report back
 

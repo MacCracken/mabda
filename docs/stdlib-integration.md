@@ -24,7 +24,7 @@ In your `cyrius.cyml`:
 [package]
 name = "my-app"
 version = "0.1.0"
-cyrius = "6.8.7"
+cyrius = "6.8.8"
 
 # No [build] section: see "4. Build it". A wgpu-path consumer has no entry point
 # of its own, so `cyrius build` cannot produce the program.
@@ -119,7 +119,7 @@ Then `cyrius deps` fetches the tag into the dep cache under
 A program that compresses textures on the CPU, and does nothing with a graphics card, takes the
 bundle `dist/mabda-blocks.cyr` (4.6.0). It has `mabda_bc1_encode` to `mabda_bc7_decode`,
 `mabda_bc_encode` / `mabda_bc_decode`, the `MABDA_TEXFMT_*` ids with the calls about sizes, and the
-`GPU_ERR_*` codes. It is some 160 KB of source, where `dist/mabda.cyr` has 2.8 MB, and it builds for
+`GPU_ERR_*` codes. It is some 160 KB of source, where `dist/mabda.cyr` has 3 MB, and it builds for
 Windows without a warning. Of the `[deps.mabda]` table above only the last line is another:
 
 ```cyml
@@ -210,8 +210,9 @@ your project's `deps/` directory). Its `main()` does exactly five things:
    SPIR-V shader-source feature) → `wgpuInstanceRequestAdapter` →
    `wgpuAdapterRequestDevice` → `wgpuDeviceGetQueue`. Packages the four
    handles into a `WgpuPreinit` struct. The device request enables the
-   adapter's BC / ETC2 / ASTC texture compression, ShaderF64 and
-   TimestampQuery features (TimestampQuery since 4.5.3), and installs an
+   adapter's BC / ETC2 / ASTC texture compression, ShaderF64,
+   TimestampQuery (4.5.3) and Depth32FloatStencil8 (4.6.0, for
+   `MABDA_TEXFMT_DEPTH32F_STENCIL8`) features, and installs an
    uncaptured-error callback that records an error instead of wgpu-native's
    default panic (4.3.0).
 4. **Build the function table** (84 slots since 4.5.2), then report the slot
@@ -248,7 +249,10 @@ your project's `deps/` directory). Its `main()` does exactly five things:
      (slots 74/75, the error channel), `wgpu_shim_instance_create_surface_wayland`
      (slot 78, a chained descriptor), `wgpu_shim_surface_get_capabilities`
      (slot 79, frees wgpu's arrays by value) and `wgpu_shim_debug_op`
-     (slot 80, labels by value) — the render tier's shims (4.3.0)
+     (slot 80, labels by value) — the render tier's shims (4.3.0). Since 4.6.0
+     slot 80 also sets the number of the stencil, for
+     `gpu_render_pass_set_stencil_reference`; an older copy of the launcher
+     refuses that one call (`GPU_ERR_FFI_SYMBOL`)
    - `wgpu_shim_create_shader_module_spirv` (slot 66) — the raw-SPIR-V
      passthrough creator. wgpu-native v29.0.1.1 has no passthrough device
      feature, so `gpu_wgpu_spirv_passthrough_supported` always answers 0,
@@ -317,6 +321,12 @@ build/my-app: build/my-app.o deps/wgpu_main.o
 	    deps/wgpu-native/lib/libwgpu_native.a \
 	    -lpthread -ldl -lm -o $@
 ```
+
+**Notices.** If you pass the program on, it has to carry the notices of three parts of mabda that are
+from others: [`LICENSE-DIRECTXTEX`](../LICENSE-DIRECTXTEX), [`LICENSE-MESA`](../LICENSE-MESA) and
+[`LICENSE-LLVM`](../LICENSE-LLVM), in its documentation or beside it. All three are assets of each release. With
+`dist/mabda-blocks.cyr` it is the first alone. *License* in the [`README`](../README.md#license) says what is
+from whom.
 
 See `examples/stdlib-consumer/` in the mabda repo for a complete
 project. mabda's `make example-link` compiles and links it this way

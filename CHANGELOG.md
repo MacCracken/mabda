@@ -13,6 +13,154 @@ toolchain-side items that became viable mid-cycle, **Metrics** for
 numeric deltas (module count, assertions, bundle size), and **Next**
 for the immediate forward pointer.
 
+## [4.6.0] — <<DATE>>
+
+**Every issue that was filed is closed, nine of them.** On wgpu there are arrays with smaller copies, 3D textures, copies of
+compressed blocks, and a stencil. On all three backends a program can write a part of a texture, and load a file into one layer
+of a texture that exists. The native compilers take GLSL as glslang writes it, with shared memory and barriers. BC7 has two
+quicker efforts, any number of threads may compress, and the compressors are a small bundle of their own. And the notices that
+mabda owes to others are in the files.
+
+**No program has to change.** 24 public functions are new. None is gone, and none takes other arguments. The launcher still has 84
+slots: take the new `deps/wgpu_main.c` only for the two things named under *Changed*. The pin moves to cyrius 6.8.8; the bundle still
+needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Textures* and *Marking pixels with a stencil*, and
+`docs/guides/native-migration.md` one on GLSL.
+
+### Added
+
+**Textures**
+- **Arrays with smaller copies** (soorat): `gpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers, mip_count)`, in every
+  format; a `mip_count` of 0 is the full chain. On wgpu. Native AMD takes one level and refuses more, native NVIDIA has no arrays.
+- **A part of a texture** (soorat): `gpu_texture_write_rect(ctx, tex, layer, level, x, y, w, h, src, n)` writes a rectangle and leaves
+  every other texel as it is. `gpu_texture_write_box` does it in several layers, faces or slices at once. Compressed formats go by whole
+  blocks, or blocks up to the level's edge. On wgpu every texture but a depth one; on native NVIDIA its RGBA8 textures and targets; on
+  native AMD arrays, cubes, targets and chains, and <<CARD>> of a compressed texture that is sampled only whole layers. The smaller copies
+  are not made again.
+- **3D textures on wgpu** (kiran): `gpu_texture_create_3d(ctx, width, height, depth, fmt, mip_count)`, sides of 1 to 2,048 texels
+  (`MABDA_MAX_TEXTURE_DIM_3D`), in every colour format that is not compressed. They bind as `texture_3d<f32>`, and `GPU_ADDRESS_REPEAT`
+  repeats along all three axes. Writes, reads, copies, `gpu_texture_generate_mipmaps`, `gpu_texture_view_create` with `GPU_VIEW_3D`, and
+  KTX2 and DDS files take them. Where a call takes a layer, it is the slice. A render pass cannot draw into one, a compute shader cannot
+  write to one, and the native backends have none. `mip_level_count_3d` counts their levels.
+- **A file into one layer of a texture that exists** (soorat): `gpu_texture_load_ktx2_into(ctx, tex, layer, bytes, len)` and
+  `gpu_texture_load_dds_into`: a layer of an array, a face of a cube, a 2D texture or a render target, on all three backends. A file that
+  does not fit or is damaged changes nothing, and says why.
+- **What a file holds, without loading it**: `gpu_ktx2_info` and `gpu_dds_info` fill a `GPU_TEXFILE_*` record (size, format, levels,
+  layers, faces, packing, slices). They need no context.
+- **Copies of compressed blocks** (soorat): `gpu_texture_copy` and `gpu_texture_copy_rect` take compressed formats on wgpu, in whole
+  blocks. A block that a level's edge cuts goes only to the same edge of the other level.
+- `gpu_texture_levels`, `gpu_texture_layers` and `gpu_texture_depth` `(ctx, t)`, on every backend, for textures, targets, views and
+  surface frames.
+
+**A stencil in depth buffers, on wgpu** (soorat)
+- Two formats: `MABDA_TEXFMT_DEPTH24PLUS_STENCIL8` on every device, and `MABDA_TEXFMT_DEPTH32F_STENCIL8` where the device has the
+  feature. `gpu_ctx_supports_depth_format(ctx, fmt)` answers for a context, `mabda_texfmt_has_stencil(fmt)` for a format.
+- Pipelines: `gpu_pipeline_desc_stencil`, `_stencil_back` and `_stencil_masks`, with the operations `GPU_STENCIL_KEEP` to
+  `GPU_STENCIL_DECREMENT_WRAP`. Passes: `gpu_pass_desc_stencil`, `_stencil_store` and `_stencil_read_only`. A pass that says nothing of the
+  stencil leaves it read-only.
+- Views: `gpu_texture_view_depth_only(ctx, tex)` for a shader that reads the depths, and `gpu_texture_view_create_aspect` with
+  `GPU_ASPECT_ALL`, `_STENCIL_ONLY` or `_DEPTH_ONLY`. A stencil reads back through its view, one byte a texel. WebGPU gives no 24-bit
+  depths back.
+- The number that a texel's stencil is compared with: `gpu_render_pass_set_stencil_reference(ctx, pass, reference)`. It is 0 when a pass
+  begins.
+- The native backends have no depth and no stencil. Native AMD refuses to store the two formats, for it would keep the depth alone.
+
+**The native SPIR-V compilers, AMD and NVIDIA**
+- **GLSL straight from glslang compiles.** Every local variable of a GLSL kernel is a `Function` variable, and both compilers refused the
+  first one. Private and Function variables of up to 64 scalars live in registers now: numbers, bools, vectors, matrices, arrays, structs.
+  Still run `spirv-opt -O --compact-ids`: the code gets smaller, and a module may have at most 256 ids.
+- **Workgroup memory and barriers**: `shared` variables of up to 32,768 bytes in all, `barrier()`, `memoryBarrierShared()` and the others.
+- **Control flow**: `break` and `continue` at any depth, early returns, loops of one turn, an `if` with an else side alone, blocks in any
+  order that SPIR-V allows, and the `switch` with a default alone that glslang wraps around a function with early returns. Bools in
+  `OpPhi`, `&&`, `||`, `!`, `==` and `!=`.
+- **Vectors**: conversions, compares, `OpSelect`, divisions and GLSL's math part by part, `OpPhi`, `OpCompositeInsert`, `OpVectorShuffle`,
+  `OpAny`, `OpAll`, `OpDot`, `OpVectorTimesScalar`. Also `OpBitcast`, `OpNot`, negations, `OpShiftRightArithmetic`, `OpConstantNull`,
+  `OpUndef`, and `uint(double)` on both cards and `double(uint)` on NVIDIA.
+- **Buffers of any layout**: arrays of structs, members anywhere, nested arrays, `std140`, both matrix layouts, chains on chains. Whole
+  structs, arrays and matrices are loaded, stored, put together and taken apart.
+- `gl_LocalInvocationIndex`, and the other builtins read component by component.
+- `make check-spirv-sim`, in `make test-all` and CI, runs both compilers' programs on two simulated cards: 165 kernels, random ones, and
+  random GLSL. It needs LLVM's `llvm-mc`, SPIRV-Tools and glslang, and names what it skips without one.
+
+**The block compressors** (hada)
+- **A bundle of their own**, `dist/mabda-blocks.cyr`: BC1, BC3, BC4, BC5 and BC7 on the CPU, 158 KB of source where `dist/mabda.cyr` has
+  3 MB. It builds for Windows without a warning. A program takes this one or the whole, never both;
+  `docs/stdlib-integration.md` says what to write when two libraries want different ones.
+- **BC7 with less than the whole search**: `mabda_bc7_encode_effort(.., effort)` with `MABDA_BC7_ALL` (the blocks of `mabda_bc7_encode`),
+  `MABDA_BC7_FEW` (about a tenth of the time) or `MABDA_BC7_ONE` (a seventeenth). `mabda_bc7_encode` writes the same bytes as before.
+- **Any number of threads may compress at the same time**, the first call included. Whole rows of blocks can be shared out, and the
+  blocks are those of one call.
+
+### Changed
+- **The new `deps/wgpu_main.c` is needed for two things**: `MABDA_TEXFMT_DEPTH32F_STENCIL8`, whose feature it asks for, and
+  `gpu_render_pass_set_stencil_reference`. An older launcher refuses that call (`GPU_ERR_FFI_SYMBOL`) and takes all the others.
+- **The native compilers write other machine code for kernels that compiled before**, with the same results. The constant part of an
+  address goes into the load or store, which kernels with vectors, structs or constant indices feel; some constants need no word of
+  their own on AMD; and there a use waits for its own load, not for all. <<CARD>> What that gains was measured with `make bench-native-compute`
+  and `make bench-nvidia-compute`. Each of the three has a constant that takes it back: `LOWER_OPT_OFFSET`, `GFX9_OPT_INLINE`,
+  `GFX9_OPT_COUNTED_WAITS`.
+- Compiling a kernel takes about a fifth longer (0.18 ms for a small one, both cards together).
+- **Refused shaders have clearer codes**: a push-constant block (41) and any block but the first of an array of blocks (42), which were
+  "malformed access chain"; more than 64 scalars in a variable or a whole value (43); more than 32,768 bytes of Workgroup memory (44).
+  `LOWER_ERR_ARRAY_STRIDE`, `LOWER_ERR_MEMBER_OFFSET` and `GISEL_ERR_RETURN_IN_SELECTION` stay as names, and nothing returns them.
+- On wgpu a refused texture write, and a refused step of a mip generation, leaves its reason in `gpu_last_error_message`. The codes are
+  the same. A null context or a negative number does so on every backend.
+- `MABDA_TEXFMT_COUNT` is 30 (28). Inside mabda the backend table has 704 bytes (672), and a context's wgpu scratch 9,408 (9,336).
+- The pin is cyrius 6.8.8 (from 6.8.7); `cyrius.lock` has the same 53 files. Nothing in `src/` had to change for it. Every suite gives the
+  same counts with `CYRIUS_RELEASE=1`, so a program can take mabda into an optimized build.
+- `dist/mabda.cyr` names four more leaves of the standard library (`alloc`, `string`, `fnptr`, `atomic`), which it always brought by way of
+  others. `make dist` runs `cyrius distlib` with `--no-default-features`, and CI compares all of `dist/`, the `.deps` lists too.
+- The memory that mabda keeps for the life of the process is a module of its own, `src/kept.cyr`, and `gpu_caps_supports_format`
+  stands in `src/capabilities.cyr`. So the small bundle needs neither `resource.cyr` nor `capabilities.cyr`.
+- Private names that a program may have called without being asked to: `_bc7_best`, `_bc7_best_cfg` and `_bc7_polishing` are gone, and
+  `_bc7_cand`, `_bc7_fit`, `_bc7_encode_mode_v` and `_bc7_encode_block_v` take other arguments. `mabda_bc7_encode_effort` is the public way.
+
+### Fixed
+- **Three notices were missing** (the first found by zugot). Whoever passes a program with mabda on has to carry them too.
+  - DirectXTex's (MIT), for the tables of BC7: at the tables in `src/texture_bc7.cyr`, and in `LICENSE-DIRECTXTEX`.
+  - Mesa's (MIT), for a few tables and rules of the native backends: at each of them, in five files of `src/`, and in `LICENSE-MESA`.
+  - LLVM's (Apache 2.0 with its exceptions), for three sequences of the native compilers, two divisions and the square root of an f64:
+    at the code in `src/spirv_lower.cyr`, and in `LICENSE-LLVM`.
+
+  The three files are assets of the release. Every bundle holds the notices of what it holds.
+- **`dist/mabda-wlclient.cyr` did not compile on its own** (since 4.5.1): its list of stdlib leaves was empty. `make check-bundles` now
+  compiles every bundle alone.
+- On aarch64 and riscv64 a second thread could see that the compressors' tables are ready before it saw their values. The state of a
+  BC7 block was in globals, so threads spoiled each other's blocks.
+- A DDS file with a 3D texture that is cut inside of its DX10 header (128 to 147 bytes) is refused as damaged, `GPU_ERR_CONTAINER_PARSE`,
+  like every other file that is cut short. It was `GPU_ERR_FORMAT_UNSUPPORTED`.
+- On native AMD one component of a constant `dvec2` can be stored (it was `CMP_ERR_FLAT_NONVGPR`), and a VOP3 instruction can take two
+  literals (`CMP_ERR_VOP3_LITERAL`). A kernel that is one register too large says so (`RA_ERR_VGPR_OVERFLOW`).
+- An operand that no instruction has made is refused as that (`MIR_ERR_UNSUPPORTED_OP`), not with a code of the encoder. 1,024 `OpPhi` copies
+  fit on one edge (64 before), and debug lines and imports have no limit of their own.
+
+### Not in it
+- **In the native compilers**: modules of more than 256 ids, function calls that `spirv-opt` did not put in place, a `switch` with cases,
+  products with a matrix, atomics, `gl_NumWorkGroups`, `.length()` of a buffer, and most of GLSL's own functions.
+  `docs/development/issues/2027-01-01-what-the-native-compilers-still-refuse.md` has the whole list.
+- KTX2 and DDS files that hold an array or a cube with several levels, writing to a 3D texture from a compute shader, and a depth buffer,
+  copies, 3D textures and levels of arrays on the native backends. All are on the roadmap.
+
+### Tests
+- `tests/tcyr/wgpu_fake.cyr` is a wgpu that stores texels and refuses what wgpu 29 refuses. The texture suites compare what a texture holds
+  afterwards, not the numbers of one call. New suites: `texture_3d`, `texture_files`, `texture_threads`, `compiler_flow`, `compiler_values`.
+- New programs for the cards: `make test-wgpu-array-mips-e2e`, `make test-texture-3d-e2e` and `make test-native-texture-rect-e2e`. New parts in
+  `target_tier_e2e` (the stencil, parts of a texture), `compressed_texture_e2e`, `native_ktx2_sc_load_e2e`, `native_bc_array_e2e` and
+  `nvidia_texture_e2e`. `make bench-native-compute` times compiled kernels on AMD (`programs/compute_bench.cyr`, which was
+  `nvidia_compute_bench.cyr`). `make build-texture-threads` builds the threads test for aarch64 and riscv64.
+
+### Verified
+- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,332 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
+  every gate of `make test-all`. In `make check-spirv-sim` 165 kernels, 600 random ones and some 900 GLSL modules gave no wrong value on either
+  simulated card.
+- **`texture_threads`** passes for aarch64 and riscv64 under qemu. <<CARD>> It ran fifty times on a machine of each.
+- <<CARD>> **`make test-gpu` on the Cezanne** (RADV): all 21 gates, among them arrays with levels, 3D textures, and a stencil that one pass marks
+  and the next one draws on.
+- <<CARD>> **`make test-native-all` on the Cezanne**: all 89 gates; three need DRM master and say SKIP without it. 165 compiled kernels give the
+  right value in every lane or are refused with their own code.
+- <<CARD>> **On the TU116**: `make test-nvidia-all`, all 23 gates, with the same kernels, and `make test-gpu` on NVK, all 21.
+- <<BENCH>> The CPU benches against 4.5.8.
+- **Not run:** wgpu on any other GPU, and the gates that need the screen.
+
 ## [4.5.8] — 2026-12-30
 
 **A frame's passes can be timed on the card.** A render pass and a compute pass can write the GPU's clock as they begin

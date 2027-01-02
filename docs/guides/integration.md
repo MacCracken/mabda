@@ -1,6 +1,6 @@
 # Consumer Integration Guide
 
-> Written against mabda 4.5.8 / Cyrius 6.8.7. Full launcher-wiring
+> Written against mabda 4.5.8 / Cyrius 6.8.8. Full launcher-wiring
 > walk-through in [`docs/stdlib-integration.md`](../stdlib-integration.md).
 >
 > mabda ships **three backends** behind one public API: wgpu-native
@@ -29,6 +29,12 @@ the stdlib `sankoch` leaf yourself and register its decoders with `gpu_ktx2_set_
 `gpu_ktx2_set_zlib_decoder`. [`docs/stdlib-integration.md`](../stdlib-integration.md)
 is the authoritative manifest for the full `cyrius.cyml` block
 (stdlib modules, pinned tags, and per-flag opt-ins).
+
+A program that only compresses textures takes the small bundle `dist/mabda-blocks.cyr` instead (4.6.0):
+[how](../stdlib-integration.md#only-the-block-compressors).
+
+If you pass your program on, it has to carry three notices of other people's code, with the license texts:
+see *License* in the [`README`](../../README.md#license).
 
 Then include the library entry point in your Cyrius source:
 
@@ -66,7 +72,9 @@ and releases every command buffer it submits. Two things still abort on wgpu-nat
 v29, out of mabda's reach: a lost device (a GPU reset) at the next submit or poll,
 and a validation error wgpu raises at submit rather than finish (a buffer still
 mapped, a destroyed resource). 4.3.1 (83) added the compute tier's two; 4.5.2 (84) adds
-`wgpuDeviceGetLimits`, which `gpu_caps_from_device` reads. The launcher reports its
+`wgpuDeviceGetLimits`, which `gpu_caps_from_device` reads. 4.6.0 changes the file and adds no slot. Take it for
+two things: `MABDA_TEXFMT_DEPTH32F_STENCIL8`, whose feature it asks the device for, and
+`gpu_render_pass_set_stencil_reference`. Everything else that 4.6.0 brings works with the copy of 4.5.2. The launcher reports its
 slot count to mabda (`mabda_wgpu_launcher_slots`, a weak symbol, so it also links
 against older mabda). An old copy keeps working for everything it already did; a
 call that needs a slot it lacks returns `GPU_ERR_FFI_SYMBOL` with the reason recorded.
@@ -80,7 +88,8 @@ constructor picks the backend, and no build flag is involved
 (`MABDA_BACKEND_KIND` in `src/backend.cyr` is a runtime variable that
 only `gpu_context_from_preinit` reads, and a `-D` define cannot set it).
 The public API surface (buffers, compute, textures, render, present)
-is identical across all three. **AMD-on-wgpu is deprecated as of
+is identical across all three; what a native backend does not have yet it refuses with a reason
+([`native-migration.md`](native-migration.md#known-native-limitations)). **AMD-on-wgpu is deprecated as of
 4.0.1** (warn-and-allow by default; `-D MABDA_AMD_WGPU_STRICT`
 hard-rejects it) — new AMD consumers should take the native path.
 
@@ -146,8 +155,7 @@ fn render_frame(ctx, scene) {
     profiler_begin_frame(prof);
 
     # Create vertex data
-    var verts[96];  # 3 vertices
-    vertex2d_write(&verts, ...);
+    var verts[96];  # 3 vertices of 32 bytes, each written with vertex2d_write
 
     # Build render pass
     var pass = rpb_pass_new();
