@@ -219,8 +219,7 @@ var v = vertex2d_new(F64_0, F64_0, F64_0, F64_0, F64_1, F64_1, F64_1, F64_1);
 # Write directly to buffer memory
 var buf[96];  # 3 vertices
 vertex2d_write(&buf, px, py, tx, ty, cr, cg, cb, ca);
-vertex2d_write(&buf + 32, ...);
-vertex2d_write(&buf + 64, ...);
+# the second vertex goes to &buf + 32, the third to &buf + 64
 
 # Get attribute layout for pipeline
 var attrs = vertex2d_attributes();
@@ -256,6 +255,258 @@ color_lerp_write(COLOR_BLACK(), COLOR_WHITE(), t, &clear);   # t: an f64, 0.0 ..
 var bs = blend_state_new(BLEND_ALPHA_BLEND);   # 0 for an unknown preset (4.5.3)
 # Also: BLEND_OPAQUE, BLEND_PREMULTIPLIED_ALPHA, BLEND_ADDITIVE, BLEND_MULTIPLY
 ```
+
+## Textures
+
+A texture has **levels**: level 0 is the whole picture, and each level after it is half as wide and half
+as high. It has **layers** too if it is an array (a cube has six, its faces), or **slices** if it is a 3D
+texture. Each create returns a texture, or 0, and then `gpu_last_error_message()` says why:
+
+| Create | What it makes |
+|---|---|
+| `gpu_texture_create_2d_fmt_mipped(ctx, width, height, fmt, mip_count)` | one picture with its levels |
+| `gpu_texture_create_2d_array_mipped(ctx, width, height, fmt, layers, mip_count)` (4.6.0) | an array: up to 256 pictures of one size behind one binding |
+| `gpu_texture_create_cube(ctx, size, fmt, mip_count)` | a cube |
+| `gpu_texture_create_3d(ctx, width, height, depth, fmt, mip_count)` (4.6.0) | a 3D texture |
+
+`fmt` is a `MABDA_TEXFMT_*` id, and a `mip_count` of 0 makes all levels. `gpu_texture_width`, `_height`,
+`_format`, `_levels`, `_layers` and `_depth`, each with `(ctx, tex)`, say what a texture has (the last three
+since 4.6.0). Every write takes tight rows, and the exact size of what it writes:
+`mabda_texfmt_data_size(fmt, width, height)`.
+
+Not every backend has all of it. What one does not have it refuses with a reason:
+
+| | wgpu | native AMD | native NVIDIA |
+|---|---|---|---|
+| arrays and cubes | yes | with one level (`mip_count` 1) | no |
+| 3D textures | yes | no | no |
+| a part of a texture | every texture but a depth one | every one but a part of a compressed layer that is sampled | RGBA8 textures and targets |
+| a file into a layer | every format, level and layer that the texture has | a layer or face of one level, a target, a 2D texture with its levels | RGBA8 textures and targets |
+| copies | yes | no | no |
+| a stencil | yes | no | no |
+
+### Arrays with smaller copies
+
+An array lets one binding hold several pictures of the same size, for instance the materials of a ground.
+Since 4.6.0 it can have all levels, so a picture that is far away does not shimmer:
+
+```cyrius
+# four materials of 256 x 256 texels; `pictures` holds them one after another
+var one = mabda_texfmt_data_size(MABDA_TEXFMT_RGBA8, 256, 256);
+var ground = gpu_texture_create_2d_array_mipped(ctx, 256, 256, MABDA_TEXFMT_RGBA8, 4, 0);
+if (ground == 0) { return 1; }                   # gpu_last_error_message() says why
+for (var k = 0; k < 4; k = k + 1) {
+    gpu_texture_write_layer_level(ctx, ground, k, 0, pictures + k * one, one);
+}
+gpu_texture_generate_mipmaps(ctx, ground);       # levels 1 and on, in every layer
+```
+
+The shader declares it as `texture_2d_array<f32>`, and its layout entry is
+`gpu_bgl_texture(l, binding, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D_ARRAY, 0)`.
+
+On wgpu mabda makes the levels of RGBA8, BGRA8 (both with their sRGB twins) and RGBA16F. In any other format write
+each level yourself. A compressed level counts in whole blocks, and the size call knows that:
+
+```cyrius
+# one BC7 material with its levels, the largest first and without gaps, into layer `k`
+var at = blocks;
+for (var level = 0; level < gpu_texture_levels(ctx, tex); level = level + 1) {
+    var side = mip_level_dim(256, level);
+    var n = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, side, side);
+    if (gpu_texture_write_layer_level(ctx, tex, k, level, at, n) != 0) { return 1; }
+    at = at + n;
+}
+```
+
+If each material is a file, [load it into its layer](#texture-files-and-a-file-into-a-layer) instead.
+
+### Writing a part of a texture
+
+`gpu_texture_write_rect` (4.6.0) writes a rectangle and leaves every other texel as it is:
+
+```cyrius
+# an editor's brush: 32 x 32 texels at (480, 200) of layer 2, level 0
+var n = mabda_texfmt_data_size(MABDA_TEXFMT_RGBA8, 32, 32);      # 4,096 bytes, not the 4 MB of the level
+var rc = gpu_texture_write_rect(ctx, weights, 2, 0, 480, 200, 32, 32, brush, n);
+if (rc != 0) { return rc; }                                      # nothing was written; the reason is recorded
+```
+
+`gpu_texture_write_box(ctx, tex, level, x, y, z, w, h, d, src, n)` writes the same rectangle into `d`
+layers, faces or slices at once, from number `z` on.
+
+- **The smaller copies are not made again.** Write the same part of each level too, or call
+  `gpu_texture_generate_mipmaps` once you are done.
+- **Compressed formats go by whole blocks.** `x` and `y` lie on a block. `w` and `h` are whole blocks, or end
+  exactly at the edge of the level.
+- **Through a view** the level and the layer count from the view's first ones.
+- **On the native backends each call first waits for the GPU**, as their other writes do. Collect small parts
+  that belong together and write them in one call.
+
+`gpu_texture_copy_rect` takes compressed formats too since 4.6.0, by the same rule for blocks and with one
+more: a block that the edge of a level cuts goes only to the same edge of the other level.
+
+### 3D textures
+
+A 3D texture (4.6.0, wgpu) is filled and read like a stack of pictures, and the sampler also mixes between the
+slices:
+
+```cyrius
+# a cloud's shape: 64 x 64 x 64 texels of one channel, with all levels
+var cloud = gpu_texture_create_3d(ctx, 64, 64, 64, MABDA_TEXFMT_R8, 0);
+if (cloud == 0) { return 1; }
+gpu_texture_write(ctx, cloud, density, 64 * 64 * 64);            # all slices of level 0, one after another
+gpu_texture_generate_mipmaps(ctx, cloud);                        # in every format that a 3D texture can have
+
+var l = gpu_bind_group_layout_new();
+gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_3D, 0);
+gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+var layout = gpu_bind_group_layout_create(ctx, l);
+gpu_bind_group_layout_free(l);
+# GPU_ADDRESS_REPEAT repeats along all three axes
+var smp = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+var g = gpu_bind_group_new(layout);
+gpu_bg_texture(g, 0, cloud);
+gpu_bg_sampler(g, 1, smp);
+var bound = gpu_bind_group_create(ctx, g);
+gpu_bind_group_free(g);
+```
+
+```wgsl
+@group(0) @binding(0) var cloud: texture_3d<f32>;
+@group(0) @binding(1) var smp: sampler;
+// textureSampleLevel(cloud, smp, place, level).r
+```
+
+- **The third number is the slice.** Where a call takes a layer, it is the slice of a 3D texture. But a 3D
+  texture has one layer: **a loop up to `gpu_texture_layers` writes one slice and no more.** The slices of a level
+  are `mip_level_dim(gpu_texture_depth(ctx, cloud), level)`, for they halve too.
+- Each side is 1 to 2,048 texels, in every colour format that is not compressed.
+- A copy takes all slices, and both textures must have the same number of them.
+- A render pass cannot draw into one, and a compute shader cannot write to one.
+
+### Texture files, and a file into a layer
+
+`gpu_texture_load_ktx2(ctx, bytes, len)` and `gpu_texture_load_dds` make a texture of their own out of a file,
+on wgpu also a 3D one (4.6.0). To put a file into one layer of a texture that exists, ask for its header first. That
+takes no context and no graphics card:
+
+```cyrius
+# four materials in a KTX2 file each: `files` and `sizes` are their addresses and lengths
+var info[72];                                    # GPU_TEXFILE_INFO_SIZE bytes, the GPU_TEXFILE_* fields
+if (gpu_ktx2_info(load64(files), load64(sizes), &info) != 0) { return 1; }
+var tex = gpu_texture_create_2d_array_mipped(ctx, load64(&info + GPU_TEXFILE_WIDTH),
+    load64(&info + GPU_TEXFILE_HEIGHT), load64(&info + GPU_TEXFILE_FORMAT), 4, load64(&info + GPU_TEXFILE_LEVELS));
+if (tex == 0) { return 1; }
+for (var k = 0; k < 4; k = k + 1) {
+    var rc = gpu_texture_load_ktx2_into(ctx, tex, k, load64(files + k * 8), load64(sizes + k * 8));
+    if (rc != 0) { return rc; }                  # layer k is as it was; gpu_last_error_message() says why
+}
+```
+
+`gpu_dds_info` and `gpu_texture_load_dds_into` do the same for DDS files.
+
+- **The file has to fit as it is**: the width, height, format and number of levels of the texture. The sRGB
+  twin of a format is another format. What does not fit is `GPU_ERR_TEXTURE`, a damaged file is
+  `GPU_ERR_CONTAINER_PARSE`, and a file that mabda does not read `GPU_ERR_FORMAT_UNSUPPORTED`.
+- **A file that is refused changes nothing.** All levels are checked and unpacked before the first is written.
+- A file packed with Zstandard or zlib needs a decoder, as for the other load:
+  [`docs/stdlib-integration.md`](../stdlib-integration.md) has the two calls. `GPU_TEXFILE_PACKED` is not 0 for such a file.
+- `GPU_TEXFILE_DEPTH` is the number of slices of a 3D texture, and 0 for every other file.
+
+### Compressing textures on the CPU
+
+`mabda_bc_encode(fmt, src, src_len, width, height, src_pitch, dst, dst_len)` makes BC1, BC3, BC4, BC5 and BC7.
+For BC7 `mabda_bc7_encode_effort` (4.6.0) takes one argument more, how much of the search to do:
+
+| Effort | For | Time |
+|---|---|---|
+| `MABDA_BC7_ALL` | a finished game; the blocks of `mabda_bc7_encode` | 1 |
+| `MABDA_BC7_FEW` | daily work | about a tenth |
+| `MABDA_BC7_ONE` | a first look | about a seventeenth |
+
+Any number of threads may encode at the same time (4.6.0). To share one picture, give each thread whole rows of
+blocks. The blocks are those of one call:
+
+```cyrius
+# One thread's share of an RGBA8 picture: the rows of blocks first, first + step, first + 2 * step, ...
+fn encode_share(src, width, height, dst, first, step): i64 {
+    var row = mabda_texfmt_data_size(MABDA_TEXFMT_BC7, width, 4);    # the bytes of one row of blocks
+    for (var k = first; k * 4 < height; k = k + step) {
+        var h = height - k * 4;
+        if (h > 4) { h = 4; }                                        # the last row may be a cut one
+        var n = mabda_bc7_encode_effort(src + k * 16 * width, h * width * 4, width, h, width * 4,
+            dst + k * row, row, MABDA_BC7_FEW);
+        if (n < 0) { return n; }                                     # -GPU_ERR_*, the reason recorded
+    }
+    return 0;
+}
+```
+
+A program that does nothing else with mabda can take the small bundle `dist/mabda-blocks.cyr`:
+[`docs/stdlib-integration.md`](../stdlib-integration.md#only-the-block-compressors).
+
+## Marking pixels with a stencil
+
+A depth buffer can hold a small number beside each depth, the **stencil** (4.6.0, wgpu). One draw sets it, and a
+later draw asks for it. The example: a bullet hole should show on walls and on the ground, and not on somebody who
+walks past.
+
+```cyrius
+# once: a depth buffer with a stencil. Every device has the 24-bit one; 32 bits where the device can.
+var fmt = MABDA_TEXFMT_DEPTH24PLUS_STENCIL8;
+if (gpu_ctx_supports_depth_format(ctx, MABDA_TEXFMT_DEPTH32F_STENCIL8) == 1) {
+    fmt = MABDA_TEXFMT_DEPTH32F_STENCIL8;
+}
+var depths = gpu_render_target_create(ctx, width, height, fmt, 1);
+
+# three pipeline descriptors, each with its shaders and targets already set
+# what takes bullet holes adds 1 wherever it is in front (it stops at 255)
+gpu_pipeline_desc_depth(wall, fmt, 1, GPU_COMPARE_LESS);
+gpu_pipeline_desc_stencil(wall, GPU_COMPARE_ALWAYS, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP,
+    GPU_STENCIL_INCREMENT_CLAMP);
+# EVERYTHING ELSE in that pass sets 0 wherever it is in front
+gpu_pipeline_desc_depth(walker, fmt, 1, GPU_COMPARE_LESS);
+gpu_pipeline_desc_stencil(walker, GPU_COMPARE_ALWAYS, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_ZERO);
+# the holes draw where the stencil is not 0, and change neither the depth nor the stencil
+gpu_pipeline_desc_depth(hole, fmt, 0, GPU_COMPARE_ALWAYS);
+gpu_pipeline_desc_stencil(hole, GPU_COMPARE_NOT_EQUAL, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+```
+
+```cyrius
+# per frame, pass 1: walls, the ground and whoever walks there, in any order
+gpu_pass_desc_color(pd, picture, GPU_LOAD_CLEAR, COLOR_BLACK());
+gpu_pass_desc_depth(pd, depths, GPU_LOAD_CLEAR, F64_1);
+gpu_pass_desc_stencil(pd, GPU_LOAD_CLEAR, 0);                    # after gpu_pass_desc_depth
+var pass = gpu_render_pass_begin_desc(ctx, pd);
+# ... the draws ...
+if (gpu_render_pass_end(ctx, pass) != 0) { return 1; }
+
+# pass 2: the holes. Their shader reads the depths of the same buffer, so the pass changes nothing in it.
+gpu_pass_desc_reset(pd);
+gpu_pass_desc_color(pd, picture, GPU_LOAD_LOAD, 0);
+gpu_pass_desc_depth(pd, depths, GPU_LOAD_LOAD, F64_1);
+gpu_pass_desc_depth_read_only(pd, 1);
+gpu_pass_desc_stencil_read_only(pd, 1);
+pass = gpu_render_pass_begin_desc(ctx, pd);
+# ... the holes, with gpu_texture_view_depth_only(ctx, depths) bound as texture_depth_2d ...
+if (gpu_render_pass_end(ctx, pass) != 0) { return 1; }
+```
+
+- ⚠ **Everything in pass 1 that takes no holes needs `GPU_STENCIL_ZERO`.** A pipeline that says nothing of the
+  stencil leaves it as it is. Then the wall's mark stays on whoever walks in front of the wall, and the hole
+  shows on them. Nothing reports that.
+- **The number that a compare asks for is 0 when a pass begins**, so one kind of mark needs no call for it. For
+  several kinds set the number with `gpu_render_pass_set_stencil_reference(ctx, pass, n)` and write it with
+  `GPU_STENCIL_REPLACE`. This one call needs the launcher of 4.6.0, and so does the 32-bit format. Or share the
+  8 bits among them with `gpu_pipeline_desc_stencil_masks`.
+- **A pass that says nothing of the stencil has it read-only.** A pipeline that would change it is then refused
+  when the pass ends (`GPU_ERR_VALIDATION`).
+- **To read the depths in the pass that compares with them**, depth and stencil must both be read-only. Bind
+  `gpu_texture_view_depth_only(ctx, depths)`: a texture that holds both is refused as it is.
+- **A pass and all its pipelines name the same depth format.** The units of a depth bias
+  (`gpu_pipeline_desc_depth_bias`) are not the same with 24 bits as with 32.
+- **Reading back**: the stencil through a view, `gpu_texture_view_create_aspect` with `GPU_ASPECT_STENCIL_ONLY`,
+  one byte a texel. 32-bit depths can be read back, 24-bit ones can't.
 
 ## Profiling
 
