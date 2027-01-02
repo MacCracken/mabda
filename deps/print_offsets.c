@@ -185,6 +185,50 @@ int main() {
     P(WGPUPassTimestampWrites, beginningOfPassWriteIndex);
     P(WGPUPassTimestampWrites, endOfPassWriteIndex);
 
+    // 4.6.0: what a stencil and a view of one aspect need
+    S(WGPUStencilFaceState);
+    P(WGPUStencilFaceState, compare);
+    P(WGPUStencilFaceState, failOp);
+    P(WGPUStencilFaceState, depthFailOp);
+    P(WGPUStencilFaceState, passOp);
+
+    S(WGPUDepthStencilState);
+    P(WGPUDepthStencilState, nextInChain);
+    P(WGPUDepthStencilState, format);
+    P(WGPUDepthStencilState, depthWriteEnabled);
+    P(WGPUDepthStencilState, depthCompare);
+    P(WGPUDepthStencilState, stencilFront);
+    P(WGPUDepthStencilState, stencilBack);
+    P(WGPUDepthStencilState, stencilReadMask);
+    P(WGPUDepthStencilState, stencilWriteMask);
+    P(WGPUDepthStencilState, depthBias);
+    P(WGPUDepthStencilState, depthBiasSlopeScale);
+    P(WGPUDepthStencilState, depthBiasClamp);
+
+    S(WGPURenderPassDepthStencilAttachment);
+    P(WGPURenderPassDepthStencilAttachment, nextInChain);
+    P(WGPURenderPassDepthStencilAttachment, view);
+    P(WGPURenderPassDepthStencilAttachment, depthLoadOp);
+    P(WGPURenderPassDepthStencilAttachment, depthStoreOp);
+    P(WGPURenderPassDepthStencilAttachment, depthClearValue);
+    P(WGPURenderPassDepthStencilAttachment, depthReadOnly);
+    P(WGPURenderPassDepthStencilAttachment, stencilLoadOp);
+    P(WGPURenderPassDepthStencilAttachment, stencilStoreOp);
+    P(WGPURenderPassDepthStencilAttachment, stencilClearValue);
+    P(WGPURenderPassDepthStencilAttachment, stencilReadOnly);
+
+    S(WGPUTextureViewDescriptor);
+    P(WGPUTextureViewDescriptor, nextInChain);
+    P(WGPUTextureViewDescriptor, label);
+    P(WGPUTextureViewDescriptor, format);
+    P(WGPUTextureViewDescriptor, dimension);
+    P(WGPUTextureViewDescriptor, baseMipLevel);
+    P(WGPUTextureViewDescriptor, mipLevelCount);
+    P(WGPUTextureViewDescriptor, baseArrayLayer);
+    P(WGPUTextureViewDescriptor, arrayLayerCount);
+    P(WGPUTextureViewDescriptor, aspect);
+    P(WGPUTextureViewDescriptor, usage);
+
     S(WGPUCommandBufferDescriptor);
     P(WGPUCommandBufferDescriptor, nextInChain);
     P(WGPUCommandBufferDescriptor, label);
