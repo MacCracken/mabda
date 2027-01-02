@@ -22,6 +22,7 @@ same seed. What a kernel may hold is a dict of chances, `shapes(seed, **more)`:
   p_inverted        an if whose TRUE target is the merge block
   p_shared_merge    a loop header that is the merge block before it
   p_reorder         the blocks in another order that SPIR-V allows
+  p_dead            blocks that nothing reaches, anywhere among the others
 
 Each invocation owns SLOTS words of the output buffers, so invocations never meet.
 """
@@ -43,7 +44,7 @@ def shapes(seed, **more):
     r = random.Random(seed ^ 0x5555)
     s = dict(ops=r.choice([8, 14, 20, 30]), f64=r.random() < .45, vec=r.random() < .3, vn=r.choice([2, 3, 4]),
              depth=r.choice([0, 1, 2, 3]), p_if=.2, p_loop=.14, p_store=.12, p_div=.3, p_vector=0, p_unary=0, p_agg=0, p_bool=0, p_var=0, p_escape=0,
-             p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0)
+             p_return=0, p_switch=0, p_inverted=0, p_shared_merge=0, p_reorder=0, p_dead=0)
     s.update(more)
     return s
 
@@ -100,6 +101,8 @@ class Kernel:
         self.cur.term = ("ret",)
         if self.chance(shape["p_reorder"]):
             self.reorder()
+        if self.chance(shape["p_dead"]):
+            self.bury()
         self.words = self.emit()
 
     # ---- building blocks ----------------------------------------------------------------------
@@ -692,6 +695,15 @@ class Kernel:
             out.append(x)
             left.remove(x)
         self.blocks = [by_label[x] for x in out]
+
+    def bury(self):
+        """Blocks that nothing reaches, anywhere behind the first one. Each goes to a block without a phi, or ends."""
+        r = random.Random(self.m.bound)
+        there = [b.label for b in self.blocks[1:] if not any(name == "Phi" for name, *_ in b.ins)]
+        for _ in range(r.randrange(1, 4)):
+            dead = Block(self.m.id())
+            dead.term = ("br", r.choice(there), None) if there and r.random() < .8 else ("ret",)
+            self.blocks.insert(r.randrange(1, len(self.blocks) + 1), dead)
 
     def emit(self):
         m, w = self.m, []
