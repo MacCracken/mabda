@@ -150,7 +150,7 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   `build/native_spirv_control_flow_e2e <kernel>` and `build/nvidia_spirv_compute_e2e <kernel>` run one kernel alone, so that the log of a
   card session names the one that hangs. `make build-texture-threads` builds the threads test for aarch64 and riscv64.
 - `make check-spirv-sim` refuses a kernel of the corpus that stores what SPIR-V leaves open: the integer that a NaN, an infinity or a number
-  that does not fit becomes. The cards differ there. A TU116 makes 0 of a NaN in an f32 and 0x80000000 of one in an f64, for a `uint` too.
+  that does not fit becomes. A TU116 makes 0 of a NaN in an f32 and 0x80000000 of one in an f64, for a `uint` too.
 
 ### Metrics
 - The CPU benches against 4.5.8, each release on its own pin; `docs/benchmarks-rust-v-cyrius.md` has the table. Compiling a SPIR-V kernel takes 30 %
