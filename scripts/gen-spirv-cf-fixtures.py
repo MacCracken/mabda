@@ -227,11 +227,19 @@ def ring(i, n, turns):
     return a[i]
 
 
-def lcg(x, steps):
-    """`steps` of x = x * 5 + 7 mod 2^32 (loop_lcg's chain)."""
+def lcg(x, steps, by=5, plus=7):
+    """`steps` of x = x * by + plus mod 2^32 (loop_lcg's chain)."""
     for _ in range(steps):
-        x = (x * 5 + 7) & 0xFFFFFFFF
+        x = (x * by + plus) & 0xFFFFFFFF
     return x
+
+
+def two_loads(v, turns):
+    """loop_two_loads over a[i] = i: p[k] is the words 4 k .. 4 k + 3."""
+    for _ in range(turns):
+        k = v & 127
+        v = (((4 * k + 1) * 5 + v) * 5 + 7 & 0xFFFFFFFF) ^ (4 * k + 3)
+    return v
 
 
 def assemble(text):
@@ -393,7 +401,7 @@ def lanes(val, size=(64, 1, 1)):
     many = min(size[0] * size[1] * size[2], 2 * LANES)
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested, un_ops, f64_hi, ring, one_turn_loops))
+                                                 ret_nested, un_ops, f64_hi, ring, one_turn_loops, two_loads))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF if i < many else D for i in range(2 * LANES)]
 
 
