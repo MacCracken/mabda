@@ -95,9 +95,8 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   `gpu_render_pass_set_stencil_reference`. An older launcher refuses that call (`GPU_ERR_FFI_SYMBOL`) and takes all the others.
 - **The native compilers write other machine code for kernels that compiled before**, with the same results. The constant part of an
   address goes into the load or store, which kernels with vectors, structs or constant indices feel; some constants need no word of
-  their own on AMD; and there a use waits for its own load, not for all. <<CARD>> What that gains was measured with `make bench-native-compute`
-  and `make bench-nvidia-compute`. Each of the three has a constant that takes it back: `LOWER_OPT_OFFSET`, `GFX9_OPT_INLINE`,
-  `GFX9_OPT_COUNTED_WAITS`.
+  their own on AMD; and there a use waits for its own load, not for all. Each of the three has a constant that takes it back: `LOWER_OPT_OFFSET`,
+  `GFX9_OPT_INLINE`, `GFX9_OPT_COUNTED_WAITS`.
 - Compiling a kernel takes about a fifth longer, 57 µs in place of 48 for both cards together (see *Metrics*).
 - **Refused shaders have clearer codes**: a push-constant block (41) and any block but the first of an array of blocks (42), which were
   "malformed access chain"; more than 64 scalars in a variable or a whole value (43); more than 32,768 bytes of Workgroup memory (44).
@@ -165,11 +164,7 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
 - **The 21 wgpu gates on Mesa's Vulkan driver for the processor** (lavapipe 26.3.3): all of them, the arrays with levels, the 3D textures, the
   stencil and the copies of blocks among them.
 - **`texture_threads`** passes for aarch64 and riscv64, under qemu, and fifty times each on a Raspberry Pi 4 and on a Spacemit X60.
-- <<CARD>> **`make test-gpu` on the Cezanne** (RADV): all 21 gates, among them arrays with levels, 3D textures, and a stencil that one pass marks
-  and the next one draws on.
-- <<CARD>> **`make test-native-all` on the Cezanne**: all 89 gates; three need DRM master and say SKIP without it. 167 compiled kernels give the
-  right value in every lane or are refused with their own code.
-- <<CARD>> **On the TU116**: `make test-nvidia-all`, all 23 gates, with the same kernels, and `make test-gpu` on NVK, all 21.
+- **On a card: nothing yet.**
 - **Not run:** wgpu on any other GPU, and the gates that need the screen.
 
 ## [4.5.8] — 2026-12-30
