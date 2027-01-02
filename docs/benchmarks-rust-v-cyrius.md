@@ -283,6 +283,57 @@ cyrius bench tests/bcyr/mabda.bcyr 2>&1 | grep '^CSV:'   # 7 CPU rows
 make bench-gpu | grep '^CSV:'                            # 13 GPU rows
 ```
 
+## CPU benches: 4.5.8 against 4.6.0
+
+Measured on 2027-01-01 on a Ryzen AI 9 HX PRO 370 (Linux 7.3), one fast core, the builds in turns: 20 runs of each row, the
+fastest one counts. 4.5.8 is built with its own pin, cyrius 6.8.7, and 4.6.0 with cyrius 6.8.8, plain and optimized
+(`CYRIUS_RELEASE=1`). For 4.5.8 the optimized build is the plain one: cyrius 6.8.7 has none. The box was busy with other work, so the
+times are good to about a tenth. The instructions (`perf stat`, user mode) repeat
+within 0.3 %; they are those of a whole bench function, its set-up included.
+
+The last column is what the sources changed: 4.5.8's own sources built with cyrius 6.8.8, against 4.6.0's. The rest of
+the difference is the compiler's.
+
+| Row | 4.5.8 | 4.6.0 | 4.6.0, optimized | Instructions | Optimized | mabda's part |
+|---|---:|---:|---:|---:|---:|---:|
+| `color_lerp` | 15 ns | 15 ns | 14 ns | -4 % | -38 % | 0 |
+| `color_from_hex` | 6 ns | 6 ns | 4 ns | -6 % | -41 % | 0 |
+| `profiler_frame_cycle` | 120 ns | 119 ns | 114 ns | -9 % | -55 % | 0 |
+| `capabilities_report` | 12 ns | 14 ns | 11 ns | -1 % | -60 % | 0 |
+| `rg_plan_aliasing_stats_5` | 232 ns | 235 ns | 189 ns | -6 % | -32 % | 0 |
+| `rg_plan_aliasing_stats_30` | 3.01 µs | 2.97 µs | 2.65 µs | -2 % | -29 % | 0 |
+| `gpu_copy_bytes_128k` | 4.44 µs | 3.94 µs | 1.93 µs | -18 % | -69 % | 0 |
+| `gpu_copy_bytes_1080p_frame` | 289 µs | 261 µs | 140 µs | -18 % | -69 % | 0 |
+| `pipeline_desc_fill_3d` | 251 ns | 310 ns | 197 ns | -14 % | -64 % | 0 |
+| `bgl_fill_pbr_ibl_6` | 45 ns | 46 ns | 40 ns | -12 % | -50 % | 0 |
+| `profiler_frame_8_passes` | 254 ns | 247 ns | 202 ns | -15 % | -61 % | 0 |
+| `draw_indexed_plus_dynamic_group_dispatch` | 15 ns | 15 ns | 13 ns | -5 % | -40 % | 0 |
+| `pass_desc_fill_3_colour_depth` | 22 ns | 22 ns | 17 ns | -21 % | -50 % | 0 |
+| `compute_group_plus_dispatch_calls` | 13 ns | 11 ns | 11 ns | -8 % | -39 % | 0 |
+| seven level writes on wgpu, the calls alone | 391 ns | 467 ns | 323 ns | +16 % | -28 % | +22 % |
+| BC7 encode, 128 x 128, the whole search | 225 ms | 219 ms | 145 ms | -7 % | -41 % | 0 |
+| BC1 encode, 128 x 128 | 13.72 ms | 13.54 ms | 7.72 ms | -5 % | -41 % | 0 |
+| BC3 encode, 128 x 128 | 7.71 ms | 7.49 ms | 4.19 ms | -5 % | -41 % | 0 |
+| BC4 encode, 128 x 128 | 13.82 ms | 13.82 ms | 10.18 ms | -3 % | -43 % | 0 |
+| BC5 encode, 128 x 128 | 16.88 ms | 16.31 ms | 11.81 ms | -3 % | -43 % | 0 |
+| BC7 decode, 128 x 128 | 345 µs | 353 µs | 258 µs | -6 % | -42 % | 0 |
+| BC1 decode, 128 x 128 | 55.60 µs | 51.59 µs | 34.05 µs | -5 % | -43 % | 0 |
+| 57 kernels of SPIR-V to GFX9 | 1.16 ms | 1.51 ms | 1.11 ms | +17 % | -40 % | +27 % |
+| the same to SM75 | 1.59 ms | 1.74 ms | 1.37 ms | +1 % | -43 % | +8 % |
+| ranga's 12 kernels to GFX9 | 417 µs | 516 µs | 385 µs | +12 % | -39 % | +20 % |
+| the same to SM75 | 722 µs | 760 µs | 595 µs | -2 % | -42 % | +4 % |
+
+- **What 4.6.0 costs:** a SPIR-V kernel takes longer to compile, for the compilers look at more: on average 26 µs in place of 20 for GFX9, and 31 in
+  place of 28 for SM75. A level write on wgpu asks more before it calls: 67 ns in place of 56. mabda's own code costs more nowhere else.
+- `pipeline_desc_fill_3d` takes a fifth longer and runs 14 % fewer instructions, and 4.5.8's sources do the same with cyrius 6.8.8. Nearly all of it is the
+  loop of the standard library's `memset`, which is shorter now and lies at another address.
+- New rows, the BC7 efforts over one picture of 128 x 128: `MABDA_BC7_ALL` 215 ms (143 ms optimized), `MABDA_BC7_FEW`
+  20.05 ms (11.96 ms), `MABDA_BC7_ONE` 13.36 ms (7.82 ms).
+- A program with the native SPIR-V compiler (`native_spirv_saxpy_e2e`) has 361,304 bytes in place of 303,632, and 246,616 optimized. One that
+  calls nothing of it stays as it was (`programs/smoke.cyr`: 12,808 bytes, 8,712 optimized).
+
+The GPU rows above are older: `make bench-gpu` did not run for 4.6.0.
+
 ## Test parity (v2.1)
 
 | Module | Rust tests | Cyrius v2.1 | Status |
