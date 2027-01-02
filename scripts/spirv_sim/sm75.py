@@ -45,6 +45,37 @@ PIPE = {**dict.fromkeys(("IADD3", "LOP3", "SHF", "ISETP", "SEL", "MOV", "FMNMX")
         **dict.fromkeys(("FADD", "FMUL", "FFMA", "IMAD", "IMADHI"), FMA),
         **dict.fromkeys(("DADD", "DMUL", "DFMA", "DSETP"), F64)}
 
+# What a TU116 gives for the floats that have no integer, or are at the edge of one: asked on 2027-01-01 (nouveau), one
+# instruction of mabda's for each column, which nvdisasm reads as F2I.U32.F64.TRUNC, F2I.F64.TRUNC, F2I.U32.TRUNC.NTZ and
+# F2I.TRUNC.NTZ. SPIR-V leaves open what a NaN, an infinity and a number that does not fit gives: this is no promise
+# to a program. A signalling NaN and one with every bit set gave the same. Every other float was cut toward zero.
+NAN = float("nan")
+TU116_F2I = (  # the f64, the f32 (the next one toward zero or past the edge), then u32(f64), i32(f64), u32(f32), i32(f32)
+    (NAN, NAN, 0x80000000, 0x80000000, 0, 0),
+    (-NAN, -NAN, 0x80000000, 0x80000000, 0, 0),
+    (math.inf, math.inf, 0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFFFF, 0x7FFFFFFF),
+    (-math.inf, -math.inf, 0, 0x80000000, 0, 0x80000000),
+    (-0.0, -0.0, 0, 0, 0, 0),
+    (-0.5, -0.5, 0, 0, 0, 0),
+    (-1.0, -1.0, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF),
+    (2.0**31 - 1, 2.0**31 - 128, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFF80, 0x7FFFFF80),
+    (2.0**31, 2.0**31, 0x80000000, 0x7FFFFFFF, 0x80000000, 0x7FFFFFFF),
+    (-2.0**31, -2.0**31, 0, 0x80000000, 0, 0x80000000),
+    (-2.0**31 - 1, -2.0**31 - 256, 0, 0x80000000, 0, 0x80000000),
+    (2.0**32 - 1, 2.0**32 - 256, 0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFF00, 0x7FFFFFFF),
+    (2.0**32, 2.0**32, 0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFFFF, 0x7FFFFFFF),
+    (1e30, 1e30, 0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFFFF, 0x7FFFFFFF),
+)
+
+
+def f2i(w, x, wide):
+    """F2I of the float x, an f64 where `wide`, by TU116_F2I: held inside the integer's range; a NaN is 0 with .NTZ (bit 77)
+    and 0x80000000 without it, for a u32 too."""
+    ntz = bits(w, 77, 1)
+    if ntz == wide:
+        raise Hazard("F2I of an %s .NTZ: no card was asked what a NaN gives there" % ("f64 with" if wide else "f32 without"))
+    return toi(x, *((-2**31, 2**31 - 1) if bits(w, 72, 1) else (0, M32)), 0 if ntz else 0x80000000) & M32
+
 
 def latency(writer, reader):
     """Cycles from a fixed-latency write to a read, by the two pipes."""
@@ -430,7 +461,7 @@ class Group:
                 raise Hazard("FRND toward another way than down")
             put(op32(ffloor, src(i["b"])))
         elif op == "F2I":
-            put(toi(b2f(src(i["b"])), *((-2**31, 2**31 - 1) if bits(w, 72, 1) else (0, M32))))
+            put(f2i(w, b2f(src(i["b"])), False))
         elif op == "I2F":
             x = src(i["b"])
             put(f2b(float(s32(x) if bits(w, 74, 1) else x)))
@@ -441,7 +472,7 @@ class Group:
         op, w = i["op"], i["raw"]
         b, c = bits(w, 32, 8), bits(w, 64, 8)
         if op == "F2I64":
-            put(toi(b2d(pair(b)), *((-2**31, 2**31 - 1) if bits(w, 72, 1) else (0, M32))))
+            put(f2i(w, b2d(pair(b)), True))
         elif op == "I2F64":
             x = reg(b)
             put2(d2b(float(s32(x) if bits(w, 74, 1) else x)))

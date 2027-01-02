@@ -49,7 +49,7 @@ import gfx9  # noqa: E402
 import glsl  # noqa: E402
 import kernels  # noqa: E402
 import sm75  # noqa: E402
-from spv import Hazard, Mem, set_flush  # noqa: E402
+from spv import Hazard, Mem, b2d, b2f, d2b, f2b, set_flush  # noqa: E402
 
 TARGETS = ("gfx9", "sm75")
 SEEDS = {"random": (0, 600), "glsl": (0, 300), "group": (0, 200)}          # what `make check-spirv-sim` runs
@@ -371,6 +371,18 @@ def self_test(batch):
         ok = right == "" and seen != ""
         failed += not ok
         print("self-test: %s: %s" % (what, "caught (%s)" % seen if ok else "NOT CAUGHT" if right == "" else "broken before: " + right))
+
+    # The simulated F2I against what the card gave.
+    wrong = []
+    for x, y, *gave in sm75.TU116_F2I:
+        for k, said in enumerate(gave):
+            wide, signed = k < 2, k & 1
+            got = sm75.f2i(signed << 72 | (not wide) << 77, b2d(d2b(x)) if wide else b2f(f2b(y)), wide)
+            if got != said:
+                wrong.append("%s32 of the %s %r is 0x%X, not 0x%X" % (
+                    "ui"[signed], "f64" if wide else "f32", x if wide else y, got, said))
+    failed += bool(wrong)
+    print("self-test: sm75: F2I of %d floats: %s" % (len(sm75.TU116_F2I), "; ".join(wrong[:3]) or "what the TU116 gave"))
 
     # What an older llvm-mc prints for a literal 0 is the short form, as 4 bytes. The program has 8.
     blob = bytes.fromhex("ff02047e00000000" "000081bf")

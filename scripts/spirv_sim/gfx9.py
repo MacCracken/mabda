@@ -107,18 +107,26 @@ def _rsq(a):
 
 VALU_F64 = {"v_add_f64": add, "v_mul_f64": mul, "v_min_f64": fmin, "v_max_f64": fmax, "v_fma_f64": fma,
             "v_floor_f64": ffloor, "v_rcp_f64": lambda a: div(1.0, a) * (1 + 2**-27), "v_rsq_f64": _rsq}
+
+
+def cut(x, lo, hi):
+    """v_cvt_i32 / v_cvt_u32 of a float: toward zero, held inside lo .. hi, a NaN is 0. So AMD's document has it (the Vega
+    instruction set). ⚠ No card of AMD's has been asked yet for a NaN or a number that does not fit."""
+    return toi(x, lo, hi, 0) & M32
+
+
 # conversions: (operand words, result words, bits -> bits)
 CONVERT = {
     "v_cvt_f32_i32": (1, 1, lambda b: f2b(float(s32(b)))),
     "v_cvt_f32_u32": (1, 1, lambda b: f2b(float(b))),
-    "v_cvt_i32_f32": (1, 1, lambda b: toi(b2f(b), -2**31, 2**31 - 1) & M32),
-    "v_cvt_u32_f32": (1, 1, lambda b: toi(b2f(b), 0, M32)),
+    "v_cvt_i32_f32": (1, 1, lambda b: cut(b2f(b), -2**31, 2**31 - 1)),
+    "v_cvt_u32_f32": (1, 1, lambda b: cut(b2f(b), 0, M32)),
     "v_cvt_f64_f32": (1, 2, lambda b: cn64(d2b(b2f(fl(b))))),
     "v_cvt_f32_f64": (2, 1, lambda b: cn32(fl(f2b(b2d(b))))),
     "v_cvt_f64_i32": (1, 2, lambda b: d2b(float(s32(b)))),
     "v_cvt_f64_u32": (1, 2, lambda b: d2b(float(b))),
-    "v_cvt_i32_f64": (2, 1, lambda b: toi(b2d(b), -2**31, 2**31 - 1) & M32),
-    "v_cvt_u32_f64": (2, 1, lambda b: toi(b2d(b), 0, M32)),
+    "v_cvt_i32_f64": (2, 1, lambda b: cut(b2d(b), -2**31, 2**31 - 1)),
+    "v_cvt_u32_f64": (2, 1, lambda b: cut(b2d(b), 0, M32)),
 }
 
 

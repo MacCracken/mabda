@@ -205,10 +205,10 @@ def is_open(f, lo, hi):
     return not lo - 1 < f < hi + 1
 
 
-def toi(f, lo, hi):
-    """A float to an integer, toward zero, held inside lo .. hi; a NaN is 0. Both cards do that."""
+def toi(f, lo, hi, nan):
+    """A float to an integer, toward zero, held inside lo .. hi; a NaN is `nan`, which each card does in its own way."""
     if f != f:
-        return 0
+        return nan
     if f <= lo:
         return lo
     if f >= hi:
