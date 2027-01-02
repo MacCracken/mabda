@@ -83,9 +83,9 @@ the deployer's to meet:
 
 | Version | Supported                                                |
 |---------|----------------------------------------------------------|
-| 4.5.x   | **Yes** — current release, receives security fixes       |
-| 4.4.x   | Yes — receives security fixes via back-ports on request  |
-| < 4.4   | No                                                       |
+| 4.6.x   | **Yes** — current release, receives security fixes       |
+| 4.5.x   | Yes — receives security fixes via back-ports on request  |
+| < 4.5   | No                                                       |
 
 ## Response Timeline
 
