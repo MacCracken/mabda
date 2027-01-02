@@ -78,7 +78,7 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
 - **Buffers of any layout**: arrays of structs, members anywhere, nested arrays, `std140`, both matrix layouts, chains on chains. Whole
   structs, arrays and matrices are loaded, stored, put together and taken apart.
 - `gl_LocalInvocationIndex`, and the other builtins read component by component.
-- `make check-spirv-sim`, in `make test-all` and CI, runs both compilers' programs on two simulated cards: 165 kernels, random ones, and
+- `make check-spirv-sim`, in `make test-all` and CI, runs both compilers' programs on two simulated cards: 167 kernels, random ones, and
   random GLSL. It needs LLVM's `llvm-mc`, SPIRV-Tools and glslang, and names what it skips without one.
 
 **The block compressors** (hada)
@@ -98,7 +98,7 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   their own on AMD; and there a use waits for its own load, not for all. <<CARD>> What that gains was measured with `make bench-native-compute`
   and `make bench-nvidia-compute`. Each of the three has a constant that takes it back: `LOWER_OPT_OFFSET`, `GFX9_OPT_INLINE`,
   `GFX9_OPT_COUNTED_WAITS`.
-- Compiling a kernel takes about a fifth longer (0.18 ms for a small one, both cards together).
+- Compiling a kernel takes about a fifth longer, 57 µs in place of 48 for both cards together (see *Metrics*).
 - **Refused shaders have clearer codes**: a push-constant block (41) and any block but the first of an array of blocks (42), which were
   "malformed access chain"; more than 64 scalars in a variable or a whole value (43); more than 32,768 bytes of Workgroup memory (44).
   `LOWER_ERR_ARRAY_STRIDE`, `LOWER_ERR_MEMBER_OFFSET` and `GISEL_ERR_RETURN_IN_SELECTION` stay as names, and nothing returns them.
@@ -146,19 +146,30 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
 - New programs for the cards: `make test-wgpu-array-mips-e2e`, `make test-texture-3d-e2e` and `make test-native-texture-rect-e2e`. New parts in
   `target_tier_e2e` (the stencil, parts of a texture), `compressed_texture_e2e`, `native_ktx2_sc_load_e2e`, `native_bc_array_e2e` and
   `nvidia_texture_e2e`. `make bench-native-compute` times compiled kernels on AMD (`programs/compute_bench.cyr`, which was
-  `nvidia_compute_bench.cyr`). `make build-texture-threads` builds the threads test for aarch64 and riscv64.
+  `nvidia_compute_bench.cyr`), two new loops among them, without which it could not tell what `GFX9_OPT_INLINE` is worth.
+  `build/native_spirv_control_flow_e2e <kernel>` and `build/nvidia_spirv_compute_e2e <kernel>` run one kernel alone, so that the log of a
+  card session names the one that hangs. `make build-texture-threads` builds the threads test for aarch64 and riscv64.
+
+### Metrics
+- The CPU benches against 4.5.8, each release on its own pin; `docs/benchmarks-rust-v-cyrius.md` has the table. Compiling a SPIR-V kernel takes 30 %
+  longer for AMD (26 µs in place of 20, the mean of 57 kernels) and 9 % longer for NVIDIA (31 in place of 28). A level write on wgpu costs 67 ns of
+  checks in place of 56. mabda's own code costs more nowhere else, and cyrius 6.8.8 takes 1 to 21 % of the instructions away. In an optimized
+  build (`CYRIUS_RELEASE=1`) 4.6.0 runs 28 to 69 % fewer instructions than 4.5.8, and its block compressors take 54 to 74 % of the time.
 
 ### Verified
-- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,332 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
-  every gate of `make test-all`. In `make check-spirv-sim` 165 kernels, 600 random ones and some 900 GLSL modules gave no wrong value on either
+- **On x86_64 with cyrius 6.8.8**: 42 CPU suites, 22,342 assertions (4.5.8: 18,485), plain and with `CYRIUS_RELEASE=1`, the five fuzzers, and
+  every gate of `make test-all`. In `make check-spirv-sim` 167 kernels, 600 random ones and some 900 GLSL modules gave no wrong value on either
   simulated card.
-- **`texture_threads`** passes for aarch64 and riscv64 under qemu. <<CARD>> It ran fifty times on a machine of each.
+- **Against 4.5.8**: over a million random calls of the older texture, pass, pipeline and file calls give the same codes and hand the same bytes to
+  wgpu. The block compressors write the same blocks, and the kernels that 4.5.8 compiled leave the same words in memory on both simulated cards.
+- **The 21 wgpu gates on Mesa's Vulkan driver for the processor** (lavapipe 26.3.3): all of them, the arrays with levels, the 3D textures, the
+  stencil and the copies of blocks among them.
+- **`texture_threads`** passes for aarch64 and riscv64, under qemu, and fifty times each on a Raspberry Pi 4 and on a Spacemit X60.
 - <<CARD>> **`make test-gpu` on the Cezanne** (RADV): all 21 gates, among them arrays with levels, 3D textures, and a stencil that one pass marks
   and the next one draws on.
-- <<CARD>> **`make test-native-all` on the Cezanne**: all 89 gates; three need DRM master and say SKIP without it. 165 compiled kernels give the
+- <<CARD>> **`make test-native-all` on the Cezanne**: all 89 gates; three need DRM master and say SKIP without it. 167 compiled kernels give the
   right value in every lane or are refused with their own code.
 - <<CARD>> **On the TU116**: `make test-nvidia-all`, all 23 gates, with the same kernels, and `make test-gpu` on NVK, all 21.
-- <<BENCH>> The CPU benches against 4.5.8.
 - **Not run:** wgpu on any other GPU, and the gates that need the screen.
 
 ## [4.5.8] — 2026-12-30
