@@ -1,6 +1,10 @@
-# Request: BC7 with less than the whole search, and in several threads
+# Request: BC7 with less than the whole search, and in several threads — RESOLVED
 
-**Status:** open. For a later release (the maintainer, 2026-12-31); nothing waits for it.
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>): `mabda_bc7_encode_effort` with `MABDA_BC7_ALL`, `_FEW` and `_ONE`, as
+proposed, and `mabda_bc7_encode` writes the bytes it wrote. The state of a block is on the stack. What the filing left open: the tables
+are published once, with a release, so threads that start cold are right too, and the limit of FEW is mabda's own (12 a texel, so 192 for a
+whole block, as in the patch). CPU: `tests/tcyr/texture_bc7.tcyr`, `texture_bcn.tcyr`, `texture_threads.tcyr`. <<CARD>> The last one also ran fifty
+times on an aarch64 and a riscv64 machine, the only ones that could show the order of two stores.
 **Filed:** 2026-12-31, from hada 0.7.0 (`hada/docs/development/plan.md` §5, T1 and T1b).
 **Placement:** the @public `mabda_bc7_encode` and the block search behind it (`src/texture_bc7.cyr`), and one argument of
 `_bc_encode_image` (`src/texture_bcn.cyr`).

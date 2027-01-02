@@ -1,6 +1,10 @@
-# Request: write a part of a texture
+# Request: write a part of a texture — RESOLVED
 
-**Status:** open, for later review. Nothing is wrong: the writes say that they take a whole level.
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>): `gpu_texture_write_rect(ctx, tex, layer, level, x, y, w, h, src, n)`, as proposed, on all three
+backends, and `gpu_texture_write_box` for several layers, faces or slices at once. Compressed formats go by whole blocks. <<CARD>> Native AMD refuses
+a part of a compressed texture that is sampled, as the filing allows; its whole layers go. CPU: `tests/tcyr/target_tier.tcyr`, `native.tcyr`,
+`nvidia.tcyr`, each part against a model of all memory. <<CARD>> Hardware: `make test-target-tier-e2e`, `make test-wgpu-array-mips-e2e`,
+`make test-native-texture-rect-e2e` and `make test-nvidia-texture-e2e`. How to use it: `docs/guides/usage.md`, *Writing a part of a texture*.
 **Filed:** 2027-01-01, from soorat 2.6.0 (`soorat/docs/adr/0002`, row 108).
 **Placement:** beside `gpu_texture_write_layer_level` (`src/texture.cyr:460`), and `_wgpu_tex_write_sub`
 (`src/backend_wgpu.cyr:779`).

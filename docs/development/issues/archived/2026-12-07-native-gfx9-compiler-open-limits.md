@@ -1,6 +1,14 @@
-# Native GFX9 compiler: the open limits (SPIR-V that wgpu runs, which the in-tree compiler refuses)
+# Native GFX9 compiler: the open limits (SPIR-V that wgpu runs, which the in-tree compiler refuses) — RESOLVED
 
-**Status:** open. A tracker, not a defect report: every item below fails loud at
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>). Both tables below are closed: the refused shapes compile, on native
+AMD and on native NVIDIA, and the five optimizations are taken. Two shapes of the access-chain row stay refused, each with a code and a
+reason of its own, because no mabda call could supply them on any backend: a push-constant block (`LOWER_ERR_PUSH_CONSTANT`, 41) and any block but the
+first of an array of blocks (`LOWER_ERR_BUFFER_ARRAY`, 42). What the compilers lack beyond this file is
+[a new issue](../2027-01-01-what-the-native-compilers-still-refuse.md). CPU: each row is a kernel in
+`tests/spirv/control_flow/`, and `make check-spirv-sim` runs them on two simulated cards. <<CARD>> Hardware:
+`make test-native-spirv-control-flow-e2e` on the Cezanne and `make test-nvidia-spirv-compute-e2e` on the TU116, which
+also ran the kernels of 4.5.5 for the first time.
+**As filed:** a tracker, not a defect report: every item below fails loud at
 `gpu_shader_module_create_spirv` (the module handle is 0 and `gpu_last_shader_error()` /
 `gpu_shader_error_name()` say why) or is an optimization not taken. Six rows closed in 4.5.5
 (2026-12-22), and five were added there.
