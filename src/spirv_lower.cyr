@@ -2949,9 +2949,10 @@ fn _spirv_phi_parts(ptr, types, m, id, t, mt, ls, n): i64 {
     return _spirv_set_run(m, id, t, mt, first, n);
 }
 
-# Make the masks that the bool phis of `to_label` copy on this edge (4.6.0). A back-edge's copies stand
-# after the branch, where only moves may (gfx9_isel's _gisel_edge_moves), so this runs ahead of the
-# branch, and the copies then find the masks made (_spirv_bool_mask keeps one for each block).
+# Make the masks that the bool phis of `to_label` copy on this edge (4.6.0), and the components of a builtin that
+# one takes whole. A back-edge's copies stand after the branch, where only moves may (gfx9_isel's
+# _gisel_edge_moves), so this runs ahead of the branch, and the copies then find them made (_spirv_bool_mask and
+# _spirv_whole_value keep them for the block).
 fn _spirv_phi_masks(ptr, byte_len, from_label, to_label, m, types): i64 {
     var lb = _spirv_find_label(ptr, byte_len, to_label);
     if (lb < 0) { return 0; }
@@ -2968,11 +2969,13 @@ fn _spirv_phi_masks(ptr, byte_len, from_label, to_label, m, types): i64 {
         if (pw < 0) { return pw; }
         var pty = MIR_T_VOID;
         if (op == SPIRV_OP_PHI && wc >= 5) { pty = _mir_lower_type(types, spirv_word(ptr, off + 1), idb); }
-        if (mir_type_base(pty) == MIR_T_BOOL || pty == MIR_T_UNSUPPORTED) {
+        var masks = mir_type_base(pty) == MIR_T_BOOL || pty == MIR_T_UNSUPPORTED;
+        if (masks || mir_type_count(pty) > 1) {
             for (var k = 3; k + 1 < wc; k = k + 2) {
                 if (spirv_word(ptr, off + k + 1) == from_label) {
                     var sv = _spirv_operand(ptr, m, spirv_word(ptr, off + k));  if (sv < 0) { return sv; }
-                    for (var j = 0; j < _spirv_value_count(m, sv); j = j + 1) {
+                    var whole = _spirv_whole_value(m, sv);                      if (whole < 0) { return whole; }
+                    for (var j = 0; masks && j < _spirv_value_count(m, sv); j = j + 1) {
                         var e = _spirv_leaf_of(m, sv, j);
                         if (pty == MIR_T_UNSUPPORTED && _spirv_fits(m, e, MIR_T_BOOL) == false) { continue; }
                         var r = _spirv_bool_mask(m, e);                         if (r < 0) { return r; }
@@ -3333,11 +3336,18 @@ fn _spirv_builtin_comp(m, bid, i, rid): i64 {
 }
 
 # A builtin used whole (`vec3(gl_GlobalInvocationID)`, 4.6.0): the vector of its components. Any other value
-# is returned as it is.
+# is returned as it is. The rest of the block uses the same vector: so a phi's copy on a back-edge, where only moves
+# may stand, finds the one that _spirv_phi_masks had made ahead of the branch.
+var _lower_whole[3];     # by MIR_BI_* (the three vectors): the vector's <id> | the label of its block << 32, 0 for none
 fn _spirv_whole_value(m, id): i64 {
     if (mir_val_kind(m, id) != MIR_VK_BUILTIN) { return id; }
     var n = mir_type_count(mir_val_type(m, id));
-    if (n > 3) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var bi = mir_val_payload(m, id);
+    if (n > 3 || bi > MIR_BI_GLOBAL_INVOC_ID) { return 0 - MIR_ERR_UNSUPPORTED_TYPE; }
+    var have = load64(&_lower_whole + bi * 8);
+    if (have != 0 && (have >> 32) == _lower_cur_label) {
+        if (mir_val_type(m, have & 0xFFFFFFFF) == mir_val_type(m, id)) { return have & 0xFFFFFFFF; }
+    }
     var packed = 0;
     for (var i = 0; i < n; i = i + 1) {
         var c = mir_alloc_synth_id(m);          if (c < 0) { return c; }
@@ -3347,6 +3357,7 @@ fn _spirv_whole_value(m, id): i64 {
     var v = mir_alloc_synth_id(m);  if (v < 0) { return v; }
     var r = mir_set_vector(m, v, mir_val_type(m, id), packed);
     if (r < 0) { return r; }
+    store64(&_lower_whole + bi * 8, v | (_lower_cur_label << 32));
     return v;
 }
 
@@ -4239,6 +4250,7 @@ fn _spirv_lower_module_run(ptr, byte_len, types, consts, deco, m, out_bi, out_bi
     _lower_group_bytes = 0;
     _lower_group_stops = 0;
     _lower_far = 0;
+    memset(&_lower_whole, 0, 24);
     # Which variables the entry function uses: the seed pass gives bytes and registers to no other.
     var fo = _spirv_find_op(ptr, byte_len / 4, SPIRV_HEADER_WORDS, SPIRV_OP_FUNCTION, entry);
     if (fo >= 0) { _spirv_mark_pointers(ptr, fo, _spirv_find_op(ptr, byte_len / 4, fo, SPIRV_OP_FUNCTION_END, 0)); }
