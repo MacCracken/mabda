@@ -16,8 +16,8 @@
 # 3. BOTH. A program whose libraries want mabda in two sizes, one dist/mabda.cyr and one
 #    dist/mabda-blocks.cyr, names the whole one itself. It then gets that one alone, and builds
 #    without a duplicate definition.
-# 4. NOTICES. A bundle with a table that somebody else wrote holds that one's notice, whole, above the
-#    table and in the same module: who takes a bundle alone never sees the LICENSE-* files beside it.
+# 4. NOTICES. A bundle with a table, a rule or a sequence that somebody else wrote holds that one's notice,
+#    whole, above it and in the same module: who takes a bundle alone never sees the LICENSE-* files beside it.
 # `--self-test` runs 1, 2 and 4 on throwaway trees, good and bad.
 set -u
 
@@ -114,18 +114,24 @@ check_both() {
     return 0
 }
 
-# The function at a table | a line of its copyright | the file with the notice, in the root.
+# The function at a table, a rule or a sequence | the line that names the owner | the file with the notice, in the root.
 NOTICES='_bc7_init|Copyright (c) Microsoft Corporation.|LICENSE-DIRECTXTEX
 _native_block256_2d|Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.|LICENSE-MESA
 native_sdma_build_copy_tiled|Copyright 2025 Valve Corporation|LICENSE-MESA
+native_gfx9_vs_late_alloc_derive|Copyright 2012 Advanced Micro Devices, Inc.|LICENSE-MESA
+native_gfx9_compute_topo_derive|Copyright © 2017 Advanced Micro Devices, Inc.|LICENSE-MESA
 _s75_raw|Copyright © 2025 Red Hat.|LICENSE-MESA
-native_nv_bl_block_h_log2|Copyright © 2024 Collabora, Ltd.|LICENSE-MESA'
+native_nv_bl_block_h_log2|Copyright © 2024 Collabora, Ltd.|LICENSE-MESA
+native_nv_qmd_set_shared|Copyright © 2024 Collabora, Ltd.|LICENSE-MESA
+_udiv_core|Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.|LICENSE-LLVM
+_spirv_lower_fdiv|Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.|LICENSE-LLVM
+_spirv_lower_fsqrt_f64|Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.|LICENSE-LLVM'
 
-# notice BUNDLE FUNCTION COPYRIGHT LICENSE -> 0 the notice is there, 1 it is not, 3 no such function.
-# The words are LICENSE's from "Permission is hereby granted" to the end, each on its own line.
+# notice BUNDLE FUNCTION OWNER LICENSE -> 0 the notice is there, 1 it is not, 3 no such function. The words are
+# LICENSE's from "Permission is hereby granted" or the title "Apache License" to the end, each on its own line.
 notice() {
     awk -v fn="fn $2(" -v who="$3" '
-        FNR == NR { if (/^Permission is hereby granted/) on = 1
+        FNR == NR { if (/^Permission is hereby granted/ || /^ *Apache License$/) on = 1
                     if (on) want[++k] = $0
                     next }
         /^# --- .* ---$/ { line = 0; seen = 0; got = 0 }
@@ -157,11 +163,11 @@ check_notices() {
 $NOTICES
 LIST
     done
-    # the core has all five tables and the small bundle one: a name that changed would pass unseen
-    if [ "$n_bad" -eq 0 ] && [ "$n_n" -lt "${2:-6}" ]; then
-        echo "  FAIL only $n_n tables of others were found in the bundles, of ${2:-6}"; n_bad=1
+    # the core has all eleven places and the small bundle one: a name that changed would pass unseen
+    if [ "$n_bad" -eq 0 ] && [ "$n_n" -lt "${2:-12}" ]; then
+        echo "  FAIL only $n_n places of others were found in the bundles, of ${2:-12}"; n_bad=1
     fi
-    [ "$n_bad" -ne 0 ] || echo "  ok   the notices of others stand at their tables, $n_n in all bundles"
+    [ "$n_bad" -ne 0 ] || echo "  ok   the notices of others stand where their work is, $n_n in all bundles"
     return $n_bad
 }
 
@@ -212,7 +218,12 @@ if [ "${1:-}" = --self-test ]; then
     done
     tree renamed    # the table under another name: not found is not clean
     sed -i 's/_bc7_init/_bc7_start/g' "$tmp/renamed/dist/mabda-blocks.cyr"
-    case_of renamed one_notice 1 "only 0 tables"
+    case_of renamed one_notice 1 "only 0 places"
+    tree apache     # a license of another kind, whole and without its last part
+    sed -n '/^# LLVM.s notice, for/,/^fn _udiv_core(/p' src/spirv_lower.cyr >> "$tmp/apache/dist/mabda-blocks.cyr"
+    case_of apache one_notice 0 "2 in all bundles"
+    sed -i '/^# ---- LLVM Exceptions/,/^# Software[.]$/d' "$tmp/apache/dist/mabda-blocks.cyr"
+    case_of apache one_notice 1 "has _udiv_core without"
     [ $st_bad -eq 0 ] || { echo "check-bundles --self-test: FAILED"; exit 1; }
     echo "check-bundles --self-test: OK ($st_n cases)"
     exit 0

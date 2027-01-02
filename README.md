@@ -336,10 +336,14 @@ for the policy.
 
 GPL-3.0-only
 
-Two parts of mabda are from others, both under the MIT license:
+Three parts of mabda are from others. The first two are under the MIT license, the third is under the Apache
+License 2.0 with LLVM's exceptions:
 
 - The partition and anchor tables of BC7 in `src/texture_bc7.cyr` are from Microsoft's DirectXTex. A
   program that is built with that file, so also one with `dist/mabda.cyr` or `dist/mabda-blocks.cyr`, has
   to have the notice in [LICENSE-DIRECTXTEX](LICENSE-DIRECTXTEX) in its documentation or beside it.
-- A few tables of the native backends are from Mesa. [LICENSE-MESA](LICENSE-MESA) says which, and holds
-  the notice that a program with `dist/mabda.cyr` has to have in the same way.
+- A few tables and rules of the native backends are from Mesa. [LICENSE-MESA](LICENSE-MESA) says which, and
+  holds the notice that a program with `dist/mabda.cyr` has to have in the same way.
+- Three sequences of the native SPIR-V compilers, two divisions and the square root of an f64, are from
+  LLVM. [LICENSE-LLVM](LICENSE-LLVM) says which, and holds LLVM's notice and license. Whoever passes
+  `dist/mabda.cyr` on passes them on too; the bundle has them at the code.
