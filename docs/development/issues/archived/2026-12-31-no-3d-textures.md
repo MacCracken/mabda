@@ -1,6 +1,11 @@
-# No 3D textures
+# No 3D textures — RESOLVED
 
-**Status:** open, a request for later. Nothing is wrong: 4.5.3's CHANGELOG entry says that mabda has none, and files with one are refused.
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>), points 1 to 3, on wgpu: `gpu_texture_create_3d` with its smaller copies in every
+colour format that is not compressed, `gpu_texture_write_box` for a region, and `GPU_VIEW_3D` with a sampler that repeats along all three
+axes. Beside what was asked: reading back, copies, generated levels, and KTX2 and DDS files. The native backends refuse them with
+`GPU_ERR_NOT_IMPLEMENTED`. Point 4, writing one from a compute shader, is a line of the roadmap. CPU: `tests/tcyr/texture_3d.tcyr`,
+`texture_files.tcyr`. <<CARD>> Hardware: `make test-texture-3d-e2e` on the Cezanne and on NVK. How to use them: `docs/guides/usage.md`,
+*3D textures*.
 **Filed:** 2026-12-31, from kiran, by reading 4.5.8 (`238ebf3`). The maintainer decided the same day that volumetric clouds get no
 library of their own; this is mabda's part.
 **Placement:** the texture creation of each backend, and the sampled-texture entries of the bind group layouts.

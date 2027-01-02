@@ -1,6 +1,10 @@
-# Issue: DirectXTex's notice is missing beside its BC7 tables
+# Issue: DirectXTex's notice is missing beside its BC7 tables — RESOLVED
 
-**Status:** open.
+**Status:** ✅ **RESOLVED in mabda 4.6.0** (<<DATE>>), all four points: `LICENSE-DIRECTXTEX`, the same text at the tables in `src/texture_bc7.cyr`,
+so that every bundle with them has it, the README, and the release's assets. *Not checked* below asks for one more look: it found a few tables and
+rules from Mesa in five files (`LICENSE-MESA`) and three sequences from LLVM (`LICENSE-LLVM`), which have their notices the same way. The register
+names and the numbers of the formats, which the filing names, are numbers alone and need none. `make check-bundles` refuses a bundle that lacks a
+notice.
 **Filed:** 2027-01-01, from zugot, while its recipe for mabda was checked.
 **Placement:** the head of `src/texture_bc7.cyr`, one new file, `README.md`. No code.
 **Severity:** **Low.** Nothing computes wrong. It is a condition of a license.

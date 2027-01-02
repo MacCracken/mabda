@@ -3,7 +3,7 @@
 **Status:** open. A list, not a defect: nothing here gives a wrong value. Each row is refused at
 `gpu_shader_module_create_spirv`: the module is 0, and `gpu_last_shader_error()` / `gpu_shader_error_name()` say why.
 **Filed:** 2027-01-01, at the end of 4.6.0, which closed the
-[tracker of 2026-12-07](2026-12-07-native-gfx9-compiler-open-limits.md). That one listed what the compilers lacked beside
+[tracker of 2026-12-07](archived/2026-12-07-native-gfx9-compiler-open-limits.md). That one listed what the compilers lacked beside
 wgpu for the shapes that they already knew. This one lists what was met while its rows were repaired.
 **Placement:** `src/spirv_lower.cyr` for all rows but the nesting, which is in `src/gfx9_isel.cyr`; `src/backend_native.cyr` and
 `src/sm75_compile.cyr` for the limit of 256 ids.
