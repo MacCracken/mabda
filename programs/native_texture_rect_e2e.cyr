@@ -8,16 +8,14 @@
 #      layer is drawn onto a target of its size, one texel for one pixel, and all 10,800 are compared.
 #   B. A render target that a pass has drawn into: a part is written over the picture, and the read back
 #      shows the part, and the drawn picture everywhere else.
-#   C. BC7, tiled: 300 x 260 texels in 2 layers, so a part can cross the 64 KB blocks. A whole layer goes
-#      through the copy engine. A part is either refused with its reason and changes nothing, or it is
-#      right: the layers are read back whole with the detiling copy that native_sdma_tiled_roundtrip proves.
-#      The program says which of the two it met (_NATIVE_TILED_REGIONS in src/backend_native.cyr decides).
-#   D. The same parts by _native_texture_tiled_part_copy, the copy of a part that gpu_texture_write_rect
-#      does not use while that constant is 0. Green here, on the Cezanne, is what the constant waits for.
-#      Exit code 11: the copy engine puts a part elsewhere, and the constant has to stay 0.
+#   C. Compressed and sampled, so tiled: 2 layers of 300 x 260 texels in BC7, whose 64 KB blocks hold 64 x 64 blocks
+#      of 16 bytes, and of 600 x 260 in BC1, with 128 x 64 of 8 bytes. Both layers go in as one box, then 24 parts,
+#      some of them across those 64 KB blocks and some in both layers. The copy engine puts each in its place: after
+#      each one the layers are read back whole, with the detiling copy that native_sdma_tiled_roundtrip proves.
+#   D. The last 12 of them are read back alone too: the same copy with the corner the other way, out of the surface.
 #
 # Exit codes: 0 pass; 1 ctx; 2 shaders; 3 create; 4 write; 5 target, sampler or pipeline; 6 bind;
-#   7 draw (a hang?); 8 a texel differs; 9 read; 10 an unexpected answer; 11 see D.
+#   7 draw (a hang?); 8 a texel differs; 9 read; 11 a part of a tiled layer (C, D) lands elsewhere or reads another one.
 include "src/lib.cyr"
 
 fn print_cstr(s): i64 { syscall(1, 1, s, strlen(s)); return 0; }
@@ -149,11 +147,6 @@ fn _target_part(ctx): i64 {
     return 0;
 }
 
-const BW = 300;
-const BH = 260;
-const COLS = 75;      # blocks
-const ROWS = 65;
-
 fn _tiled_same(ctx, tex, model, back, n): i64 {
     for (var k = 0; k < 2; k = k + 1) {
         memset(back, 0, n);
@@ -163,72 +156,59 @@ fn _tiled_same(ctx, tex, model, back, n): i64 {
     return 1;
 }
 
-fn _tiled_parts(ctx): i64 {
-    var n = COLS * ROWS * 16;
-    var tex = gpu_texture_create_2d_array(ctx, BW, BH, MABDA_TEXFMT_BC7, 2);
-    if (tex == 0) { return _fail(3, "C: the BC7 array"); }
-    if (native_tex_sw_mode(tex) != GFX9_SW_MODE_64KB_S) { return _fail(3, "C: the BC7 array is not tiled"); }
+# `cols` x `rows` blocks of `bytes` bytes, 4 x 4 texels each. A 64 KB block holds `bx` x 64 of them.
+fn _tiled_parts(ctx, name, fmt, cols, rows, bytes, bx): i64 {
+    var n = cols * rows * bytes;
+    var tex = gpu_texture_create_2d_array(ctx, cols * 4, rows * 4, fmt, 2);
+    if (tex == 0) { return _fail(3, "C: the compressed array"); }
+    if (native_tex_sw_mode(tex) != GFX9_SW_MODE_64KB_S) { return _fail(3, "C: the array is not tiled"); }
     var model = alloc(2 * n);
     var back = alloc(n);
     var src = alloc(2 * n);
     for (var i = 0; i < 2 * n; i = i + 4) { store32(model + i, _noise() * 48271 & 0xFFFFFFFF); }
-    if (gpu_texture_write_box(ctx, tex, 0, 0, 0, 0, BW, BH, 2, model, 2 * n) != 0) {
+    if (gpu_texture_write_box(ctx, tex, 0, 0, 0, 0, cols * 4, rows * 4, 2, model, 2 * n) != 0) {
         return _fail(4, "C: both whole layers as one box");
     }
     if (_tiled_same(ctx, tex, model, back, n) != 1) { return _fail(8, "C: the whole layers"); }
-    print_cstr("PASS: C: both layers of a tiled BC7 array written as one box\n");
-    var taken = 0;
+    print_cstr("PASS: C: "); print_cstr(name); print_cstr(": both tiled layers written as one box\n");
     for (var p = 0; p < 24; p = p + 1) {
-        # blocks: a part across the corner of four 64 KB blocks (64 x 64 BC7 blocks each), then others
-        var x = 60;
+        # blocks: a part across the corner of four 64 KB blocks, then others
+        var x = bx - 4;
         var y = 60;
         var w = 9;
         var h = 5;
         var z = p & 1;
+        var d = 1;
         var q = p % 12;
         if (q == 1) { x = 0; y = 0; w = 1; h = 1; }
-        if (q == 2) { x = 74; y = 64; w = 1; h = 1; }
-        if (q == 3) { x = 0; y = 63; w = 75; h = 2; }
-        if (q > 3) { x = _below(COLS); y = _below(ROWS); w = 1 + _below(COLS - x); h = 1 + _below(ROWS - y); }
-        for (var i2 = 0; i2 < w * h * 16; i2 = i2 + 4) { store32(src + i2, _noise() * 48271 & 0xFFFFFFFF); }
-        gpu_error_clear();
+        if (q == 2) { x = cols - 1; y = rows - 1; w = 1; h = 1; }
+        if (q == 3) { x = 0; y = 63; w = cols; h = 2; }
+        if (q > 3) { x = _below(cols); y = _below(rows); w = 1 + _below(cols - x); h = 1 + _below(rows - y); }
+        if (q == 4) { z = 0; d = 2; }
+        var part = w * h * bytes;
+        for (var i2 = 0; i2 < part * d; i2 = i2 + 4) { store32(src + i2, _noise() * 48271 & 0xFFFFFFFF); }
         var rc = 0;
-        if (p < 12) {
-            rc = gpu_texture_write_rect(ctx, tex, z, 0, x * 4, y * 4, w * 4, h * 4, src, w * h * 16);
-            if (rc == 0) { taken = taken + 1; }
-        } else {
-            rc = _native_texture_tiled_part_copy(ctx, tex, src, w * h * 16, 0, z, x, y, w, h);
-            if (rc != 0) { return _fail(11, "D: the copy of a part"); }
+        if (d == 1) { rc = gpu_texture_write_rect(ctx, tex, z, 0, x * 4, y * 4, w * 4, h * 4, src, part); } else {
+            rc = gpu_texture_write_box(ctx, tex, 0, x * 4, y * 4, z, w * 4, h * 4, d, src, part * d);
         }
-        if (rc == 0) {
+        if (rc != 0) { return _fail(4, "C: a part of a tiled layer"); }
+        for (var k = 0; k < d; k = k + 1) {
             for (var r = 0; r < h; r = r + 1) {
-                memcpy(model + z * n + ((y + r) * COLS + x) * 16, src + r * w * 16, w * 16);
+                memcpy(model + (z + k) * n + ((y + r) * cols + x) * bytes, src + (k * h + r) * w * bytes, w * bytes);
             }
-        } else {
-            if (rc != GPU_ERR_NOT_IMPLEMENTED) {   #skip-lint
-                return _fail(10, "C: a part is refused with another code");
-            }
-            if (gpu_last_error() != rc) { return _fail(10, "C: a part is refused without a reason"); }
         }
         if (_tiled_same(ctx, tex, model, back, n) != 1) {
-            if (p < 12) { return _fail(8, "C: a part, or what is beside it"); }
-            return _fail(11, "D: a part lands elsewhere, or touches what is beside it");
+            return _fail(11, "C: a part lands elsewhere, or touches what is beside it");
         }
-        if (p >= 12) {
-            # and the same part out of the surface
-            memset(back, 0, w * h * 16);
-            if (_native_texture_tiled_part_copy(ctx, tex, back, w * h * 16, 1, z, x, y, w, h) != 0) {
-                return _fail(11, "D: reading a part");
-            }
-            if (memeq(back, src, w * h * 16) == 0) { return _fail(11, "D: a part reads back as another one"); }
+        if (p < 12) { continue; }
+        memset(back, 0, part);
+        if (_native_texture_tiled_part_copy(ctx, tex, back, part, 1, z, x, y, w, h) != 0) {
+            return _fail(9, "D: reading a part");
         }
+        if (memeq(back, src, part) == 0) { return _fail(11, "D: a part reads back as another one"); }
     }
-    if (taken == 12) { print_cstr("PASS: C: 12 parts of tiled layers, also across 64 KB blocks\n"); }
-    if (taken == 0) {
-        print_cstr("PASS: C: parts of a tiled layer are refused with their reason, and change nothing\n");
-    }
-    if (taken != 0 && taken != 12) { return _fail(10, "C: some parts are taken and some refused"); }
-    print_cstr("PASS: D: 12 parts by the copy engine with a corner: _NATIVE_TILED_REGIONS may become 1\n");
+    print_cstr("PASS: C: "); print_cstr(name); print_cstr(": 24 parts, also across 64 KB blocks and in both layers\n");
+    print_cstr("PASS: D: "); print_cstr(name); print_cstr(": 12 of them read back alone\n");
     gpu_texture_release(ctx, tex);
     return 0;
 }
@@ -271,7 +251,8 @@ fn main(): i64 {
     if (g_rt == 0 || g_samp == 0 || g_pipe == 0) { return _fail(5, "the target, the sampler or the pipeline"); }
     var rc = _array_parts(ctx);
     if (rc == 0) { rc = _target_part(ctx); }
-    if (rc == 0) { rc = _tiled_parts(ctx); }
+    if (rc == 0) { rc = _tiled_parts(ctx, "BC7", MABDA_TEXFMT_BC7, 75, 65, 16, 64); }
+    if (rc == 0) { rc = _tiled_parts(ctx, "BC1", MABDA_TEXFMT_BC1, 150, 65, 8, 128); }
     gpu_render_pipeline_release(ctx, g_pipe);
     gpu_render_target_release(ctx, g_rt);
     native_gem_va_unmap(fd, load64(&fs_bo), fs_va, 4096);

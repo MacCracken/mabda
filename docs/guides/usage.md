@@ -280,7 +280,7 @@ Not every backend has all of it. What one does not have it refuses with a reason
 |---|---|---|---|
 | arrays and cubes | yes | with one level (`mip_count` 1) | no |
 | 3D textures | yes | no | no |
-| a part of a texture | every texture but a depth one | every one but a part of a compressed layer that is sampled | RGBA8 textures and targets |
+| a part of a texture | every texture but a depth one | every one | RGBA8 textures and targets |
 | a file into a layer | every format, level and layer that the texture has | a layer or face of one level, a target, a 2D texture with its levels | RGBA8 textures and targets |
 | copies | yes | no | no |
 | a stencil | yes | no | no |

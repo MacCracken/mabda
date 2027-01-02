@@ -283,10 +283,6 @@ at these names):
   layer goes in with `gpu_texture_load_ktx2_into`. Native AMD lacks a mipped create and layered writes past level 0 too.
 - **What the native SPIR-V compilers still refuse**: [the issue](issues/2027-01-01-what-the-native-compilers-still-refuse.md)
   lists it, the limit of 256 ids first.
-- **A part of a tiled compressed texture on native AMD**: `gpu_texture_write_rect` takes whole layers of a sampled BC texture
-  there and refuses a part. The code for the part is in the tree behind `_NATIVE_TILED_REGIONS` (`src/backend_native.cyr`), and
-  part D of `make test-native-texture-rect-e2e` tries it on the card. Done when that part is green on the Cezanne: set the constant
-  to 1, and take the refusal and its rows in `tests/tcyr/native.tcyr` out.
 - **Writing a 3D texture from a compute shader**: since 4.6.0 mabda makes 3D textures that shaders read, and files and writes
   fill. kiran's request left this for "only when somebody asks". It needs a storage-texture entry in the bind group layouts, which the
   `gpu_bgl_*` calls have for no texture today.
