@@ -929,6 +929,10 @@ def build_summaries(world):
                 kind, name, off = base
                 if kind != "name" or name not in fn.params or name in fn.assign_count:
                     continue
+                # A full list takes nothing more, so nothing is worked out for it: the three functions of 165
+                # kernels in spirv_cf_kernels.cyr took two minutes here.
+                if len(fn.summary.get(fn.params.index(name), ())) >= MAX_ENTRIES_PER_PARAM:
+                    continue
                 all_conds = conds + fn.path_conds(k)
                 if not reachable(Ctx(world, m, fn, k), all_conds):
                     continue
@@ -945,8 +949,6 @@ def build_summaries(world):
                 sig = (key_of(off_t), key_of(width_t), tuple((key_of(c), w) for (c, w) in kept))
                 if any((key_of(a), key_of(b), tuple((key_of(c), w) for (c, w) in cs)) == sig
                        for (a, b, _h, cs) in entries):
-                    continue
-                if len(entries) >= MAX_ENTRIES_PER_PARAM:
                     continue
                 entries.append((off_t, width_t, how, kept))
                 changed = True
