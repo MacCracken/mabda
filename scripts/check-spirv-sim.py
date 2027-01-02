@@ -55,7 +55,7 @@ TARGETS = ("gfx9", "sm75")
 SEEDS = {"random": (0, 600), "glsl": (0, 300), "group": (0, 200)}          # what `make check-spirv-sim` runs
 CHUNK = 50                # kernels compiled and disassembled at once
 VALIDATE = 10             # every so many of them goes through spirv-val, so the generator writes real SPIR-V
-# What the random kernels may hold so far, and the codes a compiler may refuse one with.
+# What the random kernels may hold, and the codes a compiler may refuse one with.
 SHAPES = {"p_vector": .35, "p_unary": .2, "p_agg": .1, "p_var": .15, "p_bool": .35, "p_reorder": .3, "p_dead": .2,
           "p_escape": .4, "p_inverted": .3, "p_shared_merge": .35, "p_return": .12, "p_switch": .1}
 REFUSED = {
