@@ -1223,7 +1223,7 @@ test-native-ranga-kernels-e2e: build/ranga_kernels_e2e
 test-nvidia-ranga-kernels-e2e: build/ranga_kernels_e2e
 	./build/ranga_kernels_e2e nvidia
 
-# Wall-clock time of ranga's whole-image kernels and two loops, as the native compilers make them, 1024x1024. Run
+# Wall-clock time of ranga's whole-image kernels and four loops, as the native compilers make them, 1024x1024. Run
 # it on the tree before and after a compiler change; on AMD also with each GFX9_OPT_* / LOWER_OPT_* constant at 0
 # (4.6.0; the program's head lists them). Not a gate. Masterless; the NVIDIA one runs over ssh on chew.
 build/compute_bench: programs/compute_bench.cyr $(PROG_DEPS) tests/tcyr/spirv_ranga_kernels.cyr tests/tcyr/spirv_cf_kernels.cyr

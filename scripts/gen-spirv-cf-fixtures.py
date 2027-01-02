@@ -20,6 +20,7 @@ A body that needs a type, a constant, a variable or a decoration the head does n
     ; decl: <one SPIR-V instruction>          (goes behind the head's own, ahead of %main)
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
     ; size: <x> <y> <z>                       (LocalSize, in place of the head's 64 1 1)
+    ; val: <flag of spirv-val>                (a feature that the kernel needs, as --scalar-block-layout)
     ; input: %<name>                          (an Input variable of its own, for the OpEntryPoint)
 Seven kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
 the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), one_turn_loops_8 (eight loops of one turn in a row, which
@@ -227,24 +228,34 @@ def ring(i, n, turns):
     return a[i]
 
 
-def lcg(x, steps):
-    """`steps` of x = x * 5 + 7 mod 2^32 (loop_lcg's chain)."""
+def lcg(x, steps, by=5, plus=7):
+    """`steps` of x = x * by + plus mod 2^32 (loop_lcg's chain)."""
     for _ in range(steps):
-        x = (x * 5 + 7) & 0xFFFFFFFF
+        x = (x * by + plus) & 0xFFFFFFFF
     return x
 
 
+def two_loads(v, turns):
+    """loop_two_loads over a[i] = i: p[k] is the words 4 k .. 4 k + 3."""
+    for _ in range(turns):
+        k = v & 127
+        v = (((4 * k + 1) * 5 + v) * 5 + 7 & 0xFFFFFFFF) ^ (4 * k + 3)
+    return v
+
+
 def assemble(text):
-    """The module's words. A head says `; env: <target environment>` when it needs another than Vulkan 1.1."""
+    """The module's words. A head says `; env: <target environment>` when it needs another than Vulkan 1.1, a body
+    `; val: <flag of spirv-val>` when it needs a feature that the validator asks for."""
     found = re.search(r"^; env: (\S+)", text, re.M)
     env = found.group(1) if found else "vulkan1.1"
+    flags = re.findall(r"^; val: (\S+)", text, re.M)
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "k.spvasm")
         out = os.path.join(td, "k.spv")
         open(src, "w").write(text)
         try:
             subprocess.run(["spirv-as", "--target-env", env, src, "-o", out], check=True)
-            subprocess.run(["spirv-val", "--target-env", env, out], check=True)
+            subprocess.run(["spirv-val", "--target-env", env, *flags, out], check=True)
         except FileNotFoundError as e:
             raise SystemExit(f"gen-spirv-cf-fixtures: {e.filename} not found — install SPIRV-Tools "
                              "(needed to regenerate and to --check)") from None
@@ -393,7 +404,7 @@ def lanes(val, size=(64, 1, 1)):
     many = min(size[0] * size[1] * size[2], 2 * LANES)
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested, un_ops, f64_hi, ring, one_turn_loops))
+                                                 ret_nested, un_ops, f64_hi, ring, one_turn_loops, two_loads))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF if i < many else D for i in range(2 * LANES)]
 
 

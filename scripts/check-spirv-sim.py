@@ -223,7 +223,9 @@ def run_random_chunk(job):
     made = [kernels.Kernel(seed, kernels.shapes(seed, **SHAPES)) for seed in range(lo, hi)]
     counts, bad = collections.Counter(), []
     for seed in range(lo, hi, VALIDATE) if shutil.which("spirv-val") else ():
-        w = kernels.Kernel(seed, kernels.shapes(seed, **SHAPES), one_int=True).words
+        # Without the blocks that nothing reaches: spirv-val of 2023 and 2024 wants such a block inside of the loop
+        # whose continue target it goes to. SPIR-V asks that only of blocks that can be reached.
+        w = kernels.Kernel(seed, kernels.shapes(seed, **{**SHAPES, "p_dead": 0}), one_int=True).words
         said = subprocess.run(["spirv-val", "--target-env", "vulkan1.1", "-"], input=struct.pack("<%dI" % len(w), *w),
                               capture_output=True)
         if said.returncode != 0:
@@ -369,6 +371,19 @@ def self_test(batch):
         ok = right == "" and seen != ""
         failed += not ok
         print("self-test: %s: %s" % (what, "caught (%s)" % seen if ok else "NOT CAUGHT" if right == "" else "broken before: " + right))
+
+    # What an older llvm-mc prints for a literal 0 is the short form, as 4 bytes. The program has 8.
+    blob = bytes.fromhex("ff02047e00000000" "000081bf")
+    listing = "\tv_mov_b32_e32 v%d, 0 // encoding: [0x80,0x02,0x0%d,0x7e]\n\ts_endpgm // encoding: [0x00,0x00,0x81,0xbf]\n"
+    ok = gfx9.read_listing(listing % (2, 4), blob) == {0: ("v_mov_b32_e32 v2, 0", 8), 8: ("s_endpgm", 4)}
+    try:
+        gfx9.read_listing((listing % (2, 4)).replace("0x81", "0x8c"), blob)
+        ok = False
+    except Hazard:
+        pass
+    failed += not ok
+    print("self-test: gfx9: a literal that llvm-mc writes short, and another instruction than the program's: %s" % (
+        "told apart" if ok else "NOT TOLD APART"))
     return failed
 
 

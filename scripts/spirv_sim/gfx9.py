@@ -37,11 +37,23 @@ def disassemble(blob):
                        input=text, capture_output=True, text=True)
     if p.stderr.strip():
         raise Hazard("llvm-mc: " + p.stderr.strip()[:300])
+    return read_listing(p.stdout, blob)
+
+
+def read_listing(listing, blob):
+    """The same from what llvm-mc printed."""
     off, out = 0, {}
-    for line in p.stdout.splitlines():
+    for line in listing.splitlines():
         m = re.match(r"\s*(\S.*?)\s*(?://|;) encoding: \[([^\]]*)\]", line)
         if m:
-            size = len(m.group(2).split(","))
+            code = bytes(int(b, 16) for b in m.group(2).split(","))
+            size = len(code)
+            if blob[off:off + size] != code:
+                # An older llvm-mc (18 and 21 do it, 23 does not) writes the instruction anew, and a literal
+                # whose value has a short form (0, 2.0) comes back as that one, without its second word.
+                if size != 4 or 0xFF not in blob[off:off + 2]:
+                    raise Hazard("llvm-mc writes '%s' as other bytes than the program has" % m.group(1).strip())
+                size = 8
             out[off] = (re.sub(r"lit\(([^)]*)\)", r"\1", m.group(1).strip()), size)
             off += size
     if off != len(blob):
