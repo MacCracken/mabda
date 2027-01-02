@@ -146,8 +146,11 @@ needs cyrius 6.7.19 or later. `docs/guides/usage.md` has two new chapters, *Text
   `target_tier_e2e` (the stencil, parts of a texture), `compressed_texture_e2e`, `native_ktx2_sc_load_e2e`, `native_bc_array_e2e` and
   `nvidia_texture_e2e`. `make bench-native-compute` times compiled kernels on AMD (`programs/compute_bench.cyr`, which was
   `nvidia_compute_bench.cyr`), two new loops among them, without which it could not tell what `GFX9_OPT_INLINE` is worth.
+  It warms the card up before it takes a time, and gives the middle one of a kernel's dispatches beside the fastest.
   `build/native_spirv_control_flow_e2e <kernel>` and `build/nvidia_spirv_compute_e2e <kernel>` run one kernel alone, so that the log of a
   card session names the one that hangs. `make build-texture-threads` builds the threads test for aarch64 and riscv64.
+- `make check-spirv-sim` refuses a kernel of the corpus that stores what SPIR-V leaves open: the integer that a NaN, an infinity or a number
+  that does not fit becomes. The cards differ there. A TU116 makes 0 of a NaN in an f32 and 0x80000000 of one in an f64, for a `uint` too.
 
 ### Metrics
 - The CPU benches against 4.5.8, each release on its own pin; `docs/benchmarks-rust-v-cyrius.md` has the table. Compiling a SPIR-V kernel takes 30 %
