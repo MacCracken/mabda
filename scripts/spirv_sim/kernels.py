@@ -31,7 +31,7 @@ import functools
 import random
 
 from spv import (EXT, M32, OPC, SC_BUFFER, Mem, Mod, add, b2d, b2f, cn32, cn64, d2b, div, f2b, ffloor,
-                 fl, fma, fma32, fmax, fmin, fsqrt, ldexp, mul, op32, op64, s32, sub, toi, words)
+                 fl, fma, fma32, fmax, fmin, fsqrt, is_open, ldexp, mul, op32, op64, s32, sub, words)
 
 SLOTS = 12
 LANES = 8
@@ -265,7 +265,8 @@ class Kernel:
                 b = splat(U32, r.choice([0, 1, 7, 31]))
             pool["uvec"].append(self.ins(name, uvec, one("uvec", uvec), b))
         elif q < .6:
-            pool["uvec"].append(self.ins("FToU", uvec, r.choice(pool["vec"])))
+            pool["uvec"].append(self.ins("FToU", uvec, self.ins("FClamp", self.vec_type, r.choice(pool["vec"]), splat(F32, 0),
+                                                                splat(F32, f2b(2.0**32 - 256)))))
         elif q < .7:
             pool["vec"].append(self.ins(r.choice(["UToF", "SToF"]), self.vec_type, one("uvec", uvec)))
         elif q < .8:
@@ -447,7 +448,7 @@ class Kernel:
             k = const(I32, r.choice([1, 5, M32, M32 - 20, 100])) if self.chance(.5) else self.ins("And", I32, self.integer(), const(U32, 15))
             self.pool[F64].append(self.ins("Ldexp", F64, self.value(F64), k))
         elif name == "FToU":
-            self.pool[U32].append(self.ins("FToU", U32, self.value(F64)))
+            self.pool[U32].append(self.ins("FToU", U32, self.ins("FClamp", F64, self.value(F64), const(F64, 0), const(F64, d2b(2.0**32 - 1)))))
         else:
             self.pool[I32].append(self.ins("FToS", I32, self.ins("FClamp", F64, self.value(F64), const(F64, d2b(-1e6)), const(F64, d2b(1e6)))))
 
@@ -892,10 +893,11 @@ def evaluate(name, t, v, first_type):
     if name in ("SToF", "UToF"):
         x = float(s32(v[0]) if name == "SToF" else v[0])
         return d2b(x) if wide else f2b(x)
-    if name == "FToS":
-        return toi(b2d(v[0]) if first_type == F64 else b2f(v[0]), -2**31, 2**31 - 1) & M32
-    if name == "FToU":
-        return toi(b2d(v[0]) if first_type == F64 else b2f(v[0]), 0, M32)
+    if name in ("FToS", "FToU"):
+        x, (lo, hi) = b2d(v[0]) if first_type == F64 else b2f(v[0]), (-2**31, 2**31 - 1) if name == "FToS" else (0, M32)
+        if is_open(x, lo, hi):
+            raise RuntimeError("%s of %r, which SPIR-V leaves open" % (name, x))
+        return int(x) & M32
     if name == "FConv":
         return cn64(d2b(b2f(fl(v[0])))) if wide else cn32(fl(f2b(b2d(v[0]))))
     raise RuntimeError("no reference for " + name)

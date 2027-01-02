@@ -199,6 +199,12 @@ def ffloor(a):
     return math.copysign(r, a) if r == 0 else r
 
 
+def is_open(f, lo, hi):
+    """True where SPIR-V (OpConvertFToS, OpConvertFToU) leaves open which integer of lo .. hi the float f becomes: a NaN, or
+    a number that, cut toward zero, does not fit."""
+    return not lo - 1 < f < hi + 1
+
+
 def toi(f, lo, hi):
     """A float to an integer, toward zero, held inside lo .. hi; a NaN is 0. Both cards do that."""
     if f != f:
