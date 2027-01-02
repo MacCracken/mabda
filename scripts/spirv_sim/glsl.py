@@ -220,11 +220,11 @@ class Program:
         return "if (%s) { %s%s }" % (c, a, " %s;" % leave if leave else "") + (" else { %s }" % b if b else ""), go
 
     def loop(self):
-        """for, while (true) and do .. while, never more than four turns."""
+        """for, while (true) and do .. while, never more than four turns, and do .. while (false), a loop in name only."""
         self.depth += 1
         self.loops += 1
         i, self.counters = "i%d" % self.counters, self.counters + 1
-        k, most, kind = self.r.randrange(4), self.r.randrange(1, 5), self.r.choice(["for", "for", "while", "do"])
+        k, most, kind = self.r.randrange(4), self.r.randrange(1, 5), self.r.choice(["for", "for", "while", "do", "once"])
         varies = self.chance(.6)         # the limit is read again on every turn, as GLSL does
         limit = "(v%d & %du)" % (k, most) if varies else "%du" % most
 
@@ -237,13 +237,15 @@ class Program:
             text = "for (uint %s = 0u; %s < %s; %s++) { %s }" % (i, i, limit, i, body)
         elif kind == "while":
             text = "uint %s = 0u; while (true) { if (%s >= %s) break; %s++; %s }" % (i, i, limit, i, body)
+        elif kind == "once":
+            text = "do { %s } while (false);" % body
         else:
             text = "uint %s = 0u; do { %s++; %s } while (%s < %s);" % (i, i, body, i, limit)
 
         def go(e):
             turn = 0
             while True:
-                if kind != "do" and turn >= bound(e):
+                if kind in ("for", "while") and turn >= bound(e):
                     return
                 turn += 1
                 try:
@@ -253,7 +255,7 @@ class Program:
                         return
                     if way.args[0] == "return":
                         raise
-                if kind == "do" and turn >= bound(e):
+                if kind == "once" or kind == "do" and turn >= bound(e):
                     return
         return text, go
 

@@ -21,11 +21,11 @@ A body that needs a type, a constant, a variable or a decoration the head does n
     ; deco: <one SPIR-V instruction>          (goes behind the head's own decorations)
     ; size: <x> <y> <z>                       (LocalSize, in place of the head's 64 1 1)
     ; input: %<name>                          (an Input variable of its own, for the OpEntryPoint)
-Six kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
-the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), oob_label (if_div with its merge
-label renumbered past id_bound — the crafted module that crashed the compile frame before 4.4.0),
-and three past a cap that stood until 4.6.0: phi_65 (64 phis in a block), phi_lines_131 (130 debug
-lines among them) and ns_imports_9 (8 NonSemantic.* imports).
+Seven kernels are generated here rather than written: if_nest8 (eight nested divergent ifs,
+the GISEL_CF_MAX_DEPTH limit), if_nest9 (one past it), one_turn_loops_8 (eight loops of one turn in a row, which
+nest in nothing), oob_label (if_div with its merge label renumbered past id_bound — the crafted module that
+crashed the compile frame before 4.4.0), and three past a cap that stood until 4.6.0: phi_65 (64 phis in a
+block), phi_lines_131 (130 debug lines among them) and ns_imports_9 (8 NonSemantic.* imports).
 
 Needs spirv-as / spirv-val (SPIRV-Tools) to regenerate AND to --check: the check re-assembles
 every kernel and compares the result with the checked-in file. CI installs SPIRV-Tools for
@@ -96,6 +96,36 @@ def phi_lines_body():
     lines += [f"OpLine %file {k + 1} 1" for k in range(131)]
     lines += ["%q = OpPhi %uint %c0 %entry %c1000 %t", "%r = OpIAdd %uint %p %q", "OpStore %po %r", "OpReturn", "OpFunctionEnd"]
     return "\n".join(lines) + "\n"
+
+
+def one_turn_loops_body(n):
+    """n loops of one turn, one after another: `do { if (h & k) { h += 111; if (h > 222) break; h++; continue; } h *= 3;
+    if (h > 444) break; h++; } while (false);`, k the next power of two up to 32. In each, lanes wait for its continue target and for
+    its merge block."""
+    lines, h = [], "%av"
+    for k in range(n):
+        lines += [f"OpBranch %h{k}", f"%h{k} = OpLabel", f"OpLoopMerge %m{k} %l{k} None", f"OpBranch %b{k}", f"%b{k} = OpLabel",
+                  f"%a{k} = OpBitwiseAnd %uint {h} %c{1 << k % 6}", f"%p{k} = OpINotEqual %bool %a{k} %c0",
+                  f"OpSelectionMerge %s{k} None", f"OpBranchConditional %p{k} %i{k} %s{k}", f"%i{k} = OpLabel",
+                  f"%v{k} = OpIAdd %uint {h} %c111", f"%q{k} = OpUGreaterThan %bool %v{k} %c222",
+                  f"OpSelectionMerge %u{k} None", f"OpBranchConditional %q{k} %x{k} %u{k}", f"%x{k} = OpLabel", f"OpBranch %m{k}",
+                  f"%u{k} = OpLabel", f"%w{k} = OpIAdd %uint %v{k} %c1", f"OpBranch %l{k}",
+                  f"%s{k} = OpLabel", f"%z{k} = OpIMul %uint {h} %c3", f"%g{k} = OpUGreaterThan %bool %z{k} %c444",
+                  f"OpSelectionMerge %t{k} None", f"OpBranchConditional %g{k} %y{k} %t{k}", f"%y{k} = OpLabel", f"OpBranch %m{k}",
+                  f"%t{k} = OpLabel", f"%j{k} = OpIAdd %uint %z{k} %c1", f"OpBranch %l{k}",
+                  f"%l{k} = OpLabel", f"%o{k} = OpPhi %uint %w{k} %u{k} %j{k} %t{k}", f"OpBranchConditional %no %h{k} %m{k}",
+                  f"%m{k} = OpLabel", f"%r{k} = OpPhi %uint %v{k} %x{k} %z{k} %y{k} %o{k} %l{k}"]
+        h = f"%r{k}"
+    return "\n".join(lines + [f"OpStore %po {h}", "OpReturn", "OpFunctionEnd"]) + "\n"
+
+
+def one_turn_loops(i, n):
+    for k in range(n):
+        odd = i & 1 << k % 6
+        i = i + 111 if odd else i * 3
+        if i <= (222 if odd else 444):
+            i += 1
+    return i
 
 
 def ns_imports_text():
@@ -338,7 +368,9 @@ def collect():
     kernels.append(("phi_65", "", head_text("") + phi_65_body(), ("want", "phi_65_want(i)")))
     kernels.append(("phi_lines_131", "dbg", head_text("dbg") + phi_lines_body(), ("want", "1005 + i if i < 32 else 111")))
     kernels.append(("ns_imports_9", "+deco", ns_imports_text(), ("want", "111 if i >= 32 else D")))
-    for name in ("phi_65", "phi_lines_131", "ns_imports_9"):
+    no = "; decl: %no = OpConstantFalse %bool\n"
+    kernels.append(("one_turn_loops_8", "+decl", module_text("", no + one_turn_loops_body(8)), ("want", "one_turn_loops(i, 8)")))
+    for name in ("phi_65", "phi_lines_131", "ns_imports_9", "one_turn_loops_8"):
         nv[name] = None
     # NVIDIA keeps a PC per thread: no saved-EXEC pairs, so no nesting limit.
     nv["if_nest9"] = ("want", "D if i == 0 else min(i, 9)")
@@ -361,7 +393,7 @@ def lanes(val, size=(64, 1, 1)):
     many = min(size[0] * size[1] * size[2], 2 * LANES)
     names = {"D": D, "max": max, "min": min, "sum": sum, "range": range, "int": int}
     names.update((f.__name__, f) for f in (lcg, phi_65_want, brk_nested, brk_after_cont, cont_nested, cont_else,
-                                                 ret_nested, un_ops, f64_hi, ring))
+                                                 ret_nested, un_ops, f64_hi, ring, one_turn_loops))
     return [eval(val, names, {"i": i}) & 0xFFFFFFFF if i < many else D for i in range(2 * LANES)]
 
 
